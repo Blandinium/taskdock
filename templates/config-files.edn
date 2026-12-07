@@ -1,0 +1,47 @@
+;; taskdock workspace config (file-backed). Every key is optional; the values below are the
+;; defaults unless marked. Run `taskdock config` to see the config in effect.
+{;; :files = items are Markdown files in this folder. :tickets = items are tickets (later phase).
+ :items :files
+
+ ;; Prefix of every id (T1, T2, ...): 1-8 letters. Set by `init --prefix`. Do not change it later.
+ :id-prefix "{{prefix}}"
+
+ ;; The locks folder, relative to this folder or absolute. Point several workspaces at one
+ ;; folder to share their locks. It must be on the same local file system as this folder.
+ :locks-dir "locks"
+
+ ;; The human: the name used in docs, and the --by they use.
+ :user {:name "{{user}}" :by "{{user}}"}
+
+ ;; What can be locked. Names are case-insensitive. Merged with <locks-dir>/resources.edn.
+ :resources {:static []              ; e.g. ["staging-1" "staging-2" "device-a"]
+             :git-repos-under []     ; e.g. ["~/code"]: each git repo folder there is a resource
+             ;; :pattern "^shared-.*$"  ; optional regex for ad-hoc names
+             }
+
+ ;; How --skip-version finds an item's release lines.
+ :versions {:token-regex "\\b\\d+\\.\\d+\\b"   ; matched inside the title's last (...)
+            :from-resource []}                ; e.g. [["^stage(\\d)(\\d)$" "$1.$2"]]
+
+ ;; Extra item fields, e.g. [{:name "Product" :required true :values ["web" "mobile"]}
+ ;;                          {:name "Area" :default "infra"}]
+ :fields []
+
+ ;; Ticket system that items mention (read-only in a file-backed workspace).
+ :tickets {:adapter :none}    ; :none | :jira | :redmine | :github | :gitlab
+
+ ;; Git host for merge-request states.
+ :git-host {:adapter :none}   ; :none | :gitlab | :github
+
+ ;; Approval gates. Leave empty for the defaults; see AGENTS.md for the lists.
+ :gates {}
+
+ ;; When code work counts as done: :mr-open | :mr-merged | :manual
+ :done-at :mr-open
+
+ ;; Fair queue for lock waiters: :fifo | :none
+ :fairness :fifo
+
+ ;; Command run by `ask` and `await-approval`; the message is added as the last argument.
+ ;; e.g. ["notify-send" "taskdock"]
+ :notify-cmd nil}

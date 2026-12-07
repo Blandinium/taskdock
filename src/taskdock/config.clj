@@ -1,0 +1,333 @@
+(ns taskdock.config
+  "User config, workspace registry, finding the workspace, loading and checking config.
+
+  Two configs: the user config (`~/.config/taskdock/config.edn`: the registry of named
+  workspaces, a default workspace) and each workspace's own `config.edn` in its root (prefix,
+  locks folder, resources, fields, adapters). A loaded workspace is the map `load-workspace`
+  returns; most other namespaces take it as `ws`."
+  (:require [babashka.fs :as fs]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
+            [taskdock.fsx :as fsx]
+            [taskdock.ids :as ids]
+            [taskdock.item :as item]
+            [taskdock.util :as u]))
+
+;; ------------------------------------------------------------- places
+
+;; An environment variable, with empty counted as unset.
+(defn- env [k] (not-empty (System/getenv k)))
+
+(def ^:dynamic *config-dir* "Override for tests." nil)
+(def ^:dynamic *state-dir* "Override for tests." nil)
+
+(defn user-config-dir
+  "The user config folder: a test override, then TASKDOCK_CONFIG_DIR, then the platform's
+  usual place (XDG on Linux and macOS, %APPDATA% on Windows)."
+  []
+  (or (some-> *config-dir* fs/path)
+      (some-> (env "TASKDOCK_CONFIG_DIR") fs/path)
+      (if (u/windows?)
+        (fs/path (or (env "APPDATA") (fs/path (fs/home) "AppData" "Roaming")) "taskdock")
+        (fs/path (or (env "XDG_CONFIG_HOME") (fs/path (fs/home) ".config")) "taskdock"))))
+
+(defn user-config-path [] (fs/path (user-config-dir) "config.edn"))
+
+(defn state-dir
+  "~/.local/state/taskdock, or %LOCALAPPDATA%\\taskdock on Windows. Holds per-machine state
+  such as sessions; never shared between machines."
+  []
+  (or (some-> *state-dir* fs/path)
+      (some-> (env "TASKDOCK_STATE_DIR") fs/path)
+      (if (u/windows?)
+        (fs/path (or (env "LOCALAPPDATA") (fs/path (fs/home) "AppData" "Local")) "taskdock")
+        (fs/path (or (env "XDG_STATE_HOME") (fs/path (fs/home) ".local" "state")) "taskdock"))))
+
+(defn read-edn-file
+  "Read an EDN file; nil if missing. Fails with exit 1 when it does not parse."
+  [p]
+  (when (fs/exists? p)
+    (try (edn/read-string (slurp (str p) :encoding "UTF-8"))
+         (catch Exception e
+           (u/fail! u/exit-error (str "cannot read " p ": " (ex-message e)))))))
+
+(defn user-config
+  "The user config map, or {} when there is no file."
+  []
+  (or (read-edn-file (user-config-path)) {}))
+
+(defn registry
+  "{name absolute-path-string} from the user config, in file order."
+  ([] (registry (user-config)))
+  ([ucfg]
+   (into (array-map)
+         ;; Relative paths in the registry are relative to the home folder.
+         (map (fn [[n p]] [(str n) (str (fsx/resolve-path (fs/home) p))]))
+         (:workspaces ucfg))))
+
+;; ------------------------------------------------------------- defaults and checks
+
+;; Coding agents taskdock knows how to start. :background-wait says whether the agent can run a
+;; long `lock take --wait` in the background and be woken when it ends; the others get
+;; :max-block, the longest a single blocking call may take before the agent's own tool timeout.
+(def default-agents
+  {:claude {:cmd ["claude"] :background-wait true}
+   :codex {:cmd ["codex"] :background-wait false :max-block "9m"}
+   :copilot {:cmd ["copilot"] :background-wait false :max-block "9m"}
+   :opencode {:cmd ["opencode"] :background-wait false :max-block "9m"}})
+
+;; Every workspace config key with its default. The raw config is deep-merged over this, so
+;; code can read any key without checking for nil. See templates/config-files.edn for what each
+;; key means.
+(def defaults
+  {:items :files
+   :id-prefix "T"
+   :locks-dir "locks"
+   :user {}
+   :resources {:static [] :git-repos-under []}
+   :versions {:token-regex "\\b\\d+\\.\\d+\\b" :from-resource []}
+   :fields []
+   :tickets {:adapter :none}
+   :git-host {:adapter :none}
+   :gates {}
+   :done-at :mr-open
+   :fairness :fifo
+   :cache {:max-age "2m"}
+   :notify-cmd nil
+   :agents default-agents})
+
+;; Keys that may appear in a workspace config; others get an "unknown key" warning (a typo
+;; should not silently do nothing).
+(def known-keys (set (concat (keys defaults) [:ticket-items])))
+
+(defn- str-vec? [x] (and (vector? x) (every? string? x)))
+(defn- regex-ok? [s] (try (re-pattern s) true (catch Exception _ false)))
+
+(def ^:private checks
+  "[key-path predicate what-it-must-be]. Each check runs on the merged config, so a missing
+  key is checked against its default (see `check`)."
+  [[[:items] #{:files :tickets} ":files or :tickets"]
+   [[:id-prefix] ids/valid-prefix? "1-8 ASCII letters"]
+   [[:locks-dir] string? "a string"]
+   [[:user] map? "a map"]
+   [[:user :name] #(or (nil? %) (string? %)) "a string"]
+   [[:user :by] #(or (nil? %) (and (string? %) (re-matches u/by-pattern %))) "a --by name ([A-Za-z0-9._-]{3,64})"]
+   [[:resources] map? "a map"]
+   [[:resources :static] #(or (nil? %) (str-vec? %)) "a vector of strings"]
+   [[:resources :git-repos-under] #(or (nil? %) (str-vec? %)) "a vector of strings"]
+   [[:resources :pattern] #(or (nil? %) (and (string? %) (regex-ok? %))) "a regex string"]
+   [[:versions] map? "a map"]
+   [[:versions :token-regex] #(or (nil? %) (and (string? %) (regex-ok? %))) "a regex string"]
+   [[:versions :from-resource] #(or (nil? %) (and (vector? %) (every? (fn [r] (and (vector? r) (= 2 (count r)) (every? string? r) (regex-ok? (first r)))) %)))
+    "a vector of [regex replacement] pairs"]
+   [[:fields] vector? "a vector of maps"]
+   [[:tickets] map? "a map"]
+   [[:tickets :adapter] #{:none :jira :redmine :github :gitlab} ":none, :jira, :redmine, :github or :gitlab"]
+   [[:git-host] map? "a map"]
+   [[:git-host :adapter] #{:none :gitlab :github} ":none, :gitlab or :github"]
+   [[:gates] map? "a map"]
+   [[:done-at] #{:mr-open :mr-merged :manual} ":mr-open, :mr-merged or :manual"]
+   [[:fairness] #{:fifo :none} ":fifo or :none"]
+   [[:cache] map? "a map"]
+   [[:notify-cmd] #(or (nil? %) (str-vec? %)) "nil or a vector of strings"]
+   [[:agents] map? "a map"]])
+
+(defn check-fields
+  "Problems in :fields, as strings."
+  [fields]
+  (let [names (map :name fields)]
+    (concat
+     ;; One message per bad entry (the first problem found), then one per duplicated name.
+     (keep-indexed (fn [i f]
+                     (cond
+                       (not (map? f)) (str ":fields " i ": must be a map")
+                       (not (and (string? (:name f)) (not (str/blank? (:name f)))))
+                       (str ":fields " i " :name: must be a non-empty string")
+                       (item/reserved-field? (:name f))
+                       (str ":fields " i " :name: \"" (:name f) "\" clashes with a built-in field")
+                       (and (:values f) (not (str-vec? (:values f))))
+                       (str ":fields " i " :values: must be a vector of strings")
+                       (and (:default f) (not (string? (:default f))))
+                       (str ":fields " i " :default: must be a string")))
+                   fields)
+     (->> names (filter string?) (map str/lower-case) frequencies
+          (keep (fn [[n c]] (when (> c 1) (str ":fields: \"" n "\" is defined " c " times"))))))))
+
+(defn check
+  "Check a raw workspace config. Returns {:errors [...] :warnings [...]}."
+  [raw]
+  (if-not (map? raw)
+    {:errors ["config.edn must hold one map"] :warnings []}
+    (let [merged (merge defaults raw)
+          errors (concat
+                  (keep (fn [[path ok? what]]
+                          ;; A nested check such as [:user :by] only runs when the user wrote
+                          ;; the top key. Top-level checks always run.
+                          (let [present? (or (contains? raw (first path))
+                                             (= 1 (count path)))
+                                v (get-in merged path)]
+                            (when (and present? (not (ok? v)))
+                              (str (str/join " " path) ": must be " what ", got " (pr-str v)))))
+                        checks)
+                  (when (vector? (:fields merged)) (check-fields (:fields merged))))
+          warnings (keep (fn [k] (when-not (known-keys k) (str "unknown config key " k " (ignored)")))
+                         (keys raw))]
+      {:errors (vec errors) :warnings (vec warnings)})))
+
+;; ------------------------------------------------------------- finding the workspace
+
+(defn- find-up
+  "The first fname in dir or one of its parents, or nil."
+  [dir fname]
+  (loop [d (fs/absolutize dir)]
+    (when d
+      (let [f (fs/path d fname)]
+        (if (fs/exists? f) f (recur (fs/parent d)))))))
+
+(defn- by-name
+  "The registry entry n as a found workspace; fails with the registered names if n is unknown.
+  how is the rule that named it, for the error and for `config show`."
+  [ucfg n how]
+  (if-let [p (get (registry ucfg) n)]
+    {:root p :name n :rule how}
+    (u/fail! u/exit-error (str "unknown workspace \"" n "\" (" how "). Registered: "
+                               (str/join ", " (keys (registry ucfg)))))))
+
+(defn find-workspace
+  "Which workspace a command runs in, and which rule chose it (section 4.1).
+  Returns {:root abs-path-string :name name-or-nil :rule text} or nil.
+  The first rule that applies wins: --root, --workspace, env TASKDOCK_ROOT, env
+  TASKDOCK_WORKSPACE, a `.taskdock.edn` in this folder or a parent, the user's default."
+  [{:keys [root workspace]} ucfg]
+  (let [cwd (fs/cwd)]
+    (cond
+      root {:root (str (fsx/resolve-path cwd root)) :rule "--root"}
+      workspace (by-name ucfg workspace "--workspace")
+      (env "TASKDOCK_ROOT") {:root (str (fsx/resolve-path cwd (env "TASKDOCK_ROOT")))
+                             :rule "env TASKDOCK_ROOT"}
+      (env "TASKDOCK_WORKSPACE") (by-name ucfg (env "TASKDOCK_WORKSPACE") "env TASKDOCK_WORKSPACE")
+      :else
+      ;; A `.taskdock.edn` in a code checkout points at the workspace its agents use. A
+      ;; relative :root in it is relative to the file, not to the current folder.
+      (if-let [f (find-up cwd ".taskdock.edn")]
+        (let [m (read-edn-file f)
+              rule (str f)]
+          (cond
+            (:root m) {:root (str (fsx/resolve-path (fs/parent f) (:root m))) :rule rule}
+            (:workspace m) (by-name ucfg (:workspace m) rule)
+            :else (u/fail! u/exit-error (str f ": needs {:root \"...\"} or {:workspace \"...\"}"))))
+        (when-let [d (:default-workspace ucfg)]
+          (by-name ucfg d "user config :default-workspace"))))))
+
+(defn workspace-name
+  "The registry name of root, else its folder name."
+  [ucfg root]
+  (or (some (fn [[n p]] (when (= (str (fs/normalize (fs/absolutize p))) (str root)) n))
+            (registry ucfg))
+      (str (fs/file-name root))))
+
+;; ------------------------------------------------------------- loading
+
+(defn deep-merge
+  "Merge maps recursively; for anything else b wins. Lets a config set one nested key, such as
+  [:versions :token-regex], and keep the other defaults."
+  [a b]
+  (if (and (map? a) (map? b)) (merge-with deep-merge a b) b))
+
+(defn load-workspace
+  "Load the workspace at root. Returns {:root Path :name :config :raw :config-file :locks-dir Path
+  :warnings [...]}. Fails with exit 1 on a bad config."
+  ([root] (load-workspace root (user-config) nil))
+  ([root ucfg found]
+   (let [root (fs/normalize (fs/absolutize root))
+         cfile (fs/path root "config.edn")
+         raw (or (read-edn-file cfile) {})
+         {:keys [errors warnings]} (check raw)]
+     (when (seq errors)
+       (u/fail! u/exit-error (str cfile ": " (str/join "; " errors))))
+     (let [cfg (deep-merge defaults raw)]
+       {:root root
+        :name (or (:name found) (workspace-name ucfg root))
+        :rule (:rule found)
+        :config cfg
+        :raw raw
+        :config-file (when (fs/exists? cfile) cfile)
+        :locks-dir (fsx/resolve-path root (:locks-dir cfg))
+        :warnings warnings}))))
+
+(defn prefix
+  "The workspace's id prefix, upper case."
+  [ws]
+  (str/upper-case (get-in ws [:config :id-prefix] "T")))
+
+(defn files?
+  "true for a file-backed workspace (items are Markdown files, not tickets)."
+  [ws]
+  (= :files (get-in ws [:config :items])))
+
+;; ------------------------------------------------------------- resources
+;; A resource is anything two agents must not use at once: a test server, a repo checkout, a
+;; database. Its name is the name of its lock. Names must be known, so a typo does not create
+;; a lock nobody else ever takes.
+
+(defn- git-repos-under
+  "Names (lower case) of the git checkouts directly in dir. Each is a resource, so adding a
+  checkout needs no config change."
+  [dir]
+  (let [d (fsx/expand-home dir)]
+    (->> (fsx/list-dirs d)
+         (filter #(fs/exists? (fs/path % ".git")))
+         (map #(str/lower-case (str (fs/file-name %)))))))
+
+(defn shared-resources
+  "The :resources map in <locks>/resources.edn, or {}. Workspaces that share a locks folder
+  share this list, so they agree on resource names."
+  [locks-dir]
+  (or (read-edn-file (fs/path locks-dir "resources.edn")) {}))
+
+(defn resource-spec
+  "The union of the workspace :resources and the shared list. {:names #{...} :patterns [re...]}."
+  [ws]
+  (let [own (get-in ws [:config :resources])
+        shared (shared-resources (:locks-dir ws))
+        specs [own shared]]
+    {:names (set (concat (mapcat #(map str/lower-case (:static %)) specs)
+                         (mapcat #(mapcat git-repos-under (:git-repos-under %)) specs)))
+     :patterns (vec (keep #(some-> (:pattern %) re-pattern) specs))}))
+
+(defn known-resource?
+  "true when name is in the spec, by name or by pattern. Case is ignored."
+  [{:keys [names patterns]} name]
+  (let [n (str/lower-case name)]
+    (or (contains? names n)
+        (boolean (some #(re-matches % n) patterns)))))
+
+(defn check-resources!
+  "Lower-case names, fail with exit 1 on an unknown one."
+  [ws names]
+  (let [spec (resource-spec ws)
+        names (mapv (comp str/lower-case str/trim) names)
+        bad (remove #(known-resource? spec %) names)]
+    (when (seq bad)
+      (u/fail! u/exit-error (str "unknown resource: " (str/join ", " bad)
+                                 ". Known: " (str/join ", " (sort (:names spec)))
+                                 (when (seq (:patterns spec))
+                                   (str " (and names matching " (str/join " " (map str (:patterns spec))) ")")))))
+    names))
+
+;; ------------------------------------------------------------- one filesystem
+
+(defn check-filesystem!
+  "Root and locks folder on one local filesystem: exit 4 when they differ; warn on network ones.
+  A claim moves a file from the root and takes a lock in the locks folder; atomic renames and
+  create-exclusive are only reliable on one local file system."
+  [ws]
+  (let [{:keys [root locks-dir]} ws]
+    (fsx/ensure-dir! locks-dir)
+    (when-not (fsx/same-file-store? root locks-dir)
+      (u/fail! u/exit-manual
+               (str "workspace " root " and locks folder " locks-dir
+                    " are on different file systems. Put them on one local file system (:locks-dir in config.edn).")))
+    (when (fsx/network-fs? locks-dir)
+      (u/warn! (str "warning: " locks-dir " is on a network file system ("
+                    (fsx/fs-type locks-dir) "): locks are not reliable there.")))))

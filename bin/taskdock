@@ -1,0 +1,8 @@
+#!/usr/bin/env bb
+;; Launcher: find src/ next to this file (symlinks resolved) and run taskdock.
+(require '[babashka.classpath :as cp] '[babashka.fs :as fs])
+(let [self (fs/real-path *file*)
+      root (fs/parent (fs/parent self))]
+  (cp/add-classpath (str (fs/path root "src"))))
+(require 'taskdock.cli)
+(apply (resolve 'taskdock.cli/-main) *command-line-args*)

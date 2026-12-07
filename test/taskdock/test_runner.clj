@@ -1,0 +1,20 @@
+(ns taskdock.test-runner
+  (:require [clojure.test :as t]))
+
+(def test-namespaces
+  '[taskdock.ids-test
+    taskdock.item-test
+    taskdock.deps-test
+    taskdock.config-test
+    taskdock.store.files-test
+    taskdock.lock-test
+    taskdock.cli-test
+    taskdock.concurrency-test])
+
+(defn run
+  "Run all tests, or the namespaces named in args (e.g. `bb test taskdock.ids-test`)."
+  [args]
+  (let [nss (if (seq args) (map symbol args) test-namespaces)]
+    (apply require nss)
+    (let [{:keys [fail error]} (apply t/run-tests nss)]
+      (System/exit (if (zero? (+ fail error)) 0 1)))))

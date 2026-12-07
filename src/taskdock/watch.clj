@@ -1,0 +1,121 @@
+(ns taskdock.watch
+  "Block until a file in a folder is deleted or renamed away, with the platform's own waiter:
+  `inotifywait` (Linux), `fswatch` (macOS), PowerShell FileSystemWatcher (Windows). No polling.
+
+  bb exposes java.nio WatchService but not the event kinds it needs, so taskdock runs a native
+  waiter as a child process. Each wait arms a fresh watcher, so events from before the wait (such
+  as this process's own rollback) never wake it."
+  (:require [babashka.fs :as fs]
+            [babashka.process :as p]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [taskdock.util :as u])
+  (:import [java.util.concurrent TimeUnit]))
+
+(def safety-wake-ms
+  "Wake at least this often and re-check everything, in case an event was missed."
+  60000)
+
+(defn- os
+  "This platform as :windows, :macos or :linux (anything else is treated as Linux)."
+  []
+  (let [n (str/lower-case (System/getProperty "os.name" ""))]
+    (cond (str/starts-with? n "windows") :windows
+          (str/includes? n "mac") :macos
+          :else :linux)))
+
+(def ^:private ps-script
+  ;; Windows waiter. PowerShell has no blocking "wait for this file event" command, so the
+  ;; script registers .NET FileSystemWatcher events and blocks in Wait-Event until one fires.
+  ;; It prints the same "Watches established." line as inotifywait once the watch is live, and
+  ;; exits 0 on an event, 2 on timeout. The folder and seconds come from environment variables
+  ;; so no path ever has to be quoted into PowerShell source.
+  (str "$ErrorActionPreference='Stop';"
+       "$w=New-Object IO.FileSystemWatcher $env:TASKDOCK_WATCH_DIR;"
+       "Register-ObjectEvent $w Deleted -SourceIdentifier tdDel | Out-Null;"
+       "Register-ObjectEvent $w Renamed -SourceIdentifier tdRen | Out-Null;"
+       "$w.EnableRaisingEvents=$true;"
+       "[Console]::Error.WriteLine('Watches established.');[Console]::Error.Flush();"
+       "$e=Wait-Event -Timeout $env:TASKDOCK_WATCH_SECS;"
+       "if($e){exit 0}else{exit 2}"))
+
+(defn waiter
+  "The waiter for this platform: {:cmd [...] :env {...} :armed-line regex-or-nil}, or nil if its
+  tool is missing."
+  [dir secs]
+  (case (os)
+    ;; -t is the timeout in seconds. inotifywait prints "Watches established." on stderr once
+    ;; the watch is live, exits 0 on an event and 2 on timeout.
+    :linux (when (fs/which "inotifywait")
+             {:cmd ["inotifywait" "-e" "delete" "-e" "moved_from" "-t" (str secs) (str dir)]
+              :armed-line #"Watches established"})
+    :macos (when (fs/which "fswatch")
+             ;; -1: exit after the first batch of events. fswatch has no timeout flag; the
+             ;; `.waitFor` timeout below ends it instead. It prints no "armed" line, so a release
+             ;; in the moment before the watch is live can be missed; the safety wake bounds that.
+             {:cmd ["fswatch" "-1" "--latency" "0.1" "--event" "Removed" "--event" "Renamed"
+                    (str dir)]
+              :armed-line nil})
+    :windows (when-let [ps (or (fs/which "pwsh") (fs/which "powershell"))]
+               {:cmd [(str ps) "-NoProfile" "-NonInteractive" "-Command" ps-script]
+                :env {"TASKDOCK_WATCH_DIR" (str dir) "TASKDOCK_WATCH_SECS" (str secs)}
+                :armed-line #"Watches established"})))
+
+(defn missing-tool-message
+  "What to tell the user when the waiter tool is missing. taskdock fails rather than poll."
+  []
+  (case (os)
+    :linux "cannot wait: `inotifywait` not found. Install inotify-tools (apt/dnf/zypper install inotify-tools)."
+    :macos "cannot wait: `fswatch` not found. Install it: brew install fswatch."
+    :windows "cannot wait: PowerShell (pwsh or powershell) not found."))
+
+(defn check-available!
+  "Fail with exit 1 when this platform's waiter tool is missing."
+  []
+  (when-not (waiter "." 1)
+    (u/fail! u/exit-error (missing-tool-message))))
+
+(defn- kill!
+  "Stop the waiter and any children (pwsh may start some). Errors are ignored: it may be gone."
+  [proc]
+  (try (p/destroy-tree proc) (catch Exception _ nil)))
+
+(defn wait-for-delete!
+  "Arm a watcher on dir, then call (recheck). If recheck returns truthy, return :recheck at once.
+  Otherwise block until a file in dir is deleted or renamed away (:event), or until timeout-ms
+  (capped at the safety wake) passes (:timeout). Never polls."
+  [dir timeout-ms recheck]
+  (let [ms (long (max 1 (min (or timeout-ms safety-wake-ms) safety-wake-ms)))
+        ;; The tools take whole seconds; round up so the tool never gives up before we do.
+        secs (max 1 (long (Math/ceil (/ ms 1000.0))))
+        {:keys [cmd env armed-line]} (or (waiter dir secs)
+                                         (u/fail! u/exit-error (missing-tool-message)))
+        proc (p/process cmd (cond-> {:out :pipe :err :pipe}
+                              env (assoc :extra-env env)))
+        ;; If taskdock is killed (Ctrl-C) while waiting, do not leave the waiter running.
+        hook (Thread. ^Runnable (fn [] (kill! proc)))]
+    (.addShutdownHook (Runtime/getRuntime) hook)
+    (try
+      ;; Step 1: block until the watcher reports that its watch is live. Only then is it safe
+      ;; to look at the locks: a release from now on is sure to wake us.
+      (when armed-line
+        (let [rdr (io/reader (:err proc))]
+          (loop []
+            (let [l (.readLine ^java.io.BufferedReader rdr)]
+              (cond
+                (nil? l) (u/fail! u/exit-error (str "the file watcher stopped before it was armed: "
+                                                    (first cmd)))
+                (re-find armed-line l) nil
+                :else (recur))))))
+      ;; Step 2: look again. The lock may have been released between our failed attempt and
+      ;; the watch going live; that release made no event we could see.
+      (if (recheck)
+        :recheck
+        ;; Step 3: block until the watcher exits (an event) or the time is up. Exit 0 means an
+        ;; event for every tool; anything else (inotifywait's 2) is a timeout.
+        (if (.waitFor ^Process (:proc proc) ms TimeUnit/MILLISECONDS)
+          (if (zero? (.exitValue ^Process (:proc proc))) :event :timeout)
+          :timeout))
+      (finally
+        (kill! proc)
+        (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil))))))

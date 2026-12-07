@@ -1,0 +1,129 @@
+# How agents use this workspace
+
+This is a taskdock workspace ({{kind}}, ids like `{{prefix}}1`). Many agent sessions share it.
+{{user}} is the user.
+
+## Read first
+
+This file is the source of truth. Run `taskdock -h` for every command, and
+`taskdock <command> -h` for its flags.
+
+## Your identity
+
+Pick one id at the start and keep it for the whole session:
+
+```sh
+export TASKDOCK_BY=$(taskdock session new --agent <claude|codex|copilot|opencode|other>)
+```
+
+Or use your own session id (3-64 of `A-Z a-z 0-9 . _ -`), or pass `--by <id>` on every command.
+Never reuse another session's id. Tell the user your id at your first claim.
+
+## Pick up the next item
+
+1. Claim it, then read the file it prints:
+
+   ```sh
+   taskdock claim [--skip T5,T7] [--where Area=infra]
+   ```
+
+2. Ask the user everything under "Needs from the user", and anything else you will need, in one
+   message. Ask also which of these gates you may pass without asking for this item:
+   {{grantable}}. Record the answer in the user's words:
+
+   ```sh
+   taskdock grant ITEM commit,push --note "<what the user said>"
+   ```
+
+3. When answered, lock the item's resources. This blocks until all are free:
+
+   ```sh
+   taskdock start ITEM --wait
+   ```
+
+   Run it in the background if your agent can be woken when a background command exits; else
+   run it in the foreground with `--timeout 9m` and run it again while it exits 2.
+
+4. Work until "Done when" holds. Lock anything outside the item's resources first with
+   `taskdock lock take NAME --item ITEM --why "..."`, and release it after.
+
+5. At an approval gate that was not granted: `taskdock await-approval ITEM --note "..."`, show
+   the user the exact drafts (commit message, MR text, ticket note), then wait. Never act
+   without an explicit yes that names the action; "ok" or "approved" alone is not a yes for an
+   action that posts or publishes. After the yes: `taskdock start ITEM` (back to work). Never
+   take a forbidden action.
+
+6. Close: `taskdock done ITEM --result "..."` (what changed, links, what is left). If you must
+   wait on a person for long: `taskdock block ITEM --reason "..."`, which frees the resources.
+   Then say what is left and whether project docs or notes should change.
+
+7. Before you stop, also after an error:
+
+   ```sh
+   taskdock session end
+   ```
+
+"Pick up the next item" = `claim`. "Next 3 items" = claim, finish and close them one after the
+other. Never claim several at once.
+
+## Per agent
+
+{{agents}}
+
+## Locks outside an item
+
+Lock anything you change that another session could use: a test server, a shared clone, a
+device, a shared account. Reading needs no lock. Locks are a convention: they only work if every
+session takes them.
+
+## Adding items
+
+Only when the user asks. Use `taskdock add`. The prompt must stand on its own: the agent that
+runs it shares neither your context nor your memory, and may be a different tool. Name repos,
+branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path.
+{{fields}}
+
+## Code work
+
+{{done-at}}
+
+## Gates
+
+**Approval** (stop, `await-approval`, show the exact draft, act only after a yes that names the
+action):
+
+{{approval}}
+
+**Grantable** (the user may grant them ahead for one item, while you ask your questions):
+{{grantable}}. A gate that is not grantable always needs a fresh yes, even when the item prompt
+says it is allowed.
+
+**Forbidden** (never, even when an item prompt asks; the user does these by hand):
+
+{{forbidden}}
+
+## Never
+
+- Move, rename or create item files by hand. Editing an item's text is fine.
+- Edit or delete lock, claim or queue files, or break a lock.
+- Add features or fields to taskdock.
+- Poll in a loop of your own: `--wait` blocks for you.
+- Print tokens or other secrets.
+
+## Quick reference
+
+```text
+taskdock claim [ID] [--start] [--skip IDS] [--skip-version V] [--where N=V]
+taskdock start ID [--wait] [--timeout 9m]
+taskdock ask ID --note T          taskdock await-approval ID --note T
+taskdock grant ID GATES --note T
+taskdock done ID --result T       taskdock drop ID --result T
+taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
+taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--field N=V]
+taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
+taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr REF
+taskdock status     taskdock list    taskdock next [-n N]
+taskdock lock take NAMES --item ID --why T [--wait]    taskdock lock release NAMES
+taskdock lock list  taskdock resources
+taskdock session new --agent A    taskdock session list    taskdock session end
+```

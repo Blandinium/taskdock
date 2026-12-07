@@ -1,0 +1,182 @@
+(ns taskdock.item
+  "Parse and render the item format (section 2.3). Pure.
+
+  A doc is {:lines [...] :crlf? bool}. Lines are split on LF only and keep any CR, so render
+  gives back the exact bytes, whatever line ends the file uses. Only lines the tool changes are
+  rewritten.
+
+  An item file looks like this (fields before `**Prompt:**`, the prompt quoted with `> `):
+
+      ### T26 - Fix the login page (W01)
+
+      - **Added:** 2026-01-05 10:00
+      - **Waits on:** T24, T25
+
+      **Prompt:**
+
+      > Fix the login page so that ...
+
+  Nothing outside the header, the field lines and the prompt is interpreted; it is kept as is."
+  (:require [clojure.string :as str]))
+
+;; Fields a person writes and the tool reads.
+(def builtin-fields ["Added" "Related" "Waits on" "Resources" "Needs from the user" "Done when"])
+;; Fields the tool writes itself as an item moves through its states.
+(def managed-fields ["Claimed" "Blocked by" "Result" "Phase" "Granted" "Moved to" "Moved from"])
+
+(def ^:private reserved (set (map str/lower-case (concat builtin-fields managed-fields))))
+
+;; Any other field is an "extra" field: kept, shown, filterable with --where, never interpreted.
+(defn reserved-field? [name] (contains? reserved (str/lower-case (str/trim (str name)))))
+
+;; `- **Name:** value`. The name is matched lazily so a value may contain `:**`.
+(def field-re #"^- \*\*(.+?):\*\*\s?(.*)$")
+;; `### T26 - Title`.
+(def header-re #"^###\s+(\S+)\s+-\s+(.*?)\s*$")
+
+;; Line content without a trailing CR, for matching. The doc itself keeps the CR.
+(defn- strip-cr [s] (if (str/ends-with? s "\r") (subs s 0 (dec (count s))) s))
+
+(defn parse
+  "Text -> doc."
+  [text]
+  ;; -1 keeps trailing empty strings, so a final newline (or its absence) survives the round trip.
+  (let [lines (str/split (str text) #"\n" -1)]
+    {:lines lines
+     ;; The first line ending decides how new lines are written. `butlast` skips the last
+     ;; element, which never has a line ending of its own.
+     :crlf? (boolean (some-> (first (butlast lines)) (str/ends-with? "\r")))}))
+
+(defn render "Doc -> text, byte-exact for untouched lines." [doc]
+  (str/join "\n" (:lines doc)))
+
+;; A new line in the doc's own line-ending style.
+(defn- mk-line [doc s] (if (:crlf? doc) (str s "\r") s))
+
+(defn- text-lines [doc] (map strip-cr (:lines doc)))
+
+(defn header-index
+  "Index of the `### ID - title` line, or nil."
+  [doc]
+  (first (keep-indexed (fn [i l] (when (re-matches header-re l) i)) (text-lines doc))))
+
+(defn header
+  "{:id :title} from the `### <ID> - <title>` line, or nil."
+  [doc]
+  (when-let [i (header-index doc)]
+    (let [[_ id title] (re-matches header-re (strip-cr (nth (:lines doc) i)))]
+      {:id id :title title})))
+
+(defn prompt-index
+  "Index of the `**Prompt:**` line, or nil. Field lines are only looked for above it, so a
+  prompt may quote text that looks like a field."
+  [doc]
+  (first (keep-indexed (fn [i l] (when (= "**Prompt:**" (str/trim l)) i)) (text-lines doc))))
+
+(defn field-entries
+  "Field lines before the `**Prompt:**` line: [{:idx :name :value}]."
+  [doc]
+  (let [end (or (prompt-index doc) (count (:lines doc)))]
+    (->> (text-lines doc)
+         (take end)
+         (keep-indexed (fn [i l]
+                         (when-let [[_ n v] (re-matches field-re l)]
+                           {:idx i :name (str/trim n) :value (str/trim v)})))
+         vec)))
+
+(defn- same-name? [a b] (= (str/lower-case (str/trim a)) (str/lower-case (str/trim b))))
+
+(defn field
+  "Value of a field (case-insensitive name), or nil when the line is absent."
+  [doc name]
+  (:value (first (filter #(same-name? (:name %) name) (field-entries doc)))))
+
+(defn fields
+  "All fields in file order: [[name value] ...]."
+  [doc]
+  (mapv (juxt :name :value) (field-entries doc)))
+
+(defn extra-fields
+  "Fields that are neither built-in nor managed by the tool, in order: [[name value] ...]."
+  [doc]
+  (vec (remove (comp reserved-field? first) (fields doc))))
+
+(defn field-line
+  "One field line: `- **name:** value`."
+  [name value] (str "- **" name ":** " value))
+
+(defn set-field
+  "Replace a field's line, or add it after `after` (default Added), else after the last field."
+  ([doc name value] (set-field doc name value nil))
+  ([doc name value {:keys [after]}]
+   (let [entries (field-entries doc)
+         existing (first (filter #(same-name? (:name %) name) entries))
+         line (mk-line doc (field-line name value))]
+     (if existing
+       ;; Replace in place: the field keeps its position.
+       (assoc-in doc [:lines (:idx existing)] line)
+       ;; A new field goes after `after` if present, else after Added, else after the last
+       ;; field; with no fields at all, after the header and a blank line.
+       (let [anchor (or (some (fn [a] (first (filter #(same-name? (:name %) a) entries)))
+                              (remove nil? [after "Added"]))
+                        (peek entries))
+             lines (:lines doc)]
+         (if anchor
+           (let [i (inc (:idx anchor))]
+             (assoc doc :lines (vec (concat (subvec lines 0 i) [line] (subvec lines i)))))
+           (let [i (inc (or (header-index doc) -1))]
+             (assoc doc :lines (vec (concat (subvec lines 0 i) [(mk-line doc "") line]
+                                            (subvec lines i)))))))))))
+
+(defn remove-field
+  "Remove every line of the field (case-insensitive name). Other lines are untouched."
+  [doc name]
+  (let [idxs (set (keep #(when (same-name? (:name %) name) (:idx %)) (field-entries doc)))]
+    (assoc doc :lines (vec (keep-indexed (fn [i l] (when-not (idxs i) l)) (:lines doc))))))
+
+(defn prompt
+  "The prompt text: lines after `**Prompt:**`, with the `> ` quote removed."
+  [doc]
+  (when-let [i (prompt-index doc)]
+    ;; Drop blank lines at both ends, then strip the quote marker from each line.
+    (let [ls (->> (text-lines doc) (drop (inc i)) (drop-while str/blank?) reverse
+                  (drop-while str/blank?) reverse)]
+      (str/join "\n" (map #(str/replace-first % #"^> ?" "") ls)))))
+
+;; ------------------------------------------------------------- title tags
+
+(defn title-tags
+  "The text inside the last parenthesis at the end of a title, or nil: `Fix (W01, 9.1)` -> `W01, 9.1`.
+  Teams put short tags there, such as a week or a release line; see `deps/release-lines`."
+  [title]
+  (second (re-find #"\(([^()]*)\)\s*$" (str title))))
+
+;; ------------------------------------------------------------- new items
+
+(defn quote-prompt
+  "Prompt text as a Markdown quote. Blank lines become a bare `>` so the quote stays one block."
+  [text]
+  (->> (str/split-lines (str/replace (str text) "\r\n" "\n"))
+       (map #(if (str/blank? %) ">" (str "> " %)))
+       (str/join "\n")))
+
+(defn new-item-text
+  "Text of a new item. fields: ordered [[name value] ...] after the header."
+  [{:keys [id title fields prompt]}]
+  (str "### " id " - " title "\n"
+       "\n"
+       (str/join "" (map (fn [[n v]] (str (field-line n v) "\n")) fields))
+       "\n"
+       "**Prompt:**\n"
+       "\n"
+       (quote-prompt prompt) "\n"))
+
+(defn summary
+  "Parsed view of a doc: {:id :title :fields [[n v]...] :extra [[n v]...] :prompt}."
+  [doc]
+  (let [{:keys [id title]} (header doc)]
+    {:id id
+     :title title
+     :fields (fields doc)
+     :extra (extra-fields doc)
+     :prompt (prompt doc)}))

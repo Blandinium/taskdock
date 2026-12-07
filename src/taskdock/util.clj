@@ -1,0 +1,149 @@
+(ns taskdock.util
+  "Small helpers: errors with exit codes, time, durations, host name."
+  (:require [clojure.string :as str])
+  (:import [java.time LocalDateTime Duration]
+           [java.time.format DateTimeFormatter]))
+
+;; Exit codes (spec section 2.6). Scripts and agents branch on these, so they never change.
+(def exit-ok 0)          ; done
+(def exit-error 1)       ; usage error or unexpected failure
+(def exit-unavailable 2) ; nothing to do: no ready item, lock not free, wait timed out
+(def exit-conflict 3)    ; someone else got there first: claimed, moved, holds the lock
+(def exit-manual 4)      ; state is inconsistent and a person has to fix it
+
+(defn fail!
+  "Throw an error that the CLI turns into a message on stderr and an exit code.
+  Commands never call System/exit themselves: `taskdock.cli/run` catches this and maps it."
+  ([code msg] (fail! code msg nil))
+  ([code msg data] (throw (ex-info msg (assoc data :taskdock/exit code)))))
+
+(defn exit-code
+  "The exit code carried by an exception from `fail!`, or nil for any other exception."
+  [e]
+  (:taskdock/exit (ex-data e)))
+
+(defn warn!
+  "Print a line to stderr. Warnings never go to stdout, which scripts parse."
+  [& xs]
+  (binding [*out* *err*]
+    (println (str/join " " xs))
+    (flush)))
+
+;; ---------------------------------------------------------------- time
+
+;; Tests bind this to a fixed time so stamps and ages are predictable.
+(def ^:dynamic *now* nil)
+
+(defn now
+  "The current local time, or `*now*` when a test has bound it."
+  ^LocalDateTime []
+  (or *now* (LocalDateTime/now)))
+
+(defn- fmt [^LocalDateTime t ^String pattern] (.format t (DateTimeFormatter/ofPattern pattern)))
+
+;; The three stamp shapes used in items, lock files and archive folder names.
+(defn date-str ([] (date-str (now))) ([t] (fmt t "yyyy-MM-dd")))
+(defn stamp-str ([] (stamp-str (now))) ([t] (fmt t "yyyy-MM-dd HH:mm")))
+(defn month-str ([] (month-str (now))) ([t] (fmt t "yyyy-MM")))
+
+(defn parse-stamp
+  "Parse `YYYY-MM-DD HH:MM` (or a bare date) at the start of s; nil if it does not parse.
+  Only the start is read, so a field like `2026-01-05 10:00 by alice` works as is."
+  [s]
+  (when s
+    (let [s (str/trim s)]
+      (or (when-let [[_ d t] (re-find #"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})" s)]
+            (try (LocalDateTime/parse (str d "T" t)) (catch Exception _ nil)))
+          ;; A bare date counts as midnight.
+          (when-let [[_ d] (re-find #"^(\d{4}-\d{2}-\d{2})" s)]
+            (try (LocalDateTime/parse (str d "T00:00")) (catch Exception _ nil)))))))
+
+(defn minutes-between
+  "Whole minutes from a to b (negative if b is before a)."
+  [^LocalDateTime a ^LocalDateTime b]
+  (.toMinutes (Duration/between a b)))
+
+(defn fmt-age
+  "Minutes as `12m`, `1h10m`, `3h07m`, `2d04h`. Negative or nil counts as 0."
+  [mins]
+  (let [mins (max 0 (long (or mins 0)))]
+    (cond
+      (< mins 60) (str mins "m")
+      (< mins (* 24 60)) (format "%dh%02dm" (quot mins 60) (rem mins 60))
+      ;; Past a day, minutes are noise: show days and hours.
+      :else (format "%dd%02dh" (quot mins (* 24 60)) (quot (rem mins (* 24 60)) 60)))))
+
+(defn age-since
+  "Age of a `YYYY-MM-DD HH:MM` stamp, formatted; `?` if it does not parse."
+  [stamp]
+  (if-let [t (parse-stamp stamp)]
+    (fmt-age (minutes-between t (now)))
+    "?"))
+
+(defn parse-duration-ms
+  "`90`, `90s`, `30m`, `2h` -> milliseconds. nil for nil. Fails with exit 1 on bad input.
+  A bare number means seconds."
+  [s]
+  (when (some? s)
+    (let [s (str/trim (str s))
+          [_ n unit] (re-matches #"(?i)(\d+)\s*(s|m|h)?" s)]
+      (when-not n (fail! exit-error (str "bad duration: " s " (use 90, 90s, 30m or 2h)")))
+      (* (parse-long n)
+         (case (some-> unit str/lower-case)
+           (nil "s") 1000
+           "m" 60000
+           "h" 3600000)))))
+
+;; ---------------------------------------------------------------- misc
+
+(defn no-value?
+  "\"-\", \"none\", empty, \"None known\", \"n/a\" (any case) mean no value.
+  People write all of these in item fields; they all mean the field is not set."
+  [s]
+  (or (nil? s)
+      (contains? #{"" "-" "none" "none known" "n/a"} (str/lower-case (str/trim s)))))
+
+(defn hostname
+  "This machine's name, for lock files and claims. TASKDOCK_HOST wins so tests and containers
+  can set a stable name; then Java's lookup, then the usual environment variables."
+  []
+  (or (not-empty (System/getenv "TASKDOCK_HOST"))
+      (try (.getHostName (java.net.InetAddress/getLocalHost)) (catch Exception _ nil))
+      (not-empty (System/getenv "HOSTNAME"))
+      (not-empty (System/getenv "COMPUTERNAME"))
+      "unknown-host"))
+
+(defn pid
+  "The process id of this taskdock process."
+  []
+  (.pid (java.lang.ProcessHandle/current)))
+
+(defn pid-alive?
+  "true when a process with id p is running on this machine. Only meaningful for pids recorded
+  on the same host; any error counts as not alive."
+  [p]
+  (try
+    (let [h (.orElse (java.lang.ProcessHandle/of (long p)) nil)]
+      (boolean (and h (.isAlive h))))
+    (catch Exception _ false)))
+
+(defn windows? []
+  (str/starts-with? (str/lower-case (System/getProperty "os.name" "")) "windows"))
+
+(defn truncate
+  "s cut to at most n characters, ending in `…` when it was cut."
+  [s n]
+  (let [s (str s)]
+    (if (> (count s) n) (str (subs s 0 (max 0 (dec n))) "…") s)))
+
+(defn split-list
+  "Split a comma list into trimmed, non-empty parts."
+  [s]
+  (->> (str/split (str s) #",")
+       (map str/trim)
+       (remove str/blank?)
+       vec))
+
+;; What a `--by` session name may look like. It ends up in file names and lock bodies, so it is
+;; kept to safe characters.
+(def by-pattern #"^[A-Za-z0-9._-]{3,64}$")

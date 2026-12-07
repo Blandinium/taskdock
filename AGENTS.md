@@ -1,0 +1,65 @@
+# Working on taskdock
+
+taskdock is a todo queue for parallel coding agents, written in babashka. This file is for agents
+that change the tool itself. (The `AGENTS.md` that `taskdock init` writes into a workspace comes
+from `templates/AGENTS.md`.)
+
+## Run
+
+```sh
+bb test                      # all tests; localhost only
+bb test taskdock.ids-test    # one namespace
+bb lint                      # clj-kondo, if installed
+bin/taskdock -h              # or: bb taskdock -h
+```
+
+Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-tools) on Linux,
+`fswatch` on macOS, PowerShell on Windows. taskdock never polls.
+
+## Namespaces
+
+| Namespace | Holds |
+|---|---|
+| `cli` | dispatch, flag splitting, help, exit codes; the command table |
+| `commands` | item, view and lock commands |
+| `admin` | init, config, doctor, import, the workspace AGENTS.md |
+| `config` | user config, registry, finding the workspace, config checks, resources |
+| `ids` | ids, keys, ranges, order (pure) |
+| `item` | the item format, byte-exact round trip (pure) |
+| `deps` | waits, readiness, cycles, filters (pure) |
+| `store.files` | file-backed store: states, atomic moves, new ids, rewrites |
+| `lock` | locks, all or nothing, waiting |
+| `watch` | blocking wait on the native file watcher |
+| `fsx` | create-exclusive, atomic rename and rewrite, Windows retries |
+| `gates` | approval gate lists |
+| `report` | list and status output |
+| `tickets.core`, `githost.core` | ref patterns (adapters come later) |
+
+## Naming rules
+
+- Item commands are bare verbs (`claim`, `done`, `set`). Resource, session and agent commands
+  are a noun group (`lock take`, `session end`).
+- Read-only commands never change state. Commands that change an item print its new path.
+- "wait" only ever means waiting for a lock: `--wait [--timeout]`, exit 0 = you have it, 2 =
+  timed out. Item dependencies use `depend`.
+
+## Comments
+
+Keep the code readable for someone new to it. Every namespace has a docstring that says what it
+holds and how it fits in; every public function has a docstring. Inside functions, comment the
+why: races, platform quirks, the order of steps, anything a reader would otherwise have to work
+out. New code follows the same style.
+
+## Invariants: never break these
+
+- Every state change is one atomic rename (`fsx/move!`); every rewrite is a temp file plus an
+  atomic rename (`fsx/atomic-write!`). Never write an item in place.
+- Locks, claims and id markers are made with create-exclusive. Never check-then-act.
+- Taking locks is all or nothing, in sorted order. A session never holds some locks while it
+  waits for others.
+- Ids are never reused (`ids/` markers are never deleted).
+- The item format round-trips byte for byte; unknown fields are kept.
+- No remote write without `--apply` and its gates.
+- No user data in the repo: examples use `example.com`, `alice`, `PROJ-123`, `staging-1`.
+
+Add features only when the user asks.

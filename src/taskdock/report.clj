@@ -1,0 +1,192 @@
+(ns taskdock.report
+  "Output of list, next, status, lock list and resources: text and data for --json. Pure,
+  except that ages use the current time."
+  (:require [clojure.string :as str]
+            [taskdock.deps :as deps]
+            [taskdock.store.files :as files]
+            [taskdock.util :as u]))
+
+(defn table
+  "Pad every column but the last to its widest cell. rows: vectors of strings."
+  [rows indent]
+  (if (empty? rows)
+    []
+    ;; n: the widest row's column count; shorter rows are padded with empty cells. The last
+    ;; column is not padded, so long titles do not push trailing spaces.
+    (let [n (apply max (map count rows))
+          widths (for [i (range (dec n))] (apply max 0 (map #(count (str (get % i ""))) rows)))]
+      (mapv (fn [r]
+              (str indent
+                   (str/trimr
+                    (str/join "  " (map-indexed (fn [i c]
+                                                  (if (< i (dec n))
+                                                    (format (str "%-" (max 1 (nth widths i)) "s") (str c))
+                                                    (str c)))
+                                                (concat r (repeat (- n (count r)) "")))))))
+            rows))))
+
+(defn phase-info
+  "`approval, 2026-12-07 10:31: commit + push` -> {:phase :stamp :note}.
+  Stamp and note are optional. A line that does not fit the shape is all phase."
+  [phase-line]
+  (when-not (u/no-value? phase-line)
+    (let [[_ ph st note] (re-matches #"^\s*([\w-]+)\s*(?:,\s*(\d{4}-\d{2}-\d{2} \d{2}:\d{2}))?\s*(?::\s*(.*))?$"
+                                     (str phase-line))]
+      (if ph
+        {:phase ph :stamp st :note (not-empty (some-> note str/trim))}
+        {:phase (str/trim (str phase-line))}))))
+
+(defn state-name
+  "A state's display name; for a state from another store (a keyword this store does not
+  know), its own name."
+  [st] (files/state-names st (some-> st name)))
+
+(defn waits-text
+  "`T24 (done), T25 (open)` for wait-states output."
+  [ws]
+  (str/join ", " (map (fn [{:keys [id state]}] (str id " (" (or (state-name state) "unknown") ")")) ws)))
+
+;; ------------------------------------------------------------- list
+
+(defn item-row
+  "One `list` row: [workspace?] id, state, phase, added, resources, title. The title notes
+  unmet waits, so a waiting item is visible without --explain."
+  [it lookup & [ws-col?]]
+  ;; Only open and blocked items can be held back by waits.
+  (let [unmet (when (#{:open :blocked} (:state it)) (deps/unmet-waits it lookup))]
+    (cond-> []
+      ws-col? (conj (str (:workspace it)))
+      true (into [(:id it)
+                  (state-name (:state it))
+                  (or (:phase it) "-")
+                  (or (:added it) "-")
+                  (if (seq (:resources it)) (str/join "," (:resources it)) "-")
+                  (str (u/truncate (:title it) 80)
+                       (when (seq unmet) (str " [waits on " (str/join "," (map :id unmet)) "]")))]))))
+
+(defn item-data
+  "An item for --json output. Keys are stable: scripts depend on them."
+  [it lookup]
+  (let [unmet (deps/unmet-waits it lookup)]
+    {:id (:id it)
+     :workspace (:workspace it)
+     :title (:title it)
+     :state (state-name (:state it))
+     :phase (:phase it)
+     :phase-line (:phase-line it)
+     :path (:path it)
+     :added (:added it)
+     :related (:related it)
+     :waits-on (:waits it)
+     :unmet-waits (mapv :id unmet)
+     :ready (deps/ready? it lookup)
+     :resources (:resources it)
+     :needs-from-user (:needs it)
+     :done-when (:done-when it)
+     :claimed-by (:claimed-by it)
+     :claimed (:claimed it)
+     :blocked-by (:blocked-by it)
+     :result (:result it)
+     :granted (:granted it)
+     :moved-to (:moved-to it)
+     :moved-from (:moved-from it)
+     :fields (into (array-map) (:extra it))}))
+
+;; ------------------------------------------------------------- status
+
+;; How long the item has been in its current phase, from the stamp in `Phase:`.
+(defn- phase-age [it]
+  (let [pi (phase-info (:phase-line it))]
+    (if (:stamp pi) (u/age-since (:stamp pi)) "-")))
+
+(defn status-sections
+  "{:needs-you [...] :in-progress [...] :ready [...] :waiting [...] :blocked [...] :locks [...]}
+  with one map per row."
+  [items lookup locks]
+  (let [in-prog (filter #(= :in-progress (:state %)) items)
+        ;; Phases where an agent has stopped and waits for the user.
+        needs? #(#{"asking" "approval"} (:phase %))
+        row (fn [it] (let [pi (phase-info (:phase-line it))]
+                       {:id (:id it) :workspace (:workspace it) :title (:title it)
+                        :phase (or (:phase it) "-") :age (phase-age it)
+                        :by (:claimed-by it) :note (:note pi)}))
+        locks-by-holder (group-by :holder locks)]
+    ;; An item shows up in one of needs-you / in-progress, and possibly in ready, waiting or
+    ;; blocked. Locks are listed on their own and, for a working item, next to it.
+    {:needs-you (mapv row (filter needs? in-prog))
+     :in-progress (mapv (fn [it]
+                          (let [r (row it)]
+                            ;; An item still waiting for its locks holds none yet; skip the lookup.
+                            (if (= "waiting-locks" (:phase it))
+                              r
+                              (assoc r :locks (mapv :name (filter #(= (:item %) (:id it))
+                                                                  (get locks-by-holder (:by r))))))))
+                        (remove needs? in-prog))
+     :ready (mapv (fn [it] {:id (:id it) :workspace (:workspace it) :title (:title it)
+                            :needs (:needs it) :resources (:resources it)})
+                  (filter #(deps/ready? % lookup) items))
+     :waiting (vec (keep (fn [it]
+                           (when (#{:open :blocked} (:state it))
+                             (let [unmet (deps/unmet-waits it lookup)]
+                               (when (seq unmet)
+                                 {:id (:id it) :workspace (:workspace it) :title (:title it)
+                                  :state (state-name (:state it))
+                                  :waits (mapv (fn [w] {:id (:id w) :state (state-name (:state w))}) unmet)}))))
+                         items))
+     :blocked (mapv (fn [it] {:id (:id it) :workspace (:workspace it) :title (:title it)
+                              :blocked-by (:blocked-by it)
+                              :waits-met (empty? (deps/unmet-waits it lookup))})
+                    (filter #(= :blocked (:state %)) items))
+     :locks (mapv (fn [l] {:name (:name l) :item (:item l) :workspace (:workspace l)
+                           :age (u/age-since (:since l)) :holder (:holder l) :why (:why l)
+                           :title (:title (lookup (:item l)))})
+                  locks)}))
+
+;; Sections in screen order. `status --only` takes one of these keys.
+(def section-titles
+  [[:needs-you "NEEDS YOU"] [:in-progress "IN PROGRESS"] [:ready "READY"]
+   [:waiting "WAITING ON ITEMS"] [:blocked "BLOCKED"] [:locks "LOCKS"]])
+
+(defn- with-notes
+  "Table rows, each followed by its indented note lines."
+  [rows notes]
+  (let [lines (table rows "  ")
+        ;; Note lines start under the second column: indent plus the first cell's width.
+        pad (str "  " (apply str (repeat (inc (count (str (ffirst rows)))) " ")))]
+    (vec (mapcat (fn [l ns] (cons l (map #(str pad " " %) ns))) lines notes))))
+
+(defn section-lines
+  "Text lines for one status section."
+  [k rows]
+  (case k
+    :needs-you (with-notes (mapv (juxt :id :phase :age :by :title) rows)
+                           (mapv #(if (:note %) [(:note %)] []) rows))
+    :in-progress (with-notes (mapv (juxt :id :phase :age :by :title) rows)
+                             (mapv #(if (:note %) [(:note %)] []) rows))
+    :ready (with-notes (mapv (juxt :id :title) rows)
+                       (mapv #(cond-> []
+                                (:needs %) (conj (str "needs you: " (:needs %)))
+                                (seq (:resources %)) (conj (str "resources: " (str/join ", " (:resources %)))))
+                             rows))
+    :waiting (with-notes (mapv (juxt :id :title) rows)
+                         (mapv #(vector (str "waits on " (str/join ", " (map (fn [w] (str (:id w) " (" (:state w) ")")) (:waits %)))))
+                               rows))
+    :blocked (with-notes (mapv (juxt :id :title) rows)
+                         (mapv #(cond-> []
+                                  (:blocked-by %) (conj (:blocked-by %))
+                                  (:unblocked? %) (conj "<-- UNBLOCKED?"))
+                               rows))
+    :locks (table (mapv #(vector (:name %) (or (:item %) "-") (:age %) (or (:holder %) "?")
+                                 (if (:title %) (str "(" (:title %) ")") (or (:why %) "")))
+                        rows)
+                  "  ")))
+
+(defn status-text
+  "The status screen. only: a section key, or nil for all."
+  [sections only]
+  (str/join "\n"
+            (mapcat (fn [[k title]]
+                      (when (or (nil? only) (= only k))
+                        (let [rows (get sections k)]
+                          (cons (str title " (" (count rows) ")") (section-lines k rows)))))
+                    section-titles)))

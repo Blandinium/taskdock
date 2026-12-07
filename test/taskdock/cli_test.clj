@@ -1,0 +1,113 @@
+(ns taskdock.cli-test
+  (:require [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.cli :as cli]
+            [taskdock.test-util :as tu :refer [run-cli add!]]))
+
+(deftest every-command-has-help
+  (doseq [c cli/commands]
+    (let [r (apply run-cli (concat (:cmd c) ["-h"]))]
+      (is (zero? (:exit r)) (str (:cmd c)))
+      (is (str/starts-with? (:out r) (str "Usage: taskdock " (str/join " " (:cmd c)))))))
+  (is (str/includes? (:out (run-cli "-h")) "Exit codes")))
+
+(deftest usage-errors-exit-1
+  (is (= 1 (:exit (run-cli "frobnicate"))))
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)]
+      (is (= 1 (:exit (run-cli "list" "--root" root "--bogus"))))
+      (is (= 1 (:exit (run-cli "add" "--root" root "--prompt-file" "x"))) "missing --title")
+      (is (= 1 (:exit (run-cli "claim" "--root" root))) "no --by"))))
+
+(deftest global-flags-everywhere
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)]
+      (add! root "a")
+      (doseq [args [["list"] ["status"] ["next"] ["show" "T1"] ["path" "T1"] ["lock" "list"] ["resources"] ["config"] ["doctor"]]]
+        (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1" "-q" "--json"]))]
+          (is (zero? (:exit r)) (str args " " (:err r)))
+          (is (some? (json/parse-string (:out r))) (str args " prints JSON")))))))
+
+(deftest add-and-fields
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:fields [{:name "Product" :required true :values ["web" "mobile"]}
+                                              {:name "Area" :default "infra"}]
+                                     :resources {:static ["staging-1"]}}})]
+      (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example"))) "required field")
+      (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example" "--field" "Product=tv"))))
+      (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example" "--field" "product=web" "--resources" "nope"))))
+      (let [id (add! root "x" "--field" "product=Web" "--field" "Owner=alice" "--resources" "Staging-1")
+            j (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true)]
+        (is (= {:Product "Web" :Area "infra" :Owner "alice"} (:fields j)))
+        (is (= ["staging-1"] (:resources j)))
+        (is (= 1 (:exit (run-cli "unset" "--root" root id "Product"))) "required")
+        (is (zero? (:exit (run-cli "set" "--root" root id "Area" "web"))))
+        (is (= 1 (:exit (run-cli "set" "--root" root id "Waits on" "T1"))) "built-in")
+        (is (= 1 (:exit (run-cli "list" "--root" root "--where" "Area=infra" "--json" "--state" "nonsense"))))
+        (is (= [] (json/parse-string (:out (run-cli "list" "--root" root "--where" "Area=infra" "--json")))))
+        (is (= 1 (count (json/parse-string (:out (run-cli "list" "--root" root "--where" "area=WEB" "--json"))))))))))
+
+(deftest depend-link-next-claim
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          a (add! root "a") b (add! root "b") c (add! root "c (9.1)")]
+      (is (= "T1" (:out (run-cli "depend" "--root" root b "--on" a))))
+      (is (= 1 (:exit (run-cli "depend" "--root" root b "--on" "T99"))) "refuses ids that do not exist")
+      (let [r (run-cli "depend" "--root" root a "--on" b)]
+        (is (str/includes? (:err r) "cycle T1 -> T2 -> T1")))
+      (run-cli "depend" "--root" root a "--off" b)
+      (is (= "PROJ-1, server!12" (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--mr" "server!12" "--ticket" "PROJ-1"))))
+      (is (= 1 (:exit (run-cli "link" "--root" root a "--mr" "not a ref"))))
+      (let [r (run-cli "next" "--root" root "-n" "5" "--skip-version" "9.1")]
+        (is (= ["T1"] (map #(first (str/split % #"\s+")) (str/split-lines (:out r)))))
+        (is (str/includes? (:err r) "skip T3")))
+      (is (str/ends-with? (:out (run-cli "claim" "--root" root "--by" "s-1" "--skip" "T1")) "T3.md"))
+      (is (= 2 (:exit (run-cli "claim" "--root" root b "--by" "s-1"))) "not ready")
+      (is (str/ends-with? (:out (run-cli "claim" "--root" root "--by" "s-1")) "T1.md"))
+      (is (= 2 (:exit (run-cli "claim" "--root" root "--by" "s-1"))) "nothing ready"))))
+
+(deftest status-sections
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          a (add! root "a" "--needs" "which limit" "--resources" "staging-1")
+          b (add! root "b" "--waits-on" "T1")
+          _ (add! root "c")]
+      (run-cli "claim" "--root" root "T3" "--by" "s-1")
+      (run-cli "block" "--root" root b "--reason" "waits on review of server!2700")
+      (run-cli "lock" "take" "staging-1" "--item" "T3" "--root" root "--by" "s-1")
+      (let [out (:out (run-cli "status" "--root" root "-q"))]
+        (is (str/includes? out "NEEDS YOU (1)"))
+        (is (str/includes? out "needs you: which limit"))
+        (is (str/includes? out "waits on T1 (open)"))
+        (is (str/includes? out "waits on review of server!2700"))
+        (is (re-find #"staging-1\s+T3" out)))
+      (is (= "NEEDS YOU (1)" (first (str/split-lines (:out (run-cli "status" "--root" root "--section" "needs-you")))))))))
+
+(deftest import-copies-or-nothing
+  (tu/with-isolated-config
+    (let [src (tu/make-ws) dst (tu/make-ws)]
+      (add! src "a") (add! src "b")
+      (run-cli "done" "--root" src "T2" "--result" "x")
+      (let [r (run-cli "import" "--root" dst src)]
+        (is (zero? (:exit r)) (:err r))
+        (is (str/includes? (:out r) "copied 2 items")))
+      (is (= 1 (:exit (run-cli "import" "--root" dst src))) "clash: copy nothing")
+      (is (= "T3" (add! dst "c")))
+      (is (zero? (:exit (run-cli "doctor" "--root" dst)))))))
+
+(deftest doctor-finds-problems
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)]
+      (add! root "a")
+      (spit (str root "/open/T7.md") "### T7 - by hand\n\n- **Added:** 2026-01-01\n- **Waits on:** T8\n- **Resources:** ghost\n\n**Prompt:**\n\n> x\n")
+      (spit (str root "/open/T8.md") "### T8 - by hand\n\n- **Waits on:** T7\n\n**Prompt:**\n\n> x\n")
+      (spit (str root "/done/T1.md") "### T1 - dup\n")
+      (let [r (run-cli "doctor" "--root" root)]
+        (is (= 4 (:exit r)))
+        (is (str/includes? (:out r) "duplicate id T1"))
+        (is (str/includes? (:out r) "missing marker ids/T7"))
+        (is (str/includes? (:out r) "unknown resource ghost"))
+        (is (str/includes? (:out r) "cycle T7 -> T8 -> T7")))
+      (run-cli "doctor" "--root" root "--fix")
+      (is (not (str/includes? (:out (run-cli "doctor" "--root" root)) "missing marker"))))))

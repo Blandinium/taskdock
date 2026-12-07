@@ -1,0 +1,39 @@
+.cpcache/
+.clj-kondo/.cache/
+.lsp/
+*.tmp-*
+
+# Emacs
+*~
+\#*\#
+.\#*
+.dir-locals-2.el
+*.elc
+auto-save-list/
+.projectile
+
+# Vim
+*.swp
+*.swo
+*.swn
+*.un~
+Session.vim
+Sessionx.vim
+.netrwhist
+tags
+
+# IntelliJ / Cursive
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# VS Code / Calva
+.vscode/
+*.code-workspace
+.calva/output-window/
+.calva/repl.calva-repl
+
+# Copilot (local CLI state; templates/copilot-instructions.md stays tracked)
+.copilot/

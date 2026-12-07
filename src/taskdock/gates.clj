@@ -1,0 +1,68 @@
+(ns taskdock.gates
+  "Approval gates (section 4.5): the built-in lists, the workspace's changes to them, grants."
+  (:require [clojure.string :as str]))
+
+;; Gates are actions an agent must not take on its own. Before one, it parks the item in phase
+;; `approval` (`taskdock await-approval`) and the user answers with `taskdock grant`.
+;; This list goes into the workspace AGENTS.md word for word, so each :desc is written for the
+;; agent that reads it.
+(def approval
+  [{:id :commit :desc "create, amend or squash a commit"}
+   {:id :push :desc "push to any remote (new branch or existing)"}
+   {:id :open-mr :desc "open a merge request or pull request, or change its title, description, labels or reviewers"}
+   {:id :merge :desc "merge a merge request or pull request (only once its pipeline is green and its required approvals are in)"}
+   {:id :mr-comment :desc "post a review comment or reply, or resolve a thread"}
+   {:id :ticket-create :desc "create a ticket"}
+   {:id :ticket-note :desc "post a note or comment on a ticket"}
+   {:id :ticket-update :desc "change a ticket's status, assignee, links, version or other fields"}
+   {:id :deploy :desc "deploy to, restart, or change config or data on a shared environment (test servers included)"}
+   {:id :destructive :desc "delete or reset anything outside the agent's own work tree: branches, data, files, databases, containers"}
+   {:id :publish :desc "send anything outside: a release, a package, a docs site, a chat message, an email, a paste"}
+   {:id :install :desc "install software or change settings on a machine (not project dependencies inside the work tree)"}
+   {:id :spend :desc "start anything that costs money: cloud resources, paid APIs, paid CI minutes beyond normal"}
+   {:id :add-item :desc "add a taskdock item"}
+   {:id :move-item :desc "move an item to another workspace"}
+   {:id :knowledge :desc "change shared knowledge: docs, agent instructions, skills, the workspace AGENTS.md"}])
+
+;; Gates the user may grant ahead of time, for a whole item (`grant --for-item`). The others
+;; need a yes each time.
+(def grantable-default [:commit :push :deploy :ticket-update :ticket-note])
+
+;; Actions an agent never takes, even with a grant: only the user does these.
+(def forbidden
+  [{:id :approve-mr :desc "approve a merge request or pull request"}
+   {:id :force-push :desc "force-push, or rewrite history others may have pulled"}
+   {:id :break-lock :desc "`taskdock lock release --force`, or delete lock, claim or queue files"}
+   {:id :bypass-checks :desc "skip hooks, CI, formatters or tests (`--no-verify`, skip flags) to get past a failure"}
+   {:id :secrets :desc "print, copy, commit or send credentials"}])
+
+(defn- normalize
+  "A config gate list: keywords keep a built-in gate, maps add one. nil = the defaults."
+  [entries defaults]
+  (if (nil? entries)
+    defaults
+    (let [by-id (into {} (map (juxt :id identity) (concat approval forbidden)))]
+      (vec (keep (fn [e]
+                   (cond (keyword? e) (or (by-id e) {:id e :desc "(no description)"})
+                         (map? e) (update e :id keyword)))
+                 entries)))))
+
+(defn effective
+  "{:approval [...] :grantable [ids] :forbidden [...]} from the :gates config."
+  [gates-cfg]
+  {:approval (normalize (:approval gates-cfg) approval)
+   :grantable (vec (or (:grantable gates-cfg) grantable-default))
+   :forbidden (normalize (:forbidden gates-cfg) forbidden)})
+
+(defn gate-name
+  "A gate id as it is written in item fields and on the command line: :open-mr -> open-mr."
+  [k]
+  (name k))
+
+(defn parse-gates
+  "`commit, push` or `commit push` -> [:commit :push]."
+  [s]
+  (->> (str/split (str s) #"[,\s]+") (remove str/blank?)
+       ;; Accept `:commit` too, since that is how the config writes it.
+       (map #(keyword (str/replace (str/lower-case %) #"^:" "")))
+       distinct vec))

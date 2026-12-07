@@ -1,0 +1,273 @@
+(ns taskdock.cli
+  "Entry point: dispatch, global flags, help text, exit codes.
+
+  `run` finds the command in the `commands` table, parses its flags, finds and loads the
+  workspace, calls the command with a ctx map and prints what it returns. It returns the exit
+  code instead of exiting, so tests can call it directly."
+  (:require [babashka.cli :as bcli]
+            [cheshire.core :as json]
+            [clojure.string :as str]
+            [taskdock.admin :as admin]
+            [taskdock.commands :as cmd]
+            [taskdock.config :as config]
+            [taskdock.util :as u]))
+
+;; Flags every command takes. Specs use babashka.cli's format; :desc feeds the help text.
+(def global-spec
+  {:root {:coerce :string :desc "workspace folder"}
+   :workspace {:alias :w :coerce :string :desc "workspace name from the registry (env TASKDOCK_WORKSPACE)"}
+   :by {:coerce :string :desc "who you are: a session id (env TASKDOCK_BY)"}
+   :json {:coerce :boolean :desc "print data as JSON"}
+   :q {:coerce :boolean :desc "no network: cached data only"}
+   :h {:alias :help :coerce :boolean :desc "help"}})
+
+;; Short spec builders: a string flag, a boolean flag, a repeatable string flag.
+(defn- s [desc] {:coerce :string :desc desc})
+(defn- b [desc] {:coerce :boolean :desc desc})
+(defn- many [desc] {:coerce [:string] :desc desc})
+
+;; Flag sets shared by several commands.
+(def filter-spec
+  {:skip (many "leave out these ids or ranges (T52,T53 or T73-T80); repeatable")
+   :skip-version (many "leave out items whose release lines are all these; repeatable")
+   :where (many "keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable")})
+
+(def wait-spec
+  {:wait (b "if a resource is held, block until you have it")
+   :timeout (s "with --wait: give up after 90, 90s, 30m or 2h (exit 2)")})
+
+(def apply-spec {:apply (b "ticket-backed: write the change (else show a draft)")})
+
+;; The :run of a command that is in the help already but built in a later phase.
+(defn- later [phase] (fn [_] (u/fail! u/exit-error (str "not built yet: comes in phase " phase))))
+
+;; Every command, in help order. :cmd is the words that name it (one or two), :group its help
+;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
+;; without a workspace (init makes one).
+(def commands
+  [;; items: lifecycle
+   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R] [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T] [--done T] [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]... [--apply]"
+    :desc "new open item with a fresh id" :run cmd/add
+    :spec (merge {:title (s "title, one line") :related (s "tickets, MRs, items: context only")
+                  :resources (s "comma list of resource names")
+                  :waits-on (many "ids that must be done or dropped first")
+                  :blocks (many "make these items wait on the new one")
+                  :needs (s "input to ask the user for first") :done (s "a check that tells the item is finished")
+                  :field (many "extra field NAME=VALUE; repeatable")
+                  :prompt-file (s "file with the prompt, or - for stdin")
+                  :include (many "append blocks/<name>.md to the prompt; repeatable")}
+                 apply-spec)}
+   {:cmd ["claim"] :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T] [--apply]"
+    :desc "claim the first ready item (or ID); prints its path" :run cmd/claim
+    :spec (merge filter-spec wait-spec apply-spec
+                 {:start (b "also lock its resources (start) in the same call")
+                  :why (s "why, for the lock bodies")})}
+   {:cmd ["start"] :group "Items: lifecycle" :usage "start ID [--wait] [--timeout D]"
+    :desc "lock every resource of the item, all or nothing" :run (later 2) :spec wait-spec}
+   {:cmd ["ask"] :group "Items: lifecycle" :usage "ask ID --note T" :desc "phase asking; notify the user"
+    :run (later 2) :spec {:note (s "what you ask")}}
+   {:cmd ["await-approval"] :group "Items: lifecycle" :usage "await-approval ID --note T"
+    :desc "phase approval; notify the user" :run (later 2) :spec {:note (s "what waits for a yes")}}
+   {:cmd ["done"] :group "Items: lifecycle" :usage "done ID --result T [--apply]"
+    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :spec (merge {:result (s "what changed, links, what is left")} apply-spec)}
+   {:cmd ["block"] :group "Items: lifecycle" :usage "block ID --reason T [--apply]"
+    :desc "to blocked; release its locks" :run cmd/block :spec (merge {:reason (s "what it waits on")} apply-spec)}
+   {:cmd ["unblock"] :group "Items: lifecycle" :usage "unblock ID [--apply]" :desc "blocked to open"
+    :run cmd/unblock :spec apply-spec}
+   {:cmd ["release"] :group "Items: lifecycle" :usage "release ID [--apply]"
+    :desc "give a claimed item back: to open; release its locks" :run cmd/release :spec apply-spec}
+   {:cmd ["drop"] :group "Items: lifecycle" :usage "drop ID --result T [--apply]"
+    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :spec (merge {:result (s "why")} apply-spec)}
+   {:cmd ["grant"] :group "Items: lifecycle" :usage "grant ID GATES [--note T] [--apply]"
+    :desc "record gates the user granted ahead for this item" :run (later 2) :spec (merge {:note (s "the user's words")} apply-spec)}
+   {:cmd ["move"] :group "Items: lifecycle" :usage "move ID --to WORKSPACE [--apply]"
+    :desc "move an open or blocked item to another workspace" :run (later 2) :spec (merge {:to (s "target workspace")} apply-spec)}
+   ;; items: content
+   {:cmd ["show"] :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :spec {}}
+   {:cmd ["path"] :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :spec {}}
+   {:cmd ["depend"] :group "Items: content" :usage "depend ID --on IDS | --off IDS [--apply]"
+    :desc "add ids to, or remove them from, Waits on" :run cmd/depend
+    :spec (merge {:on (many "ids to wait on") :off (many "ids to stop waiting on")} apply-spec)}
+   {:cmd ["link"] :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--apply]"
+    :desc "add ticket and MR refs to Related" :run cmd/link
+    :spec (merge {:ticket (many "ticket ref; repeatable") :mr (many "merge request ref; repeatable")} apply-spec)}
+   {:cmd ["set"] :group "Items: content" :usage "set ID NAME VALUE [--apply]" :desc "set an extra field"
+    :run cmd/set-field :spec apply-spec}
+   {:cmd ["unset"] :group "Items: content" :usage "unset ID NAME [--apply]" :desc "remove an extra field"
+    :run cmd/unset-field :spec apply-spec}
+   ;; views
+   {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
+    :desc "the overview to read when you come back" :run cmd/status
+    :spec {:section (s "only one section: needs-you, in-progress, ready, waiting, blocked, locks")
+           :all-workspaces (b "every registered workspace")}}
+   {:cmd ["list"] :group "Views" :usage "list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--query Q] [--all-workspaces]"
+    :desc "one line per item" :run cmd/list-items
+    :spec (merge filter-spec {:state (many "only these states") :all (b "add done and dropped")
+                              :query (s "ticket-backed: a native query") :all-workspaces (b "every registered workspace")})}
+   {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
+    :desc "the next N ready items, without claiming" :run cmd/next-items
+    :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
+   {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run (later 3) :spec {}}
+   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0] [--query Q]" :desc "tickets by version, with the items that cover them"
+    :run (later 3) :spec {:versions (s "versions to show") :query (s "a native query")}}
+   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run (later 3) :spec {}}
+   ;; resources and locks
+   {:cmd ["lock" "take"] :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
+    :desc "lock by hand, all or nothing" :run cmd/lock-take
+    :spec (merge wait-spec {:item (s "the item the lock is for") :why (s "why")})}
+   {:cmd ["lock" "release"] :group "Resources and locks" :usage "lock release NAMES... [--all] [--force]"
+    :desc "release locks; --all = every lock this --by holds" :run cmd/lock-release
+    :spec {:all (b "every lock this --by holds") :force (b "the user only: break a lock a dead session left")}}
+   {:cmd ["lock" "list"] :group "Resources and locks" :usage "lock list" :desc "each held lock" :run cmd/lock-list :spec {}}
+   {:cmd ["resources"] :group "Resources and locks" :usage "resources" :desc "every known resource: free or held" :run cmd/resources :spec {}}
+   ;; sessions
+   {:cmd ["session" "new"] :group "Sessions" :usage "session new --agent A" :desc "print a fresh session id"
+    :run (later 2) :spec {:agent (s "claude, codex, copilot, opencode or other")}}
+   {:cmd ["session" "list"] :group "Sessions" :usage "session list [--all-workspaces]" :desc "live sessions"
+    :run (later 2) :spec {:all-workspaces (b "every registered workspace")}}
+   {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries"
+    :run (later 2) :spec {}}
+   ;; workspace and agents
+   {:cmd ["init"] :group "Workspace and agents" :usage "init DIR [--prefix P] [--items files|tickets] [--adapter A] [--name N] [--force]"
+    :desc "create a workspace" :run admin/init :no-ws true
+    :spec {:prefix (s "id prefix, 1-8 letters (default T)") :items (s "files (default) or tickets")
+           :adapter (s "ticket adapter") :name (s "register it under this name") :force (b "add the missing parts to a non-empty folder")}}
+   {:cmd ["config"] :group "Workspace and agents" :usage "config" :desc "the config in effect, and where each value came from"
+    :run admin/show-config :spec {}}
+   {:cmd ["doctor"] :group "Workspace and agents" :usage "doctor [--fix] [--all-workspaces]" :desc "consistency check"
+    :run admin/doctor :spec {:fix (b "remove stale queue entries, add missing id markers") :all-workspaces (b "every registered workspace")}}
+   {:cmd ["import"] :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
+    :run admin/import-root :spec {}}
+   {:cmd ["agent" "docs"] :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
+    :run (later 2) :spec {}}
+   {:cmd ["agent" "spawn"] :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
+    :desc "start N agent sessions" :run (later 3) :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])
+
+(def exit-codes-text
+  "Exit codes: 0 ok (also: a draft was shown); 1 usage or other error; 2 not available (held,
+nothing ready, timeout, no cache with -q); 3 state conflict (another session took the item, or
+another --by claimed it); 4 needs a manual fix.")
+
+(defn- flag-lines
+  "Help lines for the flags in spec, sorted by name: one dash for one-letter flags."
+  [spec]
+  (for [[k {:keys [alias desc]}] (sort-by key spec)]
+    (format "  %-22s %s"
+            (str (if (= 1 (count (name k))) "-" "--") (name k) (when alias (str ", " (if (= 1 (count (name alias))) "-" "--") (name alias))))
+            desc)))
+
+(defn main-help
+  "`taskdock -h`: every command by group, the global flags and the exit codes."
+  []
+  (str "taskdock: a todo queue for parallel coding agents\n\n"
+       "Usage: taskdock <command> [flags]   (taskdock <command> -h for its flags)\n"
+       (str/join "" (for [cs (partition-by :group commands)]
+                      (str "\n" (:group (first cs)) ":\n"
+                           (str/join "" (map #(format "  %-18s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
+       "\nGlobal flags:\n" (str/join "\n" (flag-lines global-spec)) "\n\n" exit-codes-text "\n"))
+
+(defn command-help
+  "`taskdock <command> -h`: usage line, description, its flags and the global flags."
+  [c]
+  (str "Usage: taskdock " (:usage c) "\n\n" (:desc c) "\n"
+       (when (seq (:spec c)) (str "\nFlags:\n" (str/join "\n" (flag-lines (:spec c))) "\n"))
+       "\nGlobal flags:\n" (str/join "\n" (flag-lines global-spec)) "\n"))
+
+(defn find-command
+  "The command that args start with, or nil. Longer names are tried first, so
+  `lock take` wins over a one-word command."
+  [args]
+  (or (some (fn [c] (when (= (:cmd c) (vec (take (count (:cmd c)) args))) c))
+            (sort-by (comp - count :cmd) commands))
+      nil))
+
+(defn- print-result
+  "Print a command's result and return its exit code. With --json, :data is printed (always to
+  stdout, so a script can parse it whatever the exit code); otherwise :text."
+  [{:keys [text data exit to-err]} json?]
+  (let [out (if json? (json/generate-string data) text)]
+    (when (and out (not (str/blank? (str out))))
+      (if (and to-err (not json?))
+        (binding [*out* *err*] (println out) (flush))
+        (do (println out) (flush))))
+    (or exit u/exit-ok)))
+
+(defn split-args
+  "Split argv into flag tokens (with their values) and positional args, so flags and positional
+  args may come in any order. babashka.cli alone stops reading flags at the first positional arg.
+  `--` ends the flags."
+  [spec args]
+  ;; Flag name (and alias) -> spec, to know whether a flag eats the next token as its value.
+  (let [by-name (into {} (mapcat (fn [[k v]] (cond-> [[(name k) v]] (:alias v) (conj [(name (:alias v)) v])))
+                                 spec))
+        ;; `--title=x` carries its value; boolean flags take none; unknown flags are assumed to
+        ;; take none, and are reported as unknown later.
+        takes-value? (fn [tok]
+                       (let [n (str/replace tok #"^--?" "")]
+                         (and (not (str/includes? n "="))
+                              (when-let [v (by-name n)] (not= :boolean (:coerce v))))))]
+    (loop [[t & more :as ts] args flags [] pargs []]
+      (cond
+        (empty? ts) {:flags flags :pargs pargs}
+        (= t "--") {:flags flags :pargs (into pargs more)}
+        ;; A flag. `-` alone (stdin) and negative numbers are positional.
+        (and (str/starts-with? t "-") (not= t "-") (not (re-matches #"-\d+" t)))
+        (if (and (takes-value? t) (seq more))
+          (recur (rest more) (conj flags t (first more)) pargs)
+          (recur more (conj flags t) pargs))
+        :else (recur more flags (conj pargs t))))))
+
+(defn run
+  "Run one command; returns the exit code."
+  [args]
+  (try
+    (let [args (vec args)
+          c (find-command args)]
+      (cond
+        (or (empty? args) (and (nil? c) (#{"-h" "--help" "help"} (first args))))
+        (do (print (main-help)) (flush) u/exit-ok)
+
+        (nil? c)
+        (u/fail! u/exit-error (str "unknown command: " (str/join " " (take 2 args)) ". Run taskdock -h"))
+
+        :else
+        (let [spec (merge global-spec (:spec c))
+              ;; Drop the command words, then separate flags from positional args.
+              {:keys [flags pargs]} (split-args spec (subvec args (count (:cmd c))))
+              opts (:opts (bcli/parse-args flags {:spec spec}))
+              ;; babashka.cli accepts any flag; taskdock refuses unknown ones, so a typo is not
+              ;; silently ignored.
+              unknown (remove (set (keys spec)) (keys opts))]
+          (cond
+            (:h opts) (do (print (command-help c)) (flush) u/exit-ok)
+            (seq unknown) (u/fail! u/exit-error (str "unknown flag: " (str/join ", " (map #(str "--" (name %)) unknown))
+                                                     ". Run taskdock " (str/join " " (:cmd c)) " -h"))
+            :else
+            (let [ucfg (config/user-config)
+                  found (when-not (:no-ws c) (config/find-workspace opts ucfg))
+                  ws (when found (config/load-workspace (:root found) ucfg found))
+                  _ (doseq [w (:warnings ws)] (u/warn! (str "warning: " w)))
+                  ;; config and doctor must work on a broken workspace: they report the problem
+                  ;; instead of stopping on it.
+                  _ (when (and ws (not (#{["config"] ["doctor"]} (:cmd c))))
+                      (config/check-filesystem! ws))
+                  ctx {:opts opts :args (vec pargs) :ws ws
+                       :by (or (:by opts) (not-empty (System/getenv "TASKDOCK_BY")))
+                       :user-config ucfg}]
+              (print-result ((:run c) ctx) (:json opts)))))))
+    ;; Expected failures (u/fail!) carry their exit code. Anything else is a bug or an I/O error:
+    ;; print it in one line, exit 1.
+    (catch clojure.lang.ExceptionInfo e
+      (if-let [code (u/exit-code e)]
+        (do (u/warn! (str "taskdock: " (ex-message e))) code)
+        (do (u/warn! (str "taskdock: " (ex-message e))) u/exit-error)))
+    (catch Exception e
+      (u/warn! (str "taskdock: " (.getName (class e)) ": " (ex-message e)))
+      u/exit-error)))
+
+(defn -main
+  "Run and exit the process with the command's exit code."
+  [& args]
+  (let [code (run args)]
+    (flush)
+    (System/exit code)))

@@ -1,0 +1,253 @@
+(ns taskdock.store.files
+  "File-backed store: the folder an item is in is its state. Every state change is one atomic
+  rename; every rewrite is a temp file plus an atomic rename.
+
+  Layout of a workspace root:
+
+      open/T26.md                 ready or waiting
+      in-progress/T27.md          claimed by a session
+      blocked/T28.md              stuck; needs the user
+      done/2026-01/T20.md         finished, filed by month
+      dropped/2026-01/T21.md      given up, filed by month
+      ids/T26                     empty marker: id T26 was handed out (never deleted)
+
+  Claiming is moving open/T26.md to in-progress/: when two sessions race, exactly one rename
+  succeeds and the other sees the source gone."
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
+            [taskdock.config :as config]
+            [taskdock.fsx :as fsx]
+            [taskdock.ids :as ids]
+            [taskdock.item :as item]
+            [taskdock.util :as u]))
+
+(def states [:open :in-progress :blocked :done :dropped])
+(def state-names {:open "open" :in-progress "in-progress" :blocked "blocked"
+                  :done "done" :dropped "dropped"})
+;; States whose files are filed in month folders, so the folders stay small.
+(def archived #{:done :dropped})
+
+(defn parse-state
+  "A state keyword from its name (\"in-progress\" -> :in-progress), or nil."
+  [s]
+  (let [s (str/lower-case (str/trim (str s)))]
+    (some (fn [[k v]] (when (= v s) k)) state-names)))
+
+(defn state-dir [ws state] (fs/path (:root ws) (state-names state)))
+(defn ids-dir [ws] (fs/path (:root ws) "ids"))
+
+;; The id a file name gives: `T26.md` -> `T26`.
+(defn- file-id [p] (str/replace (str (fs/file-name p)) #"\.md$" ""))
+
+(defn item-entries
+  "Every item file: [{:path :state :file-id}]. Archived states are read from their month folders
+  (and, for safety, files placed straight in done/ or dropped/)."
+  [ws]
+  (vec
+   (mapcat (fn [st]
+             (let [d (state-dir ws st)
+                   files (if (archived st)
+                           (concat (fsx/list-files d ".md")
+                                   (mapcat #(fsx/list-files % ".md") (fsx/list-dirs d)))
+                           (fsx/list-files d ".md"))]
+               (map (fn [p] {:path p :state st :file-id (file-id p)}) files)))
+           states)))
+
+(defn waits-ctx
+  "The context `ids/parse-list` needs to read this workspace's `Waits on` lists."
+  [ws]
+  {:prefix (config/prefix ws) :file-prefixes (:file-prefixes ws #{})})
+
+(defn split-names
+  "A comma list of resource names, lower case; [] for a no-value."
+  [s]
+  (if (u/no-value? s) [] (mapv str/lower-case (u/split-list s))))
+
+(defn doc->item
+  "Build the item map used everywhere from a parsed doc.
+  The id comes from the file name, not the header: the file name is what moves and what other
+  sessions look up. A header that disagrees is reported by `doctor`."
+  [ws {:keys [path state file-id]} doc]
+  (let [{hid :id title :title} (item/header doc)
+        f #(item/field doc %)
+        claimed (f "Claimed")
+        phase (f "Phase")]
+    {:id (or (ids/canonical (config/prefix ws) file-id) file-id)
+     :file-id file-id
+     :header-id hid
+     :parse-error (when-not hid "no `### <ID> - <title>` header line")
+     :title title
+     :state state
+     :path (str path)
+     :workspace (:name ws)
+     :doc doc
+     :added (f "Added")
+     :waits (:ids (ids/parse-list (waits-ctx ws) (f "Waits on")))
+     :waits-bad (:bad (ids/parse-list (waits-ctx ws) (f "Waits on")))
+     :resources (split-names (f "Resources"))
+     :needs (when-not (u/no-value? (f "Needs from the user")) (f "Needs from the user"))
+     :done-when (f "Done when")
+     :related (f "Related")
+     ;; `Claimed:` and `Phase:` are `value, stamp[: note]`; the part before the first comma is
+     ;; the session (or phase name), the whole line is kept for display.
+     :claimed-by (when-not (u/no-value? claimed) (str/trim (first (str/split claimed #","))))
+     :claimed claimed
+     :phase (when-not (u/no-value? phase) (str/trim (first (str/split phase #","))))
+     :phase-line phase
+     :blocked-by (f "Blocked by")
+     :result (f "Result")
+     :granted (f "Granted")
+     :moved-to (some->> (f "Moved to") (ids/parse-list (waits-ctx ws)) :ids first)
+     :moved-from (f "Moved from")
+     :extra (item/extra-fields doc)}))
+
+(defn load-entry
+  "The item at entry, or nil when its file is gone (another session moved it meanwhile)."
+  [ws entry]
+  (when-let [text (fsx/read-text (:path entry))]
+    (doc->item ws entry (item/parse text))))
+
+(defn load-all
+  "Every item, sorted by id."
+  [ws]
+  (->> (item-entries ws) (keep #(load-entry ws %)) (sort-by (comp ids/sort-key :id)) vec))
+
+(defn find-entries
+  "Every file of one id (more than one means a duplicate).
+  Live states are checked by direct path; archived ones need a scan of their month folders."
+  [ws id]
+  (let [live (keep (fn [st]
+                     (let [p (fs/path (state-dir ws st) (str id ".md"))]
+                       (when (fs/exists? p) {:path p :state st :file-id id})))
+                   [:open :in-progress :blocked])
+        arch (filter #(= id (:file-id %))
+                     (mapcat (fn [st]
+                               (let [d (state-dir ws st)]
+                                 (map (fn [p] {:path p :state st :file-id (file-id p)})
+                                      (concat (fsx/list-files d ".md")
+                                              (mapcat #(fsx/list-files % ".md") (fsx/list-dirs d))))))
+                             [:done :dropped]))]
+    (vec (concat live arch))))
+
+(defn find-item
+  "The item with id, or nil. With duplicates, the first in state order (live states first)."
+  [ws id]
+  (some #(load-entry ws %) (find-entries ws id)))
+
+(defn get-item!
+  "The item, or exit 1 when no item has that id."
+  [ws id]
+  (or (find-item ws id)
+      (u/fail! u/exit-error (str "no item " id " in workspace " (:name ws)))))
+
+;; ------------------------------------------------------------- ids
+
+(defn marker-ids
+  "Every id that has an `ids/` marker."
+  [ws]
+  (->> (fsx/list-files (ids-dir ws)) (map #(str (fs/file-name %)))))
+
+(defn new-id!
+  "A fresh id: max(numbers of all item files, numbers of ids/ markers) + 1, made with
+  create-exclusive; on a clash try n+1.
+  Markers outlive their items, so an id stays used even after its file is deleted. Two
+  sessions adding at once both compute the same n; create-exclusive gives it to one of them
+  and the other moves on to n+1."
+  [ws]
+  (let [p (config/prefix ws)
+        nums (->> (concat (map :file-id (item-entries ws)) (marker-ids ws))
+                  (keep #(ids/parse-key %))
+                  (filter #(and (= :file (:kind %)) (= p (:project %))))
+                  (map :num))
+        start (inc (reduce max 0 nums))]
+    (fsx/ensure-dir! (ids-dir ws))
+    (loop [n start tries 0]
+      (when (> tries 1000) (u/fail! u/exit-manual "cannot make a new id marker in ids/"))
+      (let [id (str p n)]
+        (if (fsx/create-exclusive! (fs/path (ids-dir ws) id) "")
+          id
+          (recur (inc n) (inc tries)))))))
+
+;; ------------------------------------------------------------- changes
+
+(defn- target-path
+  "Where an item with id goes in state: archived states file it under this month."
+  [ws state id]
+  (if (archived state)
+    (fs/path (state-dir ws state) (u/month-str) (str id ".md"))
+    (fs/path (state-dir ws state) (str id ".md"))))
+
+(defn- rewrite-path!
+  "Read path, apply f to its doc, write it back atomically. Exit 3 if the file is gone.
+  An unchanged doc is not written, so the file's bytes and time stay as they were."
+  [path f]
+  (let [text (or (fsx/read-text path)
+                 (u/fail! u/exit-conflict (str path " is gone: another session moved it")))
+        doc (item/parse text)
+        doc' (f doc)]
+    (when (not= doc doc')
+      ;; Narrow the window: if another session moved the file while we read it, writing would
+      ;; create a second copy at the old path.
+      (when-not (fs/exists? path)
+        (u/fail! u/exit-conflict (str path " is gone: another session moved it")))
+      (fsx/atomic-write! path (item/render doc')))
+    doc'))
+
+(defn check-state!
+  "Exit 3 unless the item's state is in allowed. verb names the command in the message."
+  [it allowed verb]
+  (when-not (allowed (:state it))
+    (u/fail! u/exit-conflict
+             (str (:id it) " is " (state-names (:state it)) ": cannot " verb " it (needs "
+                  (str/join " or " (map state-names (filter allowed states))) ")"))))
+
+(defn check-holder!
+  "An in-progress item claimed by another --by: exit 3. The human (:user :by) may act on any."
+  [ws it by]
+  (when (and (= :in-progress (:state it)) (:claimed-by it)
+             (not= (:claimed-by it) by)
+             (not= by (get-in ws [:config :user :by])))
+    (u/fail! u/exit-conflict (str (:id it) " is claimed by " (:claimed-by it) ", not " (or by "you")))))
+
+(defn transition!
+  "Move an item to another state with one atomic rename, then rewrite it with update.
+  Returns the item as it is after the change.
+  The rename is the change: whoever renames first wins, and the loser gets exit 3. The rewrite
+  afterwards (Claimed, Result, ...) happens on a file only the winner now owns."
+  [ws id {:keys [from to verb update]}]
+  (let [it (get-item! ws id)]
+    (check-state! it from verb)
+    (let [src (fs/path (:path it))
+          dst (target-path ws to id)]
+      (case (fsx/move! src dst)
+        :gone (u/fail! u/exit-conflict (str id " was moved by another session (it was " (state-names (:state it)) ")"))
+        ;; Two copies of one id: a person has to decide which is right.
+        :target-exists (u/fail! u/exit-manual (str "cannot move " src ": " dst " exists. Fix it by hand (see taskdock doctor)."))
+        :ok nil)
+      (let [doc (rewrite-path! dst (or update identity))]
+        (doc->item ws {:path dst :state to :file-id id} doc)))))
+
+(defn rewrite!
+  "Change an item's text without moving it, in any of the allowed states (nil: any state).
+  \"In place\" means same folder; the write itself is still temp file plus rename."
+  [ws id {:keys [states verb update]}]
+  (let [it (get-item! ws id)]
+    (when states (check-state! it states verb))
+    (let [doc (rewrite-path! (:path it) update)]
+      (doc->item ws {:path (:path it) :state (:state it) :file-id id} doc))))
+
+(defn create-item!
+  "Write a new item file into open/. Exit 4 if the file is there.
+  The caller has just made the id marker, so an existing file means the markers and the files
+  disagree; `doctor` explains how."
+  [ws id text]
+  (let [p (fs/path (state-dir ws :open) (str id ".md"))]
+    (fsx/ensure-dir! (fs/parent p))
+    (when (fs/exists? p) (u/fail! u/exit-manual (str p " exists; ids/" id " was missing. Run taskdock doctor.")))
+    (fsx/atomic-write! p text)
+    (load-entry ws {:path p :state :open :file-id id})))
+
+(defn phase-value
+  "A `Phase:` value: `phase, YYYY-MM-DD HH:MM[: note]`."
+  [phase note]
+  (str phase ", " (u/stamp-str) (when-not (str/blank? note) (str ": " note))))

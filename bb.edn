@@ -1,0 +1,15 @@
+{:paths ["src"]
+ :min-bb-version "1.3.190"
+ :bbin/bin {taskdock {:main-opts ["-m" "taskdock.cli"]}}
+ :tasks
+ {test {:doc "Run all unit, concurrency and fake-server tests (localhost only)"
+        :extra-paths ["test"]
+        :requires ([taskdock.test-runner :as tr])
+        :task (tr/run *command-line-args*)}
+  lint {:doc "Lint with clj-kondo, if it is installed"
+        :task (if (babashka.fs/which "clj-kondo")
+                (shell "clj-kondo --lint src test")
+                (println "clj-kondo not found: skip lint"))}
+  taskdock {:doc "Run taskdock from this checkout"
+            :requires ([taskdock.cli :as cli])
+            :task (apply cli/-main *command-line-args*)}}}
