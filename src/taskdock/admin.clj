@@ -139,6 +139,8 @@
         (write! ["CLAUDE.md"] (template "CLAUDE.md"))
         (write! [".github" "copilot-instructions.md"] (template "copilot-instructions.md"))
         (write! ["blocks" "example.md"] (template "blocks/example.md"))
+        ;; cache/ holds ticket and MR lookups (taskdock.lookups): never worth committing.
+        (write! [".gitignore"] "cache/\n")
         (config/check-filesystem! ws)
         (let [reg (when-let [n (:name opts)] (register! n root))]
           {:text (str "workspace " root

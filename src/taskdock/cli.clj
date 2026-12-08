@@ -14,6 +14,7 @@
             [taskdock.ids :as ids]
             [taskdock.move :as move]
             [taskdock.util :as u]
+            [taskdock.views :as views]
             [taskdock.workspaces :as wss]))
 
 ;; Flags every command takes. Specs use babashka.cli's format; :desc feeds the help text.
@@ -42,8 +43,25 @@
 
 (def apply-spec {:apply (b "ticket-backed: write the change (else show a draft)")})
 
-;; The :run of a command that is in the help already but built in a later phase.
-(defn- later [phase] (fn [_] (u/fail! u/exit-error (str "not built yet: comes in phase " phase))))
+(defn- agent-spawn
+  "`agent spawn -n N AGENT [filters]`: check the filters the way next and claim would, then
+  start the sessions (taskdock.agents/spawn)."
+  [ctx]
+  (let [ws (cmd/files-ws! ctx)
+        {:keys [opts]} ctx
+        n (:n opts)
+        _ (when-not (and (integer? n) (<= 1 n 20)) (u/fail! u/exit-error "-n must be 1 to 20"))
+        _ (cmd/filters ws opts)
+        fargs (vec (concat (mapcat #(vector "--skip" %) (:skip opts))
+                           (mapcat #(vector "--skip-version" %) (:skip-version opts))
+                           (mapcat #(vector "--where" %) (:where opts))))
+        ;; A registered workspace is passed by name, so the session's commands also find the
+        ;; other workspaces its ids may point to; else by folder.
+        ws-env (if (contains? (config/registry (:user-config ctx)) (:name ws))
+                 {"TASKDOCK_WORKSPACE" (:name ws)}
+                 {"TASKDOCK_ROOT" (str (:root ws))})
+        lines (agents/spawn ws (keyword (cmd/arg! ctx 0 "AGENT")) n fargs ws-env)]
+    {:text (str/join "\n" lines) :data {:agent (cmd/arg! ctx 0 "AGENT") :n n :lines (vec lines)}}))
 
 ;; Every command, in help order. :cmd is the words that name it (one or two), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
@@ -102,7 +120,8 @@
     :run cmd/unset-field :id-arg true :spec apply-spec}
    ;; views
    {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
-    :desc "the overview to read when you come back" :run cmd/status
+    :desc "the overview to read when you come back"
+    :run (fn [ctx] (cmd/status (assoc ctx :blocked-hook views/blocked-mrs)))
     :spec {:section (s "only one section: needs-you, in-progress, ready, waiting, blocked, locks")
            :all-workspaces (b "every registered workspace")}}
    {:cmd ["list"] :group "Views" :usage "list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--query Q] [--all-workspaces]"
@@ -112,10 +131,10 @@
    {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
     :desc "the next N ready items, without claiming" :run cmd/next-items
     :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
-   {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run (later 3) :spec {}}
+   {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
    {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0] [--query Q]" :desc "tickets by version, with the items that cover them"
-    :run (later 3) :spec {:versions (s "versions to show") :query (s "a native query")}}
-   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run (later 3) :spec {}}
+    :run views/tickets :spec {:versions (s "versions to show, comma list") :query (s "a native query, instead of :tickets :query")}}
+   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}
    ;; resources and locks
    {:cmd ["lock" "take"] :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
     :desc "lock by hand, all or nothing" :run cmd/lock-take
@@ -146,7 +165,8 @@
    {:cmd ["agent" "docs"] :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
     :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
    {:cmd ["agent" "spawn"] :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
-    :desc "start N agent sessions" :run (later 3) :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])
+    :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
+    :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])
 
 (def exit-codes-text
   "Exit codes: 0 ok (also: a draft was shown); 1 usage or other error; 2 not available (held,

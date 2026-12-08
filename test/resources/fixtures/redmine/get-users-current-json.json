@@ -1,0 +1,17 @@
+{
+  "user" : {
+    "admin" : true,
+    "lastname" : "person-1",
+    "passwd_changed_on" : null,
+    "mail" : "alice@example.com",
+    "twofa_scheme" : null,
+    "updated_on" : "2026-12-08T08:09:47Z",
+    "login" : "person-2",
+    "api_key" : "***",
+    "created_on" : "2026-12-08T08:09:47Z",
+    "last_login_on" : null,
+    "firstname" : "person-3",
+    "status" : 1,
+    "id" : 1
+  }
+}

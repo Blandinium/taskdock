@@ -74,11 +74,14 @@
 ;; - Claude Code and opencode both run background commands and report when they end.
 ;; - Codex CLI polls a long command in windows of up to 5 min; Copilot CLI documents no limit.
 ;;   4 min stays inside both; the user overrides it in config if their agent allows more.
+;; :prompt-flag is how `agent spawn` hands the first prompt to an interactive session: nil means
+;; a positional argument (`claude "..."`, `codex "..."`); Copilot CLI takes `-i PROMPT` (`-p`
+;; would run once and exit) and the opencode TUI `--prompt PROMPT` (vendor docs, 2026-12-08).
 (def default-agents
   {:claude {:cmd ["claude"] :background-wait true :max-block "9m"}
    :codex {:cmd ["codex"] :background-wait false :max-block "4m"}
-   :copilot {:cmd ["copilot"] :background-wait false :max-block "4m"}
-   :opencode {:cmd ["opencode"] :background-wait true :max-block "90s"}})
+   :copilot {:cmd ["copilot"] :background-wait false :max-block "4m" :prompt-flag "-i"}
+   :opencode {:cmd ["opencode"] :background-wait true :max-block "90s" :prompt-flag "--prompt"}})
 
 ;; Every workspace config key with its default. The raw config is deep-merged over this, so
 ;; code can read any key without checking for nil. See templates/config-files.edn for what each
@@ -105,6 +108,7 @@
 (def known-keys (set (concat (keys defaults) [:ticket-items])))
 
 (defn- str-vec? [x] (and (vector? x) (every? string? x)))
+(defn- opt-str? [x] (or (nil? x) (string? x)))
 (defn- regex-ok? [s] (try (re-pattern s) true (catch Exception _ false)))
 
 (def ^:private checks
@@ -127,8 +131,25 @@
    [[:fields] vector? "a vector of maps"]
    [[:tickets] map? "a map"]
    [[:tickets :adapter] #{:none :jira :redmine :github :gitlab} ":none, :jira, :redmine, :github or :gitlab"]
+   [[:tickets :base-url] opt-str? "a URL string"]
+   [[:tickets :token-file] opt-str? "a path string"]
+   [[:tickets :token-env] opt-str? "an env var name"]
+   [[:tickets :email] opt-str? "a string"]
+   [[:tickets :email-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
+   [[:tickets :deployment] #(contains? #{nil :cloud :datacenter} %) ":cloud or :datacenter (Jira)"]
+   [[:tickets :query] #(or (nil? %) (string? %) (map? %)) "a string (Jira, GitHub) or a map (Redmine, GitLab)"]
+   [[:tickets :query-all] #(or (nil? %) (string? %) (map? %)) "a string or a map"]
+   [[:tickets :ref-regex] #(or (nil? %) (and (string? %) (regex-ok? %))) "a regex string"]
+   [[:tickets :repo] opt-str? "owner/repo (GitHub)"]
+   [[:tickets :project] opt-str? "group/project (GitLab)"]
+   [[:tickets :in-progress-statuses] #(or (nil? %) (str-vec? %)) "a vector of status names (Redmine)"]
    [[:git-host] map? "a map"]
    [[:git-host :adapter] #{:none :gitlab :github} ":none, :gitlab or :github"]
+   [[:git-host :base-url] opt-str? "a URL string"]
+   [[:git-host :token-file] opt-str? "a path string"]
+   [[:git-host :token-env] opt-str? "an env var name"]
+   [[:git-host :project-aliases] #(or (nil? %) (and (map? %) (every? string? (keys %)) (every? string? (vals %))))
+    "a map of short name to group/project strings"]
    [[:gates] map? "a map"]
    [[:done-at] #{:mr-open :mr-merged :manual} ":mr-open, :mr-merged or :manual"]
    [[:fairness] #{:fifo :none} ":fifo or :none"]

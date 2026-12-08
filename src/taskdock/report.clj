@@ -174,7 +174,9 @@
     :blocked (with-notes (mapv (juxt :id :title) rows)
                          (mapv #(cond-> []
                                   (:blocked-by %) (conj (:blocked-by %))
-                                  (:unblocked? %) (conj "<-- UNBLOCKED?"))
+                                  (seq (:mrs %)) (conj (str "MRs: " (str/join ", " (map (fn [m] (str (:ref m) " " (:state m))) (:mrs %)))
+                                                            (when (:unblocked? %) "             <-- UNBLOCKED?")))
+                                  (and (:unblocked? %) (empty? (:mrs %))) (conj "<-- UNBLOCKED?"))
                                rows))
     :locks (table (mapv #(vector (:name %) (or (:item %) "-") (:age %) (or (:holder %) "?")
                                  (if (:title %) (str "(" (:title %) ")") (or (:why %) "")))

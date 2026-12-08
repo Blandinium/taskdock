@@ -1,0 +1,248 @@
+(ns taskdock.adapters-test
+  "Ticket and git-host adapters against fake servers (localhost) and recorded fixtures:
+  mapping, paging, auth headers, 429 handling, and that no secret reaches an error message."
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.githost.core :as githost]
+            [taskdock.http :as http]
+            [taskdock.tickets.core :as tickets]
+            [taskdock.test-util :as tu]))
+
+(defn- token-file
+  "A temp file holding token."
+  [token]
+  (let [f (str (fs/path (tu/temp-dir) "token"))]
+    (spit f (str token "\n"))
+    f))
+
+(defn- err-text
+  "The message of what f throws, or nil."
+  [f]
+  (try (f) nil (catch Exception e (ex-message e))))
+
+;; ------------------------------------------------------------- Jira
+
+(deftest jira-cloud-search-pages-and-maps
+  (tu/with-fake-server [srv (fn [r]
+                              (case (:uri r)
+                                "/rest/api/3/search/jql"
+                                [200 (tu/fixture (if (get-in r [:json :nextPageToken]) "jira/search-page2.json" "jira/search-page1.json"))]
+                                "/rest/api/3/myself" [200 (tu/fixture "jira/myself.json")]
+                                [404 {:errorMessages ["no"]}]))]
+    (let [a (tickets/adapter {:adapter :jira :base-url (:url srv) :email "alice@example.com"
+                              :token-file (token-file "jira-tok-123")})
+          ts ((:search a) "project = PROJ ORDER BY Rank" {})]
+      (is (= ["PROJ-9" "PROJ-10"] (map :id ts)) "query order, both pages")
+      (is (= {:id "PROJ-9" :title "Fix login timeout" :status "In Progress" :status-category :in-progress
+              :assignee "Alice Example" :version "9.0" :updated "2026-12-05T10:15:00.000+0100"
+              :url (str (:url srv) "/browse/PROJ-9")
+              :last-note {:author "Alice Example" :at "2026-12-04T14:30:00.000+0100"}}
+             (first ts)))
+      (is (= :done (:status-category (second ts))))
+      (is (nil? (:version (second ts))))
+      (is (= "5b10a2844c20165700ede21g" ((:whoami a))))
+      (let [reqs @(:requests srv)
+            auth (get-in (first reqs) [:headers "authorization"])]
+        (is (= (http/basic-auth "alice@example.com" "jira-tok-123") auth) "Cloud: Basic email:token")
+        (is (= "page-2-token" (get-in (second reqs) [:json :nextPageToken])))
+        (is (= "project = PROJ ORDER BY Rank" (get-in (first reqs) [:json :jql])))))))
+
+(deftest jira-datacenter-uses-v2-startat-and-bearer
+  (tu/with-fake-server [srv (fn [r]
+                              (let [start (get-in r [:json :startAt])]
+                                [200 {:startAt start :total 2 :maxResults 1
+                                      :issues [(-> (tu/fixture "jira/search-page1.json") :issues first
+                                                   (assoc :key (if (zero? start) "PROJ-1" "PROJ-2")))]}]))]
+    (let [a (tickets/adapter {:adapter :jira :base-url (:url srv) :deployment :datacenter
+                              :token-file (token-file "dc-pat")})
+          ts ((:search a) "project = PROJ" {})]
+      (is (= ["PROJ-1" "PROJ-2"] (map :id ts)))
+      (is (every? #(= "/rest/api/2/search" (:uri %)) @(:requests srv)))
+      (is (= "Bearer dc-pat" (get-in (first @(:requests srv)) [:headers "authorization"]))))))
+
+(deftest jira-get-tickets-falls-back-when-a-key-is-unknown
+  ;; JQL `key in (...)` fails as a whole (400) when one key does not exist.
+  (tu/with-fake-server [srv (fn [r]
+                              (cond
+                                (= "/rest/api/3/search/jql" (:uri r)) [400 {:errorMessages ["An issue with key 'PROJ-404' does not exist"]}]
+                                (= "/rest/api/3/issue/PROJ-9" (:uri r)) [200 (-> (tu/fixture "jira/search-page1.json") :issues first)]
+                                :else [404 {:errorMessages ["Issue does not exist"]}]))]
+    (let [a (tickets/adapter {:adapter :jira :base-url (:url srv) :email "a@example.com" :token-file (token-file "t")})
+          ts ((:get-tickets a) ["PROJ-9" "proj-404"])]
+      (is (= "In Progress" (:status (first ts))))
+      (is (= {:id "PROJ-404" :missing true} (second ts))))))
+
+(deftest retry-after-is-honoured
+  (let [n (atom 0)]
+    (tu/with-fake-server [srv (fn [_] (if (= 1 (swap! n inc))
+                                        [429 {:message "slow down"} {"Retry-After" "1"}]
+                                        [200 {:accountId "x"}]))]
+      (let [a (tickets/adapter {:adapter :jira :base-url (:url srv) :email "a@example.com" :token-file (token-file "t")})
+            t0 (System/currentTimeMillis)]
+        (is (= "x" ((:whoami a))))
+        (is (= 2 @n))
+        (is (>= (- (System/currentTimeMillis) t0) 900) "waited for Retry-After")))))
+
+(deftest secrets-never-in-errors
+  (let [tok "s3cr3t-token-value" email "alice@example.com"]
+    (testing "401"
+      (tu/with-fake-server [srv (fn [r] [401 (str "bad credentials for " email " / " tok " / "
+                                                  (get-in r [:headers "authorization"]))])]
+        (doseq [cfg [{:adapter :jira :base-url (:url srv) :email email :token-file (token-file tok)}
+                     {:adapter :redmine :base-url (:url srv) :token-file (token-file tok)}
+                     {:adapter :github :base-url (:url srv) :token-file (token-file tok)}
+                     {:adapter :gitlab :base-url (:url srv) :token-file (token-file tok)}]]
+          (let [msg (err-text #((:whoami (tickets/adapter cfg))))]
+            (is (str/includes? msg "HTTP 401") msg)
+            (is (not (str/includes? msg tok)) msg)
+            (when (= :jira (:adapter cfg)) (is (not (str/includes? msg email)) msg))
+            (is (not (str/includes? msg (subs (http/basic-auth email tok) 6))) msg)))))
+    (testing "connection refused"
+      (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
+            msg (err-text #((:whoami (tickets/adapter {:adapter :jira :base-url (str "http://127.0.0.1:" port)
+                                                       :email email :token-file (token-file tok)}))))]
+        (is (str/includes? msg "cannot reach") msg)
+        (is (not (str/includes? msg tok)))
+        (is (not (str/includes? msg email)))))))
+
+(deftest token-from-env-and-missing-file
+  (is (str/includes? (err-text #(http/read-secret {:token-file "/nonexistent/taskdock/token"})) "cannot read token file"))
+  (is (str/includes? (err-text #(http/read-secret {:token-env "TASKDOCK_NO_SUCH_VAR_X"})) "is not set")))
+
+;; ------------------------------------------------------------- Redmine
+
+(deftest redmine-maps-closed-and-in-progress
+  (tu/with-fake-server [srv (fn [r]
+                              (case (:uri r)
+                                "/issue_statuses.json" [200 {:issue_statuses [{:id 1 :name "New" :is_closed false}
+                                                                              {:id 2 :name "In Progress" :is_closed false}
+                                                                              {:id 5 :name "Closed" :is_closed true}]}]
+                                "/issues.json" (let [q (tu/query-params (:query r))]
+                                                 (if (= "0" (q "offset"))
+                                                   [200 {:issues [{:id 12 :subject "A" :status {:id 2 :name "In Progress"}
+                                                                   :fixed_version {:name "9.0"} :updated_on "2026-12-01T10:00:00Z"}]
+                                                         :total_count 2 :offset 0 :limit 1}]
+                                                   [200 {:issues [{:id 13 :subject "B" :status {:id 5 :name "Closed"}}]
+                                                         :total_count 2 :offset 1 :limit 1}]))
+                                "/users/current.json" [200 {:user {:id 7 :login "alice"}}]
+                                [404 {:errors ["not found"]}]))]
+    (let [a (tickets/adapter {:adapter :redmine :base-url (:url srv) :token-file (token-file "rm-key")})
+          ts ((:search a) {"project_id" "proj"} {})]
+      (is (= ["#12" "#13"] (map :id ts)))
+      (is (= [:in-progress :done] (map :status-category ts)))
+      (is (= "9.0" (:version (first ts))))
+      (is (= (str (:url srv) "/issues/12") (:url (first ts))))
+      (is (= 7 ((:whoami a))))
+      (is (= "rm-key" (get-in (first @(:requests srv)) [:headers "x-redmine-api-key"]))))))
+
+;; ------------------------------------------------------------- GitHub
+
+(deftest github-issue-or-pull-request
+  (tu/with-fake-server [srv (fn [r]
+                              (case (:uri r)
+                                "/repos/acme/app/issues/5" [200 {:number 5 :title "Bug" :state "open" :comments 2
+                                                                 :repository_url (str "https://api.github.com/repos/acme/app")
+                                                                 :html_url "https://github.com/acme/app/issues/5"
+                                                                 :milestone {:title "9.1"}}]
+                                "/repos/acme/app/issues/5/comments" [200 [{:user {:login "bob"} :created_at "2026-12-02T10:00:00Z"}]]
+                                "/repos/acme/app/issues/6" [200 {:number 6 :title "PR" :state "open" :comments 0
+                                                                 :repository_url "https://api.github.com/repos/acme/app"
+                                                                 :pull_request {:url "x"}}]
+                                "/repos/acme/app/pulls/6" [200 {:number 6 :title "PR" :state "closed" :merged_at "2026-12-03T10:00:00Z"
+                                                                :base {:repo {:full_name "acme/app"}} :html_url "u" :draft false}]
+                                [404 {:message "Not Found"}]))]
+    (let [cfg {:adapter :github :base-url (:url srv) :repo "acme/app" :token-file (token-file "gh-tok")}
+          a (tickets/adapter cfg)
+          [i5 i6 i7] ((:get-tickets a) ["#5" "acme/app#6" "acme/app#7"])]
+      (is (= "acme/app#5" (:id i5)))
+      (is (= {:author "bob" :at "2026-12-02T10:00:00Z"} (:last-note i5)))
+      (is (= "page 2 of size 1" (let [q (tu/query-params (:query (some #(when (str/ends-with? (:uri %) "/comments") %) @(:requests srv))))]
+                                  (str "page " (q "page") " of size " (q "per_page")))))
+      (is (:pull-request i6))
+      (is (:missing i7))
+      (let [m ((:mr-info (githost/adapter cfg)) "acme/app/pull/6")]
+        (is (= :merged (:state m)))
+        (is (= "acme/app#6" (:ref m))))
+      (is (= "Bearer gh-tok" (get-in (first @(:requests srv)) [:headers "authorization"]))))))
+
+;; ------------------------------------------------------------- GitLab
+
+(deftest gitlab-pages-and-mr-refs
+  (tu/with-fake-server [srv (fn [r]
+                              (let [q (tu/query-params (:query r))]
+                                (cond
+                                  (= "/api/v4/projects/grp%2Fapp/issues" (:uri r))
+                                  (if (= "1" (q "page"))
+                                    [200 [{:iid 1 :title "one" :state "opened" :references {:full "grp/app#1"}}] {"X-Next-Page" "2"}]
+                                    [200 [{:iid 2 :title "two" :state "closed" :references {:full "grp/app#2"}}] {"X-Next-Page" ""}])
+                                  (= "/api/v4/projects/grp%2Fserver/merge_requests/12" (:uri r))
+                                  [200 {:iid 12 :state "merged" :merged_at "2026-12-05T09:00:00Z" :title "Fix" :draft false
+                                        :references {:full "grp/server!12"} :web_url "u"}]
+                                  :else [404 {:message "404 Not found"}])))]
+    (let [cfg {:adapter :gitlab :base-url (:url srv) :token-file (token-file "gl-tok")
+               :project-aliases {"server" "grp/server"}}
+          a (tickets/adapter cfg)
+          h (githost/adapter cfg)]
+      (is (= ["grp/app#1" "grp/app#2"] (map :id ((:search a) {"project_id" "grp/app"} {}))))
+      (is (= "gl-tok" (get-in (first @(:requests srv)) [:headers "private-token"])))
+      (is (= :merged (:state ((:mr-info h) "server!12"))))
+      (is (= "grp/server!12" ((:ref-key h) (str (:url srv) "/grp/server/-/merge_requests/12"))))
+      (is (= "grp/server!12" ((:ref-key h) "server!12")))
+      (is (str/includes? (:error ((:mr-info h) "nope!3")) "unknown project nope")))))
+
+(deftest query-text-forms
+  (is (= {"project_id" "p" "status_id" "open"} (tickets/query-map "project_id=p&status_id=open")))
+  (is (= {"query_id" 12} (tickets/query-map "{\"query_id\" 12}"))))
+
+(deftest redmine-recorded-fixtures
+  ;; Responses recorded from a real Redmine by `bb it redmine --record`.
+  (tu/with-fake-server [srv (fn [r]
+                              (let [f (str "redmine/get-" (str/replace (subs (:uri r) 1) #"[^A-Za-z0-9]+" "-") ".json")
+                                    there? #(fs/exists? (fs/path tu/repo-root "test" "resources" "fixtures" %))
+                                    ids (get (tu/query-params (:query r)) "issue_id")]
+                                (cond
+                                  ;; A batch read by issue_id: built from the recorded single reads.
+                                  ids (let [is (keep #(let [g (str "redmine/get-issues-" % "-json.json")]
+                                                        (when (there? g) (:issue (tu/fixture g))))
+                                                     (str/split ids #","))]
+                                        [200 {:issues is :total_count (count is) :offset 0 :limit 100}])
+                                  (there? f) [200 (tu/fixture f)]
+                                  :else [404 {:errors ["Not found"]}])))]
+    (let [a (tickets/adapter {:adapter :redmine :base-url (:url srv) :token-file (token-file "k")})
+          [t1 t2 t9] ((:get-tickets a) ["#1" "#2" "#9"])]
+      (is (= {:id "#1" :title "Login fails" :status "In Progress" :status-category :in-progress
+              :version "9.0"}
+             (select-keys t1 [:id :title :status :status-category :version])))
+      (testing "the last note is the last journal with text, not the last change"
+        (is (= "found it" (some #(when (= (:author (:last-note t1)) (get-in % [:user :name])) (:notes %))
+                                (:journals (:issue (tu/fixture "redmine/get-issues-1-json.json")))))))
+      (is (= :done (:status-category t2)))
+      (is (:missing t9))
+      (is (= 1 ((:whoami a)))))))
+
+(deftest gitlab-recorded-fixtures
+  ;; Responses recorded from a real GitLab CE by `bb it gitlab --record`. The fake serves the
+  ;; recorded file for a path, whatever the query.
+  (tu/with-fake-server [srv (fn [r]
+                              (let [f (str "gitlab/get-" (str/replace (subs (:uri r) 1) #"[^A-Za-z0-9]+" "-") ".json")]
+                                (if (fs/exists? (fs/path tu/repo-root "test" "resources" "fixtures" f))
+                                  [200 (tu/fixture f) {"X-Next-Page" ""}]
+                                  [404 {:message "404 Not found"}])))]
+    (let [cfg {:adapter :gitlab :base-url (:url srv) :token-file (token-file "t") :project "grp/app"
+               :project-aliases {"server" "grp/server"}}
+          a (tickets/adapter cfg)
+          h (githost/adapter cfg)
+          [t1 t2] ((:get-tickets a) ["#1" "grp/app#2"])
+          notes (tu/fixture "gitlab/get-api-v4-projects-grp-2Fapp-issues-1-notes.json")]
+      (is (= {:id "grp/app#1" :title "Login fails" :status "opened" :status-category :todo :version "9.0"}
+             (select-keys t1 [:id :title :status :status-category :version])))
+      (testing "notes include system notes; the last note is the newest by a person"
+        (is (some :system notes))
+        (is (= "found it" (:body (first notes))))
+        (is (= (get-in (first notes) [:author :username]) (:author (:last-note t1)))))
+      (is (= :done (:status-category t2)))
+      (is (= [:opened :opened :closed :merged] (map #(:state ((:mr-info h) (str "server!" %))) [1 2 3 4])))
+      (is (:draft ((:mr-info h) "server!2")))
+      (is (= #{"grp/server!1" "grp/server!2"} (set (map :ref ((:my-open-mrs h))))))
+      (is (= "root" ((:whoami a)))))))

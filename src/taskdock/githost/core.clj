@@ -1,5 +1,11 @@
 (ns taskdock.githost.core
-  "Git-host adapters: shared parts. Phase 1 holds only the merge-request ref patterns (pure)."
+  "Git-host adapters: shared parts. The merge-request ref patterns (pure), and `adapter`,
+  which builds the adapter a workspace config names.
+
+  An adapter is a map of read-only functions (spec 4.3): `(:mr-info a) ref` ->
+  `{:ref :state (:opened :merged :closed) :merged-at :title :url :draft}` (or `{:missing true}`,
+  `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
+  `(:my-open-mrs a)`. The adapters live in taskdock.githost.{gitlab,github}."
   (:require [clojure.string :as str]))
 
 ;; GitLab: a merge request URL or `group/project!12`. GitHub: a pull request URL or
@@ -26,3 +32,15 @@
   "true when all of s (trimmed) is one merge-request ref."
   [host-cfg s]
   (boolean (re-matches (ref-regex host-cfg) (str/trim (str s)))))
+
+(def ^:private constructors
+  {:gitlab 'taskdock.githost.gitlab/adapter
+   :github 'taskdock.githost.github/adapter})
+
+(defn adapter
+  "The git-host adapter for host-cfg (`:git-host` of a workspace config), or nil for :none."
+  [host-cfg]
+  (when-let [sym (get constructors (:adapter host-cfg))]
+    (when (and (= :gitlab (:adapter host-cfg)) (not (:base-url host-cfg)))
+      (throw (ex-info ":git-host needs :base-url" {:taskdock/exit 1})))
+    ((requiring-resolve sym) host-cfg)))

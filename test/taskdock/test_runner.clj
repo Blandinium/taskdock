@@ -10,6 +10,8 @@
     taskdock.lock-test
     taskdock.cli-test
     taskdock.phase2-test
+    taskdock.adapters-test
+    taskdock.views-test
     taskdock.concurrency-test])
 
 (defn run

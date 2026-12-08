@@ -27,11 +27,32 @@
  ;;                          {:name "Area" :default "infra"}]
  :fields []
 
- ;; Ticket system that items mention (read-only in a file-backed workspace).
+ ;; Ticket system that items mention (read-only in a file-backed workspace): `refs`, `tickets`,
+ ;; `link` checks. Tokens come from :token-file (first line) or the env var :token-env.
  :tickets {:adapter :none}    ; :none | :jira | :redmine | :github | :gitlab
+ ;; Jira Cloud (basic auth email:token; Data Center: leave out :email, or :deployment :datacenter):
+ ;; {:adapter :jira :base-url "https://example.atlassian.net" :token-file "~/tokens/jira.token"
+ ;;  :email-cmd ["git" "config" "user.email"]   ; or :email "alice@example.com"
+ ;;  :query "project = PROJ AND statusCategory != Done ORDER BY Rank"}
+ ;; Redmine (:query is a map of /issues.json parameters, or {"query_id" 12}):
+ ;; {:adapter :redmine :base-url "https://redmine.example.com" :token-file "~/tokens/redmine.token"
+ ;;  :query {"project_id" "proj" "status_id" "open" "sort" "priority:desc,id"}
+ ;;  :in-progress-statuses ["In Progress"]}
+ ;; GitHub (:repo is where a bare #12 points; :base-url only for GitHub Enterprise):
+ ;; {:adapter :github :token-file "~/tokens/github.token" :repo "owner/repo"
+ ;;  :query "repo:owner/repo is:issue is:open label:taskdock"}
+ ;; GitLab (:project is where a bare #12 points):
+ ;; {:adapter :gitlab :base-url "https://gitlab.example.com" :token-file "~/tokens/gitlab.token"
+ ;;  :project "group/project" :query {"project_id" "group/project" "state" "opened"}}
 
- ;; Git host for merge-request states.
+ ;; Git host for merge-request states: `refs`, `mrs`, and MR states of blocked items in `status`.
  :git-host {:adapter :none}   ; :none | :gitlab | :github
+ ;; {:adapter :gitlab :base-url "https://gitlab.example.com" :token-file "~/tokens/gitlab.token"
+ ;;  :project-aliases {"server" "group/server"}}   ; so items can say server!123
+ ;; {:adapter :github :token-file "~/tokens/github.token"}
+
+ ;; How long `refs`, `tickets`, `mrs` and `status` reuse a server's answer; -q uses it at any age.
+ :cache {:max-age "2m"}
 
  ;; Approval gates. Leave empty for the defaults; see AGENTS.md for the lists.
  :gates {}

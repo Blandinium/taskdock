@@ -95,6 +95,13 @@ workspaces. `taskdock status --all-workspaces` shows every workspace. Move an it
 workspace only when the user asks (gate `move-item`): `taskdock move ITEM --to NAME` shows a
 draft; `--apply` moves it.
 
+## Tickets and merge requests
+
+`taskdock refs ITEM` shows the tickets and merge requests an item names, with their live state.
+Record new ones with `taskdock link ITEM --ticket REF --mr REF`; it refuses a ref the server
+does not know. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
+only read; never change a ticket or merge request without the gates below.
+
 ## Locks outside an item
 
 Lock anything you change that another session could use: a test server, a shared clone, a

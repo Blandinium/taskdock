@@ -2,7 +2,9 @@
   "Temp workspaces and running the CLI, in-process or as real bb processes."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
+            [cheshire.core :as json]
             [clojure.string :as str]
+            [org.httpkit.server :as httpkit]
             [taskdock.cli :as cli]
             [taskdock.config :as config]))
 
@@ -92,3 +94,48 @@
 
 (defn result [proc]
   (let [r @proc] {:exit (:exit r) :out (str/trim (:out r)) :err (str/trim (:err r))}))
+
+;; ------------------------------------------------------------- fake HTTP servers
+
+(defn fake-server
+  "Start an http-kit server on a free localhost port. handler: request map -> response, where
+  a response is a ring map, or [status body] with body a Clojure value sent as JSON (a string is
+  sent as is). Returns {:url :requests (atom of {:method :uri :query :headers :body}) :stop}."
+  [handler]
+  (let [requests (atom [])
+        srv (httpkit/run-server
+             (fn [req]
+               (let [body (some-> (:body req) slurp)
+                     r {:method (:request-method req) :uri (:uri req) :query (:query-string req)
+                        :headers (:headers req) :body body
+                        :json (try (json/parse-string body true) (catch Exception _ nil))}]
+                 (swap! requests conj r)
+                 (let [resp (handler r)]
+                   (if (vector? resp)
+                     (let [[status b headers] resp]
+                       {:status status
+                        :headers (merge {"Content-Type" "application/json"} headers)
+                        :body (if (string? b) b (json/generate-string b))})
+                     resp))))
+             {:port 0 :ip "127.0.0.1" :legacy-return-value? false})]
+    {:url (str "http://127.0.0.1:" (httpkit/server-port srv))
+     :requests requests
+     :stop #(httpkit/server-stop! srv)}))
+
+(defmacro with-fake-server
+  "Bind sym to a running fake-server for body, and stop it after."
+  [[sym handler] & body]
+  `(let [~sym (fake-server ~handler)]
+     (try ~@body (finally ((:stop ~sym))))))
+
+(defn query-params
+  "A query string as a map of decoded params."
+  [q]
+  (into {} (for [kv (str/split (str q) #"&") :when (seq kv)
+                 :let [[k v] (str/split kv #"=" 2)]]
+             [(java.net.URLDecoder/decode k "UTF-8") (java.net.URLDecoder/decode (str v) "UTF-8")])))
+
+(defn fixture
+  "A recorded API response from test/resources/fixtures/<path>, parsed."
+  [path]
+  (json/parse-string (slurp (str (fs/path repo-root "test" "resources" "fixtures" path))) true))

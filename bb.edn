@@ -10,6 +10,17 @@
         :task (if (babashka.fs/which "clj-kondo")
                 (shell "clj-kondo --lint src test")
                 (println "clj-kondo not found: skip lint"))}
+  it {:doc "Live adapter test in a container: bb it redmine|gitlab [--record] [--keep]"
+      :extra-paths ["it"]
+      :task (let [[adapter & more] *command-line-args*
+                  nss {"redmine" 'taskdock.it.redmine "gitlab" 'taskdock.it.gitlab}]
+              (if-let [ns (get nss adapter)]
+                (do (require ns) (apply (ns-resolve ns '-main) more))
+                (do (println "usage: bb it redmine|gitlab [--record] [--keep]") (System/exit 1))))}
+  smoke {:doc "Read-only checks against your own server: bb smoke jira|github|redmine|gitlab (env: see it/README.md)"
+         :extra-paths ["it"]
+         :requires ([taskdock.it.smoke :as smoke])
+         :task (apply smoke/-main *command-line-args*)}
   taskdock {:doc "Run taskdock from this checkout"
             :requires ([taskdock.cli :as cli])
             :task (apply cli/-main *command-line-args*)}}}

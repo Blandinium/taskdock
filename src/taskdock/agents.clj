@@ -7,9 +7,15 @@
   while it waits. The others run `start --wait --timeout <max-block>` in the foreground and run
   it again while it exits 2; the timeout must stay below the agent's own limit for one command.
   Config `:agents` (spec 4.4) holds :background-wait and :max-block; `facts` below holds what the
-  config does not: which files each agent reads and how it can name its session."
-  (:require [clojure.string :as str]
-            [taskdock.config :as config]))
+  config does not: which files each agent reads and how it can name its session.
+
+  `spawn` (`taskdock agent spawn`) starts several sessions of one agent, each in its own tmux
+  window (or Windows Terminal tab), with a first prompt that points it at the workspace."
+  (:require [babashka.fs :as fs]
+            [babashka.process :as p]
+            [clojure.string :as str]
+            [taskdock.config :as config]
+            [taskdock.util :as u]))
 
 ;; Checked against each vendor's docs on 2026-12-08. These facts change often: check them again
 ;; before relying on them, and override :background-wait / :max-block in config when they do.
@@ -98,3 +104,77 @@
          "- Your --by: " (by-text k) ". Never use another session's id.\n"
          "- Wait for locks: " (if a (wait-text k a) "see the table in the workspace AGENTS.md") ".\n"
          "- Before you stop, also after an error: `taskdock session end --by <id>`.\n")))
+
+;; ------------------------------------------------------------- spawn
+
+(defn spawn-prompt
+  "The first prompt of a spawned session. filter-args: the --skip/--skip-version/--where flags
+  as given, passed on so the session's next and claim leave the same items out."
+  [ws filter-args]
+  (str "Read " (str (fs/path (:root ws) "AGENTS.md")) ", then pick up the next todo item."
+       (when (seq filter-args)
+         (str " Pass these flags to taskdock next and taskdock claim: " (str/join " " filter-args) "."))))
+
+(defn spawn-argv
+  "The command line of one spawned session: the agent's :cmd as configured, then the prompt.
+  Never adds a flag of its own beyond :prompt-flag: permission-skipping flags are the user's
+  choice and belong in :cmd."
+  [a prompt]
+  (vec (concat (:cmd a) (if-let [f (:prompt-flag a)] [f prompt] [prompt]))))
+
+(defn- shell-quote [s]
+  (if (re-matches #"[A-Za-z0-9_./=:@%+-]+" s) s (str "'" (str/replace s "'" "'\\''") "'")))
+
+(defn- launcher
+  "How to start the windows: :tmux (Linux, macOS), :wt (Windows Terminal) or :print.
+  TASKDOCK_SPAWN overrides it (tests use `print`)."
+  []
+  (or (some-> (System/getenv "TASKDOCK_SPAWN") not-empty keyword)
+      (cond
+        (and (not (u/windows?)) (fs/which "tmux")) :tmux
+        (and (u/windows?) (fs/which "wt")) :wt
+        :else :print)))
+
+(def tmux-session "taskdock")
+
+(defn- run! [argv]
+  (let [r (apply p/sh argv)]
+    (when-not (zero? (:exit r))
+      (u/fail! u/exit-error (str (first argv) " failed: " (str/trim (str (:err r) (:out r))))))))
+
+(defn spawn
+  "Start n sessions of agent (a keyword) for workspace ws. ws-env: the env var that points a
+  session at the workspace ({\"TASKDOCK_WORKSPACE\" name} or {\"TASKDOCK_ROOT\" root}).
+  Returns the lines to print."
+  [ws agent n filter-args ws-env]
+  (let [a (or (get-in ws [:config :agents agent])
+              (u/fail! u/exit-error (str "unknown agent " (name agent) "; known: "
+                                         (str/join ", " (map name (keys (get-in ws [:config :agents])))))))
+        _ (when (empty? (:cmd a)) (u/fail! u/exit-error (str ":agents " agent " has no :cmd")))
+        argv (spawn-argv a (spawn-prompt ws filter-args))
+        cwd (str (fs/cwd))
+        names (mapv #(str (name agent) "-" (inc %)) (range n))
+        how (launcher)]
+    (case how
+      :tmux
+      (let [env-args (mapcat (fn [[k v]] ["-e" (str k "=" v)]) ws-env)]
+        (doseq [w names]
+          ;; The first window creates the detached session `taskdock`; later ones join it.
+          (if (zero? (:exit (p/sh "tmux" "has-session" "-t" tmux-session)))
+            (run! (concat ["tmux" "new-window" "-d" "-t" (str tmux-session ":") "-n" w "-c" cwd] env-args argv))
+            (run! (concat ["tmux" "new-session" "-d" "-s" tmux-session "-n" w "-c" cwd] env-args argv))))
+        (concat (map #(str "started " % " in tmux session " tmux-session) names)
+                [(str "attach: tmux attach -t " tmux-session)]))
+
+      :wt
+      ;; Windows Terminal cannot set env per tab; the tab inherits this process's env, so the
+      ;; workspace var is set here before wt starts.
+      (do (doseq [w names]
+            (apply p/shell {:extra-env ws-env} (concat ["wt" "-w" "0" "nt" "--title" w "-d" cwd] argv)))
+          (map #(str "started " % " in a Windows Terminal tab") names))
+
+      ;; No tmux and no wt: print the command for each session, to run by hand.
+      (concat ["Start each session yourself (no tmux or Windows Terminal in use):"]
+              (for [w names]
+                (str "# " w "\n" (str/join " " (map (fn [[k v]] (str k "=" (shell-quote v))) ws-env))
+                     " " (str/join " " (map shell-quote argv))))))))

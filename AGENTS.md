@@ -11,6 +11,8 @@ bb test                      # all tests; localhost only
 bb test taskdock.ids-test    # one namespace
 bb lint                      # clj-kondo, if installed
 bin/taskdock -h              # or: bb taskdock -h
+bb it redmine                # live test in a container (docker or podman); also: bb it gitlab
+bb smoke jira                # read-only checks against your own server; see it/README.md
 ```
 
 Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-tools) on Linux,
@@ -38,7 +40,12 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | `fsx` | create-exclusive, atomic rename and rewrite, Windows retries |
 | `gates` | approval gate lists |
 | `report` | list and status output |
-| `tickets.core`, `githost.core` | ref patterns (adapters come later) |
+| `tickets.core`, `githost.core` | ref patterns, the adapter contract, `adapter` from config |
+| `tickets.{jira,redmine,github,gitlab}` | ticket adapters, read side |
+| `githost.{gitlab,github}` | merge-request adapters (read only) |
+| `http` | JSON requests, tokens, 429 retries, the parallel pool; secrets scrubbed from errors |
+| `lookups` | live ticket and MR state for items: canonical refs, the cache, `-q` |
+| `views` | `refs`, `tickets`, `mrs`, MR states in `status` |
 
 ## Naming rules
 

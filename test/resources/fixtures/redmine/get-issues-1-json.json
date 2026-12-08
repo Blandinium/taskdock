@@ -1,0 +1,100 @@
+{
+  "issue" : {
+    "description" : null,
+    "is_private" : false,
+    "due_date" : null,
+    "total_estimated_hours" : null,
+    "estimated_hours" : null,
+    "updated_on" : "2026-12-08T08:09:58Z",
+    "done_ratio" : 50,
+    "author" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "created_on" : "2026-12-08T08:09:58Z",
+    "priority" : {
+      "id" : 2,
+      "name" : "Normal"
+    },
+    "project" : {
+      "id" : 1,
+      "name" : "Proj"
+    },
+    "start_date" : "2026-12-08",
+    "closed_on" : null,
+    "status" : {
+      "id" : 2,
+      "name" : "In Progress",
+      "is_closed" : false
+    },
+    "id" : 1,
+    "fixed_version" : {
+      "id" : 1,
+      "name" : "9.0"
+    },
+    "assigned_to" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "subject" : "Login fails",
+    "journals" : [ {
+      "id" : 1,
+      "user" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "notes" : "",
+      "created_on" : "2026-12-08T08:09:58Z",
+      "updated_on" : "2026-12-08T08:09:58Z",
+      "private_notes" : false,
+      "details" : [ {
+        "property" : "attr",
+        "name" : "status_id",
+        "old_value" : "1",
+        "new_value" : "2"
+      } ]
+    }, {
+      "id" : 3,
+      "user" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "notes" : "first look",
+      "created_on" : "2026-12-08T08:09:58Z",
+      "updated_on" : "2026-12-08T08:09:58Z",
+      "private_notes" : false,
+      "details" : [ ]
+    }, {
+      "id" : 4,
+      "user" : {
+        "id" : 5,
+        "name" : "person-2"
+      },
+      "notes" : "found it",
+      "created_on" : "2026-12-08T08:09:58Z",
+      "updated_on" : "2026-12-08T08:09:58Z",
+      "private_notes" : false,
+      "details" : [ ]
+    }, {
+      "id" : 5,
+      "user" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "notes" : "",
+      "created_on" : "2026-12-08T08:09:58Z",
+      "updated_on" : "2026-12-08T08:09:58Z",
+      "private_notes" : false,
+      "details" : [ {
+        "property" : "attr",
+        "name" : "done_ratio",
+        "old_value" : "0",
+        "new_value" : "50"
+      } ]
+    } ],
+    "tracker" : {
+      "id" : 1,
+      "name" : "Bug"
+    }
+  }
+}

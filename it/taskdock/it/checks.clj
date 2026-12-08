@@ -1,0 +1,108 @@
+(ns taskdock.it.checks
+  "Shared parts of the live adapter tests (`bb it`, `bb smoke`): one printed line per check
+  (`ok`, `FAIL <reason>`, `skip <why>`), and recording responses as fixtures with names,
+  emails, hosts and tokens replaced."
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.walk :as walk]
+            [taskdock.http :as http]))
+
+;; ------------------------------------------------------------- checks
+
+(def results (atom []))
+
+(defn skip
+  "Return this from a check body to report it as skipped."
+  [why] {::skip why})
+
+(defn expect!
+  "Fail the current check with msg unless ok."
+  [ok msg]
+  (when-not ok (throw (ex-info msg {}))))
+
+(defn check!
+  "Run f as the check called title and print its line. f returns a detail string (or nil), or
+  (skip why). An exception is a FAIL with its message. Returns what f returned, nil on FAIL."
+  [title f]
+  (let [[status detail v] (try
+                            (let [v (f)]
+                              (if-let [why (and (map? v) (::skip v))]
+                                [:skip why nil]
+                                [:ok (when (string? v) v) v]))
+                            (catch Exception e [:fail (or (ex-message e) (str (class e))) nil]))]
+    (swap! results conj status)
+    (println (str (case status :ok "ok  " :fail "FAIL" :skip "skip") "  " title
+                  (when detail (str ": " detail))))
+    (flush)
+    v))
+
+(defn summary!
+  "Print the totals; returns the exit code (0 only if nothing failed)."
+  []
+  (let [f (frequencies @results)]
+    (println (str "\n" (get f :ok 0) " ok, " (get f :fail 0) " failed, " (get f :skip 0) " skipped"))
+    (if (pos? (get f :fail 0)) 1 0)))
+
+;; ------------------------------------------------------------- recording
+
+;; Keys whose values name a person. Their values are replaced by stable placeholders, so a
+;; fixture still shows that two comments came from the same person.
+(def person-keys #{:displayName :emailAddress :login :username :email :mail :firstname :lastname
+                   :name :avatarUrls :avatar_url :avatarUrl :accountId :self :html_url :web_url :url})
+
+;; Parent keys whose maps describe a person (Redmine `{:id :name}`, Jira `author`, GitLab ...).
+(def person-parents #{:author :assignee :assigned_to :user :reporter :creator :updateAuthor
+                      :assignees :closed_by :merged_by :owner})
+
+(defn scrub-json
+  "Replace people, hosts and secrets in a parsed response. host: the server's host:port (or
+  host), replaced by example.com. secrets: strings replaced by ***."
+  [v host secrets]
+  (let [names (atom {})
+        person (fn [s] (or (@names s) (let [n (str "person-" (inc (count @names)))] (swap! names assoc s n) n)))
+        fix-str (fn [s] (reduce (fn [acc sec] (str/replace acc sec "***"))
+                                (cond-> s host (str/replace host "example.com"))
+                                secrets))
+        scrub-person (fn [m] (into {} (map (fn [[k x]]
+                                             [k (cond
+                                                  (not (string? x)) x
+                                                  (#{:mail :email :emailAddress} k) "alice@example.com"
+                                                  (= :api_key k) "***"
+                                                  (person-keys k) (person x)
+                                                  :else x)])
+                                           m)))]
+    (walk/postwalk
+     (fn [x]
+       (cond
+         (string? x) (fix-str x)
+         (map? x) (into {} (map (fn [[k y]]
+                                  [k (cond
+                                       (and (person-parents k) (map? y)) (scrub-person y)
+                                       (and (person-parents k) (sequential? y)) (mapv #(if (map? %) (scrub-person %) %) y)
+                                       (#{:mail :email :emailAddress} k) "alice@example.com"
+                                       (= :api_key k) "***"
+                                       :else y)])
+                                x))
+         :else x))
+     v)))
+
+(defn recorder
+  "A taskdock.http/*recorder* that writes each JSON response to dir as `<method>-<path>.json`,
+  scrubbed (see scrub-json). Only the first response per method and path is kept."
+  [dir host secrets]
+  (fs/create-dirs dir)
+  (fn [{:keys [method url body]}]
+    (when-let [j (try (json/parse-string (str body) true) (catch Exception _ nil))]
+      (let [path (-> (str (java.net.URI. url)) (str/replace #"^https?://[^/]+" "") (str/replace #"\?.*" ""))
+            slug (-> path (str/replace #"[^A-Za-z0-9]+" "-") (str/replace #"^-|-$" ""))
+            f (fs/path dir (str (name method) "-" slug ".json"))]
+        (when-not (fs/exists? f)
+          (spit (str f) (json/generate-string (scrub-json j host secrets) {:pretty true})))))))
+
+(defmacro with-recording
+  "Run body with every successful response recorded to dir (nil dir: no recording)."
+  [[dir host secrets] & body]
+  `(if-let [d# ~dir]
+     (binding [http/*recorder* (recorder d# ~host ~secrets)] ~@body)
+     (do ~@body)))

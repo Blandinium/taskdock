@@ -15,6 +15,7 @@
             [taskdock.ids :as ids]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
+            [taskdock.lookups :as lookups]
             [taskdock.queue :as queue]
             [taskdock.report :as report]
             [taskdock.session :as session]
@@ -600,6 +601,23 @@
     (let [all (files/load-all ws)] (cycle-warnings! all (lookup ctx ws all)))
     {:text v :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
 
+(defn- check-refs-exist!
+  "With a ticket system or git host configured (and without -q), ask it about each new ref:
+  exit 1 when it says the ref does not exist, so a typo does not end up in `Related`. A ref
+  that cannot be checked (server down, no rights) gets a warning and is kept."
+  [ctx ws ts ms]
+  (when-not (get-in ctx [:opts :q])
+    (let [e (lookups/env ws false)
+          check (fn [kind refs states key-fn]
+                  (doseq [r refs :let [v (get states (key-fn r))]]
+                    (cond
+                      (:missing v) (u/fail! u/exit-error (str r ": no such " kind))
+                      (:error v) (u/warn! (str "warning: could not check " r ": " (:error v))))))]
+      (when (and (:tickets e) (seq ts))
+        (check "ticket" ts (lookups/tickets! e ts) #(lookups/ticket-key e %)))
+      (when (and (:host e) (seq ms))
+        (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))))
+
 (defn link
   "Add ticket and merge-request refs to `Related:`, without duplicates. Refs are checked
   against the workspace's adapter patterns."
@@ -614,6 +632,7 @@
     (when (and (empty? ts) (empty? ms)) (u/fail! u/exit-error "give --ticket REF or --mr REF"))
     (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
     (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
+    (check-refs-exist! ctx ws ts ms)
     (let [it (files/rewrite! ws id
                              {:update (fn [doc]
                                         (let [cur (let [v (item/field doc "Related")]
@@ -724,7 +743,11 @@
                          ;; Several workspaces may share one locks folder: in a multi-workspace
                          ;; view each lock shows once, under the workspace that took it.
                          locks (if all? (filter #(or (nil? (:workspace %)) (= (:workspace %) (:name ws))) locks) locks)]
-                     [ws (report/status-sections items lookup locks)])))]
+                     ;; The BLOCKED rows get their merge-request states from the git host
+                     ;; (taskdock.views/blocked-mrs, passed in by the CLI: this namespace
+                     ;; does no network reads of its own).
+                     [ws (update (report/status-sections items lookup locks) :blocked
+                                 #((or (:blocked-hook ctx) (fn [_ _ _ rows] rows)) ctx ws items %))])))]
     (if-not all?
       (let [sections (second (first per))]
         {:text (report/status-text sections only)

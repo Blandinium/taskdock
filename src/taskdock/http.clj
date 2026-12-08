@@ -1,0 +1,195 @@
+(ns taskdock.http
+  "HTTP for the ticket and git-host adapters: JSON requests, auth from files or env, 429
+  handling, a small parallel pool, and errors that never show a secret.
+
+  Every adapter builds a `client` once per command (base URL, auth headers, the secrets to
+  scrub) and calls `json!` with it. Errors are thrown with `u/fail!` (exit 1) and carry
+  `:http/status`, so a caller can tell `not found` from `server down`. The secrets of a client
+  are replaced by `***` in every message it throws, whatever the server or the JVM put there."
+  (:require [babashka.fs :as fs]
+            [babashka.http-client :as http]
+            [babashka.process :as p]
+            [cheshire.core :as json]
+            [clojure.string :as str]
+            [taskdock.fsx :as fsx]
+            [taskdock.util :as u])
+  (:import [java.net URLEncoder]
+           [java.util.concurrent Executors TimeUnit]))
+
+;; ------------------------------------------------------------- secrets
+
+(defn read-secret
+  "A token from config: `:token-file` (first line, trimmed; `~` allowed), else the env var named
+  by `:token-env`. nil when neither is set. A configured file that cannot be read fails, so a
+  typo in the path is not taken for `no token`."
+  [{:keys [token-file token-env]}]
+  (cond
+    token-file
+    (let [f (fsx/expand-home token-file)]
+      (when-not (fs/readable? f)
+        (u/fail! u/exit-error (str "cannot read token file " token-file)))
+      (some-> (slurp (str f)) str/split-lines first str/trim not-empty))
+    token-env
+    (or (not-empty (System/getenv token-env))
+        (u/fail! u/exit-error (str "env " token-env " (from :token-env) is not set")))))
+
+(defn read-email
+  "The Jira Cloud account email: `:email`, else the first line of what `:email-cmd` prints."
+  [{:keys [email email-cmd]}]
+  (or email
+      (when (seq email-cmd)
+        (let [r (try (apply p/sh email-cmd)
+                     (catch Exception e
+                       (u/fail! u/exit-error (str ":email-cmd failed: " (ex-message e)))))]
+          (when-not (zero? (:exit r))
+            (u/fail! u/exit-error (str ":email-cmd exited " (:exit r))))
+          (some-> (:out r) str/split-lines first str/trim not-empty)))))
+
+(defn basic-auth
+  "The value of a Basic Authorization header."
+  [user pass]
+  (str "Basic " (.encodeToString (java.util.Base64/getEncoder)
+                                  (.getBytes (str user ":" pass) "UTF-8"))))
+
+;; ------------------------------------------------------------- client
+
+(defn client
+  "A client map for `json!`. base: the API root without a trailing slash. headers: auth and
+  other fixed headers. secrets: strings to scrub from errors (token, email, auth header).
+  name: a short label for error messages, such as `jira`."
+  [{:keys [name base headers secrets]}]
+  {:name name
+   :base (str/replace (str base) #"/+$" "")
+   :headers (merge {"Accept" "application/json"} headers)
+   :secrets (vec (remove str/blank? (map str secrets)))})
+
+(defn enc
+  "URL-encode one path segment or query value (`group/project` -> `group%2Fproject`)."
+  [s]
+  (-> (URLEncoder/encode (str s) "UTF-8") (str/replace "+" "%20")))
+
+(defn scrub
+  "s with every secret of the client replaced by `***`."
+  [{:keys [secrets]} s]
+  (reduce (fn [acc sec] (str/replace acc sec "***")) (str s) secrets))
+
+;; Tests shorten this to keep a Retry-After test fast; it caps what a server may ask for.
+;; The live tests bind this to record each successful response as a fixture (spec 8.2):
+;; called with {:client-name :method :url :status :body}, the body as the server sent it.
+(def ^:dynamic *recorder* nil)
+
+(def ^:dynamic *max-retry-wait-ms* 60000)
+(def ^:dynamic *max-retries* 3)
+
+(defn- retry-after-ms
+  "How long a 429 (or 503) asks us to wait: Retry-After in seconds, else 2 s, capped."
+  [resp]
+  (let [v (get-in resp [:headers "retry-after"])
+        secs (some-> v str/trim parse-long)]
+    (min *max-retry-wait-ms* (* 1000 (or secs 2)))))
+
+(defn- short-url
+  "The URL for an error message: the path only, no query (a query may hold a long JQL)."
+  [url]
+  (first (str/split (str url) #"\?")))
+
+(defn- error-detail
+  "One line from an error body: the server's own message when it sends one (Jira
+  `errorMessages`, Redmine and GitLab `errors`/`message`, GitHub `message`), else a snippet."
+  [body]
+  (let [j (try (json/parse-string (str body) true) (catch Exception _ nil))
+        msg (cond
+              (map? j) (or (some->> (:errorMessages j) seq (str/join "; "))
+                           (some->> (:errors j) (#(if (map? %) (vals %) %)) seq flatten (str/join "; "))
+                           (:message j) (:error j))
+              :else nil)]
+    (u/truncate (str/replace (str (or msg body)) #"\s+" " ") 200)))
+
+(defn request!
+  "Send one request through client c. opts: :method (:get), :path (appended to base) or :url,
+  :query (map), :body (encoded as JSON), :headers. Returns {:status :headers :body} with the body
+  parsed as JSON (keyword keys) when it is JSON. A 429 or 503 with Retry-After is retried after
+  the wait, up to *max-retries* times. Any other non-2xx status throws, with :http/status."
+  [c {:keys [method path url query body headers] :or {method :get}}]
+  (let [url (or url (str (:base c) path))]
+    (loop [attempt 0]
+      (let [resp (try
+                   (http/request {:method method :uri url
+                                  :headers (cond-> (merge (:headers c) headers)
+                                             body (assoc "Content-Type" "application/json"))
+                                  :query-params (some->> query (remove (comp nil? val))
+                                                         (map (fn [[k v]] [(name k) (str v)])) (into {}))
+                                  :body (some-> body json/generate-string)
+                                  :throw false
+                                  :timeout 30000})
+                   (catch Exception e
+                     ;; A connection error: host down, DNS, TLS. The JVM message may hold the
+                     ;; URL, which holds no secret, but scrub anyway.
+                     (u/fail! u/exit-error
+                              (scrub c (str (:name c) ": cannot reach " (short-url url) ": "
+                                            (or (ex-message e) (.getName (class e)))))
+                              {:http/status :unreachable})))
+            status (:status resp)]
+        (cond
+          (and (#{429 503} status) (get-in resp [:headers "retry-after"]) (< attempt *max-retries*))
+          (do (Thread/sleep (long (retry-after-ms resp))) (recur (inc attempt)))
+
+          (<= 200 status 299)
+          (let [ct (str (get-in resp [:headers "content-type"]))
+                b (:body resp)]
+            (when *recorder*
+              (*recorder* {:client-name (:name c) :method method :url (str (:uri resp)) :status status :body b}))
+            ;; :request holds the auth headers: drop it, so no caller can print it.
+            (assoc (dissoc resp :request) :body (if (and (str/includes? ct "json") (not (str/blank? (str b))))
+                                (json/parse-string b true)
+                                b)))
+
+          :else
+          (u/fail! u/exit-error
+                   (scrub c (str (:name c) ": " (str/upper-case (name method)) " " (short-url url)
+                                 ": HTTP " status
+                                 (case (int status)
+                                   401 (if (= "jira" (:name c)) " (check the token and, for Jira Cloud, the email)" " (check the token)")
+                                   403 " (the token lacks rights)"
+                                   404 " (not found)"
+                                   "")
+                                 (let [d (error-detail (:body resp))] (when-not (str/blank? d) (str ": " d)))))
+                   {:http/status status}))))))
+
+(defn json!
+  "request! and return only the parsed body."
+  [c opts]
+  (:body (request! c opts)))
+
+(defn status-of
+  "The HTTP status an exception from request! carries (or :unreachable), else nil."
+  [e]
+  (:http/status (ex-data e)))
+
+(defn not-found? [e] (= 404 (status-of e)))
+
+;; ------------------------------------------------------------- parallel
+
+;; At most this many requests run at once (spec 4.2: a small pool, 4-8).
+(def pool-size 6)
+
+(defn pmap-pool
+  "(mapv f xs) with up to `pool-size` calls at a time. The order of results follows xs. An
+  exception in f is returned in place of its result as {:error message :ex e}, so one bad ref
+  does not hide the others."
+  [f xs]
+  ;; bound-fn*: pool threads see this thread's dynamic bindings (*recorder*, test settings).
+  (let [xs (vec xs)
+        f (bound-fn* f)]
+    (if (<= (count xs) 1)
+      (mapv #(try (f %) (catch Exception e {:error (ex-message e) :ex e})) xs)
+      (let [ex (Executors/newFixedThreadPool (min pool-size (count xs)))]
+        (try
+          (let [futs (mapv (fn [x] (.submit ex ^Callable (fn [] (try (f x) (catch Exception e {:error (ex-message e) :ex e})))))
+                           xs)]
+            (mapv #(.get ^java.util.concurrent.Future %) futs))
+          (finally
+            (.shutdown ex)
+            (.awaitTermination ex 1 TimeUnit/SECONDS)))))))
+
+(defn failed? [r] (and (map? r) (contains? r :error) (contains? r :ex)))

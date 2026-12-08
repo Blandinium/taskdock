@@ -25,3 +25,15 @@ jobs:
         run: brew install fswatch
       - name: Test
         run: bb test
+
+  # The Redmine adapter against a real Redmine in a container (spec 8.2). GitLab needs too
+  # much memory and time for CI: run `bb it gitlab` by hand.
+  it-redmine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeLaGuardo/setup-clojure@13.4
+        with:
+          bb: latest
+      - name: Redmine live test
+        run: bb it redmine

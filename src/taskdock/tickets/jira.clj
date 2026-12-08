@@ -1,0 +1,135 @@
+(ns taskdock.tickets.jira
+  "Jira adapter, read side: search by JQL, my open tickets, tickets by key with their last
+  comment, whoami.
+
+  Jira Cloud and Jira Data Center differ in auth and in the search call:
+  - Cloud: Basic auth `email:api-token`; search is `POST /rest/api/3/search/jql`, paged with
+    `nextPageToken` (the old `/rest/api/3/search` with `startAt` is gone from Cloud).
+  - Data Center: a bearer token (personal access token); search is `POST /rest/api/2/search`,
+    paged with `startAt` and `total`.
+  `:deployment :cloud | :datacenter` in `:tickets` picks one; without it, an email (or
+  `:email-cmd`) or an `*.atlassian.net` URL means Cloud."
+  (:require [clojure.string :as str]
+            [taskdock.http :as http]
+            [taskdock.tickets.core :as core]
+            [taskdock.util :as u]))
+
+(defn cloud?
+  "true when cfg describes Jira Cloud (see the ns docstring)."
+  [{:keys [deployment email email-cmd base-url]}]
+  (case deployment
+    :cloud true
+    :datacenter false
+    (boolean (or email (seq email-cmd) (re-find #"\.atlassian\.net/?$" (str base-url))))))
+
+(defn- api [cfg] (if (cloud? cfg) "/rest/api/3" "/rest/api/2"))
+
+(defn client
+  "The HTTP client for cfg (`:tickets` of the workspace config)."
+  [cfg]
+  (let [token (http/read-secret cfg)
+        cloud (cloud? cfg)
+        email (when cloud (http/read-email cfg))
+        auth (cond
+               (and cloud token email) (http/basic-auth email token)
+               (and cloud token) (u/fail! u/exit-error "Jira Cloud needs :email or :email-cmd in :tickets")
+               token (str "Bearer " token))]
+    (http/client {:name "jira" :base (:base-url cfg)
+                  :headers (cond-> {} auth (assoc "Authorization" auth))
+                  :secrets [token email auth]})))
+
+;; The fields every read asks for. `comment` gives the last note; Jira returns the comments
+;; oldest first.
+(def fields ["summary" "status" "assignee" "fixVersions" "updated" "comment" "issuetype"])
+
+(def ^:private category
+  {"new" :todo "indeterminate" :in-progress "done" :done})
+
+(defn ->ticket
+  "One Jira issue (search or get result) as a ticket map (spec 4.2)."
+  [cfg issue]
+  (let [f (:fields issue)
+        last-c (some-> f :comment :comments last)]
+    {:id (:key issue)
+     :title (:summary f)
+     :status (get-in f [:status :name])
+     :status-category (get category (get-in f [:status :statusCategory :key]) :todo)
+     :assignee (or (get-in f [:assignee :displayName]) (get-in f [:assignee :name]))
+     :version (some-> f :fixVersions first :name)
+     :updated (:updated f)
+     :url (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" (:key issue))
+     :last-note (when last-c
+                  {:author (or (get-in last-c [:author :displayName]) (get-in last-c [:author :name]))
+                   :at (or (:updated last-c) (:created last-c))})}))
+
+(defn- search-cloud
+  "All issues of jql on Cloud, following nextPageToken. Stops when a token repeats: some Cloud
+  sites have been seen to hand back the same token forever."
+  [c jql]
+  (loop [token nil seen #{} acc []]
+    (let [b (http/json! c {:method :post :path "/rest/api/3/search/jql"
+                           :body (cond-> {:jql jql :fields fields :maxResults 100}
+                                   token (assoc :nextPageToken token))})
+          acc (into acc (:issues b))
+          nt (:nextPageToken b)]
+      (if (or (nil? nt) (:isLast b) (seen nt) (empty? (:issues b)))
+        acc
+        (recur nt (conj seen nt) acc)))))
+
+(defn- search-dc
+  "All issues of jql on Data Center, page by page with startAt."
+  [c jql]
+  (loop [start 0 acc []]
+    (let [b (http/json! c {:method :post :path "/rest/api/2/search"
+                           :body {:jql jql :fields fields :maxResults 100 :startAt start}})
+          issues (:issues b)
+          acc (into acc issues)]
+      (if (or (empty? issues) (>= (count acc) (or (:total b) 0)))
+        acc
+        (recur (count acc) acc)))))
+
+(defn- search* [cfg c jql]
+  (mapv #(->ticket cfg %) ((if (cloud? cfg) search-cloud search-dc) c jql)))
+
+(defn- get-one
+  "One issue by key, or {:id key :missing true} when Jira says it does not exist."
+  [cfg c k]
+  (try
+    (->ticket cfg (http/json! c {:path (str (api cfg) "/issue/" (http/enc k))
+                                 :query {:fields (str/join "," fields)}}))
+    (catch Exception e
+      (if (http/not-found? e) {:id k :missing true} (throw e)))))
+
+(defn- get-tickets*
+  "Tickets by key: one JQL `key in (...)` per 50 keys, in parallel. JQL refuses the whole
+  query when one key does not exist (HTTP 400), so such a batch falls back to one read per key."
+  [cfg c ks]
+  (let [ks (vec ks)
+        batches (partition-all 50 (distinct ks))
+        results (http/pmap-pool
+                 (fn [batch]
+                   (try
+                     (search* cfg c (str "key in (" (str/join "," batch) ")"))
+                     (catch Exception e
+                       (if (= 400 (http/status-of e))
+                         (http/pmap-pool #(get-one cfg c %) batch)
+                         (throw e)))))
+                 batches)]
+    ;; A failed batch (server down) re-throws: the caller reports it once.
+    (doseq [r results] (when (http/failed? r) (throw (:ex r))))
+    (let [by-key (into {} (map (juxt :id identity) (remove http/failed? (apply concat results))))]
+      (mapv #(or (by-key %) {:id % :missing true}) ks))))
+
+(defn adapter
+  "The Jira adapter for cfg: a map of read functions (see taskdock.tickets.core)."
+  [cfg]
+  (let [c (delay (client cfg))]
+    {:kind :jira
+     :search (fn [jql _opts] (search* cfg @c jql))
+     :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
+     :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))
+     :url (fn [id] (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" id))
+     :refs (fn [text] (core/refs cfg text))
+     :ref-key (fn [ref] (str/upper-case (str/trim ref)))
+     :whoami (fn [] (let [m (http/json! @c {:path (str (api cfg) "/myself")})]
+                      (or (:accountId m) (:name m) (:key m))))}))

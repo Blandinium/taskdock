@@ -1,0 +1,162 @@
+{
+  "issues" : [ {
+    "description" : null,
+    "is_private" : false,
+    "due_date" : null,
+    "total_estimated_hours" : null,
+    "estimated_hours" : null,
+    "updated_on" : "2026-12-08T08:09:58Z",
+    "done_ratio" : 50,
+    "author" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "created_on" : "2026-12-08T08:09:58Z",
+    "priority" : {
+      "id" : 2,
+      "name" : "Normal"
+    },
+    "project" : {
+      "id" : 1,
+      "name" : "Proj"
+    },
+    "start_date" : "2026-12-08",
+    "closed_on" : null,
+    "status" : {
+      "id" : 2,
+      "name" : "In Progress",
+      "is_closed" : false
+    },
+    "id" : 1,
+    "fixed_version" : {
+      "id" : 1,
+      "name" : "9.0"
+    },
+    "assigned_to" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "subject" : "Login fails",
+    "tracker" : {
+      "id" : 1,
+      "name" : "Bug"
+    }
+  }, {
+    "description" : null,
+    "is_private" : false,
+    "due_date" : null,
+    "total_estimated_hours" : null,
+    "estimated_hours" : null,
+    "updated_on" : "2026-12-08T08:09:58Z",
+    "done_ratio" : 0,
+    "author" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "created_on" : "2026-12-08T08:09:58Z",
+    "priority" : {
+      "id" : 2,
+      "name" : "Normal"
+    },
+    "project" : {
+      "id" : 1,
+      "name" : "Proj"
+    },
+    "start_date" : "2026-12-08",
+    "closed_on" : null,
+    "status" : {
+      "id" : 1,
+      "name" : "New",
+      "is_closed" : false
+    },
+    "id" : 3,
+    "fixed_version" : {
+      "id" : 3,
+      "name" : "9.10"
+    },
+    "subject" : "Export slow",
+    "tracker" : {
+      "id" : 1,
+      "name" : "Bug"
+    }
+  }, {
+    "description" : null,
+    "is_private" : false,
+    "due_date" : null,
+    "total_estimated_hours" : null,
+    "estimated_hours" : null,
+    "updated_on" : "2026-12-08T08:09:58Z",
+    "done_ratio" : 0,
+    "author" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "created_on" : "2026-12-08T08:09:58Z",
+    "priority" : {
+      "id" : 2,
+      "name" : "Normal"
+    },
+    "project" : {
+      "id" : 1,
+      "name" : "Proj"
+    },
+    "start_date" : "2026-12-08",
+    "closed_on" : null,
+    "status" : {
+      "id" : 1,
+      "name" : "New",
+      "is_closed" : false
+    },
+    "id" : 4,
+    "fixed_version" : {
+      "id" : 2,
+      "name" : "9.9"
+    },
+    "subject" : "Docs",
+    "tracker" : {
+      "id" : 1,
+      "name" : "Bug"
+    }
+  }, {
+    "description" : null,
+    "is_private" : false,
+    "due_date" : null,
+    "total_estimated_hours" : null,
+    "estimated_hours" : null,
+    "updated_on" : "2026-12-08T08:09:58Z",
+    "done_ratio" : 0,
+    "author" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "created_on" : "2026-12-08T08:09:58Z",
+    "priority" : {
+      "id" : 2,
+      "name" : "Normal"
+    },
+    "project" : {
+      "id" : 1,
+      "name" : "Proj"
+    },
+    "start_date" : "2026-12-08",
+    "closed_on" : null,
+    "status" : {
+      "id" : 1,
+      "name" : "New",
+      "is_closed" : false
+    },
+    "id" : 5,
+    "assigned_to" : {
+      "id" : 1,
+      "name" : "person-1"
+    },
+    "subject" : "No version yet",
+    "tracker" : {
+      "id" : 1,
+      "name" : "Bug"
+    }
+  } ],
+  "total_count" : 4,
+  "offset" : 0,
+  "limit" : 100
+}

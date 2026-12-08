@@ -37,3 +37,6 @@ out/
 
 # Copilot (local CLI state; templates/copilot-instructions.md stays tracked)
 .copilot/
+
+# Responses recorded by `bb smoke --record`: review them before they become fixtures
+it/recorded/
