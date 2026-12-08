@@ -57,6 +57,18 @@
         (fs/move (:path it) (fs/path root "blocked" (str id ".md")))
         (is (= :gone (taskdock.fsx/move! (:path it) (fs/path root "in-progress" (str id ".md")))))))))
 
+(deftest lost-race-to-same-target-exits-3
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "a")
+          ws (config/load-workspace root)
+          dst (fs/path root "in-progress" (str id ".md"))]
+      ;; Another claimer renames the file to the very target we are about to use: our move sees
+      ;; dst there and src gone. That is a lost race (seen on macOS), not two copies.
+      (let [it (files/get-item! ws id)]
+        (fs/move (:path it) dst)
+        (is (= :gone (taskdock.fsx/move! (:path it) dst)))))))
+
 (deftest target-exists-exits-4
   (tu/with-isolated-config
     (let [root (tu/make-ws)

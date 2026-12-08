@@ -124,7 +124,11 @@
   ;; only a guard against overwriting: the race that matters (two movers, one source) is decided
   ;; by the move itself, where the loser gets NoSuchFileException.
   (if (fs/exists? dst)
-    :target-exists
+    ;; dst being there usually means another session has just renamed src to it, between our
+    ;; read and this call: src is then gone, and that is a lost race, not two copies. Only when
+    ;; src is still there too are there really two copies of one file. The rename moves both
+    ;; names at once, so checking src after dst cannot see neither.
+    (if (fs/exists? src) :target-exists :gone)
     (try
       (with-retry (atomic-move* src dst))
       :ok
