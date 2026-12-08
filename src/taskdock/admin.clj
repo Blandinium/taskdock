@@ -3,6 +3,7 @@
   (:require [babashka.fs :as fs]
             [clojure.pprint :as pp]
             [clojure.string :as str]
+            [taskdock.agents :as agents]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
@@ -11,8 +12,11 @@
             [taskdock.ids :as ids]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
+            [taskdock.queue :as queue]
+            [taskdock.session :as session]
             [taskdock.store.files :as files]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.workspaces :as wss]))
 
 ;; *file* is only bound while the namespace loads, so keep it for later.
 (def ^:private this-file *file*)
@@ -39,22 +43,6 @@
 
 ;; ------------------------------------------------------------- AGENTS.md
 
-(defn- agents-table
-  "The per-agent table in the workspace AGENTS.md: how each agent waits for locks and gets a
-  session id. Agents that can wait in the background block in one call; the others loop on a
-  timeout shorter than their own tool timeout."
-  [cfg]
-  (str "| Agent | Wait for locks | Session id |\n|---|---|---|\n"
-       (str/join "\n"
-                 (map (fn [[k {:keys [background-wait max-block]}]]
-                        (str "| " (name k) " | "
-                             (if background-wait
-                               "`taskdock start ITEM --wait` as a background command; you are woken when it exits"
-                               (str "foreground loop: `taskdock start ITEM --wait --timeout " (or max-block "9m")
-                                    "`, run again while it exits 2"))
-                             " | `taskdock session new --agent " (name k) "` |"))
-                      (:agents cfg)))))
-
 (defn agents-md
   "The workspace AGENTS.md, filled from config: gate lists, the agent table, when work counts
   as done, extra fields."
@@ -70,7 +58,7 @@
            :grantable (str/join ", " (map #(str "`" (name %) "`") (:grantable g)))
            :approval (gate-list (:approval g))
            :forbidden (gate-list (:forbidden g))
-           :agents (agents-table cfg)
+           :agents (agents/agents-table cfg)
            :done-at (case (:done-at cfg)
                       :mr-open "Code work is done when its merge request is open, not when it merges. Review remarks are new work."
                       :mr-merged "Code work is done when its merge request is merged."
@@ -189,13 +177,14 @@
 (defn- problems-files
   "Every problem doctor finds in a file-backed workspace, as {:level :msg} maps. Levels:
   :error (exit 4), :fixable (an error --fix repairs), :warn and :info (exit 0)."
-  [ws]
+  [ws ucfg]
   (let [entries (files/item-entries ws)
         prefix (config/prefix ws)
         ;; [entry item] pairs; the item is nil if the file vanished while we read.
         loaded (map (fn [e] [e (files/load-entry ws e)]) entries)
         items (keep second loaded)
-        lookup (cmd/lookup-fn items)
+        ;; Waits may name items of other registered workspaces (4.7).
+        lookup (wss/lookup ws items ucfg)
         spec (config/resource-spec ws)
         defs (cmd/field-defs ws)
         def-names (set (map (comp str/lower-case :name) defs))
@@ -235,7 +224,7 @@
                 (keep (fn [w]
                         (let [k (ids/parse-key w)]
                           (cond
-                            (and (= :file (:kind k)) (not= prefix (:project k)))
+                            (and (= :file (:kind k)) (not (wss/known-prefix? ws ucfg (:project k))))
                             {:level :warn :msg (str (:id it) ": waits on " w ", in an unknown workspace (holds nothing back)")}
                             (nil? (lookup w))
                             {:level :warn :msg (str (:id it) ": waits on " w ", which does not exist")}
@@ -265,7 +254,30 @@
                               (not= :in-progress (:state (lookup (:item l)))))
                      {:level :warn :msg (str "lock " (:name l) " is for " (:item l) ", which is not in progress (held by "
                                              (:holder l) "). The user may release it: taskdock lock release " (:name l) " --force")}))
-           locks))))
+           locks)
+     ;; ended sessions that still hold claims here
+     (keep (fn [[by its]] (when (and by (session/ended? by))
+                            {:level :warn :msg (str "session " by " has ended but still claims "
+                                                    (str/join ", " (map :id its)) ": release or close them")}))
+           (group-by :claimed-by (filter #(= :in-progress (:state %)) items))))))
+
+(defn- problems-locks
+  "Problems in a locks folder: stale queue entries (fixable), entries from other hosts (only
+  doctor can see them: taskdock never judges another host's pid), locks of ended sessions."
+  [locks-dir]
+  (concat
+   (map (fn [e] {:level :fixable :fix :queue :path (:path e)
+                 :msg (str "stale queue entry " (:path e) " (" (:by e) ", pid " (:pid e) " is gone)")})
+        (filter queue/stale? (queue/entries locks-dir)))
+   (keep (fn [e] (when (and (:host e) (not= (:host e) (u/hostname)))
+                   {:level :warn :msg (str "queue entry from host " (:host e) ": " (:path e)
+                                           " (" (:by e) "). If that waiter is gone, the user deletes the file.")}))
+         (queue/entries locks-dir))
+   (keep (fn [l] (when (and (:holder l) (session/ended? (:holder l)))
+                   {:level :warn :msg (str "lock " (:name l) " is held by " (:holder l)
+                                           ", whose session has ended. The user may release it: taskdock lock release "
+                                           (:name l) " --force")}))
+         (lock/list-locks locks-dir))))
 
 (defn- problems-registry
   "Problems in the user's registry: missing folders, and workspaces that share a prefix."
@@ -281,33 +293,57 @@
           (filter #(> (count (val %)) 1))
           (map (fn [[pfx ws]] {:level :error :msg (str "workspaces " (str/join ", " (map first ws)) " share prefix " pfx)}))))))
 
-(defn doctor
-  "Check the workspace and report every problem; exit 4 if any is an error. --fix repairs what
-  is safe to repair without a person (missing id markers)."
-  [ctx]
-  (let [ws (cmd/files-ws! ctx)
-        ;; A file system problem is reported like any other, not thrown.
+(defn- problems-ws
+  "Every problem of one workspace's own: file system, config, items. Its locks folder is
+  checked apart, because several workspaces may share one."
+  [ws ucfg]
+  (let [;; A file system problem is reported like any other, not thrown.
         fs-problem (try (config/check-filesystem! ws) nil
                         (catch clojure.lang.ExceptionInfo e [{:level :error :msg (ex-message e)}]))
-        {:keys [errors warnings]} (config/check (:raw ws))
-        ps (vec (concat fs-problem
-                        (map #(hash-map :level :error :msg (str "config: " %)) errors)
-                        (map #(hash-map :level :warn :msg (str "config: " %)) warnings)
-                        (problems-files ws)
-                        (problems-registry)))
+        {:keys [errors warnings]} (config/check (:raw ws))]
+    (concat fs-problem
+            (map #(hash-map :level :error :msg (str "config: " %)) errors)
+            (map #(hash-map :level :warn :msg (str "config: " %)) warnings)
+            (problems-files ws ucfg))))
+
+(defn- fix!
+  "Repair one fixable problem; returns what was done, or nil."
+  [ws p]
+  (case (:fix p)
+    :marker (do (fsx/ensure-dir! (files/ids-dir ws))
+                (fsx/create-exclusive! (fs/path (files/ids-dir ws) (:id p)) "")
+                (str "added ids/" (:id p)))
+    :queue (when (fsx/delete! (:path p)) (str "removed stale queue entry " (:path p)))
+    nil))
+
+(defn doctor
+  "Check the workspace (or with --all-workspaces every registered one) and report every
+  problem; exit 4 if any is an error. --fix repairs what is safe to repair without a person:
+  missing id markers and stale queue entries."
+  [ctx]
+  (let [ucfg (:user-config ctx)
+        all? (get-in ctx [:opts :all-workspaces])
+        wss (if all? (wss/scope (:ws ctx) ucfg true) [(cmd/files-ws! ctx)])
+        _ (when (empty? wss) (cmd/files-ws! ctx))
+        wss (filter config/files? wss)
+        ;; [ws problem] pairs. A locks folder shared by several workspaces is checked once,
+        ;; under the first of them.
+        ps (vec (concat
+                 (for [w wss p (problems-ws w ucfg)] [w p])
+                 (for [[_ w] (into (array-map) (reverse (map (juxt #(str (:locks-dir %)) identity) wss)))
+                       p (problems-locks (:locks-dir w))]
+                   [w p])
+                 (map #(vector nil %) (problems-registry))))
         fixed (when (get-in ctx [:opts :fix])
-                (vec (keep (fn [p] (when (= :marker (:fix p))
-                                     (fsx/ensure-dir! (files/ids-dir ws))
-                                     (fsx/create-exclusive! (fs/path (files/ids-dir ws) (:id p)) "")
-                                     (str "added ids/" (:id p))))
-                           ps)))
+                (vec (keep (fn [[w p]] (when (:fix p) (fix! w p))) ps)))
         ;; With --fix, fixable problems are fixed and no longer reported.
-        left (remove #(and fixed (:fix %)) ps)
-        bad? (some #(#{:error :fixable} (:level %)) left)]
-    {:text (str/join "\n" (concat (map #(str (name (if (= :fixable (:level %)) :error (:level %))) ": " (:msg %)) left)
-                                  fixed
-                                  [(if bad? "problems found" "ok")]))
-     :data {:problems (mapv #(select-keys % [:level :msg]) left) :fixed fixed}
+        left (remove #(and fixed (:fix (second %))) ps)
+        bad? (some #(#{:error :fixable} (:level (second %))) left)
+        label (fn [[w p]] (str (when (and all? w) (str (:name w) ": "))
+                               (name (if (= :fixable (:level p)) :error (:level p))) ": " (:msg p)))]
+    {:text (str/join "\n" (concat (map label left) fixed [(if bad? "problems found" "ok")]))
+     :data {:problems (mapv (fn [[w p]] (cond-> (select-keys p [:level :msg]) w (assoc :workspace (:name w)))) left)
+            :fixed fixed}
      :exit (if bad? u/exit-manual u/exit-ok)}))
 
 ;; ------------------------------------------------------------- import

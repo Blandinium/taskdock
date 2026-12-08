@@ -74,6 +74,8 @@
           b (add! root "b" "--waits-on" "T1")
           _ (add! root "c")]
       (run-cli "claim" "--root" root "T3" "--by" "s-1")
+      ;; claim sets no phase; ask puts the item under NEEDS YOU.
+      (run-cli "ask" "--root" root "T3" "--by" "s-1" "--note" "which branch?")
       (run-cli "block" "--root" root b "--reason" "waits on review of server!2700")
       (run-cli "lock" "take" "staging-1" "--item" "T3" "--root" root "--by" "s-1")
       (let [out (:out (run-cli "status" "--root" root "-q"))]

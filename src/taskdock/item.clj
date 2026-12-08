@@ -143,6 +143,17 @@
                   (drop-while str/blank?) reverse)]
       (str/join "\n" (map #(str/replace-first % #"^> ?" "") ls)))))
 
+(defn set-header-id
+  "The doc with the id in its `### <ID> - <title>` line replaced. Used by `move`, which gives the
+  item a new id in its new workspace; nothing else on the line changes."
+  [doc id]
+  (if-let [i (header-index doc)]
+    (let [l (nth (:lines doc) i)
+          cr? (str/ends-with? l "\r")
+          [_ _ title] (re-matches header-re (strip-cr l))]
+      (assoc-in doc [:lines i] (str "### " id " - " title (when cr? "\r"))))
+    doc))
+
 ;; ------------------------------------------------------------- title tags
 
 (defn title-tags

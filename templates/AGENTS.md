@@ -10,14 +10,17 @@ This file is the source of truth. Run `taskdock -h` for every command, and
 
 ## Your identity
 
-Pick one id at the start and keep it for the whole session:
+Pick one id at the start and keep it for the whole session. The table under "Per agent" says
+how for your agent; otherwise:
 
 ```sh
-export TASKDOCK_BY=$(taskdock session new --agent <claude|codex|copilot|opencode|other>)
+taskdock session new --agent <claude|codex|copilot|opencode|other>
 ```
 
-Or use your own session id (3-64 of `A-Z a-z 0-9 . _ -`), or pass `--by <id>` on every command.
-Never reuse another session's id. Tell the user your id at your first claim.
+Pass it as `--by <id>` on every command (or export `TASKDOCK_BY` if your shell keeps variables
+between commands; most agent shells do not). Your own session id works too (3-64 of
+`A-Z a-z 0-9 . _ -`). Never reuse another session's id. Tell the user your id at your first
+claim.
 
 ## Pick up the next item
 
@@ -27,22 +30,33 @@ Never reuse another session's id. Tell the user your id at your first claim.
    taskdock claim [--skip T5,T7] [--where Area=infra]
    ```
 
+   An item with nothing to ask can be claimed and locked in one call:
+   `taskdock claim --start` (it skips items whose resources are held).
+
 2. Ask the user everything under "Needs from the user", and anything else you will need, in one
-   message. Ask also which of these gates you may pass without asking for this item:
-   {{grantable}}. Record the answer in the user's words:
+   message, and mark the item so the user sees it under NEEDS YOU in `taskdock status`:
+
+   ```sh
+   taskdock ask ITEM --note "3 questions: retry limit, branch, test server"
+   ```
+
+   Ask also which of these gates you may pass without asking for this item: {{grantable}}.
+   Record the answer in the user's words:
 
    ```sh
    taskdock grant ITEM commit,push --note "<what the user said>"
    ```
 
-3. When answered, lock the item's resources. This blocks until all are free:
+3. When answered, lock the item's resources. This blocks until all are free, first come first
+   served:
 
    ```sh
    taskdock start ITEM --wait
    ```
 
-   Run it in the background if your agent can be woken when a background command exits; else
-   run it in the foreground with `--timeout 9m` and run it again while it exits 2.
+   Run it as the table under "Per agent" says: in the background if your agent is told when a
+   background command exits; else in the foreground with `--timeout`, and run it again while it
+   exits 2. Running it again keeps your place in the queue. Exit 0 means you hold the locks.
 
 4. Work until "Done when" holds. Lock anything outside the item's resources first with
    `taskdock lock take NAME --item ITEM --why "..."`, and release it after.
@@ -63,12 +77,23 @@ Never reuse another session's id. Tell the user your id at your first claim.
    taskdock session end
    ```
 
+   It releases your locks and queue places in every workspace, and lists the items you still
+   have in progress.
+
 "Pick up the next item" = `claim`. "Next 3 items" = claim, finish and close them one after the
 other. Never claim several at once.
 
 ## Per agent
 
 {{agents}}
+
+## Several workspaces
+
+An id names its workspace by its prefix: `taskdock show OPS7` works from anywhere when OPS is a
+registered workspace. Otherwise pass `--workspace NAME`. `Waits on` may name items of other
+workspaces. `taskdock status --all-workspaces` shows every workspace. Move an item to another
+workspace only when the user asks (gate `move-item`): `taskdock move ITEM --to NAME` shows a
+draft; `--apply` moves it.
 
 ## Locks outside an item
 
@@ -122,8 +147,9 @@ taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
 taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr REF
-taskdock status     taskdock list    taskdock next [-n N]
-taskdock lock take NAMES --item ID --why T [--wait]    taskdock lock release NAMES
+taskdock move ID --to WORKSPACE [--apply]
+taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
+taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES
 taskdock lock list  taskdock resources
 taskdock session new --agent A    taskdock session list    taskdock session end
 ```

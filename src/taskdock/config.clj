@@ -67,14 +67,18 @@
 
 ;; ------------------------------------------------------------- defaults and checks
 
-;; Coding agents taskdock knows how to start. :background-wait says whether the agent can run a
-;; long `lock take --wait` in the background and be woken when it ends; the others get
-;; :max-block, the longest a single blocking call may take before the agent's own tool timeout.
+;; Coding agents taskdock knows. :background-wait says whether the agent can run a long
+;; `start --wait` in the background and is told when it exits; the others get :max-block, the
+;; longest a single blocking call may take, below the agent's own limit for one command.
+;; Checked against the vendor docs on 2026-12-08 (see taskdock.agents/facts):
+;; - Claude Code and opencode both run background commands and report when they end.
+;; - Codex CLI polls a long command in windows of up to 5 min; Copilot CLI documents no limit.
+;;   4 min stays inside both; the user overrides it in config if their agent allows more.
 (def default-agents
-  {:claude {:cmd ["claude"] :background-wait true}
-   :codex {:cmd ["codex"] :background-wait false :max-block "9m"}
-   :copilot {:cmd ["copilot"] :background-wait false :max-block "9m"}
-   :opencode {:cmd ["opencode"] :background-wait false :max-block "9m"}})
+  {:claude {:cmd ["claude"] :background-wait true :max-block "9m"}
+   :codex {:cmd ["codex"] :background-wait false :max-block "4m"}
+   :copilot {:cmd ["copilot"] :background-wait false :max-block "4m"}
+   :opencode {:cmd ["opencode"] :background-wait true :max-block "90s"}})
 
 ;; Every workspace config key with its default. The raw config is deep-merged over this, so
 ;; code can read any key without checking for nil. See templates/config-files.edn for what each

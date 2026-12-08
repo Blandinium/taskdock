@@ -26,40 +26,44 @@
 
 (def ^:private ps-script
   ;; Windows waiter. PowerShell has no blocking "wait for this file event" command, so the
-  ;; script registers .NET FileSystemWatcher events and blocks in Wait-Event until one fires.
-  ;; It prints the same "Watches established." line as inotifywait once the watch is live, and
-  ;; exits 0 on an event, 2 on timeout. The folder and seconds come from environment variables
-  ;; so no path ever has to be quoted into PowerShell source.
-  (str "$ErrorActionPreference='Stop';"
-       "$w=New-Object IO.FileSystemWatcher $env:TASKDOCK_WATCH_DIR;"
-       "Register-ObjectEvent $w Deleted -SourceIdentifier tdDel | Out-Null;"
-       "Register-ObjectEvent $w Renamed -SourceIdentifier tdRen | Out-Null;"
-       "$w.EnableRaisingEvents=$true;"
+  ;; script registers .NET FileSystemWatcher events (one watcher per folder) and blocks in
+  ;; Wait-Event until one fires. It prints the same "Watches established." line as inotifywait
+  ;; once the watches are live, and exits 0 on an event, 2 on timeout. The folders (one per
+  ;; line) and seconds come from environment variables so no path ever has to be quoted into
+  ;; PowerShell source. $ws keeps the watchers referenced while the script waits.
+  (str "$ErrorActionPreference='Stop';$ws=@();"
+       "foreach($d in ($env:TASKDOCK_WATCH_DIRS -split [char]10)){if($d){"
+       "$w=New-Object IO.FileSystemWatcher $d;"
+       "Register-ObjectEvent $w Deleted | Out-Null;"
+       "Register-ObjectEvent $w Renamed | Out-Null;"
+       "$w.EnableRaisingEvents=$true;$ws+=$w}};"
        "[Console]::Error.WriteLine('Watches established.');[Console]::Error.Flush();"
        "$e=Wait-Event -Timeout $env:TASKDOCK_WATCH_SECS;"
        "if($e){exit 0}else{exit 2}"))
 
 (defn waiter
-  "The waiter for this platform: {:cmd [...] :env {...} :armed-line regex-or-nil}, or nil if its
-  tool is missing."
-  [dir secs]
-  (case (os)
-    ;; -t is the timeout in seconds. inotifywait prints "Watches established." on stderr once
-    ;; the watch is live, exits 0 on an event and 2 on timeout.
-    :linux (when (fs/which "inotifywait")
-             {:cmd ["inotifywait" "-e" "delete" "-e" "moved_from" "-t" (str secs) (str dir)]
-              :armed-line #"Watches established"})
-    :macos (when (fs/which "fswatch")
-             ;; -1: exit after the first batch of events. fswatch has no timeout flag; the
-             ;; `.waitFor` timeout below ends it instead. It prints no "armed" line, so a release
-             ;; in the moment before the watch is live can be missed; the safety wake bounds that.
-             {:cmd ["fswatch" "-1" "--latency" "0.1" "--event" "Removed" "--event" "Renamed"
-                    (str dir)]
-              :armed-line nil})
-    :windows (when-let [ps (or (fs/which "pwsh") (fs/which "powershell"))]
-               {:cmd [(str ps) "-NoProfile" "-NonInteractive" "-Command" ps-script]
-                :env {"TASKDOCK_WATCH_DIR" (str dir) "TASKDOCK_WATCH_SECS" (str secs)}
-                :armed-line #"Watches established"})))
+  "The waiter for this platform, watching every folder in dirs: {:cmd [...] :env {...}
+  :armed-line regex-or-nil}, or nil if its tool is missing."
+  [dirs secs]
+  (let [dirs (mapv str dirs)]
+    (case (os)
+      ;; -t is the timeout in seconds. inotifywait prints "Watches established." on stderr once
+      ;; the watches are live, exits 0 on an event and 2 on timeout. It watches only the direct
+      ;; children of each folder, so the queue folder is passed on its own.
+      :linux (when (fs/which "inotifywait")
+               {:cmd (into ["inotifywait" "-e" "delete" "-e" "moved_from" "-t" (str secs)] dirs)
+                :armed-line #"Watches established"})
+      :macos (when (fs/which "fswatch")
+               ;; -1: exit after the first batch of events. fswatch has no timeout flag; the
+               ;; `.waitFor` timeout below ends it instead. It prints no "armed" line, so a
+               ;; release in the moment before the watch is live can be missed; the safety wake
+               ;; bounds that.
+               {:cmd (into ["fswatch" "-1" "--latency" "0.1" "--event" "Removed" "--event" "Renamed"] dirs)
+                :armed-line nil})
+      :windows (when-let [ps (or (fs/which "pwsh") (fs/which "powershell"))]
+                 {:cmd [(str ps) "-NoProfile" "-NonInteractive" "-Command" ps-script]
+                  :env {"TASKDOCK_WATCH_DIRS" (str/join "\n" dirs) "TASKDOCK_WATCH_SECS" (str secs)}
+                  :armed-line #"Watches established"}))))
 
 (defn missing-tool-message
   "What to tell the user when the waiter tool is missing. taskdock fails rather than poll."
@@ -72,7 +76,7 @@
 (defn check-available!
   "Fail with exit 1 when this platform's waiter tool is missing."
   []
-  (when-not (waiter "." 1)
+  (when-not (waiter ["."] 1)
     (u/fail! u/exit-error (missing-tool-message))))
 
 (defn- kill!
@@ -81,14 +85,15 @@
   (try (p/destroy-tree proc) (catch Exception _ nil)))
 
 (defn wait-for-delete!
-  "Arm a watcher on dir, then call (recheck). If recheck returns truthy, return :recheck at once.
-  Otherwise block until a file in dir is deleted or renamed away (:event), or until timeout-ms
-  (capped at the safety wake) passes (:timeout). Never polls."
-  [dir timeout-ms recheck]
+  "Arm a watcher on dirs (one folder or several), then call (recheck). If recheck returns
+  truthy, return :recheck at once. Otherwise block until a file in one of the folders is deleted
+  or renamed away (:event), or until timeout-ms (capped at the safety wake) passes (:timeout).
+  Never polls."
+  [dirs timeout-ms recheck]
   (let [ms (long (max 1 (min (or timeout-ms safety-wake-ms) safety-wake-ms)))
         ;; The tools take whole seconds; round up so the tool never gives up before we do.
         secs (max 1 (long (Math/ceil (/ ms 1000.0))))
-        {:keys [cmd env armed-line]} (or (waiter dir secs)
+        {:keys [cmd env armed-line]} (or (waiter (if (sequential? dirs) dirs [dirs]) secs)
                                          (u/fail! u/exit-error (missing-tool-message)))
         proc (p/process cmd (cond-> {:out :pipe :err :pipe}
                               env (assoc :extra-env env)))

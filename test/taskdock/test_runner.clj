@@ -9,6 +9,7 @@
     taskdock.store.files-test
     taskdock.lock-test
     taskdock.cli-test
+    taskdock.phase2-test
     taskdock.concurrency-test])
 
 (defn run

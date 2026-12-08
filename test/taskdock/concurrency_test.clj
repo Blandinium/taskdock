@@ -68,7 +68,8 @@
             r (tu/result (tu/spawn (env) "lock" "take" "staging-1" "--root" root "--by" "w-1" "--wait" "--timeout" "2s"))]
         (is (= 2 (:exit r)))
         (is (< (- (System/currentTimeMillis) t0) 8000))
-        (is (= "holder-1" (:holder (lock/read-lock (fs/path root "locks") "staging-1"))))))))
+        (is (= "holder-1" (:holder (lock/read-lock (fs/path root "locks") "staging-1"))))
+        (is (empty? (tu/queue-files (fs/path root "locks"))) "no queue entry left behind")))))
 
 (deftest shared-locks-folder
   (tu/with-isolated-config
@@ -79,3 +80,156 @@
       (is (zero? (:exit (run-cli "lock" "take" "Staging-1" "--root" a "--by" "s-1"))))
       (is (= 2 (:exit (run-cli "lock" "take" "staging-1" "--root" b "--by" "s-2"))) "one resource for both")
       (is (= "staging-1" (first (str/split (:out (run-cli "lock" "list" "--root" b)) #"\s+")))))))
+
+;; ------------------------------------------------------------- phase 2: start and the fair queue
+
+(defn- holder [root n] (:holder (lock/read-lock (fs/path root "locks") n)))
+
+(defn- queued!
+  "Wait until by has a queue entry in root's locks folder, then give its watcher time to arm."
+  [root by]
+  (is (tu/wait-until 20000 #(some (fn [f] (str/includes? f (str "-" by ".edn"))) (tu/queue-files (fs/path root "locks"))))
+      (str by " queued"))
+  (Thread/sleep (tu/arm-ms)))
+
+(defn- release! [root n by] (run-cli "lock" "release" n "--root" root "--by" by))
+
+(deftest twenty-claim-start-five-items
+  (tu/with-isolated-config
+    (let [names (mapv #(str "res-" %) (range 5))
+          root (tu/make-ws {:config {:resources {:static names}}})
+          _ (doseq [n names] (add! root (str "item " n) "--resources" n))
+          rs (mapv tu/result (mapv #(tu/spawn (env) "claim" "--start" "--root" root "--by" (str "agent-" %)) (range 20)))
+          wins (filter #(zero? (:exit %)) rs)]
+      (is (= 5 (count wins)) (pr-str (remove #(#{0 2} (:exit %)) rs)))
+      (is (every? #(= 2 (:exit %)) (remove #(zero? (:exit %)) rs)))
+      (is (= 5 (count (fs/list-dir (fs/path root "in-progress")))))
+      (is (= names (lock/lock-names (fs/path root "locks"))) "each item's lock, none from the losers")
+      ;; Every lock is held by the session that claimed its item.
+      (doseq [f (fs/list-dir (fs/path root "in-progress"))]
+        (let [t (slurp (str f))
+              by (second (re-find #"Claimed:\*\* ([^,]+)," t))
+              res (second (re-find #"Resources:\*\* (\S+)" t))]
+          (is (= by (holder root res)))
+          (is (str/includes? t "Phase:** working")))))))
+
+(deftest fair-queue-two-before-one
+  ;; A waits for {x, y}, then B for {x}. x is released first: B must not take it, because A,
+  ;; older and overlapping, is ahead. Then y: A gets both.
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["x" "y"]}}})
+          e (env)]
+      (run-cli "lock" "take" "x" "y" "--root" root "--by" "h-1")
+      (let [a (tu/spawn e "lock" "take" "x" "y" "--wait" "--root" root "--by" "a-1")
+            _ (queued! root "a-1")
+            b (tu/spawn e "lock" "take" "x" "--wait" "--root" root "--by" "b-1")]
+        (queued! root "b-1")
+        (release! root "x" "h-1")
+        (Thread/sleep 1500)
+        (is (nil? (holder root "x")) "B yields to A, A still needs y")
+        (release! root "y" "h-1")
+        (let [ra (deref a 20000 nil)]
+          (is (zero? (:exit ra)) (:err ra))
+          (is (= "a-1" (holder root "x")))
+          (is (= "a-1" (holder root "y"))))
+        (release! root "x" "a-1")
+        (let [rb (deref b 20000 nil)]
+          (is (zero? (:exit rb)) (:err rb))
+          (is (str/includes? (:err rb) "queued behind a-1"))
+          (is (= "b-1" (holder root "x"))))
+        (is (empty? (tu/queue-files (fs/path root "locks"))))))))
+
+(deftest disjoint-waiters-do-not-block
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["x" "y"]}}})
+          e (env)]
+      (run-cli "lock" "take" "x" "--root" root "--by" "h-1")
+      (let [a (tu/spawn e "lock" "take" "x" "--wait" "--root" root "--by" "a-1")]
+        (queued! root "a-1")
+        (let [rb (tu/result (tu/spawn e "lock" "take" "y" "--wait" "--timeout" "20s" "--root" root "--by" "b-1"))]
+          (is (zero? (:exit rb)) (:err rb)))
+        (release! root "x" "h-1")
+        (is (zero? (:exit (deref a 20000 nil))))))))
+
+(deftest killed-waiter-is-skipped
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["x"]}}})
+          e (env)]
+      (run-cli "lock" "take" "x" "--root" root "--by" "h-1")
+      (let [a (tu/spawn e "lock" "take" "x" "--wait" "--root" root "--by" "a-1")]
+        (queued! root "a-1")
+        (let [b (tu/spawn e "lock" "take" "x" "--wait" "--root" root "--by" "b-1")]
+          (queued! root "b-1")
+          ;; kill -9: no shutdown hook runs, so A's entry stays behind.
+          (.destroyForcibly ^Process (:proc a))
+          (.waitFor ^Process (:proc a))
+          (is (some #(str/includes? % "a-1") (tu/queue-files (fs/path root "locks"))))
+          (testing "a waiter queued behind it wakes on the next release and skips it"
+            (release! root "x" "h-1")
+            (let [rb (deref b 20000 nil)]
+              (is (some? rb) "B woke on the release and skipped the dead waiter")
+              (is (zero? (:exit rb)) (:err rb))
+              (is (= "b-1" (holder root "x")))))
+          (is (empty? (tu/queue-files (fs/path root "locks"))) "the stale entry was deleted"))))))
+
+(deftest killed-waiter-newcomer
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["x"]}}})]
+      (run-cli "lock" "take" "x" "--root" root "--by" "h-1")
+      (let [a (tu/spawn (env) "lock" "take" "x" "--wait" "--root" root "--by" "a-1")]
+        (queued! root "a-1")
+        (.destroyForcibly ^Process (:proc a))
+        (.waitFor ^Process (:proc a))
+        (release! root "x" "h-1")
+        (let [r (run-cli "lock" "take" "x" "--root" root "--by" "c-1")]
+          (is (zero? (:exit r)) (str "a newcomer is not blocked by a dead waiter: " (:err r))))
+        (is (empty? (tu/queue-files (fs/path root "locks"))))))))
+
+(deftest timeout-waiter-keeps-its-place
+  ;; A times out, B queues, A runs again: A is still ahead of B.
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["x"]}}})
+          e (env)]
+      (run-cli "lock" "take" "x" "--root" root "--by" "h-1")
+      (let [r1 (tu/result (tu/spawn e "lock" "take" "x" "--wait" "--timeout" "2s" "--root" root "--by" "a-1"))]
+        (is (= 2 (:exit r1)))
+        (is (str/includes? (:err r1) "still waiting for x, held by h-1"))
+        (is (empty? (tu/queue-files (fs/path root "locks")))))
+      (let [b (tu/spawn e "lock" "take" "x" "--wait" "--root" root "--by" "b-1")
+            _ (queued! root "b-1")
+            a (tu/spawn e "lock" "take" "x" "--wait" "--root" root "--by" "a-1")]
+        (queued! root "a-1")
+        (let [[fa fb] (tu/queue-files (fs/path root "locks"))]
+          (is (str/includes? fa "a-1") "A's entry has its first time, older than B's")
+          (is (str/includes? (str fb) "b-1")))
+        (release! root "x" "h-1")
+        (is (zero? (:exit (deref a 20000 nil))))
+        (is (= "a-1" (holder root "x")))
+        (release! root "x" "a-1")
+        (is (zero? (:exit (deref b 20000 nil))))))))
+
+(deftest start-wait-phases-and-cross-workspace
+  ;; Two workspaces share one locks folder. An item in one waits for a lock held for an item of
+  ;; the other; its phase says so; the release in the other workspace wakes it.
+  (tu/with-isolated-config
+    (let [shared (str (fs/path (tu/temp-dir) "locks"))
+          cfg {:locks-dir shared :resources {:static ["staging-1"]}}
+          a (tu/make-ws {:config cfg :name "me"})
+          b (tu/make-ws {:prefix "OPS" :config cfg :name "infra"})
+          ta (add! a "uses staging" "--resources" "staging-1")
+          ob (add! b "also uses staging" "--resources" "staging-1")
+          e (env)]
+      (run-cli "claim" ob "--start" "--root" b "--by" "s-b")
+      (is (= "s-b" (:holder (lock/read-lock shared "staging-1"))))
+      (run-cli "claim" ta "--root" a "--by" "s-a")
+      (let [p (tu/spawn e "start" ta "--wait" "--root" a "--by" "s-a")]
+        (is (tu/wait-until 20000 #(str/includes? (slurp (str (fs/path a "in-progress" (str ta ".md")))) "Phase:** waiting-locks")))
+        (is (str/includes? (slurp (str (fs/path a "in-progress" (str ta ".md"))))
+                           "waits for staging-1, held by s-b for OPS1"))
+        (Thread/sleep (tu/arm-ms))
+        (is (str/includes? (:out (run-cli "status" "--root" a)) "waits for staging-1"))
+        (run-cli "done" ob "--result" "ok" "--root" b "--by" "s-b")
+        (let [r (deref p 20000 nil)]
+          (is (zero? (:exit r)) (:err r))
+          (is (= "s-a" (:holder (lock/read-lock shared "staging-1"))))
+          (is (str/includes? (slurp (str (fs/path a "in-progress" (str ta ".md")))) "Phase:** working")))))))

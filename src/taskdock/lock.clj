@@ -10,6 +10,7 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [taskdock.fsx :as fsx]
+            [taskdock.queue :as queue]
             [taskdock.util :as u]
             [taskdock.watch :as watch]))
 
@@ -98,34 +99,99 @@
                    (when (:item lock) (str " for " (:item lock)))
                    (when (:since lock) (str " (" (u/age-since (:since lock)) ")"))))))
 
+(defn wait-line
+  "What we wait for, in one line: `staging-2, held by ...` or `staging-2: queued behind ...`."
+  [r]
+  (if-let [e (:queued r)]
+    (queue/queue-line (:held r) e)
+    (holder-line r)))
+
+(defn- attempt!
+  "One try: yield to an older overlapping queue entry (when fair), else try-take!.
+  A result blocked by the queue is {:ok false :held name :queued entry}."
+  [locks-dir names body fair me]
+  (let [b (when fair (queue/blocker (queue/live-entries! locks-dir) me names))]
+    (if b
+      ;; Name the first resource we share with the waiter ahead, for the messages.
+      {:ok false :held (first (filter (set (:resources b)) (sort names))) :queued b}
+      (try-take! locks-dir names body))))
+
+(defn- blocked-key
+  "What a failed attempt waits on. on-wait reports it only when it changes, so the user sees
+  \"waiting for X\" once, not every round."
+  [r]
+  (if-let [e (:queued r)]
+    [:queue (:path e)]
+    [:lock (:held r) (get-in r [:lock :holder]) (get-in r [:lock :item])]))
+
+(defn- unblocked?
+  "The recheck after the watcher is armed: has what blocked r gone away? A lock file deleted, or
+  the entry ahead deleted or left behind by a dead process."
+  [locks-dir r]
+  (if-let [e (:queued r)]
+    (or (not (fs/exists? (:path e))) (queue/stale? e))
+    (not (fs/exists? (lock-path locks-dir (:held r))))))
+
 (defn take!
-  "Take names with lock body fields m. opts: :wait, :timeout-ms, :on-wait (called with the clash
-  once per change of holder). Returns the try-take! result; with :wait and a timeout, a failed
-  result carries :timeout true."
-  [locks-dir names m {:keys [wait timeout-ms on-wait]}]
-  ;; Each round: try to take everything. If a lock is held, arm a watcher on the folder and
-  ;; sleep until a file is deleted (any release, ours to check), then try again. Between
-  ;; rounds this session holds nothing.
+  "Take names with lock body fields m, all or nothing. Returns the try-take! result; a result
+  blocked by an older waiter carries :queued (its entry); with :wait and a timeout, a failed
+  result carries :timeout true.
+
+  opts:
+  - :wait: block until every name is free and no older overlapping waiter is ahead.
+  - :timeout-ms: with :wait, give up after this long.
+  - :fair: use the fair queue (config `:fairness :fifo`). Every taker yields to older
+    overlapping waiters; with :wait it also queues itself.
+  - :since-ms: with :wait and :fair, the queue time to use (an earlier round's, to keep its
+    place); default now.
+  - :on-wait: called with the failed result once per change of what we wait for."
+  [locks-dir names m {:keys [wait timeout-ms on-wait fair since-ms]}]
+  ;; Each round: read the queue, try to take everything. If blocked, arm a watcher on the locks
+  ;; folder and the queue folder and sleep until a file is deleted (a release, or a waiter
+  ;; leaving the queue), then try again. Between rounds this session holds nothing.
   (let [body (render-body m)
-        deadline (when timeout-ms (+ (System/currentTimeMillis) timeout-ms))]
+        deadline (when timeout-ms (+ (u/epoch-ms) timeout-ms))
+        qdir (queue/queue-dir locks-dir)]
     ;; Fail now, not after the first clash, if this machine cannot wait.
     (when wait (watch/check-available!))
-    (loop [last-key ::none]
-      (let [r (try-take! locks-dir names body)]
-        (if (or (:ok r) (not wait))
-          r
-          ;; k identifies what we wait for; on-wait reports it only when it changes, so the
-          ;; user sees "waiting for X, held by Y" once, not every round.
-          (let [k [(:held r) (get-in r [:lock :holder]) (get-in r [:lock :item])]
-                remaining (when deadline (- deadline (System/currentTimeMillis)))]
-            (when (and on-wait (not= k last-key)) (on-wait r))
-            (if (and remaining (<= remaining 0))
-              (assoc r :timeout true)
-              ;; The recheck covers a release that came before the watcher was armed. Whatever
-              ;; wait-for-delete! returns, the loop just tries again.
-              (do (watch/wait-for-delete! locks-dir remaining
-                                          #(not (fs/exists? (lock-path locks-dir (:held r)))))
-                  (recur k)))))))))
+    (fsx/ensure-dir! locks-dir)
+    (if-not wait
+      (attempt! locks-dir names body fair nil)
+      ;; A fair waiter queues before its first try, so a waiter that runs again with its old
+      ;; time is ahead of everyone who queued after it, from the first try on.
+      (let [me (when fair
+                 (fsx/ensure-dir! qdir)
+                 (queue/enqueue! locks-dir (or since-ms (u/epoch-ms)) (:holder m)
+                                 {:resources (vec (sort (distinct names))) :workspace (:workspace m)
+                                  :item (:item m)}))
+            ;; If taskdock is killed (Ctrl-C, kill) while waiting, remove the entry, so nobody
+            ;; waits behind it. kill -9 runs no hook: then the entry goes stale and others skip it.
+            hook (when me (Thread. ^Runnable (fn [] (queue/dequeue! me))))]
+        (when hook (.addShutdownHook (Runtime/getRuntime) hook))
+        (try
+          (loop [last-key ::none]
+            ;; `session end` (or the user) may delete our entry while we wait. Then stop:
+            ;; whoever removed it meant this wait to end.
+            (when (and me (not (fs/exists? (:path me))))
+              (u/fail! u/exit-error "the queue entry of this wait was removed (session end?): stopped waiting"))
+            (let [r (attempt! locks-dir names body fair me)]
+              (if (:ok r)
+                r
+                (let [k (blocked-key r)
+                      remaining (when deadline (- deadline (u/epoch-ms)))]
+                  (when (and on-wait (not= k last-key)) (on-wait r))
+                  (if (and remaining (<= remaining 0))
+                    (assoc r :timeout true)
+                    ;; The recheck covers a change that came before the watcher was armed.
+                    ;; Whatever wait-for-delete! returns, the loop just tries again.
+                    (do (watch/wait-for-delete! (if fair [locks-dir qdir] [locks-dir]) remaining
+                                                #(unblocked? locks-dir r))
+                        (recur k)))))))
+          (finally
+            ;; Got the locks, timed out or failed: leave the queue. Deleting the entry wakes
+            ;; the waiters behind us, which is what we want in every case.
+            (queue/dequeue! me)
+            (when hook (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil)))))))))
 
 (defn release!
   "Delete the named locks. Refuses (exit 3) a lock held by another holder unless force.

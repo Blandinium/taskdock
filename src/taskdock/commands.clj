@@ -6,17 +6,22 @@
   defaults to 0. Errors are thrown with `u/fail!`. Commands never print results themselves;
   warnings (cycles, skips, waiting) go straight to stderr."
   (:require [babashka.fs :as fs]
+            [babashka.process :as p]
             [clojure.string :as str]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
+            [taskdock.gates :as gates]
             [taskdock.githost.core :as githost]
             [taskdock.ids :as ids]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
+            [taskdock.queue :as queue]
             [taskdock.report :as report]
+            [taskdock.session :as session]
             [taskdock.store.files :as files]
             [taskdock.tickets.core :as tickets]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.workspaces :as wss]))
 
 ;; ------------------------------------------------------------- context helpers
 ;; Each `x!` helper returns a required value from ctx or fails with a message saying how to
@@ -45,6 +50,14 @@
     (u/fail! u/exit-error (str "bad --by " by ": use 3-64 of A-Z a-z 0-9 . _ -")))
   by)
 
+(defn session!
+  "by! for a command that changes state: also records the session and the workspace it used
+  (`session end` cleans up there later)."
+  [ctx]
+  (let [by (by! ctx)]
+    (session/touch! by (:ws ctx))
+    by))
+
 (defn canon!
   "The canonical id for s as typed (`26`, `t26`, `T26`), or exit 1."
   [ws s]
@@ -65,16 +78,22 @@
     v))
 
 (defn lookup-fn
-  "id -> item, over the given items."
+  "id -> item, over the given items only."
   [items]
   (let [m (into {} (map (juxt :id identity) items))] #(get m %)))
+
+(defn lookup
+  "id -> item over ws's items, then over the registered workspace an id names (spec 4.7)."
+  [ctx ws items]
+  (wss/lookup ws items (or (:user-config ctx) {})))
 
 (defn cycle-warnings!
   "Warn about every wait cycle among items. Commands that change waits, or list items, call
   this, so a cycle is noticed as soon as it is made."
-  [items]
-  (doseq [c (deps/cycles items (lookup-fn items))]
-    (u/warn! (deps/cycle-warning c))))
+  ([items] (cycle-warnings! items (lookup-fn items)))
+  ([items lookup]
+   (doseq [c (deps/cycles items lookup)]
+     (u/warn! (deps/cycle-warning c)))))
 
 (defn- id-list
   "Ids from a flag that is repeatable and takes comma lists and ranges, such as
@@ -159,15 +178,18 @@
         title (str/trim (str (opt! ctx :title)))
         _ (when (re-find #"[\r\n]" title) (u/fail! u/exit-error "the title is one line"))
         items (files/load-all ws)
-        known (set (map :id items))
+        lk (lookup ctx ws items)
+        known (comp some? lk)
         resources (when-not (u/no-value? (:resources opts))
                     (config/check-resources! ws (u/split-list (:resources opts))))
         waits (id-list ws (:waits-on opts))
         blocks (id-list ws (:blocks opts))
         _ (when-let [bad (seq (remove known (concat waits blocks)))]
             (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
-        _ (when-let [bad (seq (remove #(deps/live-states (:state ((lookup-fn items) %))) blocks))]
-            (u/fail! u/exit-error (str "--blocks needs live items: " (str/join ", " bad))))
+        _ (when-let [bad (seq (remove #(and (= (config/prefix ws) (ids/id-prefix %))
+                                            (deps/live-states (:state (lk %))))
+                                      blocks))]
+            (u/fail! u/exit-error (str "--blocks needs live items of this workspace: " (str/join ", " bad))))
         given (mapv (fn [f]
                       (let [[_ n v] (re-matches #"([^=]+)=(.*)" (str f))]
                         (when-not n (u/fail! u/exit-error (str "bad --field " f ": use NAME=VALUE")))
@@ -205,56 +227,270 @@
       (files/rewrite! ws b {:update (fn [doc]
                                       (let [cur (:ids (ids/parse-list (files/waits-ctx ws) (item/field doc "Waits on")))]
                                         (item/set-field doc "Waits on" (ids/render-list (conj cur id)))))}))
-    (cycle-warnings! (files/load-all ws))
+    (let [all (files/load-all ws)] (cycle-warnings! all (lookup ctx ws all)))
     {:text (:path it) :data {:id id :path (:path it)}}))
 
 ;; ------------------------------------------------------------- claim and lifecycle
 
+(defn- one-line-opt!
+  "Option k as one trimmed line; exit 1 when it is missing or has a line break (it becomes a
+  field value)."
+  [ctx k]
+  (let [v (str/trim (str (opt! ctx k)))]
+    (when (re-find #"[\r\n]" v) (u/fail! u/exit-error (str "--" (name k) " is one line")))
+    v))
+
+
 (defn- claim-update
-  "The rewrite after a claim: `Claimed: by, stamp`, and phase `asking`: a fresh claim starts by
-  reading the item and asking the user anything unclear."
+  "The rewrite after a claim: `Claimed: by, stamp`. No phase: the item shows under NEEDS YOU
+  only once the agent runs `ask` (the user's choice; spec 5.3 had claim set `asking`)."
   [by]
-  (fn [doc]
-    (-> doc
-        (item/set-field "Claimed" (str by ", " (u/stamp-str)))
-        (item/set-field "Phase" (files/phase-value "asking" nil) {:after "Claimed"}))))
+  (fn [doc] (item/set-field doc "Claimed" (str by ", " (u/stamp-str)))))
 
 (defn- claim-one! [ws id by]
   (files/transition! ws id {:from #{:open} :to :in-progress :verb "claim" :update (claim-update by)}))
 
+(defn- give-back!
+  "Undo our own claim (claim --start found a resource held): in-progress back to open, without
+  Claimed and Phase. Only we hold the claim, so no one else can move it meanwhile."
+  [ws id]
+  (files/transition! ws id {:from #{:in-progress} :to :open :verb "give back"
+                            :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase"))}))
+
+(defn- set-phase!
+  "Write `Phase: phase, stamp[: note]` on an in-progress item. Exit 3 if it left in-progress."
+  [ws id phase note]
+  (files/rewrite! ws id {:states #{:in-progress} :verb (str "set phase " phase)
+                         :update #(item/set-field % "Phase" (files/phase-value phase note) {:after "Claimed"})}))
+
+(defn fair? [ws] (= :fifo (get-in ws [:config :fairness])))
+
+(defn- wait-key
+  "The key a wait's first queue time is stored under in the session file (keep-place, 5.6)."
+  [ws item-id names]
+  (if item-id
+    (str (:name ws) "/" item-id)
+    (str (:name ws) "/locks:" (str/join "," (sort names)))))
+
+(defn- wait-printer
+  "on-wait: say on stderr what we wait for, once per change (spec 2.5)."
+  [r]
+  (u/warn! (str "waiting for " (:held r) ":"))
+  (if-let [e (:queued r)]
+    (u/warn! (str "queued behind " (:by e) (when (:item e) (str " for " (:item e)))
+                  (when (:workspace e) (str " (" (:workspace e) ")"))))
+    (when-let [l (:lock r)]
+      (u/warn! (str/trimr (lock/render-body l))))))
+
+(defn take-locks!
+  "lock/take! for a session, with the fair queue and keep-place: the first queue time of this
+  wait is stored in the session file the first time it has to wait, reused when it runs again
+  after a --timeout, and cleared once it holds the locks. on-wait is called besides the printer."
+  [ws by names body {:keys [wait timeout-ms on-wait key]}]
+  (let [fair (fair? ws)
+        stored (when (and wait fair) (session/queue-since by key))
+        since (or stored (u/epoch-ms))
+        r (lock/take! (:locks-dir ws) names body
+                      {:wait wait :timeout-ms timeout-ms :fair fair :since-ms since
+                       :on-wait (fn [r]
+                                  (when (and wait fair (not stored))
+                                    (session/set-queue-since! by key since))
+                                  (wait-printer r)
+                                  (when on-wait (on-wait r)))})]
+    (when (and (:ok r) wait fair)
+      (session/clear-queue-since! by key))
+    r))
+
+(defn- mine
+  "Names of the locks in ws's locks folder held by by."
+  [ws by]
+  (set (map :name (filter #(= (:holder %) by) (lock/list-locks (:locks-dir ws))))))
+
+(defn start-item!
+  "Lock every resource of in-progress item it for by, all or nothing (spec 5.1). Returns the
+  take result plus :item (the item after its phase change); with nothing to take, {:ok true}.
+  - No resources, or by holds them all already (back from await-approval): phase working.
+  - Holding some but not all: with --wait that would hold some while waiting for others, the
+    one thing that can deadlock; refuse (exit 1). Without --wait, take the rest.
+  - While waiting: phase waiting-locks, the note names what it waits for."
+  [ctx ws it by {:keys [wait timeout-ms why]}]
+  (let [id (:id it)
+        names (config/check-resources! ws (:resources it))
+        held (mine ws by)
+        missing (vec (remove held names))]
+    (when (and wait (seq missing) (some held names))
+      (u/fail! u/exit-error
+               (str "you hold " (str/join ", " (filter held names)) " but not " (str/join ", " missing)
+                    ": release them (taskdock lock release NAMES) and start again, so you never hold some while you wait")))
+    (if (empty? missing)
+      {:ok true :taken [] :item (set-phase! ws id "working" nil)}
+      (let [r (take-locks! ws by missing
+                           {:holder by :item id :workspace (:name ws) :why (or why (:title it))}
+                           {:wait wait :timeout-ms timeout-ms :key (wait-key ws id nil)
+                            :on-wait (fn [r] (set-phase! ws id "waiting-locks" (str "waits for " (lock/wait-line r))))})]
+        (if (:ok r)
+          ;; The item may have been released or blocked by the user while we waited. Then the
+          ;; locks are for nothing: give them back before reporting the conflict.
+          (try (assoc r :item (set-phase! ws id "working" nil))
+               (catch clojure.lang.ExceptionInfo e
+                 (doseq [n (:taken r)] (lock/release! (:locks-dir ws) [n] by false))
+                 (throw e)))
+          r)))))
+
+(defn- locked-text [it r]
+  (str (:path (:item r) (:path it))
+       (when (seq (:taken r)) (str "\nlocked: " (str/join ", " (:taken r))))))
+
+(defn- not-locked
+  "The exit-2 result of a start that did not get its locks."
+  [id r & [extra]]
+  {:text (str (if (:timeout r) "still waiting for " "held: ") (lock/wait-line r) extra)
+   :data {:id id :held (:held r) :lock (:lock r) :queued (some-> (:queued r) (dissoc :path))
+          :timeout (boolean (:timeout r))}
+   :exit u/exit-unavailable :to-err true})
+
+(defn- wait-opts
+  "--wait and --timeout as start-item! options; --timeout needs --wait."
+  [ctx]
+  (let [{:keys [opts]} ctx
+        timeout-ms (u/parse-duration-ms (:timeout opts))]
+    (when (and timeout-ms (not (:wait opts))) (u/fail! u/exit-error "--timeout only with --wait"))
+    {:wait (:wait opts) :timeout-ms timeout-ms :why (:why opts)}))
+
 (defn claim
   "Claim an item: the given ID if it is ready, else the first ready item that passes the
-  filters. Without an ID, losing a race for one candidate just moves on to the next."
+  filters. Without an ID, losing a race for one candidate just moves on to the next.
+  --start also locks its resources in the same call (spec 5.1)."
   [ctx]
   (let [ws (files-ws! ctx)
-        by (by! ctx)
-        {:keys [opts]} ctx]
-    (when (:start opts)
-      (u/fail! u/exit-error "claim --start comes with start in phase 2"))
-    (when (and (:wait opts) (not (:start opts)))
+        by (session! ctx)
+        {:keys [opts]} ctx
+        start? (:start opts)
+        wo (wait-opts ctx)]
+    (when (and (:wait opts) (not (and start? (first (:args ctx)))))
       (u/fail! u/exit-error "--wait only with --start and an ID"))
     (let [items (files/load-all ws)
-          lookup (lookup-fn items)
-          it (if-let [raw (first (:args ctx))]
-               (let [id (canon! ws raw)
-                     it (files/get-item! ws id)]
-                 (when (and (= :in-progress (:state it)))
-                   (u/fail! u/exit-conflict (str id " is already claimed by " (:claimed-by it))))
-                 (files/check-state! it #{:open} "claim")
-                 (when-let [unmet (seq (deps/unmet-waits it lookup))]
-                   (u/fail! u/exit-unavailable (str id " is not ready: waits on " (report/waits-text unmet))))
-                 (claim-one! ws id by))
-               (let [fl (filters ws opts)
-                     cands (filter #(and (deps/ready? % lookup) (not (deps/skip-reason % fl (versions-cfg ws)))) items)]
-                 ;; Another session may claim a candidate between our read and our rename; that is
-                 ;; exit 3 from transition!, and we try the next one.
-                 (or (some (fn [c]
-                             (try (claim-one! ws (:id c) by)
-                                  (catch clojure.lang.ExceptionInfo e
-                                    (if (= u/exit-conflict (u/exit-code e)) nil (throw e)))))
-                           cands)
-                     (u/fail! u/exit-unavailable "nothing ready to claim"))))]
-      {:text (:path it) :data {:id (:id it) :path (:path it) :by by}})))
+          lk (lookup ctx ws items)
+          ok (fn [it r] {:text (if r (locked-text it r) (:path it))
+                         :data (cond-> {:id (:id it) :path (:path (:item r) (:path it)) :by by}
+                                 r (assoc :locked (:taken r)))})]
+      (if-let [raw (first (:args ctx))]
+        (let [id (canon! ws raw)
+              it (files/get-item! ws id)]
+          (when (= :in-progress (:state it))
+            (u/fail! u/exit-conflict (str id " is already claimed by " (:claimed-by it))))
+          (files/check-state! it #{:open} "claim")
+          (when-let [unmet (seq (deps/unmet-waits it lk))]
+            (u/fail! u/exit-unavailable (str id " is not ready: waits on " (report/waits-text unmet))))
+          (let [it (claim-one! ws id by)]
+            (if-not start?
+              (ok it nil)
+              (let [r (start-item! ctx ws it by wo)]
+                (cond
+                  (:ok r) (ok it r)
+                  ;; A --timeout waiter keeps its claim (and its place in the queue): the next
+                  ;; round is `start`, since the item is now claimed.
+                  (:timeout r) (not-locked id r (str "\nthe claim stays: run taskdock start " id " --wait --timeout ..."))
+                  :else (do (give-back! ws id) (not-locked id r (str "\ngave " id " back"))))))))
+        (let [fl (filters ws opts)
+              cands (filter #(and (deps/ready? % lk) (not (deps/skip-reason % fl (versions-cfg ws)))) items)]
+          ;; Another session may claim a candidate between our read and our rename; that is
+          ;; exit 3 from transition!, and we try the next one. With --start, a candidate whose
+          ;; resources are held is given back, and we try the next one too.
+          (or (some (fn [c]
+                      (when-let [it (try (claim-one! ws (:id c) by)
+                                         (catch clojure.lang.ExceptionInfo e
+                                           (if (= u/exit-conflict (u/exit-code e)) nil (throw e))))]
+                        (if-not start?
+                          (ok it nil)
+                          (let [r (start-item! ctx ws it by (dissoc wo :wait :timeout-ms))]
+                            (if (:ok r)
+                              (ok it r)
+                              (do (give-back! ws (:id it))
+                                  (u/warn! (str "skip " (:id it) ": " (lock/wait-line r)))
+                                  nil))))))
+                    cands)
+              (u/fail! u/exit-unavailable (if start? "nothing ready to claim and start" "nothing ready to claim"))))))))
+
+(defn- in-progress-of!
+  "The item named by arg 0, checked to be in progress and held by by (or the user)."
+  [ctx ws by verb]
+  (let [id (canon! ws (arg! ctx 0 "ID"))
+        it (files/get-item! ws id)]
+    (files/check-state! it #{:in-progress} verb)
+    (files/check-holder! ws it by)
+    it))
+
+(defn start
+  "Lock every resource of a claimed item (spec 5.1): `start ID [--wait] [--timeout]`. Also
+  \"back to work\" after await-approval: when the session holds them all, it only sets working."
+  [ctx]
+  (let [ws (files-ws! ctx)
+        by (session! ctx)
+        wo (wait-opts ctx)
+        it (in-progress-of! ctx ws by "start")
+        r (start-item! ctx ws it by wo)]
+    (if (:ok r)
+      {:text (locked-text it r) :data {:id (:id it) :path (:path (:item r)) :locked (:taken r)}}
+      (not-locked (:id it) r))))
+
+(defn notify!
+  "Run :notify-cmd with the message as its last argument. Never wait for it: a slow or broken
+  notifier must not hold up an agent. Only a failure to start it is seen; that is one warning."
+  [ws msg]
+  (when-let [cmd (seq (get-in ws [:config :notify-cmd]))]
+    (try (p/process (conj (vec cmd) msg) {:in :inherit :out :discard :err :discard})
+         (catch Exception e
+           (u/warn! (str "warning: notify-cmd failed: " (ex-message e)))))))
+
+(defn- phase-cmd
+  "ask and await-approval: set the phase with the note, notify the user."
+  [ctx phase verb]
+  (let [ws (files-ws! ctx)
+        by (session! ctx)
+        it (in-progress-of! ctx ws by verb)
+        note (one-line-opt! ctx :note)
+        it' (set-phase! ws (:id it) phase note)]
+    (notify! ws (str (:id it) " " phase ": " (:title it) ": " note))
+    {:text (:path it') :data {:id (:id it) :path (:path it') :phase phase :note note}}))
+
+(defn ask
+  "Phase asking: the agent waits for the user's answers. Shows under NEEDS YOU."
+  [ctx]
+  (phase-cmd ctx "asking" "ask about"))
+
+(defn await-approval
+  "Phase approval: a draft waits for the user's yes. Shows under NEEDS YOU; locks are kept."
+  [ctx]
+  (phase-cmd ctx "approval" "await approval for"))
+
+(defn grant
+  "Record gates the user granted ahead for this item (spec 4.5): `Granted: commit, push
+  (2026-12-07: note)`. Only gates in :grantable; a second grant adds to the line."
+  [ctx]
+  (let [ws (files-ws! ctx)
+        by (session! ctx)
+        gs (gates/parse-gates (str/join " " (rest (:args ctx))))
+        _ (when (empty? gs) (u/fail! u/exit-error "name the gates: taskdock grant ID commit,push"))
+        eff (gates/effective (get-in ws [:config :gates]))
+        known (set (map :id (concat (:approval eff) (:forbidden eff))))
+        _ (when-let [bad (seq (remove known gs))]
+            (u/fail! u/exit-error (str "unknown gate: " (str/join ", " (map name bad)))))
+        _ (when-let [bad (seq (remove (set (:grantable eff)) gs))]
+            (u/fail! u/exit-error (str "not grantable: " (str/join ", " (map name bad))
+                                       ". Grantable: " (str/join ", " (map name (:grantable eff)))
+                                       ". Other gates need a fresh yes each time.")))
+        note (some-> (get-in ctx [:opts :note]) str str/trim not-empty)
+        _ (when (and note (re-find #"[\r\n]" note)) (u/fail! u/exit-error "--note is one line"))
+        it (in-progress-of! ctx ws by "grant gates for")
+        entry (str (str/join ", " (map gates/gate-name gs)) " (" (u/date-str) (when note (str ": " note)) ")")
+        it' (files/rewrite! ws (:id it)
+                            {:update (fn [doc]
+                                       (let [cur (item/field doc "Granted")]
+                                         (item/set-field doc "Granted"
+                                                         (if (u/no-value? cur) entry (str cur "; " entry))
+                                                         {:after "Claimed"})))})]
+    {:text (:path it') :data {:id (:id it) :path (:path it') :granted (mapv gates/gate-name gs)}}))
 
 ;; The item's new path, plus the locks that were released with it.
 (defn- released-text [path released]
@@ -275,18 +511,10 @@
       {:text (released-text (:path it') released)
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
 
-(defn- one-line!
-  "Option k as one trimmed line; exit 1 when it is missing or has a line break (it becomes a
-  field value)."
-  [ctx k]
-  (let [v (str/trim (str (opt! ctx k)))]
-    (when (re-find #"[\r\n]" v) (u/fail! u/exit-error (str "--" (name k) " is one line")))
-    v))
-
 (defn done
   "Move an item to done/ with `Result: date: text`."
   [ctx]
-  (let [r (one-line! ctx :result)]
+  (let [r (one-line-opt! ctx :result)]
     (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close"
                   :update #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
                                (item/remove-field "Phase"))})))
@@ -294,7 +522,7 @@
 (defn drop-item
   "Move an item to dropped/ with `Result: date: text`. (`drop` is taken in clojure.core.)"
   [ctx]
-  (let [r (one-line! ctx :result)]
+  (let [r (one-line-opt! ctx :result)]
     (finish! ctx {:from #{:open :in-progress :blocked} :to :dropped :verb "drop"
                   :update #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
                                (item/remove-field "Phase"))})))
@@ -303,11 +531,14 @@
   "Move an item to blocked/ with `Blocked by: date: reason`. The claim is removed: whoever
   unblocks it later may be another session."
   [ctx]
-  (let [r (one-line! ctx :reason)]
+  (let [r (one-line-opt! ctx :reason)]
     (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block"
                   :update #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
                                (item/remove-field "Phase")
-                               (item/remove-field "Claimed"))})))
+                               (item/remove-field "Claimed")
+                               ;; Grants were given to the session that held the item; whoever
+                               ;; unblocks it asks again.
+                               (item/remove-field "Granted"))})))
 
 (defn unblock
   "Move a blocked item back to open/. `Blocked by:` stays as history."
@@ -318,7 +549,9 @@
   "Give a claimed item back: to open/, without Claimed and Phase."
   [ctx]
   (finish! ctx {:from #{:in-progress} :to :open :verb "release"
-                :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase"))}))
+                ;; Grants end with the claim: the next session asks the user again.
+                :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase")
+                             (item/remove-field "Granted"))}))
 
 ;; ------------------------------------------------------------- content
 
@@ -328,9 +561,10 @@
   (let [ws (files-ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         items (files/load-all ws)
-        it (or ((lookup-fn items) id) (u/fail! u/exit-error (str "no item " id)))]
+        lk (lookup ctx ws items)
+        it (or (some #(when (= id (:id %)) %) items) (u/fail! u/exit-error (str "no item " id)))]
     {:text (str/trimr (item/render (:doc it)))
-     :data (assoc (report/item-data it (lookup-fn items)) :prompt (item/prompt (:doc it)))}))
+     :data (assoc (report/item-data it lk) :prompt (item/prompt (:doc it)))}))
 
 (defn path
   "The item's file path, wherever it is now."
@@ -350,8 +584,9 @@
         off (set (id-list ws (:off opts)))
         _ (when (and (empty? on) (empty? off)) (u/fail! u/exit-error "give --on IDS or --off IDS"))
         items (files/load-all ws)
-        known (set (map :id items))
-        _ (when-let [bad (seq (remove known (concat on off)))]
+        lk (lookup ctx ws items)
+        ;; --off may name an id that no longer exists, to clean up a stale wait.
+        _ (when-let [bad (seq (remove #(some? (lk %)) on))]
             (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
         _ (when (some #{id} on) (u/fail! u/exit-error (str id " cannot wait on itself")))
         it (files/rewrite! ws id
@@ -362,7 +597,7 @@
                                             v (if (seq bad) (str (if (= v "-") "" (str v ", ")) (str/join ", " bad)) v)]
                                         (item/set-field doc "Waits on" v)))})
         v (item/field (:doc it) "Waits on")]
-    (cycle-warnings! (files/load-all ws))
+    (let [all (files/load-all ws)] (cycle-warnings! all (lookup ctx ws all)))
     {:text v :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
 
 (defn link
@@ -416,91 +651,111 @@
 
 ;; ------------------------------------------------------------- views
 
-(defn list-items
-  "Items in the live states (or --state, or --all), minus those the filters skip."
+(defn- scope
+  "The workspaces a view covers: with --all-workspaces every registered one, else this one.
+  Each comes with its items and its cross-workspace lookup."
   [ctx]
-  (let [ws (files-ws! ctx)
-        {:keys [opts]} ctx
+  (let [wss (if (get-in ctx [:opts :all-workspaces])
+              (wss/scope (:ws ctx) (:user-config ctx) true)
+              [(files-ws! ctx)])]
+    ;; No registry and no workspace here: the usual "no workspace" error.
+    (when (empty? wss) (files-ws! ctx))
+    (vec (for [w wss :when (config/files? w)]
+           (let [items (files/load-all w)]
+             {:ws w :items items :lookup (lookup ctx w items)})))))
+
+(defn list-items
+  "Items in the live states (or --state, or --all), minus those the filters skip. With
+  --all-workspaces, every registered workspace, with a workspace column."
+  [ctx]
+  (let [{:keys [opts]} ctx
         _ (when (:query opts) (u/fail! u/exit-error "--query is only for ticket-backed workspaces"))
-        items (files/load-all ws)
-        lookup (lookup-fn items)
+        all? (:all-workspaces opts)
         states (if-let [s (:state opts)]
                  (set (map #(or (files/parse-state %) (u/fail! u/exit-error (str "bad state: " %)))
                            (mapcat u/split-list s)))
                  (if (:all opts) (set files/states) deps/live-states))
-        fl (filters ws opts)
-        shown (filter #(and (states (:state %)) (not (deps/skip-reason % fl (versions-cfg ws)))) items)]
-    (cycle-warnings! items)
-    {:text (str/join "\n" (report/table (mapv #(report/item-row % lookup) shown) ""))
-     :data (mapv #(report/item-data % lookup) shown)}))
+        rows (vec (for [{:keys [ws items lookup]} (scope ctx)
+                        :let [_ (cycle-warnings! items lookup)
+                              fl (filters ws opts)]
+                        it items
+                        :when (and (states (:state it)) (not (deps/skip-reason it fl (versions-cfg ws))))]
+                    [it lookup]))]
+    {:text (str/join "\n" (report/table (mapv (fn [[it lk]] (report/item-row it lk all?)) rows) ""))
+     :data (mapv (fn [[it lk]] (report/item-data it lk)) rows)}))
 
 (defn next-items
   "The first n ready items, in claim order, without claiming them. Exit 2 when there are none.
-  Skipped items are reported on stderr, so it is clear why an item was passed over."
+  Skipped items are reported on stderr, so it is clear why an item was passed over. With
+  --all-workspaces: each workspace's claim order, workspace by workspace in registry order."
   [ctx]
-  (let [ws (files-ws! ctx)
-        {:keys [opts]} ctx
+  (let [{:keys [opts]} ctx
+        all? (:all-workspaces opts)
         n (let [n (or (:n opts) 1)] (if (and (integer? n) (pos? n)) n (u/fail! u/exit-error "-n must be a positive number")))
-        items (files/load-all ws)
-        lookup (lookup-fn items)
-        fl (filters ws opts)
-        ready (filter #(deps/ready? % lookup) items)
-        picked (loop [[it & more] ready acc []]
-                 (if (or (nil? it) (>= (count acc) n))
+        cands (for [{:keys [ws items lookup]} (scope ctx)
+                    :let [_ (cycle-warnings! items lookup)
+                          fl (filters ws opts)]
+                    it items
+                    :when (deps/ready? it lookup)]
+                [it lookup (deps/skip-reason it fl (versions-cfg ws))])
+        picked (loop [[[it lk why :as c] & more] cands acc []]
+                 (if (or (nil? c) (>= (count acc) n))
                    acc
-                   (if-let [why (deps/skip-reason it fl (versions-cfg ws))]
+                   (if why
                      (do (u/warn! (str "skip " (:id it) ": " why)) (recur more acc))
-                     (recur more (conj acc it)))))]
-    (cycle-warnings! items)
+                     (recur more (conj acc [it lk])))))]
     (if (empty? picked)
       {:text "nothing ready" :data [] :exit u/exit-unavailable :to-err true}
-      {:text (str/join "\n" (report/table (mapv #(report/item-row % lookup) picked) ""))
-       :data (mapv #(report/item-data % lookup) picked)})))
+      {:text (str/join "\n" (report/table (mapv (fn [[it lk]] (report/item-row it lk all?)) picked) ""))
+       :data (mapv (fn [[it lk]] (report/item-data it lk)) picked)})))
 
 (defn status
   "The overview screen: what needs the user, what runs, what is ready, waiting, blocked, and
-  which locks are held."
+  which locks are held. --all-workspaces: one block per workspace (with --json, one set of
+  sections whose rows carry their workspace)."
   [ctx]
-  (let [ws (files-ws! ctx)
-        {:keys [opts]} ctx
+  (let [{:keys [opts]} ctx
+        all? (:all-workspaces opts)
         only (some-> (:section opts) str/lower-case keyword)
         _ (when (and only (not (some #(= only (first %)) report/section-titles)))
             (u/fail! u/exit-error (str "bad --section; use one of: " (str/join ", " (map (comp name first) report/section-titles)))))
-        items (files/load-all ws)
-        lookup (lookup-fn items)
-        locks (lock/list-locks (locks-dir ws))
-        sections (report/status-sections items lookup locks)]
-    {:text (report/status-text sections only)
-     :data (if only {only (get sections only)} sections)}))
+        per (vec (for [{:keys [ws items lookup]} (scope ctx)]
+                   (let [locks (lock/list-locks (locks-dir ws))
+                         ;; Several workspaces may share one locks folder: in a multi-workspace
+                         ;; view each lock shows once, under the workspace that took it.
+                         locks (if all? (filter #(or (nil? (:workspace %)) (= (:workspace %) (:name ws))) locks) locks)]
+                     [ws (report/status-sections items lookup locks)])))]
+    (if-not all?
+      (let [sections (second (first per))]
+        {:text (report/status-text sections only)
+         :data (if only {only (get sections only)} sections)})
+      {:text (str/join "\n\n" (for [[ws sections] per]
+                                (str "== " (:name ws) " (" (:root ws) ")\n" (report/status-text sections only))))
+       :data (let [merged (apply merge-with into (map second per))]
+               (if only {only (get merged only [])} merged))})))
 
 ;; ------------------------------------------------------------- locks and resources
 
-(defn- wait-printer
-  "on-wait for lock take: say on stderr what we wait for and who holds it."
-  [r]
-  (u/warn! (str "waiting for " (:held r) ":"))
-  (when-let [l (:lock r)]
-    (u/warn! (str/trimr (lock/render-body l)))))
-
 (defn lock-take
-  "Take one or more resource locks, all or nothing. Without --wait, exit 2 when one is held;
-  with --wait, block until all are free (exit 2 if --timeout passes first)."
+  "Take one or more resource locks, all or nothing. Without --wait, exit 2 when one is held (or
+  an older waiter in the queue needs it); with --wait, block until all are free (exit 2 if
+  --timeout passes first; running it again keeps the place in the queue)."
   [ctx]
   (let [ws (ws! ctx)
-        by (by! ctx)
+        by (session! ctx)
         {:keys [opts args]} ctx
         _ (when (empty? args) (u/fail! u/exit-error "name at least one resource"))
         names (mapv lock/check-name! (config/check-resources! ws (mapcat u/split-list args)))
         item-id (some->> (:item opts) (canon! ws))
-        timeout-ms (u/parse-duration-ms (:timeout opts))
-        _ (when (and timeout-ms (not (:wait opts))) (u/fail! u/exit-error "--timeout only with --wait"))
-        r (lock/take! (locks-dir ws) names
-                      {:holder by :item item-id :workspace (:name ws) :why (:why opts)}
-                      {:wait (:wait opts) :timeout-ms timeout-ms :on-wait wait-printer})]
+        {:keys [wait timeout-ms]} (wait-opts ctx)
+        r (take-locks! ws by names
+                       {:holder by :item item-id :workspace (:name ws) :why (:why opts)}
+                       {:wait wait :timeout-ms timeout-ms :key (wait-key ws item-id names)})]
     (if (:ok r)
       {:text (str "locked: " (str/join ", " (:taken r))) :data {:locked (:taken r)}}
-      {:text (str (if (:timeout r) "timed out: " "held: ") (lock/holder-line r))
-       :data {:held (:held r) :lock (:lock r) :timeout (boolean (:timeout r))}
+      {:text (str (if (:timeout r) "still waiting for " "held: ") (lock/wait-line r))
+       :data {:held (:held r) :lock (:lock r) :queued (some-> (:queued r) (dissoc :path))
+              :timeout (boolean (:timeout r))}
        :exit u/exit-unavailable :to-err true})))
 
 (defn lock-release
@@ -519,10 +774,12 @@
      :data r}))
 
 (defn- lock-stale?
-  "A lock looks stale when its item, in this workspace, is no longer in progress: the session
-  probably ended without releasing it. Only a hint (`STALE?`): taskdock never breaks a lock."
+  "A lock looks stale when its holder's session has ended, or its item, in this workspace, is no
+  longer in progress: the session probably stopped without releasing it. Only a hint (`STALE?`):
+  taskdock never breaks a lock."
   [ws lookup l]
   (cond
+    (and (:holder l) (session/ended? (:holder l))) true
     (nil? (:item l)) false   ; taken by hand, not for an item: nothing to compare
     ;; Another workspace's item: we cannot see it from here.
     (and (:workspace l) (not= (:workspace l) (:name ws))) false
@@ -542,23 +799,135 @@
      :data rows}))
 
 (defn resources
-  "Every known resource, free or held."
+  "Every known resource: free or held, and how many waiters queue for it."
   [ctx]
   (let [ws (ws! ctx)
         spec (config/resource-spec ws)
         locks (into {} (map (juxt :name identity) (lock/list-locks (locks-dir ws))))
+        ;; A read-only view, but it may delete stale queue entries (spec 2.6), so the count is
+        ;; of waiters that still run.
+        waiting (queue/waiter-counts (queue/live-entries! (locks-dir ws)))
         ;; Pattern-matched resources have no fixed list; show those that are held right now.
         names (sort (distinct (concat (:names spec) (filter #(config/known-resource? spec %) (keys locks)))))
         rows (mapv (fn [n]
                      (let [l (locks n)]
                        {:name n :free (nil? l) :holder (:holder l) :item (:item l)
                         :workspace (:workspace l) :age (when l (u/age-since (:since l))) :why (:why l)
-                        :waiters 0}))   ; the queue comes in phase 2
+                        :waiters (get waiting n 0)}))
                    names)]
     {:text (str/join "\n" (report/table (mapv (fn [r]
-                                                (if (:free r)
-                                                  [(:name r) "free"]
-                                                  [(:name r) "held" (str (:holder r) (when (:item r) (str " for " (:item r))))
-                                                   (:age r) (or (:why r) "")]))
+                                                (into (if (:free r)
+                                                        [(:name r) "free"]
+                                                        [(:name r) "held" (str (:holder r) (when (:item r) (str " for " (:item r))))
+                                                         (:age r) (or (:why r) "")])
+                                                      (when (pos? (:waiters r)) [(str (:waiters r) " waiting")])))
                                               rows) ""))
+     :data rows}))
+
+;; ------------------------------------------------------------- sessions
+
+(defn session-new
+  "Print a fresh session id `<agent>-YYYYMMDD-HHMM-<4 hex>` and record the session. The id is
+  the only output, so `export TASKDOCK_BY=$(taskdock session new --agent codex)` works."
+  [ctx]
+  (let [agent (str/lower-case (str/trim (str (opt! ctx :agent))))
+        _ (when-not (re-matches session/agent-re agent)
+            (u/fail! u/exit-error (str "bad --agent " agent ": claude, codex, copilot, opencode or other")))
+        ;; create-exclusive: two sessions started in the same minute draw a new suffix on a clash.
+        id (loop [i 0]
+             (let [id (session/new-id agent)]
+               (cond (session/create! id agent) id
+                     (< i 20) (recur (inc i))
+                     :else (u/fail! u/exit-error "cannot make a new session id"))))]
+    (when-let [ws (:ws ctx)] (session/touch! id ws))
+    {:text id :data {:id id :agent agent}}))
+
+(defn- session-workspaces
+  "Every workspace session by may have used: those in its session file, every registered one,
+  and the current one. Loaded, de-duplicated by root. The registry is included because a session
+  file update can be lost (see `session/update!`), and a missed workspace would keep locks."
+  [ctx by]
+  (let [ucfg (:user-config ctx)
+        recorded (keep (fn [{:keys [root name]}]
+                         (when (fs/exists? root)
+                           (try (config/load-workspace root ucfg {:name name})
+                                (catch Exception _ nil))))
+                       (:workspaces (session/read-session by)))
+        all (concat (when (:ws ctx) [(:ws ctx)]) recorded (wss/registered ucfg))]
+    (vals (into (array-map) (map (juxt #(str (:root %)) identity) all)))))
+
+(defn- in-progress-by
+  "In-progress items of ws claimed by by."
+  [ws by]
+  (if (config/files? ws)
+    (filter #(and (= :in-progress (:state %)) (= by (:claimed-by %))) (files/load-all ws))
+    []))
+
+(defn session-end
+  "End this session (spec 5.5): in every workspace and locks folder it used, release every lock
+  it holds and delete its queue entries; mark it ended; list the items it still has in progress.
+  Those stay where they are: the agent closes, blocks or releases them, or tells the user."
+  [ctx]
+  (let [by (by! ctx)
+        wss (session-workspaces ctx by)
+        dirs (distinct (map #(str (:locks-dir %)) wss))
+        released (vec (mapcat (fn [d] (lock/release-where! d #(= (:holder %) by))) dirs))
+        dequeued (vec (mapcat (fn [d] (keep #(when (and (= by (:by %)) (queue/dequeue! %)) (:path %))
+                                            (queue/entries d)))
+                              dirs))
+        items (vec (mapcat (fn [w] (map #(assoc % :ws-name (:name w)) (in-progress-by w by))) wss))
+        ended (session/end! by)]
+    {:text (str/join "\n"
+                     (concat [(str "released: " (if (seq released) (str/join ", " released) "-"))]
+                             (when (seq dequeued) [(str "left the queue: " (count dequeued) " waits")])
+                             [(str "still in progress: "
+                                   (if (seq items)
+                                     (str (str/join ", " (map #(str (:id %) " (" (:ws-name %) ")") items))
+                                          ". Close, block or release them, or tell the user.")
+                                     "-"))
+                              (str "session " by (if ended " ended" " has no session file; nothing to mark"))]))
+     :data {:by by :released released :dequeued (count dequeued)
+            :in-progress (mapv #(hash-map :id (:id %) :workspace (:ws-name %) :path (:path %)) items)
+            :ended (boolean ended)}}))
+
+(defn session-list
+  "Live sessions: id, agent, workspaces, items with their phase, age, locks held. A session is
+  live until `session end`, or while it holds a lock, a claim or a queue entry (spec 5.5), so
+  a --by that never ran `session new` shows up too, with agent `?`. Without --all-workspaces,
+  only sessions that used or hold something in this workspace."
+  [ctx]
+  (let [all? (get-in ctx [:opts :all-workspaces])
+        wss (if all? (wss/scope (:ws ctx) (:user-config ctx) true) [(ws! ctx)])
+        roots (set (map #(str (:root %)) wss))
+        dirs (distinct (map #(str (:locks-dir %)) wss))
+        ;; What each holder has, read from the workspaces themselves.
+        locks (group-by :holder (mapcat lock/list-locks dirs))
+        queued (group-by :by (mapcat queue/live-entries! dirs))
+        items (group-by :claimed-by (mapcat (fn [w] (filter #(= :in-progress (:state %))
+                                                             (if (config/files? w) (files/load-all w) [])))
+                                            wss))
+        recorded (into {} (map (juxt :id identity) (session/all-sessions)))
+        holds? #(or (seq (locks %)) (seq (queued %)) (seq (items %)))
+        ids (sort (distinct (concat (filter (fn [id]
+                                              (let [s (recorded id)]
+                                                (and (= :live (:state s))
+                                                     (or all? (some #(roots (:root %)) (:workspaces s))))))
+                                            (keys recorded))
+                                    (filter some? (concat (keys locks) (keys queued) (keys items))))))
+        rows (vec (for [id ids :let [s (recorded id)] :when (or (= :live (:state s)) (holds? id))]
+                    {:id id :agent (or (:agent s) "?")
+                     :workspaces (vec (distinct (concat (map :name (:workspaces s)) (map :workspace (items id)))))
+                     :items (mapv #(str (:id %) " " (or (:phase %) "-")) (items id))
+                     :age (if (:started s) (u/age-since (:started s)) "-")
+                     :locks (mapv :name (locks id))
+                     :waiting (count (queued id))
+                     :state (name (or (:state s) :unknown))}))]
+    {:text (if (empty? rows)
+             "no live sessions"
+             (str/join "\n" (report/table (mapv (fn [r] [(:id r) (:agent r) (str/join "," (:workspaces r))
+                                                         (if (seq (:items r)) (str/join ", " (:items r)) "-")
+                                                         (:age r)
+                                                         (if (seq (:locks r)) (str "locks: " (str/join "," (:locks r))) "")
+                                                         (if (pos? (:waiting r)) "waiting" "")])
+                                                rows) "")))
      :data rows}))

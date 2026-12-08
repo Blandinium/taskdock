@@ -1,0 +1,131 @@
+(ns taskdock.queue
+  "The fair queue of lock waiters (spec section 5.2): one file per waiter in <locks>/.queue/.
+
+  All-or-nothing waits can starve a waiter that needs two resources behind a stream of waiters
+  that need one: whenever one of its two is free, the other is held. So a waiter writes an entry
+  `<epoch-ms>-<by>.edn` with its resource set, and every taker (waiting or not) yields to an older
+  live entry whose set overlaps its own. Disjoint sets never block each other.
+
+  The entry's time is its place. A `--timeout` waiter that runs again passes its first time
+  back in, so it keeps its place. An entry whose process is gone (same host) is stale: it is
+  skipped and deleted. An entry from another host is never judged by pid.
+
+  `taskdock.lock/take!` uses this; nothing here takes locks."
+  (:require [babashka.fs :as fs]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
+            [taskdock.fsx :as fsx]
+            [taskdock.util :as u]))
+
+(defn queue-dir [locks-dir] (fs/path locks-dir ".queue"))
+
+;; `1765190400123-claude-20261208-0931-a1b2.edn` -> ms and by. The by pattern has no dash rule,
+;; so split at the first dash only: the time is all digits.
+(def ^:private name-re #"^(\d+)-([A-Za-z0-9._-]+)\.edn$")
+
+(defn- parse-name [p]
+  (when-let [[_ ms by] (re-matches name-re (str (fs/file-name p)))]
+    {:ms (parse-long ms) :by by}))
+
+(defn read-entry
+  "The entry at p as a map with :path :ms :by and the body (:resources :workspace :item :host
+  :pid :pid-start), or nil when it is gone or not an entry file. The body is written right
+  after the file is created, so an empty file is read again briefly; a body that still does not
+  parse leaves only the name's fields, with :resources nil."
+  [p]
+  (when-let [nm (parse-name p)]
+    (loop [i 0]
+      (let [t (fsx/read-text p)]
+        (cond
+          (nil? t) nil
+          (and (str/blank? t) (< i 10)) (do (Thread/sleep 20) (recur (inc i)))
+          :else (merge (try (let [m (edn/read-string t)] (when (map? m) m)) (catch Exception _ nil))
+                       nm
+                       {:path (str p)}))))))
+
+(defn order-key
+  "Queue order: older first; the same millisecond is broken by file name."
+  [e]
+  [(:ms e) (str (fs/file-name (:path e)))])
+
+(defn entries
+  "Every entry, oldest first."
+  [locks-dir]
+  (->> (fsx/list-files (queue-dir locks-dir) ".edn")
+       (keep read-entry)
+       (sort-by order-key)
+       vec))
+
+(defn stale?
+  "true when e was written on this host by a process that is no longer running."
+  [e]
+  (and (= (:host e) (u/hostname))
+       (some? (:pid e))
+       (not (u/process-alive? (:pid e) (:pid-start e)))))
+
+(defn live-entries!
+  "Every live entry, oldest first. Stale ones are deleted on the way: their waiter was killed
+  without running its cleanup (kill -9, a crash), and no one else will remove them."
+  [locks-dir]
+  (vec (remove (fn [e] (when (stale? e) (fsx/delete! (:path e)) true))
+               (entries locks-dir))))
+
+(defn remove-stale!
+  "Delete stale entries; returns them. Read-only commands may call this (spec 2.6)."
+  [locks-dir]
+  (vec (filter (fn [e] (when (stale? e) (fsx/delete! (:path e)) true)) (entries locks-dir))))
+
+(defn blocker
+  "The oldest live entry ahead of me whose resources overlap names, or nil.
+  me is my own entry (nil when I have none: then every entry is ahead of me). An entry whose
+  body could not be read (:resources nil) blocks nobody: it is either being written right now,
+  and then it is younger than any decision we make, or it is broken and doctor reports it."
+  [live me names]
+  (let [want (set names)
+        ahead (if me
+                (take-while #(neg? (compare (order-key %) (order-key me))) live)
+                live)]
+    (first (filter (fn [e] (and (not= (:path e) (:path me))
+                                (some want (:resources e))))
+                   ahead))))
+
+(defn enqueue!
+  "Write my entry with time ms; returns it (as `read-entry` would). On a name clash: a stale
+  entry of mine (same name: a killed earlier round) is replaced; a live one means this session
+  already waits for the same thing in another process, exit 1."
+  [locks-dir ms by body]
+  (let [dir (fsx/ensure-dir! (queue-dir locks-dir))
+        body (merge body {:by by :host (u/hostname) :pid (u/pid) :pid-start (u/process-start (u/pid))})]
+    (loop [tries 0]
+      (let [p (fs/path dir (str ms "-" by ".edn"))]
+        (cond
+          (fsx/create-exclusive! p (pr-str body)) (assoc body :ms ms :path (str p))
+          (> tries 3) (u/fail! u/exit-error (str "cannot write queue entry " p))
+          :else
+          (let [e (read-entry p)]
+            (if (or (nil? e) (stale? e))
+              (do (fsx/delete! p) (recur (inc tries)))
+              (u/fail! u/exit-error
+                       (str by " already waits in process " (:pid e) " on " (:host e)
+                            " (queue entry " p "). Stop that wait first.")))))))))
+
+(defn dequeue!
+  "Delete my entry. true when this call deleted it."
+  [e]
+  (boolean (when e (fsx/delete! (:path e)))))
+
+(defn waiter-counts
+  "{resource number-of-live-waiters} for the `resources` view."
+  [live]
+  (frequencies (mapcat :resources live)))
+
+(defn queue-line
+  "`staging-2: queued behind alice-1 for T41 (since 10:31)` for a blocking entry."
+  [n e]
+  (str n ": queued behind " (:by e)
+       (when (:item e) (str " for " (:item e)))
+       (when (:ms e)
+         (str " (since " (.format (java.time.LocalTime/ofInstant (java.time.Instant/ofEpochMilli (:ms e))
+                                                              (java.time.ZoneId/systemDefault))
+                                  (java.time.format.DateTimeFormatter/ofPattern "HH:mm"))
+              ")"))))

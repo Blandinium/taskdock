@@ -132,7 +132,14 @@
 (defn find-item
   "The item with id, or nil. With duplicates, the first in state order (live states first)."
   [ws id]
-  (some #(load-entry ws %) (find-entries ws id)))
+  ;; A file found by `find-entries` can be renamed by another session before we read it (a
+  ;; claim moves open/T5.md to in-progress/). Then the item still exists, under a new path:
+  ;; scan again, so the caller sees its new state (and a conflict, exit 3) instead of "no item".
+  ;; Each rename is one atomic step, so a few rescans always find it unless it is really gone.
+  (loop [tries 0]
+    (let [es (find-entries ws id)]
+      (or (some #(load-entry ws %) es)
+          (when (and (seq es) (< tries 5)) (recur (inc tries)))))))
 
 (defn get-item!
   "The item, or exit 1 when no item has that id."
@@ -237,15 +244,16 @@
       (doc->item ws {:path (:path it) :state (:state it) :file-id id} doc))))
 
 (defn create-item!
-  "Write a new item file into open/. Exit 4 if the file is there.
+  "Write a new item file into open/ (or another live state). Exit 4 if the file is there.
   The caller has just made the id marker, so an existing file means the markers and the files
   disagree; `doctor` explains how."
-  [ws id text]
-  (let [p (fs/path (state-dir ws :open) (str id ".md"))]
+  ([ws id text] (create-item! ws id text :open))
+  ([ws id text state]
+  (let [p (fs/path (state-dir ws state) (str id ".md"))]
     (fsx/ensure-dir! (fs/parent p))
     (when (fs/exists? p) (u/fail! u/exit-manual (str p " exists; ids/" id " was missing. Run taskdock doctor.")))
     (fsx/atomic-write! p text)
-    (load-entry ws {:path p :state :open :file-id id})))
+    (load-entry ws {:path p :state state :file-id id}))))
 
 (defn phase-value
   "A `Phase:` value: `phase, YYYY-MM-DD HH:MM[: note]`."

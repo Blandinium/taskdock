@@ -1,0 +1,248 @@
+(ns taskdock.phase2-test
+  "start, phases, grants, notify, sessions, several workspaces, move, agent docs: in-process."
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.config :as config]
+            [taskdock.lock :as lock]
+            [taskdock.session :as session]
+            [taskdock.test-util :as tu :refer [run-cli add!]]))
+
+(defn- locks [root] (lock/lock-names (fs/path root "locks")))
+(defn- item-text [root id] (slurp (:out (run-cli "path" "--root" root id))))
+(defn- phase [root id] (get (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true) :phase))
+
+(deftest start-locks-and-phases
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+          a (add! root "a" "--resources" "staging-1,staging-2")
+          b (add! root "b")
+          s1 ["--by" "s-1"]]
+      (run-cli "claim" "--root" root a "--by" "s-1")
+      (is (nil? (phase root a)) "claim sets no phase")
+      (is (= 3 (:exit (run-cli "start" "--root" root a "--by" "s-2"))) "another session's claim")
+      (is (= 3 (:exit (run-cli "start" "--root" root b "--by" "s-1"))) "not in progress")
+      (run-cli "lock" "take" "staging-2" "--root" root "--by" "other-1")
+      (let [r (apply run-cli "start" "--root" root a s1)]
+        (is (= 2 (:exit r)))
+        (is (str/includes? (:err r) "held: staging-2, held by other-1"))
+        (is (= ["staging-2"] (locks root)) "all or nothing"))
+      (run-cli "lock" "release" "staging-2" "--root" root "--by" "other-1")
+      (let [r (apply run-cli "start" "--root" root a s1)]
+        (is (zero? (:exit r)) (:err r))
+        (is (str/includes? (:out r) "locked: staging-1, staging-2"))
+        (is (= "working" (phase root a))))
+      (testing "await-approval keeps the locks; start is back to work"
+        (is (zero? (:exit (apply run-cli "await-approval" "--root" root a "--note" "commit ready" s1))))
+        (is (= "approval" (phase root a)))
+        (is (= ["staging-1" "staging-2"] (locks root)))
+        (let [r (apply run-cli "start" "--root" root a s1)]
+          (is (zero? (:exit r)))
+          (is (not (str/includes? (:out r) "locked:")) "nothing new taken")
+          (is (= "working" (phase root a)))))
+      (testing "holding some but not all: --wait is refused, never a partial hold while waiting"
+        (run-cli "lock" "release" "staging-2" "--root" root "--by" "s-1")
+        (run-cli "lock" "take" "staging-2" "--root" root "--by" "other-1")
+        (is (= 1 (:exit (apply run-cli "start" "--root" root a "--wait" s1)))))
+      (testing "no resources: working at once"
+        (run-cli "claim" "--root" root b "--by" "s-1")
+        (is (zero? (:exit (apply run-cli "start" "--root" root b s1))))
+        (is (= "working" (phase root b))))
+      (testing "done releases only the item's locks and removes the phase"
+        (run-cli "lock" "release" "staging-2" "--root" root "--by" "other-1")
+        (let [r (apply run-cli "done" "--root" root a "--result" "ok" s1)]
+          (is (str/includes? (:out r) "released: staging-1"))
+          (is (empty? (locks root)))
+          (is (not (str/includes? (slurp (first (str/split-lines (:out r)))) "Phase:"))))))))
+
+(deftest claim-start
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+          a (add! root "a" "--resources" "staging-1")
+          b (add! root "b" "--resources" "staging-2")]
+      (run-cli "lock" "take" "staging-1" "--root" root "--by" "other-1")
+      (testing "no ID: an item whose resources are held is given back, the next one is taken"
+        (let [r (run-cli "claim" "--start" "--root" root "--by" "s-1")]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/includes? (:out r) (str b ".md")))
+          (is (str/includes? (:err r) (str "skip " a ": staging-1")))
+          (is (fs/exists? (fs/path root "open" (str a ".md"))) "given back")
+          (is (not (str/includes? (item-text root a) "Claimed:")))
+          (is (= "working" (phase root b)))))
+      (testing "ID, held, no --wait: exit 2 and given back"
+        (let [r (run-cli "claim" a "--start" "--root" root "--by" "s-2")]
+          (is (= 2 (:exit r)))
+          (is (fs/exists? (fs/path root "open" (str a ".md"))))))
+      (is (= 1 (:exit (run-cli "claim" "--start" "--wait" "--root" root "--by" "s-2"))) "--wait needs an ID")
+      (is (= 2 (:exit (run-cli "claim" "--start" "--root" root "--by" "s-2"))) "nothing ready and free"))))
+
+(deftest ask-notify-grant
+  (tu/with-isolated-config
+    (let [out (str (fs/path (tu/temp-dir) "notes.txt"))
+          ;; A notifier that works on every platform: bb appends its last argument to a file.
+          notify ["bb" "-e" (str "(spit " (pr-str out) " (str (last *command-line-args*) \"\\n\") :append true)")]
+          root (tu/make-ws {:config {:notify-cmd notify}})
+          a (add! root "Fix login")
+          s1 ["--by" "s-1"]]
+      (run-cli "claim" "--root" root a "--by" "s-1")
+      (is (= 1 (:exit (apply run-cli "ask" "--root" root a s1))) "--note is required")
+      (is (zero? (:exit (apply run-cli "ask" "--root" root a "--note" "2 questions" s1))))
+      (is (= "asking" (phase root a)))
+      (is (str/includes? (:out (run-cli "status" "--root" root "--section" "needs-you")) "2 questions"))
+      (is (tu/wait-until 10000 #(and (fs/exists? out) (str/includes? (slurp out) "T1 asking: Fix login: 2 questions")))
+          "notify-cmd ran with the message as its last argument")
+      (testing "a broken notify-cmd is one warning, not a failure"
+        (spit (str (fs/path root "config.edn"))
+              (str/replace (slurp (str (fs/path root "config.edn"))) #":notify-cmd \[[^\]]*\]" ":notify-cmd [\"no-such-notifier-xyz\"]"))
+        (let [r (apply run-cli "await-approval" "--root" root a "--note" "push ready" s1)]
+          (is (zero? (:exit r)))
+          (is (str/includes? (:err r) "warning: notify-cmd failed"))
+          (is (= "approval" (phase root a)))))
+      (testing "grant"
+        (is (= 1 (:exit (apply run-cli "grant" "--root" root a "merge" s1))) "not grantable")
+        (is (= 1 (:exit (apply run-cli "grant" "--root" root a "frobnicate" s1))) "unknown gate")
+        (is (= 1 (:exit (apply run-cli "grant" "--root" root a s1))) "no gates")
+        (is (zero? (:exit (apply run-cli "grant" "--root" root a "commit,push" "--note" "alice in chat" s1))))
+        (is (zero? (:exit (apply run-cli "grant" "--root" root a "deploy" s1))))
+        (is (re-find #"Granted:\*\* commit, push \(\d{4}-\d{2}-\d{2}: alice in chat\); deploy \(\d{4}-\d{2}-\d{2}\)"
+                     (item-text root a)))
+        (is (zero? (:exit (apply run-cli "release" "--root" root a s1))))
+        (is (not (str/includes? (item-text root a) "Granted:")) "a grant ends with the claim")))))
+
+(deftest sessions
+  (tu/with-isolated-config
+    (let [cfg {:resources {:static ["staging-1" "staging-2" "staging-3"]}}
+          a (tu/make-ws {:config cfg :name "me"})
+          b (tu/make-ws {:prefix "OPS" :config cfg :name "infra"})
+          id (:out (run-cli "session" "new" "--agent" "codex" "--root" a))]
+      (is (re-matches #"codex-\d{8}-\d{4}-[0-9a-f]{4}" id))
+      (is (= :live (:state (session/read-session id))))
+      (is (= 1 (:exit (run-cli "session" "new" "--agent" "Bad Agent"))))
+      (let [t1 (add! a "a") o1 (add! b "b")]
+        (run-cli "claim" "--root" a t1 "--by" id)
+        (run-cli "lock" "take" "staging-1" "--root" a "--by" id)
+        (run-cli "lock" "take" "staging-2" "--root" b "--by" id)
+        (run-cli "lock" "take" "staging-3" "--root" b "--by" "other-1")
+        (testing "an unknown --by is recorded with agent other"
+          (is (= "other" (:agent (session/read-session "other-1")))))
+        (is (= #{"me" "infra"} (set (map :name (:workspaces (session/read-session id))))))
+        (let [l (json/parse-string (:out (run-cli "session" "list" "--root" a "--json")) true)]
+          (is (some #(= id (:id %)) l))
+          (is (= [(str t1 " -")] (:items (first (filter #(= id (:id %)) l))))))
+        ;; A queue entry of this session, as a background waiter would leave it.
+        (fs/create-dirs (fs/path a "locks" ".queue"))
+        (spit (str (fs/path a "locks" ".queue" (str "1-" id ".edn"))) (pr-str {:resources ["staging-3"] :by id}))
+        (let [r (run-cli "session" "end" "--by" id "--root" a)]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/includes? (:out r) "released: staging-1, staging-2"))
+          (is (str/includes? (:out r) (str "still in progress: " t1 " (me)")))
+          (is (str/includes? (:out r) "left the queue: 1")))
+        (is (empty? (locks a)) "its locks in every workspace")
+        (is (= ["staging-3"] (locks b)) "only its own locks")
+        (is (empty? (tu/queue-files (fs/path a "locks"))))
+        (is (= :ended (:state (session/read-session id))))
+        (is (fs/exists? (fs/path a "in-progress" (str t1 ".md"))) "items stay where they are")
+        (is (str/includes? (:out (run-cli "doctor" "--root" a)) (str "session " id " has ended but still claims " t1)))
+        (is (fs/exists? (fs/path b "open" (str o1 ".md"))))))))
+
+(deftest several-workspaces
+  (tu/with-isolated-config
+    (let [me (tu/make-ws {:name "me"})
+          infra (tu/make-ws {:prefix "OPS" :name "infra"})
+          o1 (add! infra "infra job")
+          t1 (add! me "waits on infra" "--waits-on" o1)
+          _ (add! me "free")]
+      (testing "--workspace and ids that pick their workspace"
+        (is (= "OPS1" (first (str/split (:out (run-cli "list" "--workspace" "infra")) #"\s+"))))
+        (is (str/includes? (:out (run-cli "show" "OPS1" "--root" me)) "### OPS1 - infra job"))
+        (is (str/includes? (:out (run-cli "path" "ops1")) (str (fs/path "open" "OPS1.md"))))
+        (is (= 1 (:exit (run-cli "show" "XYZ1" "--root" me))) "an unknown prefix stays here: no such item"))
+      (testing "a cross-workspace wait holds the item back until the other item is done"
+        (is (str/includes? (:out (run-cli "list" "--root" me)) "[waits on OPS1]"))
+        (is (= 2 (:exit (run-cli "claim" t1 "--root" me "--by" "s-1"))))
+        (run-cli "done" o1 "--result" "ok" "--root" me "--by" "s-1")
+        (is (zero? (:exit (run-cli "claim" t1 "--root" me "--by" "s-1")))))
+      (testing "--all-workspaces"
+        (let [l (json/parse-string (:out (run-cli "list" "--all-workspaces" "--root" me "--all" "--json")) true)]
+          (is (= #{"me" "infra"} (set (map :workspace l)))))
+        (is (re-find #"(?m)^infra\s+OPS1\s+done" (:out (run-cli "list" "--all-workspaces" "--all"))))
+        (let [st (:out (run-cli "status" "--all-workspaces"))]
+          (is (str/includes? st "== me"))
+          (is (str/includes? st "== infra")))
+        (add! infra "second")
+        (is (= ["T2" "OPS2"] (map #(second (str/split % #"\s+")) (str/split-lines (:out (run-cli "next" "-n" "5" "--all-workspaces"))))))
+        (is (zero? (:exit (run-cli "doctor" "--all-workspaces"))) (:out (run-cli "doctor" "--all-workspaces"))))
+      (testing "doctor: a wait on an unknown workspace"
+        (let [f (str (fs/path me "open" (str (add! me "bad wait" "--waits-on" "T2") ".md")))]
+          (spit f (str/replace (slurp f) "Waits on:** T2" "Waits on:** ZZ9")))
+        (is (str/includes? (:out (run-cli "doctor" "--root" me)) "waits on ZZ9, in an unknown workspace"))))))
+
+(deftest move-between-workspaces
+  (tu/with-isolated-config
+    (let [me (tu/make-ws {:name "me" :config {:resources {:static ["staging-1"]}}})
+          infra (tu/make-ws {:prefix "OPS" :name "infra"})
+          a (add! me "movable" "--needs" "nothing")
+          b (add! me "waits on movable" "--waits-on" a)
+          c (add! me "needs a resource" "--resources" "staging-1")]
+      (let [r (run-cli "move" a "--to" "infra" "--root" me)]
+        (is (zero? (:exit r)))
+        (is (str/includes? (:out r) "draft only"))
+        (is (fs/exists? (fs/path me "open" "T1.md")) "a draft writes nothing"))
+      (is (= 1 (:exit (run-cli "move" c "--to" "infra" "--apply" "--root" me))) "unknown resource in the target")
+      (is (= 1 (:exit (run-cli "move" a "--to" "nowhere" "--apply" "--root" me))))
+      (let [r (run-cli "move" a "--to" "infra" "--apply" "--root" me)]
+        (is (zero? (:exit r)) (:err r))
+        (is (str/includes? (:out r) "T1 -> OPS1 (infra)")))
+      (let [new (slurp (str (fs/path infra "open" "OPS1.md")))
+            old-path (:out (run-cli "path" "T1" "--root" me))]
+        (is (str/starts-with? new "### OPS1 - movable"))
+        (is (str/includes? new "Moved from:** T1"))
+        (is (str/includes? new "Needs from the user:** nothing"))
+        (is (str/includes? old-path "dropped"))
+        (is (str/includes? (slurp old-path) "Moved to:** OPS1"))
+        (is (str/includes? (slurp old-path) "moved to OPS1")))
+      (testing "waits follow the move"
+        (is (str/includes? (:out (run-cli "list" "--root" me)) "[waits on OPS1]"))
+        (run-cli "done" "OPS1" "--result" "ok" "--root" me)
+        (is (not (str/includes? (:out (run-cli "list" "--root" me)) "[waits on")))
+        (is (zero? (:exit (run-cli "claim" b "--root" me "--by" "s-1")))))
+      (testing "an in-progress item does not move"
+        (is (= 3 (:exit (run-cli "move" b "--to" "infra" "--apply" "--root" me))))))))
+
+(deftest agent-docs-and-agents-md
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:name "me"})
+          md (slurp (str (fs/path root "AGENTS.md")))]
+      (doseq [a ["Claude Code" "Codex CLI" "GitHub Copilot CLI" "opencode"]]
+        (is (str/includes? md (str "| " a " |")) a))
+      (is (str/includes? md "CLAUDE_CODE_SESSION_ID"))
+      (is (str/includes? md "--timeout 4m"))
+      (is (= "@AGENTS.md" (str/trim (slurp (str (fs/path root "CLAUDE.md"))))))
+      (is (fs/exists? (fs/path root ".github" "copilot-instructions.md")))
+      (doseq [g ["commit" "push" "open-mr" "merge" "move-item" "approve-mr" "force-push" "secrets"]]
+        (is (str/includes? md (str "`" g "`")) g))
+      (let [r (run-cli "agent" "docs" "codex")]
+        (is (zero? (:exit r)))
+        (is (str/includes? (:out r) "~/.codex/AGENTS.md"))
+        (is (str/includes? (:out r) (str "- me: " root)))
+        (is (str/includes? (:out r) "--timeout 4m")))
+      (is (str/includes? (:out (run-cli "agent" "docs" "claude")) "run_in_background")))))
+
+(deftest resources-count-waiters
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          q (fs/path root "locks" ".queue")]
+      (run-cli "lock" "take" "staging-1" "--root" root "--by" "h-1")
+      (fs/create-dirs q)
+      ;; A live waiter (this process) and a stale one (a pid that is not running).
+      (spit (str (fs/path q "1-w-1.edn")) (pr-str {:resources ["staging-1"] :by "w-1" :host (taskdock.util/hostname) :pid (taskdock.util/pid)}))
+      (spit (str (fs/path q "2-w-2.edn")) (pr-str {:resources ["staging-1"] :by "w-2" :host (taskdock.util/hostname) :pid 999999999}))
+      (is (str/includes? (:out (run-cli "doctor" "--root" root)) "stale queue entry"))
+      (is (re-find #"staging-1\s+held.*1 waiting" (:out (run-cli "resources" "--root" root))))
+      (is (= ["1-w-1.edn"] (tu/queue-files (fs/path root "locks"))) "the stale entry is gone")
+      (testing "a taker without --wait yields to an older waiter too"
+        (run-cli "lock" "release" "staging-1" "--root" root "--by" "h-1")
+        (let [r (run-cli "lock" "take" "staging-1" "--root" root "--by" "h-2")]
+          (is (= 2 (:exit r)))
+          (is (str/includes? (:err r) "queued behind w-1")))))))

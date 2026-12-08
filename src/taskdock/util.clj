@@ -127,6 +127,25 @@
       (boolean (and h (.isAlive h))))
     (catch Exception _ false)))
 
+(defn process-start
+  "When process p started, as a string, or nil if it is gone or the platform will not say.
+  Stored next to a pid so a pid the OS has reused for a new process is not taken for the old one."
+  [p]
+  (try
+    (some-> (.orElse (java.lang.ProcessHandle/of (long p)) nil)
+            .info .startInstant (.orElse nil) str)
+    (catch Exception _ nil)))
+
+(defn process-alive?
+  "true when process p runs and, if start is known, is the same process that started then."
+  [p start]
+  (and (pid-alive? p)
+       (or (nil? start)
+           (let [now-start (process-start p)]
+             (or (nil? now-start) (= now-start start))))))
+
+(defn epoch-ms [] (System/currentTimeMillis))
+
 (defn windows? []
   (str/starts-with? (str/lower-case (System/getProperty "os.name" "")) "windows"))
 

@@ -8,9 +8,13 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [taskdock.admin :as admin]
+            [taskdock.agents :as agents]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
-            [taskdock.util :as u]))
+            [taskdock.ids :as ids]
+            [taskdock.move :as move]
+            [taskdock.util :as u]
+            [taskdock.workspaces :as wss]))
 
 ;; Flags every command takes. Specs use babashka.cli's format; :desc feeds the help text.
 (def global-spec
@@ -43,7 +47,8 @@
 
 ;; Every command, in help order. :cmd is the words that name it (one or two), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
-;; without a workspace (init makes one).
+;; without a workspace (init makes one). :id-arg means its first positional arg is an item id,
+;; which may pick the workspace (an id with another registered workspace's prefix, spec 4.1).
 (def commands
   [;; items: lifecycle
    {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R] [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T] [--done T] [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]... [--apply]"
@@ -58,43 +63,43 @@
                   :include (many "append blocks/<name>.md to the prompt; repeatable")}
                  apply-spec)}
    {:cmd ["claim"] :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T] [--apply]"
-    :desc "claim the first ready item (or ID); prints its path" :run cmd/claim
+    :desc "claim the first ready item (or ID); prints its path" :run cmd/claim :id-arg true
     :spec (merge filter-spec wait-spec apply-spec
                  {:start (b "also lock its resources (start) in the same call")
                   :why (s "why, for the lock bodies")})}
    {:cmd ["start"] :group "Items: lifecycle" :usage "start ID [--wait] [--timeout D]"
-    :desc "lock every resource of the item, all or nothing" :run (later 2) :spec wait-spec}
+    :desc "lock every resource of the item, all or nothing" :run cmd/start :id-arg true :spec wait-spec}
    {:cmd ["ask"] :group "Items: lifecycle" :usage "ask ID --note T" :desc "phase asking; notify the user"
-    :run (later 2) :spec {:note (s "what you ask")}}
+    :run cmd/ask :id-arg true :spec {:note (s "what you ask")}}
    {:cmd ["await-approval"] :group "Items: lifecycle" :usage "await-approval ID --note T"
-    :desc "phase approval; notify the user" :run (later 2) :spec {:note (s "what waits for a yes")}}
+    :desc "phase approval; notify the user" :run cmd/await-approval :id-arg true :spec {:note (s "what waits for a yes")}}
    {:cmd ["done"] :group "Items: lifecycle" :usage "done ID --result T [--apply]"
-    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :spec (merge {:result (s "what changed, links, what is left")} apply-spec)}
+    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true :spec (merge {:result (s "what changed, links, what is left")} apply-spec)}
    {:cmd ["block"] :group "Items: lifecycle" :usage "block ID --reason T [--apply]"
-    :desc "to blocked; release its locks" :run cmd/block :spec (merge {:reason (s "what it waits on")} apply-spec)}
+    :desc "to blocked; release its locks" :run cmd/block :id-arg true :spec (merge {:reason (s "what it waits on")} apply-spec)}
    {:cmd ["unblock"] :group "Items: lifecycle" :usage "unblock ID [--apply]" :desc "blocked to open"
-    :run cmd/unblock :spec apply-spec}
+    :run cmd/unblock :id-arg true :spec apply-spec}
    {:cmd ["release"] :group "Items: lifecycle" :usage "release ID [--apply]"
-    :desc "give a claimed item back: to open; release its locks" :run cmd/release :spec apply-spec}
+    :desc "give a claimed item back: to open; release its locks" :run cmd/release :id-arg true :spec apply-spec}
    {:cmd ["drop"] :group "Items: lifecycle" :usage "drop ID --result T [--apply]"
-    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :spec (merge {:result (s "why")} apply-spec)}
+    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true :spec (merge {:result (s "why")} apply-spec)}
    {:cmd ["grant"] :group "Items: lifecycle" :usage "grant ID GATES [--note T] [--apply]"
-    :desc "record gates the user granted ahead for this item" :run (later 2) :spec (merge {:note (s "the user's words")} apply-spec)}
+    :desc "record gates the user granted ahead for this item" :run cmd/grant :id-arg true :spec (merge {:note (s "the user's words")} apply-spec)}
    {:cmd ["move"] :group "Items: lifecycle" :usage "move ID --to WORKSPACE [--apply]"
-    :desc "move an open or blocked item to another workspace" :run (later 2) :spec (merge {:to (s "target workspace")} apply-spec)}
+    :desc "move an open or blocked item to another workspace" :run move/move :id-arg true :spec (merge {:to (s "target workspace")} apply-spec)}
    ;; items: content
-   {:cmd ["show"] :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :spec {}}
-   {:cmd ["path"] :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :spec {}}
+   {:cmd ["show"] :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
+   {:cmd ["path"] :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
    {:cmd ["depend"] :group "Items: content" :usage "depend ID --on IDS | --off IDS [--apply]"
-    :desc "add ids to, or remove them from, Waits on" :run cmd/depend
+    :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
     :spec (merge {:on (many "ids to wait on") :off (many "ids to stop waiting on")} apply-spec)}
    {:cmd ["link"] :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--apply]"
-    :desc "add ticket and MR refs to Related" :run cmd/link
+    :desc "add ticket and MR refs to Related" :run cmd/link :id-arg true
     :spec (merge {:ticket (many "ticket ref; repeatable") :mr (many "merge request ref; repeatable")} apply-spec)}
    {:cmd ["set"] :group "Items: content" :usage "set ID NAME VALUE [--apply]" :desc "set an extra field"
-    :run cmd/set-field :spec apply-spec}
+    :run cmd/set-field :id-arg true :spec apply-spec}
    {:cmd ["unset"] :group "Items: content" :usage "unset ID NAME [--apply]" :desc "remove an extra field"
-    :run cmd/unset-field :spec apply-spec}
+    :run cmd/unset-field :id-arg true :spec apply-spec}
    ;; views
    {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
     :desc "the overview to read when you come back" :run cmd/status
@@ -122,11 +127,11 @@
    {:cmd ["resources"] :group "Resources and locks" :usage "resources" :desc "every known resource: free or held" :run cmd/resources :spec {}}
    ;; sessions
    {:cmd ["session" "new"] :group "Sessions" :usage "session new --agent A" :desc "print a fresh session id"
-    :run (later 2) :spec {:agent (s "claude, codex, copilot, opencode or other")}}
+    :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode or other")}}
    {:cmd ["session" "list"] :group "Sessions" :usage "session list [--all-workspaces]" :desc "live sessions"
-    :run (later 2) :spec {:all-workspaces (b "every registered workspace")}}
+    :run cmd/session-list :spec {:all-workspaces (b "every registered workspace")}}
    {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries"
-    :run (later 2) :spec {}}
+    :run cmd/session-end :spec {}}
    ;; workspace and agents
    {:cmd ["init"] :group "Workspace and agents" :usage "init DIR [--prefix P] [--items files|tickets] [--adapter A] [--name N] [--force]"
     :desc "create a workspace" :run admin/init :no-ws true
@@ -139,7 +144,7 @@
    {:cmd ["import"] :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
     :run admin/import-root :spec {}}
    {:cmd ["agent" "docs"] :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
-    :run (later 2) :spec {}}
+    :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
    {:cmd ["agent" "spawn"] :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
     :desc "start N agent sessions" :run (later 3) :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])
 
@@ -246,6 +251,16 @@ another --by claimed it); 4 needs a manual fix.")
             (let [ucfg (config/user-config)
                   found (when-not (:no-ws c) (config/find-workspace opts ucfg))
                   ws (when found (config/load-workspace (:root found) ucfg found))
+                  ;; An id from another registered workspace selects that workspace for this
+                  ;; one command (spec 4.1). `26` and ids with this workspace's prefix stay here.
+                  ws (or (when (:id-arg c)
+                           (let [k (some-> (first pargs) ids/parse-key)]
+                             (when (and (= :file (:kind k))
+                                        (not= (:project k) (some-> ws config/prefix)))
+                               (when-let [f (wss/for-id ucfg (first pargs))]
+                                 (config/load-workspace (:root f) ucfg f)))))
+                         ws)
+                  ws (some-> ws (wss/with-prefixes ucfg))
                   _ (doseq [w (:warnings ws)] (u/warn! (str "warning: " w)))
                   ;; config and doctor must work on a broken workspace: they report the problem
                   ;; instead of stopping on it.

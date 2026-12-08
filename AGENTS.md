@@ -23,12 +23,17 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | `cli` | dispatch, flag splitting, help, exit codes; the command table |
 | `commands` | item, view and lock commands |
 | `admin` | init, config, doctor, import, the workspace AGENTS.md |
+| `agents` | per-agent facts, the AGENTS.md agent table, `agent docs` |
+| `move` | `move` between file-backed workspaces |
 | `config` | user config, registry, finding the workspace, config checks, resources |
 | `ids` | ids, keys, ranges, order (pure) |
 | `item` | the item format, byte-exact round trip (pure) |
 | `deps` | waits, readiness, cycles, filters (pure) |
 | `store.files` | file-backed store: states, atomic moves, new ids, rewrites |
-| `lock` | locks, all or nothing, waiting |
+| `lock` | locks, all or nothing, waiting (with the fair queue) |
+| `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
+| `session` | session files in the user state folder, keep-place queue times |
+| `workspaces` | the registry, ids that pick their workspace, cross-workspace lookups |
 | `watch` | blocking wait on the native file watcher |
 | `fsx` | create-exclusive, atomic rename and rewrite, Windows retries |
 | `gates` | approval gate lists |
