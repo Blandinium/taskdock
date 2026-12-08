@@ -42,7 +42,11 @@
         ;; Wait until the waiter says it waits, then release.
         (loop [i 0] (when (and (< i 100) (not (str/includes? (slurp (str (fs/path root "locks" "staging-2"))) "holder-1")))
                       (Thread/sleep 50) (recur (inc i))))
-        (Thread/sleep 1500)
+        ;; Give the waiter time to arm its watch, so the release below tests the event path.
+        ;; A release before that is caught by the recheck instead, and then the time measured
+        ;; is the watcher's startup: PowerShell alone takes 3-5 s to start on Windows.
+        (Thread/sleep (if (str/starts-with? (str/lower-case (System/getProperty "os.name")) "windows")
+                        7000 1500))
         (is (not (fs/exists? (fs/path root "locks" "staging-1"))) "no partial hold while waiting")
         (let [t0 (System/currentTimeMillis)]
           (run-cli "lock" "release" "staging-2" "--root" root "--by" "holder-1")
