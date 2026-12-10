@@ -229,6 +229,13 @@
           (check! "ticket note" #(expect! (str/includes? (run! "note" ref "--text" "A *plain* note")
                                                        "#note_")
                                          "no note URL"))
+          (check! "ticket edit" #(expect! (str/includes? (run! "edit" ref "--title" "Write check, edited"
+                                                               "--text" "New\n\n*text*")
+                                                         " edited: ")
+                                           "no edited line"))
+          (check! "ticket edit again is a no-op"
+                  #(expect! (str/includes? (run! "edit" ref "--text" "New\n\n*text*") "Nothing to do")
+                            "not a no-op"))
           (doseq [user ["bob" "me" "none"]]
             (check! (str "ticket assign " user) #(run! "assign" ref user)))
           (doseq [status ["in progress" "blocked" "closed" "open" "closed"]]

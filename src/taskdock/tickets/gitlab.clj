@@ -1,5 +1,6 @@
 (ns taskdock.tickets.gitlab
-  "GitLab issues adapter for reading issues and planning, applying and verifying ticket writes. Auth: the `PRIVATE-TOKEN` header.
+  "GitLab issues adapter for reading issues and planning, applying and verifying ticket writes
+  (create, note, edit, status, assign). Auth: the `PRIVATE-TOKEN` header.
 
   `:base-url` is the GitLab web root (`https://gitlab.example.com`); the API is under `/api/v4`.
   `:query` is a map of `/issues` parameters. With `\"project_id\"` it reads that project's
@@ -146,6 +147,26 @@
     {:before (not-empty (str/join ", " (map :username current))) :after (:username user)
      :noop? (= ids (mapv :id current)) :body {:assignee_ids ids}}))
 
+(defn- lf
+  "s with LF line breaks. A description saved from a browser form can hold CRLF."
+  [s]
+  (str/replace (str s) #"\r\n?" "\n"))
+
+(defn- edit-plan
+  "Plan a new title (new-title) and/or a new description (text), sent as it is. A field that is
+  not given, or already has that value, is not sent; with neither to send the plan is a no-op.
+  Line endings do not count as a change (see lf)."
+  [{:keys [new-title text]} issue]
+  (let [title? (and new-title (not= new-title (:title issue)))
+        text? (and text (not= (lf text) (lf (:description issue))))
+        body (cond-> {}
+               title? (assoc :title new-title)
+               text? (assoc :description text))]
+    (cond-> {:before-title (:title issue) :before-text (lf (:description issue))
+             :body body :noop? (empty? body)}
+      title? (assoc :after-title new-title)
+      text? (assoc :after-text text))))
+
 (defn- plan-write [cfg c {:keys [op ref project type target] :as req}]
   (if (= :create op)
     (do
@@ -160,6 +181,7 @@
           plan (assoc req :title (:title issue))]
       (case op
         :note plan
+        :edit (merge plan (edit-plan req issue))
         :status (merge plan (status-plan cfg issue target))
         :assign (merge plan (assignee-plan cfg c issue target))))))
 
@@ -191,6 +213,11 @@
               result {:ref ref :url (:web_url issue)}]
           (case op
             :create (when (= num (:iid issue)) result)
+            ;; Only the fields sent are checked; the description compares without line endings.
+            :edit (when (and (or (not (contains? body :title)) (= (:title body) (:title issue)))
+                             (or (not (contains? body :description))
+                                 (= (lf (:description body)) (lf (:description issue)))))
+                    result)
             :status (when (and (= gitlab-state (:state issue))
                                (= gitlab-status-labels (set (status-labels cfg (:labels issue)))))
                       (assoc result :status after))
@@ -203,6 +230,7 @@
   (let [c (delay (client cfg))
         dp (:project cfg)]
     {:kind :gitlab
+     :ops #{:create :note :edit :status :assign}
      :plan-write (fn [req] (plan-write cfg @c req))
      :apply-write (fn [plan] (apply-write cfg @c plan))
      :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))

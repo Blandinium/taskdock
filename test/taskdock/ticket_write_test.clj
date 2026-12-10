@@ -717,6 +717,10 @@
       [200 (swap! state
                   (fn [current]
                     (cond-> current
+                      (:title json) (assoc :title (:title json))
+                      ;; Stored with CRLF, as a description saved from a browser form can be.
+                      (:description json) (assoc :description
+                                                 (str/replace (:description json) "\n" "\r\n"))
                       (:state_event json) (assoc :state (if (= "close" (:state_event json))
                                                          "closed" "opened"))
                       (:remove_labels json) (update :labels #(filterv (complement
@@ -773,7 +777,23 @@
           (is (= "closed" (:state @state)))
           (is (= ["taskdock"] (:labels @state)))
           (run! "status" ref "open")
-          (is (= "opened" (:state @state))))))))
+          (is (= "opened" (:state @state)))
+          (testing "edit"
+            (let [edit ["edit" ref "--title" "New title" "--text" "## Goal\n\nSee #7."]
+                  puts #(filterv (comp #{:put} :method) @(:requests srv))
+                  before (count (puts))
+                  draft (apply ticket root edit)]
+              (is (= 0 (:exit draft)))
+              (is (str/includes? (:out draft) "Title: Example -> New title"))
+              (is (str/includes? (:out draft) "Current description:\nExample description"))
+              (is (= before (count (puts))))
+              (is (str/includes? (apply run! edit) (str ref " edited: ")))
+              (is (= {:title "New title" :description "## Goal\n\nSee #7."}
+                     (:json (last (puts)))))
+              (is (str/includes? (apply run! edit) "Nothing to do"))
+              (is (= (inc before) (count (puts))))
+              (run! "edit" ref "--title" "Third")
+              (is (= {:title "Third"} (:json (last (puts))))))))))))
 
 (defn- jira-edit-handler
   "A Jira Cloud issue PROJ-1 whose summary and description can be read and replaced. The saved

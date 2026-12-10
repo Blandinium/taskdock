@@ -304,7 +304,7 @@ Not shown: 9.1 1
 
 ### Write to a ticket
 
-Five commands write to a ticket: `ticket create`, `ticket edit` (Jira, Redmine, GitHub), `ticket status`,
+Five commands write to a ticket: `ticket create`, `ticket edit`, `ticket status`,
 `ticket assign` and `ticket note`. Each works in two steps. Without `--apply` it reads the live ticket and prints
 the exact change as a draft, and writes nothing. With `--apply` it writes, but only when every
 gate the write needs is passed, in one of two ways:
@@ -927,7 +927,7 @@ taskdock ticket note REF (--text T | --text-file F) [--item ID] [--apply] [--app
 
 #### `ticket edit`
 
-Draft or replace a ticket's title or description (Jira, Redmine, GitHub).
+Draft or replace a ticket's title or description.
 
 ```text
 taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--apply] [--approved WORDS]
@@ -1457,8 +1457,7 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   `--text-file`), or both. It needs `ticket-update`. The draft shows the current and the new
   description, on Cloud rendered as Markdown-like text. A field that already has that value is
   not sent; with nothing to change the command exits 0 and writes nothing. The read-back
-  compares the text, so Jira may split or join text nodes. GitLab refuses `ticket edit` with
-  exit 1.
+  compares the text, so Jira may split or join text nodes.
 - **Your tickets** (no `:query`): assigned to you and not done.
 
 ### Redmine
@@ -1537,6 +1536,10 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   and keeps the users whose username contains USER.
 - **Create.** `--project` is the project path (default `:project`). There is no type: `--type`
   exits 1.
+- **Edit.** `ticket edit REF` replaces the title (`--title`), the description (`--text` or
+  `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
+  conversion. A field that already has that value is not sent; with nothing to change the
+  command exits 0 and writes nothing. The comparison and the read-back ignore line endings.
 - **Your tickets** (no `:query`): open issues assigned to you.
 
 ### Git hosts
