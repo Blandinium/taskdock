@@ -211,11 +211,335 @@ LOCKS (1)
 
 ## Linking tickets
 
-_To be written._
+Items mention tickets; they do not live in them. An item may name no ticket, one or several,
+and several items may name one ticket. With a ticket system set up, taskdock shows each item's
+tickets with their live state, lists the tickets you have open, and can write to a ticket for
+you: create one, comment, change its status or its assignee. This walkthrough uses Jira Cloud;
+see [Adapters](#adapters) for Redmine, GitHub and GitLab.
+
+### Set it up
+
+Make an API token in your Atlassian account settings and put it in a file, alone on the first
+line. Then add a `:tickets` map to the workspace `config.edn`:
+
+```clojure
+:tickets {:adapter :jira
+          :base-url "https://example.atlassian.net"
+          :token-file "~/tokens/jira.token"
+          :email "alice@example.com"   ; Jira Cloud only; or :email-cmd ["git" "config" "user.email"]
+          :query "project = \"PROJ\" AND statusCategory != Done ORDER BY Rank"
+          :create {:project "PROJ" :type "Task"}}
+```
+
+- The token never goes on the command line. Instead of `:token-file` you can name an
+  environment variable that holds it: `:token-env "JIRA_TOKEN"`.
+- Jira Cloud logs in with your email and the token. For Jira Data Center, use a personal access
+  token and leave out `:email`.
+- `:query` is plain JQL: the tickets `taskdock tickets` shows, in its order. Quote the project
+  key: a key such as `IN` or `AND` is a JQL keyword. Without a query, taskdock shows the open
+  tickets assigned to you.
+- `:create` holds the defaults for `ticket create`.
+
+### Link a ticket to an item
+
+`link` adds a ticket to the item's `Related` line. It checks the ticket first and refuses one
+the server does not know:
+
+```sh
+$ taskdock link T1 --ticket PROJ-123
+~/todo/open/T1.md
+$ taskdock link T1 --ticket PROJ-999
+taskdock: PROJ-999: no such ticket
+```
+
+A ticket key in the title or in any field counts too, not only in `Related`; the prompt is not
+read. `refs` shows them all with their live state:
+
+```sh
+$ taskdock refs T1
+PROJ-123  ticket  In Progress  Login times out after 30 s  https://example.atlassian.net/browse/PROJ-123
+```
+
+### See your tickets
+
+`tickets` runs the query and groups the tickets by version (the Jira fix version), each with the
+items that mention it:
+
+```sh
+$ taskdock tickets
+## 9.0: 2 open
+
+| Ticket | Status | Last note | Items | Subject |
+|---|---|---|---|---|
+| PROJ-123 | In Progress | 2026-12-08 Bob Smith | T1 | Login times out after 30 s |
+| PROJ-124 | To Do | - | - | Export drops the last row |
+
+## 9.1: 1 open
+
+| Ticket | Status | Last note | Items | Subject |
+|---|---|---|---|---|
+| PROJ-125 | To Do | - | - | Upgrade the HTTP client library |
+
+## Items whose tickets are all done or closed: 0
+```
+
+A ticket with no item is work nobody has queued yet. The last part lists live items whose
+tickets are all closed: candidates to close. taskdock never closes them itself.
+
+`--versions` picks versions; a version with no tickets still gets a header. Answers are cached
+for two minutes (`:cache :max-age`):
+
+```sh
+$ taskdock tickets --versions 9.0,9.2
+(cached 0m ago)
+
+## 9.0: 2 open
+...
+## 9.2: 0 open
+
+Not shown: 9.1 1
+...
+```
+
+### Write to a ticket
+
+Four commands write to a ticket: `ticket create`, `ticket status`, `ticket assign` and
+`ticket note`. Each works in two steps. Without `--apply` it reads the live ticket and prints
+the exact change as a draft, and writes nothing. With `--apply` it writes, but only when every
+gate the write needs is passed, in one of two ways:
+
+- `--item ID` names the item the session works on, the item names the ticket, and you granted
+  the gate for that item (see [Grants](#grants)); or
+- `--approved "..."` carries your yes, in your words.
+
+Here a Claude Code session works on T1. You granted it `ticket-update` and `ticket-note` for
+T1 when it asked its questions:
+
+```sh
+$ taskdock grant T1 ticket-update,ticket-note --note "alice: you may move and comment on PROJ-123" --by claude-20261210-1608-a744
+~/todo/in-progress/T1.md
+```
+
+It finds a second bug on the way and drafts a ticket for it. `--related` ends the description
+with a `Related:` line, and `--item` adds the new ticket to T1's `Related` once it exists:
+
+```sh
+$ taskdock ticket create --title "Export drops the last row on empty files" \
+    --text "Seen while fixing T1. Exporting an empty file drops the header row." \
+    --related PROJ-123 --item T1 --by claude-20261210-1608-a744
+Draft
+Create: Export drops the last row on empty files
+Project: PROJ
+Type: Task
+Labels: none
+Description:
+Seen while fixing T1. Exporting an empty file drops the header row.
+
+Related: PROJ-123
+Gates:
+ticket-create: not granted
+```
+
+A new ticket is seen by the whole team, so `ticket-create` cannot be granted ahead. The session
+shows you the draft and asks. Without your yes, `--apply` refuses:
+
+```sh
+$ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744 --apply
+taskdock: missing or forbidden gates: ticket-create
+$ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744 --apply \
+    --approved "yes, create the export ticket"
+PROJ-126 https://example.atlassian.net/browse/PROJ-126
+~/todo/in-progress/T1.md
+```
+
+The status change is covered by the grant. In Jira a status changes through a workflow
+transition; taskdock finds the one that reaches the status you name:
+
+```sh
+$ taskdock ticket status PROJ-123 "In Review" --item T1 --by claude-20261210-1608-a744
+Draft
+PROJ-123 — Login times out after 30 s
+Status: In Progress -> In Review
+Gates:
+ticket-update: granted
+$ taskdock ticket status PROJ-123 "In Review" --item T1 --by claude-20261210-1608-a744 --apply
+PROJ-123 status: In Review
+```
+
+`assign` takes a name the ticket system knows, `me`, or `none`. `--note` posts a comment with
+the change, so it needs `ticket-note` too:
+
+```sh
+$ taskdock ticket assign PROJ-123 bob --note "Ready for review: the fix is in server!2701." \
+    --item T1 --by claude-20261210-1608-a744
+Draft
+PROJ-123 — Login times out after 30 s
+Assignee: Alice Example -> Bob Smith
+Comment:
+Ready for review: the fix is in server!2701.
+Gates:
+ticket-update: granted
+ticket-note: granted
+$ taskdock ticket assign PROJ-123 bob --note "Ready for review: the fix is in server!2701." \
+    --item T1 --by claude-20261210-1608-a744 --apply
+PROJ-123 assignee: Bob Smith
+Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=200#comment-200
+```
+
+```sh
+$ taskdock ticket note PROJ-123 --text "Fixed: the session timeout now comes from config." \
+    --item T1 --by claude-20261210-1608-a744
+Draft
+PROJ-123 — Login times out after 30 s
+Comment:
+Fixed: the session timeout now comes from config.
+Gates:
+ticket-note: granted
+$ taskdock ticket note PROJ-123 --text "Fixed: the session timeout now comes from config." \
+    --item T1 --by claude-20261210-1608-a744 --apply
+Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=201#comment-201
+```
+
+After each write taskdock reads the ticket back to check the change took. Every applied write
+gets a line in `writes.log` in the workspace: the time, the session, the item, the ticket, the
+change, and the grant or your words. The item now names both tickets:
+
+```sh
+$ taskdock show T1
+### T1 - Fix login timeout (9.0)
+
+- **Added:** 2026-12-10
+- **Claimed:** claude-20261210-1608-a744, 2026-12-10 16:08
+- **Granted:** ticket-update, ticket-note (2026-12-10: alice: you may move and comment on PROJ-123)
+- **Related:** PROJ-123, PROJ-126
+...
+```
+
+Item commands such as `done` never write to a ticket. A session runs a `ticket` command when
+the work calls for it, and a grant covers only the tickets the item names.
 
 ## Concepts
 
-_To be written._
+Every command and flag is in the [Command reference](#command-reference); this section says
+what the parts are and how they fit.
+
+### Workspaces
+
+A workspace is a folder of items with a `config.edn`, made by `taskdock init`. Its locks folder
+(`:locks-dir`) holds the locks; it may sit inside the workspace or be shared. A command finds its
+workspace from `--root DIR`, `--workspace NAME`, the environment variables `TASKDOCK_ROOT` and
+`TASKDOCK_WORKSPACE`, a `.taskdock.edn` file in the current folder or a parent, or
+`:default-workspace` in your user config, in that order. `taskdock config` shows which one won.
+
+### Items
+
+An item is one piece of work for one agent session: a Markdown file with a title, a few fields
+and a prompt. The prompt must stand on its own, since the session that runs it shares neither
+your context nor the memory of the session that wrote it. The fields are `Added`, `Related`,
+`Waits on`, `Resources`, `Needs from the user` and `Done when`; taskdock adds lines such as
+`Claimed`, `Phase` and `Result` as the item moves. You may edit an item's text by hand, but
+never move, rename or create item files by hand.
+
+### Tickets and refs
+
+A ref is a ticket key (`PROJ-123`, `#123`, `owner/repo#123`) or a merge-request ref
+(`server!123`, a merge-request URL) in an item's title or fields. Refs link items and tickets
+loosely: taskdock reads their live state (`refs`, `tickets`, `mrs`) but a ticket never owns an
+item. See [Linking tickets](#linking-tickets).
+
+### States
+
+The folder an item is in is its state: `open/`, `in-progress/`, `blocked/`, `done/YYYY-MM/` or
+`dropped/YYYY-MM/`. Each change of state is one atomic rename, so when two sessions claim one
+item, exactly one wins; the other gets exit 3.
+
+### Ids
+
+An id is the workspace prefix and a number: `T26`, `OPS7`. The prefix is set by
+`init --prefix` and never changes. Ids are never reused: each one leaves a marker in `ids/`,
+even when its item is dropped. You may type an id without the prefix or in any case (`26`,
+`t26`).
+
+### Waits
+
+`Waits on` lists the items that must be done or dropped before this one can start: `T52, T53`
+or a range `T73-T80`. An open item whose waits are all met is ready; `claim` without an id takes
+the first ready item, oldest id first. `Related` is context and never holds an item back. Set
+waits with `depend`, or with `add --waits-on` and `add --blocks`. taskdock warns about cycles.
+
+### Resources
+
+A resource is anything that only one session should use at a time: a test server, a shared
+clone, a device, an account. You list them in `:resources` (names, git repos under a folder, or
+a pattern), and an item names the ones it needs in its `Resources` line. An unknown name is an
+error, which catches typos. Names ignore case.
+
+### Locks
+
+A lock is a file in the locks folder, named after the resource, that says who holds it, for
+which item, since when and why. `start` locks all of an item's resources at once, or none of
+them, so a session never holds some while it waits for others. `--wait` blocks until it has
+them all, and waiters are served first come, first served. `done`, `block`, `release` and
+`drop` free the item's locks. Use `lock take` for anything outside an item.
+
+### Phases
+
+An item in progress has a phase that says what its session is doing: `asking` (waiting for
+your answers), `waiting-items` (its waits are not met yet), `waiting-locks`, `working`, or
+`approval` (waiting for your yes). `asking` and `approval` put the item under NEEDS YOU in
+`taskdock status`, and run `:notify-cmd` if you set one.
+
+### Agent sessions
+
+A session id says who acts: every command that changes something takes `--by`. An agent gets
+one from `taskdock session new --agent codex`, or uses its own session id when it has one; you
+use `:user :by` from the config. Sessions are kept in your state folder, not in a workspace, so
+one id works in every workspace. `taskdock session end` releases a session's locks and queue
+places everywhere and lists the items it still has in progress.
+
+### Gates
+
+A gate is an action an agent must not take on its own: commit, push, open a merge request,
+post on a ticket, deploy, and so on. Approval gates need your yes that names the action;
+forbidden gates (approve a merge request, force-push, break a lock, skip checks, handle
+secrets) are never done by an agent. The lists are written into the workspace `AGENTS.md`;
+`:gates` in the config changes them. taskdock cannot see what an agent does outside it, so it
+enforces gates only on its own ticket writes.
+
+### Grants
+
+A grant is a gate you allow ahead of time for one item, while the session asks its questions,
+so it can finish without stopping. Only grantable gates can be granted: by default `commit`,
+`push`, `deploy`, `ticket-update` and `ticket-note`. The session records your answer with
+`taskdock grant`, in your words, as a `Granted:` line in the item. A grant ends with the item.
+
+### Drafts
+
+Commands that change something outside the workspace show a draft first and act only with
+`--apply`: the `ticket` commands and `move`. A draft writes nothing and exits 0.
+
+### Blocks
+
+`blocks/` holds shared prompt text, such as "run the tests before you finish".
+`taskdock add --include NAME` appends `blocks/NAME.md` to the new item's prompt. (An item that
+is stuck on a person is in the blocked state instead: `taskdock block` puts it there and frees
+its locks, `unblock` makes it open again.)
+
+### Extra fields
+
+Items can carry your own fields, such as `Product` or `Area`. Declare them in `:fields` with
+an optional default, a required flag and a list of allowed values. Set them with
+`add --field NAME=VALUE`, `set` and `unset`; filter on them with `--where NAME=VALUE` in `list`,
+`next` and `claim`.
+
+### Several workspaces
+
+You can keep several workspaces, for example one per project and a personal one. `init --name`
+registers each in your user config. Each has its own prefix, so an id names its workspace:
+`taskdock show OPS7` works from anywhere. Workspaces that point `:locks-dir` at one folder
+share their locks, so a test server is one resource for all of them. `Waits on` may name items
+in other workspaces. `status`, `list`, `next`, `session list` and `doctor` take
+`--all-workspaces`, and `move` moves an open or blocked item to another workspace.
 
 ## Command reference
 
@@ -941,19 +1265,446 @@ The built-in agents:
 
 ## Adapters
 
-_To be written._
+taskdock talks to two kinds of server, both set in the workspace's `config.edn`:
+
+- a **ticket system** (`:tickets`): Jira, Redmine, GitHub issues or GitLab issues. `refs`,
+  `tickets` and `link` read from it; the `ticket` commands write to it.
+- a **git host** (`:git-host`): GitLab or GitHub. `refs`, `mrs` and the BLOCKED part of
+  `status` read merge request states from it. It is never written to.
+
+Both default to `{:adapter :none}`. Each can be set on its own. Run `taskdock config` to see
+the config in effect, and `taskdock doctor` to check it.
+
+### Tokens
+
+Every adapter takes its token from one of:
+
+- `:token-file "~/tokens/jira.token"`: the first line of the file (`~` works).
+- `:token-env "JIRA_TOKEN"`: an environment variable.
+
+When a key is set but the file cannot be read or the variable is empty, the command fails. Keep
+token files out of the workspace and out of git. taskdock removes tokens from its error
+messages, and never stores them in its cache or in `writes.log`.
+
+Which rights a token needs:
+
+| System | Read (`refs`, `tickets`, `mrs`, `link`) | Write (`ticket` commands) |
+|---|---|---|
+| Jira Cloud | an API token of an account that can browse the projects | the same token; the account needs Create, Add Comments, Transition and Assign Issues in the project |
+| Jira Data Center | a personal access token; it has the rights of its owner | same as Cloud |
+| Redmine | the API key from "My account"; the REST API must be enabled (Administration, Settings, API); the user's role needs View issues | the same key; the role needs Add issues, Add notes and Edit issues, and `assign` must be able to list the project's members |
+| GitHub | fine-grained token: Issues and Pull requests, read; classic: `repo` (or `public_repo`). Public repos work without a token, at a low rate limit | fine-grained: Issues, read and write |
+| GitLab | `read_api` | `api` |
+
+When a server answers HTTP 429, or 503 to anything but a POST, with a `Retry-After` header,
+taskdock waits and tries again.
+A 401 means a bad token (on Jira Cloud also check the email); a 403 means the token lacks rights.
+
+### Refs in items
+
+An item names tickets and merge requests in its title and fields, usually `Related` (`taskdock
+link ID --ticket REF --mr REF` adds them there). The prompt is not searched: it often mentions
+tickets only as background. `link` checks that each ref has the right form, and asks the
+server: a ref it does not know exits 1; a ref it cannot check (server down, no rights) is kept,
+with a warning. With `-q` it asks no server.
+
+| System | Ticket refs | Merge request refs |
+|---|---|---|
+| Jira | `PROJ-123` | - |
+| Redmine | `#123` | - |
+| GitHub | `owner/repo#123`; `#123` in the repo `:repo` names | `owner/repo/pull/12`, a pull request URL |
+| GitLab | `group/project#12`, `group/sub/project#12`; `#12` in the project `:project` names | `group/project!12`, `server!12` (with `:project-aliases`), a merge request URL |
+
+Two spellings of one ticket or merge request count as the same one, so `server!12` and the merge
+request's URL match. To change the ticket pattern, set `:tickets :ref-regex` to a regex string.
+With `:adapter :none`, any system's pattern is accepted.
+
+On GitHub, issues and pull requests share numbers. When the ticket system is GitHub and
+`owner/repo#12` turns out to be a pull request, `refs` shows it as a merge request.
+
+### What `:query` does
+
+`taskdock tickets` shows the tickets of `:tickets :query`, or of `--query` on the command line.
+Without either, it shows the open tickets assigned to you. The query is in the system's own
+language:
+
+| System | `:query` in config | `--query` |
+|---|---|---|
+| Jira | JQL, a string | JQL |
+| Redmine | a map of `/issues.json` parameters, or `{"query_id" 12}` for a saved query | `key=value&key=value`, or an EDN map |
+| GitHub | search qualifiers, a string | the same |
+| GitLab | a map of `/issues` parameters | `key=value&key=value`, or an EDN map |
+
+`refs`, `tickets`, `mrs` and `status` reuse an answer for `:cache {:max-age "2m"}`. With `-q`
+they use the cached answer whatever its age, and never touch the network.
+
+### Statuses, aliases and labels
+
+`taskdock ticket status REF STATUS` takes a status name in any letter case, or an alias:
+
+```clojure
+:tickets {:statuses {"wip" "In Progress" "done" "Resolved"}   ; aliases
+          :resolutions {"Done" "Done"}                        ; Jira: resolution per target status
+          :status-labels ["in progress" "blocked"]}           ; GitHub, GitLab: statuses kept as labels
+```
+
+A ticket that already has the status gets no write, and the command exits 0. How each system
+moves a ticket is under its own heading below.
+
+For `tickets` and for the items whose tickets are all done, each status falls in one of three
+groups: to do, in progress, done. In-progress tickets are listed first.
+
+### Users for `ticket assign`
+
+`taskdock ticket assign REF USER` takes:
+
+- `me`: the token's user.
+- `none`: no assignee.
+- an alias from `:tickets :users`, such as `{"bob" "bob.smith"}`.
+- a name the system knows (see each system below).
+
+Names match without regard to case, a whole name before part of one. When no one matches, or
+more than one person does, the command exits 1 and lists up to ten candidates, so the agent can
+ask you. A ticket already assigned to that user gets no write.
+
+### What `ticket create` needs
+
+A project, and on Jira and Redmine a type. They come from config, and flags override them:
+
+```clojure
+:tickets {:create {:project "PROJ" :type "Task" :labels ["from-taskdock"]}}
+```
+
+`--project` comes first, then `:create :project`, then `:repo` (GitHub) or `:project` (GitLab).
+Without a project anywhere the command exits 1. An unknown type exits 1 and lists the valid ones.
+The text goes in as it is, in the system's own markup. `--related PROJ-12` ends the text with a
+line `Related: PROJ-12`.
+
+### Jira
+
+Jira Cloud:
+
+```clojure
+:tickets {:adapter :jira
+          :base-url "https://example.atlassian.net"
+          :token-file "~/tokens/jira.token"
+          :email "alice@example.com"          ; or :email-cmd ["git" "config" "user.email"]
+          :query "project = \"PROJ\" AND statusCategory != Done ORDER BY Rank"}
+```
+
+Jira Data Center: leave out `:email` and `:email-cmd`. Cloud signs in with your email and an API
+token; Data Center with a personal access token. taskdock picks Cloud when there is an email or
+`:email-cmd`, or when the URL ends in `.atlassian.net`. Set `:deployment :cloud` or
+`:deployment :datacenter` to choose yourself.
+
+- **Query.** Quote project keys and other values in JQL: a key such as `IN` or `AND` is a
+  reserved word, and the whole query fails.
+- **Versions.** A ticket's version is its first fix version.
+- **Status.** Jira changes a status only through a workflow transition. taskdock finds the
+  transition from the current status to the one you name. If there is none, it exits 4 and lists
+  the statuses it can reach. An unknown name exits 1 with the same list. If the transition asks
+  for a resolution, taskdock takes it from `:resolutions`, keyed by the target status; without
+  one there it exits 4 and lists the allowed resolutions. If the transition asks for any other
+  field, it exits 4: make that change by hand. Groups come from Jira's status categories.
+- **Assign.** taskdock searches the users who can be assigned to that ticket, and matches a name
+  by display name or email. An alias in `:users` may also hold a username (Data Center) or an
+  accountId (Cloud), which match exactly.
+- **Create.** `--project` is the project key. `--type` is the issue type (`Task`, `Bug`), and it
+  is required. `--label` sets labels. Data Center gets the text as it is (wiki markup). On Cloud
+  it becomes plain paragraphs; there is no Markdown conversion.
+- **Your tickets** (no `:query`): assigned to you and not done.
+
+### Redmine
+
+```clojure
+:tickets {:adapter :redmine
+          :base-url "https://redmine.example.com"
+          :token-file "~/tokens/redmine.token"
+          :query {"project_id" "proj" "status_id" "open" "sort" "priority:desc,id"}
+          :in-progress-statuses ["In Progress"]}
+```
+
+- **Versions.** A ticket's version is its target version.
+- **Status groups.** Redmine has no status categories. A closed status counts as done, a name in
+  `:in-progress-statuses` (default `["In Progress"]`) as in progress, the rest as to do.
+- **Status.** taskdock sets the status by name. An unknown name exits 1 and lists every status.
+  Redmine may accept a status its workflow does not allow and quietly keep the old one: then the
+  read-back fails and the command exits 4.
+- **Assign.** taskdock matches the members of the ticket's project, by login or full name.
+  Listing all users would need admin rights.
+- **Create.** `--project` is the project identifier (`proj`), `--type` the tracker (`Bug`),
+  required. Redmine has no labels: `--label` exits 1.
+- **Your tickets** (no `:query`): open and assigned to you.
+
+### GitHub issues
+
+```clojure
+:tickets {:adapter :github
+          :token-file "~/tokens/github.token"
+          :repo "owner/repo"                   ; where a bare #12 points
+          :query "repo:owner/repo is:issue is:open label:taskdock"}
+```
+
+For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
+
+- **Query.** A search returns at most 1000 issues.
+- **Versions.** A ticket's version is its milestone.
+- **Status.** Issues are only open or closed, so the statuses are `open`, `closed` (completed)
+  and `not planned` (closed as not planned), plus the labels in `:status-labels`. Such a label
+  status sets that label, removes the other status labels, and opens the issue. Closing removes
+  every status label. In the groups, open is to do and closed is done.
+- **Assign.** USER is a GitHub login. taskdock checks that it can be assigned in that repo, then
+  makes it the only assignee; `none` removes all. A login that cannot be assigned exits 1, with no
+  list of candidates.
+- **Create.** `--project` is `owner/repo` (default `:repo`). There is no type: `--type` exits 1.
+- **Writes** act on issues only: a ref that is a pull request exits 1.
+- **Your tickets** (no `:query`): open issues assigned to you.
+
+### GitLab issues
+
+```clojure
+:tickets {:adapter :gitlab
+          :base-url "https://gitlab.example.com"
+          :token-file "~/tokens/gitlab.token"
+          :project "group/project"             ; where a bare #12 points
+          :query {"project_id" "group/project" "state" "opened"}}
+```
+
+- **Query.** With `"project_id"` it reads that project's issues, with `"group_id"` a group's,
+  else GitLab's `/issues`, which by default gives only the issues you created (add
+  `"scope" "all"` for every issue you can see). The other keys are passed on as parameters.
+- **Versions.** A ticket's version is its milestone.
+- **Status.** As on GitHub, but without `not planned`: `open`, `closed`, and the labels in
+  `:status-labels`.
+- **Assign.** USER is a GitLab username. An exact username comes first; else taskdock searches,
+  and keeps the users whose username contains USER.
+- **Create.** `--project` is the project path (default `:project`). There is no type: `--type`
+  exits 1.
+- **Your tickets** (no `:query`): open issues assigned to you.
+
+### Git hosts
+
+```clojure
+:git-host {:adapter :gitlab
+           :base-url "https://gitlab.example.com"
+           :token-file "~/tokens/gitlab.token"
+           :project-aliases {"server" "group/server"}}   ; so items can say server!123
+
+:git-host {:adapter :github
+           :token-file "~/tokens/github.token"}          ; :base-url only for GitHub Enterprise
+```
+
+- GitLab needs `:base-url`. A short name such as `server!12` works only with an alias in
+  `:project-aliases`; otherwise its lookup says so.
+- `taskdock mrs` lists your open merge requests: on GitLab the ones you created, on GitHub the
+  pull requests you wrote.
+- A merge request is opened, merged or closed, and may be a draft.
+- When the ticket system is GitHub and no GitHub git host is set, pull requests found through
+  `owner/repo#12` are read with the ticket token.
+
+### Versions in `taskdock tickets`
+
+`taskdock tickets` groups tickets by version, lowest first, with no version last. It takes
+version names as the ticket system has them and does not read a release number out of a longer
+name. This is a known limit:
+
+- `--versions` matches whole names only, and case matters. With Jira versions named like
+  `Product version 6.3.1`, `--versions 6.3.1` matches nothing: give the full name.
+- Names sort word by word, numbers as numbers: `9.10` comes after `9.9`, but
+  `Other - version 6.3.1` comes before `Product version 6.0`, by the first word.
+- A ticket with several versions (Jira fix versions) is listed under its first one only.
+
+A version named in `--versions` that has no tickets still gets a header. Versions not shown are
+listed at the end.
 
 ## Using it with each agent
 
-_To be written._
+Agents learn taskdock from the workspace `AGENTS.md`, which `taskdock init` writes: how to
+claim, ask, start, wait and close, the gates, and a table of what differs per agent. `init`
+also writes two pointer files, `CLAUDE.md` (`@AGENTS.md`) and
+`.github/copilot-instructions.md`, for agents that look there first. After you change
+the config (`:user`, `:gates`, `:agents`, `:fields`, `:done-at`), `taskdock refresh` shows how these files would
+change and `taskdock refresh --apply` rewrites them.
+
+An agent reads those files only when it starts in the workspace folder. Usually it starts in
+a project repo instead, so tell it once, in its global instructions, where your workspaces
+are. `taskdock agent docs AGENT` prints the lines to add, with your registered workspaces
+filled in:
+
+```sh
+$ taskdock agent docs claude
+Add these lines to `~/.claude/CLAUDE.md`, which Claude Code reads in every project:
+
+## taskdock
+
+I use taskdock, a todo queue shared by parallel agent sessions. My workspaces:
+
+- demo: /home/alice/todo (ids like T12)
+
+When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace first and follow it. An id picks its workspace (`taskdock show OPS7`); otherwise pass `--workspace NAME`.
+- Your --by: `--by "claude-$CLAUDE_CODE_SESSION_ID"` on every command (the variable is set in each Bash call). Never use another session's id.
+- Wait for locks: `taskdock start ITEM --wait` as a background command; you are told when it exits (Bash `run_in_background`).
+- Before you stop, also after an error: `taskdock session end --by <id>`.
+```
+
+taskdock only prints these lines; it never writes to an agent's own files. Then tell the
+agent "pick up the next todo item".
+
+| Agent | `agent docs` | Workspace files it reads | Global instructions | How it waits for locks | Its `--by` |
+|---|---|---|---|---|---|
+| Claude Code | `claude` | `CLAUDE.md` | `~/.claude/CLAUDE.md` | in the background; told when the wait ends | its own session id |
+| Codex CLI | `codex` | `AGENTS.md` | `~/.codex/AGENTS.md` | in the foreground, `--timeout 4m`, again while it exits 2 | `session new --agent codex` |
+| GitHub Copilot CLI | `copilot` | `AGENTS.md`, `.github/copilot-instructions.md` | `~/.copilot/copilot-instructions.md` | in the foreground, `--timeout 4m`, again while it exits 2 | `session new --agent copilot` |
+| opencode | `opencode` | `AGENTS.md` | `~/.config/opencode/AGENTS.md` | in the background; told when the wait ends | `session new --agent opencode` |
+| Antigravity CLI | `antigravity` | `AGENTS.md` | `~/.gemini/AGENTS.md` | in the foreground, `--timeout 4m`, again while it exits 2 | `session new --agent antigravity` |
+
+An agent that can run a command in the background, and is told when it ends, waits for its
+locks in one call and spends no tokens while it waits. The others run the wait in the
+foreground with a timeout below their own limit for one command, and run it again while it
+exits 2; each round keeps their place in the queue and costs a few tokens. These agent
+facts change often. If yours change, set `:background-wait` and `:max-block` under `:agents`
+in the config and run `taskdock refresh --apply`.
+
+Two agents run commands in a sandbox that must be told about taskdock, or taskdock cannot
+write its state folder (`~/.local/state/taskdock`). `taskdock agent docs` prints the setup for
+each, before the lines to paste:
+
+- **Codex CLI**: in `~/.codex/config.toml`, then start new Codex sessions (running ones keep
+  their sandbox):
+
+  ```toml
+  [sandbox_workspace_write]
+  writable_roots = ["~/.local/state/taskdock"]
+  ```
+
+  Add any workspace outside the project to the same list.
+- **Antigravity CLI**: in `~/.gemini/antigravity-cli/settings.json`, with absolute paths. If
+  `bb` or taskdock is installed under your home folder, the sandbox needs to read that folder
+  too:
+
+  ```json
+  {"permissions": {"allow": [
+    "write_file(/home/alice/.local/state/taskdock)",
+    "read_file(/home/alice/.local/bin)"]}}
+  ```
+
+For any other agent, use `session new --agent other`, the workspace `AGENTS.md`, and the
+foreground wait with `--timeout`.
+
+`taskdock agent spawn -n 3 claude` starts three sessions of one agent in tmux windows (or
+Windows Terminal tabs), each told to read the workspace `AGENTS.md` and pick up the next item.
+It runs the agent's `:cmd` from the config as it is, and never adds flags that skip the agent's
+permission prompts.
 
 ## Safety
 
-_To be written._
+### What locks do and do not prevent
+
+A lock keeps two sessions that both use taskdock from using one resource at the same time.
+Taking a lock is atomic: when two sessions try at once, exactly one gets it. A session takes
+all of an item's locks at once or none, in a fixed order, and never holds some while it waits
+for others, so two sessions cannot deadlock each other.
+
+Locks are a convention, not a fence. Nothing stops a session, a script or a person that does
+not take the lock from using the resource anyway. They work only if every session takes them,
+which is why the workspace `AGENTS.md` tells agents to lock anything they change that another
+session could use. Reading needs no lock.
+
+Gates work the same way: taskdock writes them into `AGENTS.md` and checks them on its own
+ticket writes, but it cannot see a commit, a push or a deploy an agent runs outside taskdock.
+
+### Never break another session's lock
+
+`lock release` refuses a lock held by someone else:
+
+```sh
+$ taskdock lock release staging-1 --by alice
+taskdock: staging-1 is held by claude-20261210-1608-a744 for T1. Only the user breaks a lock, with --force.
+```
+
+A held lock usually means a session is still at work, maybe waiting for your answer. Breaking
+it lets a second session use the resource at the same time. `--force` is for you alone, and
+only for a lock that a dead session left behind. Agents never break a lock or delete lock or
+queue files: that is a forbidden gate.
+
+### Cleaning up after a crashed session
+
+When an agent session stops without `taskdock session end` (it crashed, or you closed its
+window), its claim and locks stay. To clean up:
+
+1. Find the session and what it holds:
+
+   ```sh
+   $ taskdock session list
+   claude-20261210-1608-a744  claude  demo  T1 working  0m  locks: staging-1
+   $ taskdock lock list
+   staging-1  demo  T1  0m  claude-20261210-1608-a744  Fix login timeout (9.0)
+   ```
+
+2. Make sure the session is really gone: its window is closed, or the agent no longer
+   answers. Then end it for it. This releases its locks and queue places in every workspace
+   and lists the items it still has:
+
+   ```sh
+   $ taskdock session end --by claude-20261210-1608-a744
+   released: staging-1
+   still in progress: T1 (demo). Close, block or release them, or tell the user.
+   session claude-20261210-1608-a744 ended
+   ```
+
+3. Run `taskdock doctor`. It reports what is left, such as an ended session that still claims
+   an item, a lock whose item is no longer in progress, or a queue entry from another host:
+
+   ```sh
+   $ taskdock doctor
+   warn: session claude-20261210-1608-a744 has ended but still claims T1: release or close them
+   ok
+   ```
+
+   `taskdock doctor --fix` removes stale queue entries and adds missing id markers, nothing
+   else.
+
+4. Give its items back, so another session can claim them, or close them:
+
+   ```sh
+   $ taskdock release T1 --by claude-20261210-1608-a744
+   ~/todo/open/T1.md
+   $ taskdock doctor
+   ok
+   ```
+
+If a lock is left with no session to end (it was taken by hand, or on another machine), break
+it yourself:
+
+```sh
+$ taskdock lock release staging-1 --force --by alice
+released: staging-1
+```
+
+A waiter that dies leaves a queue entry. On the same machine taskdock sees that its process is
+gone and drops the entry the next time anyone reads the queue. An entry from another machine
+is never judged by its process; `doctor` reports it for you to remove.
 
 ## Limits
 
-_To be written._
+- **One local file system per locks folder.** taskdock relies on two things a local file
+  system guarantees: a rename is atomic, and creating a file that must not exist yet fails when
+  it does. So a workspace and its locks folder must be on one file system (one volume on
+  Windows), and so must every workspace that shares that locks folder. If they are not,
+  taskdock stops with exit 4 and says so.
+- **No network file systems.** On NFS, SMB and the like, those guarantees do not hold, and two
+  sessions could both get one lock. taskdock warns when the locks folder is on one. All
+  sessions must run on the machine that holds the files. Several machines cannot share a
+  workspace.
+- **No priority field, by design.** Items are claimed in id order, oldest first. To run an item
+  sooner, claim it by id (`taskdock claim T12`), or make other items wait on it.
+- **No import from other formats.** `taskdock import` copies only another taskdock workspace.
+  To move a list from another tool, ask an agent to turn it into items once, with
+  `taskdock add`.
+- **Versions in `taskdock tickets` are taken as the ticket system names them.** `--versions`
+  matches whole names only, and names sort word by word, numbers as numbers. A ticket with
+  several versions is shown under its first one only. See
+  [Versions in `taskdock tickets`](#versions-in-taskdock-tickets).
 
 ## Why babashka
 
