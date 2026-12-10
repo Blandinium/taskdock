@@ -15,6 +15,10 @@ bb it redmine                # live test in a container (docker or podman); also
 bb smoke jira                # read-only checks against your own server; see it/README.md
 ```
 
+In a sandbox that blocks localhost sockets (Codex's workspace-write sandbox does), the
+fake-server tests in `taskdock.adapters-test` and `taskdock.views-test` fail at server startup.
+Ask to run `bb test` outside the sandbox; meanwhile run the other namespaces one by one.
+
 Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-tools) on Linux,
 `fswatch` on macOS, PowerShell on Windows. taskdock never polls.
 

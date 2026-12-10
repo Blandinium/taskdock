@@ -40,6 +40,9 @@
       (is (= 3 (:exit (apply run-cli "block" "--root" root id "--reason" "r" by))) "block not from blocked")
       (is (= 3 (:exit (apply run-cli "claim" "--root" root id by))) "claim needs open")
       (is (zero? (:exit (apply run-cli "unblock" "--root" root id by))))
+      (is (re-find #"Blocked by:\*\* \d{4}-\d\d-\d\d: r \(unblocked \d{4}-\d\d-\d\d\)\n"
+                   (slurp (str (fs/path root "open" (str id ".md")))))
+          "unblock marks Blocked by as history")
       (is (zero? (:exit (apply run-cli "claim" "--root" root id by))))
       (is (= 3 (:exit (run-cli "done" "--root" root id "--result" "x" "--by" "bob-1"))) "claimed by another --by")
       (is (zero? (:exit (apply run-cli "release" "--root" root id by))))

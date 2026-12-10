@@ -34,6 +34,9 @@ claim.
    The command prints its path and reports the unfinished IDs. Ask your questions as usual.
    A claim without an ID or with `--start` skips items with unfinished dependencies.
 
+   A `Blocked by:` line that ends in `(unblocked DATE)` is history: the item is no longer
+   blocked, so do not act on it.
+
    An item with nothing to ask can be claimed and locked in one call:
    `taskdock claim --start` (it skips items whose resources are held).
 

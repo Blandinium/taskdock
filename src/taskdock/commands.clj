@@ -604,9 +604,19 @@
                                (item/remove-field "Granted"))})))
 
 (defn unblock
-  "Move a blocked item back to open/. `Blocked by:` stays as history."
+  "Move a blocked item back to open/. `Blocked by:` stays as history, marked
+  `(unblocked YYYY-MM-DD)`."
   [ctx]
-  (finish! ctx {:from #{:blocked} :to :open :verb "unblock" :update identity}))
+  (finish! ctx {:from #{:blocked} :to :open :verb "unblock"
+                ;; Kept as history, but an agent that claims the item later reads the item's
+                ;; text: an unmarked "Blocked by: wait for X" reads like an order still in force.
+                ;; A later `block` replaces the whole line. An item put into blocked/ by hand may
+                ;; have no `Blocked by:`; then there is nothing to mark.
+                :update (fn [doc]
+                          (if-let [b (item/field doc "Blocked by")]
+                            (item/set-field doc "Blocked by"
+                                            (str b " (unblocked " (u/date-str) ")"))
+                            doc))}))
 
 (defn release
   "Give a claimed item back: to open/, without Claimed and Phase."

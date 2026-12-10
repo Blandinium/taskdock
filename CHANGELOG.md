@@ -15,6 +15,8 @@
   sessions live there and how to fix it (allow writes, or `TASKDOCK_STATE_DIR`).
 - `taskdock lock -h`, `session -h` and `agent -h` list the group's commands; a group word alone
   names them.
+- `unblock` keeps `Blocked by:` as history but marks it `(unblocked YYYY-MM-DD)`, so an agent
+  that claims the item later does not read the old reason as an order still in force.
 - Codex CLI's sandbox is documented: `agent docs codex` starts with the `writable_roots` line
   for `~/.codex/config.toml`, and the workspace AGENTS.md tells Codex to stop and tell the user
   when taskdock cannot write its state folder.
