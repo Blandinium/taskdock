@@ -86,17 +86,21 @@
               (#(try (edn/read-string %) (catch Exception _ nil))))
       {}))
 
+(defn- update-cache!
+  "Rewrite the cache of kind as (f current-cache), whole, with an atomic rename. Errors are
+  ignored: a read-only workspace still gets its answers, only uncached."
+  [env kind f]
+  (try
+    (fsx/atomic-write! (cache-file env kind) (pr-str (f (read-cache env kind))))
+    (catch Exception _ nil)))
+
 (defn- write-cache!
-  "Merge entries {key value} into the cache of kind, each stamped with now. Errors are ignored:
-  a read-only workspace still gets its answers, only uncached."
+  "Merge entries {key value} into the cache of kind, each stamped with now."
   [env kind entries]
   (when (seq entries)
-    (try
-      (let [now (u/epoch-ms)
-            cur (read-cache env kind)]
-        (fsx/atomic-write! (cache-file env kind)
-                           (pr-str (into cur (map (fn [[k v]] [k {:at now :value v}]) entries)))))
-      (catch Exception _ nil))))
+    (let [now (u/epoch-ms)]
+      (update-cache! env kind
+                     #(into % (map (fn [[k v]] [k {:at now :value v}]) entries))))))
 
 (defn- fresh? [{:keys [offline? max-age-ms]} entry]
   (and entry (or offline? (< (- (u/epoch-ms) (:at entry)) max-age-ms))))
@@ -131,6 +135,15 @@
     (merge hit got)))
 
 ;; ------------------------------------------------------------- lookups
+
+(defn forget-ticket!
+  "Drop what the cache knows about ticket ref, after a write to it: its own entry, and every
+  cached ticket query (a query answer may list the ticket with its old state). The next view
+  then reads the server, so an agent that checks its write with `refs` sees it at once.
+  Cached merge requests are kept. env needs only :ws, :tcfg and :tickets."
+  [env ref]
+  (update-cache! env :tickets #(dissoc % (ticket-key env ref)))
+  (update-cache! env :queries #(select-keys % ["my-open-mrs"])))
 
 (defn tickets!
   "Live state of ticket refs: {canonical-key ticket}. A ticket is the adapter's map, or

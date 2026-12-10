@@ -114,6 +114,9 @@
         ref (or (:ref receipt) (:ref plan))
         gate (op-gate (:op plan))
         basis (:basis (some #(when (= gate (:gate %)) %) checks))]
+    ;; The server has changed now, whatever read-back says below: drop the stale cache entry
+    ;; first, so `refs` shows the new state at once rather than after :cache :max-age.
+    (lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} ref)
     ;; Log the accepted write before read-back, which can fail or expose a workflow mismatch.
     (try
       (append-audit! ws {:time (str (u/now)) :by by :item (:id item) :ref ref

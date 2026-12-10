@@ -368,6 +368,15 @@
             (prefix? q (:emailAddress u))
             (and (get params "username") (prefix? q (:name u))))))))
 
+(defn- jira-issue
+  "The fake's one issue, PROJ-1, as Jira returns it."
+  [state]
+  {:key "PROJ-1"
+   :fields (cond-> {:project {:key "PROJ"}
+                    :summary "Example"
+                    :status {:name (:status state)}}
+             (:assignee state) (assoc :assignee (:assignee state)))})
+
 (defn- jira-workflow-handler
   "Fake Jira Cloud/DC handler supporting issue read, transitions, project statuses, assignable search, assignee, and comments."
   [state r]
@@ -418,11 +427,11 @@
                     (:comment @state))}]
 
       (re-matches #"/rest/api/[23]/issue/PROJ-1" uri)
-      [200 {:key "PROJ-1"
-            :fields (cond-> {:project {:key "PROJ"}
-                             :summary "Example"
-                             :status {:name (:status @state)}}
-                      (:assignee @state) (assoc :assignee (:assignee @state)))}]
+      [200 (jira-issue @state)]
+
+      ;; The `key in (...)` search that `refs` makes; the fake knows only PROJ-1.
+      (re-matches #"/rest/api/(3/search/jql|2/search)" uri)
+      [200 {:issues [(jira-issue @state)] :total 1 :isLast true}]
 
       :else [404 {:message "not found"}])))
 
@@ -501,6 +510,22 @@
                 (is (str/includes? (:err r) "\"Done\""))
                 (is (str/includes? (:err r) "Done, Fixed"))
                 (is (str/includes? (:err r) "make the change by hand"))))))))))
+
+(deftest applied-write-clears-lookup-cache
+  (tu/with-isolated-config
+    (let [state (atom {:status "To Do"
+                       :transitions [{:id "21" :name "Start Progress"
+                                      :to {:id "3" :name "In Progress"} :fields {}}]})]
+      (tu/with-fake-server [srv #(jira-workflow-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
+                                                   :deployment :cloud}
+                                         :cache {:max-age "1h"}}})
+              id (claim root "PROJ-1" ["ticket-update" "Update status"])
+              refs #(:out (td root "refs" id))]
+          (is (re-find #"PROJ-1\s+ticket\s+To Do" (refs)) "refs fills the cache")
+          (is (zero? (:exit (ticket root "status" "PROJ-1" "In Progress" "--item" id "--apply"))))
+          (testing "refs shows the written status at once, although the cache is still fresh"
+            (is (re-find #"PROJ-1\s+ticket\s+In Progress" (refs)))))))))
 
 (deftest jira-assign-cloud-and-datacenter
   (doseq [deployment [:cloud :datacenter]]
