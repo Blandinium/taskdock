@@ -1,0 +1,716 @@
+[ {
+  "method" : "post",
+  "path" : "/api/v4/projects/grp%2Fapp/issues",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ ],
+    "imported" : false,
+    "closed_at" : null,
+    "due_date" : null,
+    "user_notes_count" : 0,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "opened",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:01.303Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : null,
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : null,
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "post",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6/notes",
+  "body" : {
+    "imported" : false,
+    "system" : false,
+    "commands_changes" : { },
+    "resolvable" : false,
+    "noteable_id" : 6,
+    "type" : null,
+    "internal" : false,
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:01.882Z",
+    "confidential" : false,
+    "id" : 9,
+    "noteable_iid" : 6,
+    "noteable_type" : "Issue",
+    "project_id" : 1,
+    "body" : "A *plain* note",
+    "imported_from" : "none",
+    "created_at" : "2026-12-10T15:23:01.882Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ {
+      "id" : 2,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    } ],
+    "imported" : false,
+    "closed_at" : null,
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "opened",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-5",
+      "public_email" : null,
+      "name" : "person-6",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-7",
+      "web_url" : "person-8"
+    },
+    "updated_at" : "2026-12-10T15:23:02.457Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : null,
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : {
+      "id" : 2,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    } ],
+    "imported" : false,
+    "closed_at" : null,
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "opened",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:02.457Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : null,
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ ],
+    "imported" : false,
+    "closed_at" : null,
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "opened",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:02.457Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : null,
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : null,
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "in progress", "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ ],
+    "imported" : false,
+    "closed_at" : null,
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "opened",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:02.457Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : null,
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : null,
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "blocked", "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ ],
+    "imported" : false,
+    "closed_at" : null,
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "opened",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:02.457Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : null,
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : null,
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ ],
+    "imported" : false,
+    "closed_at" : "2026-12-10T15:23:05.490Z",
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "closed",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:05.492Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : null,
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ ],
+    "imported" : false,
+    "closed_at" : null,
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "opened",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:06.055Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : null,
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : null,
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+}, {
+  "method" : "put",
+  "path" : "/api/v4/projects/grp%2Fapp/issues/6",
+  "body" : {
+    "description" : "Temporary issue.",
+    "subscribed" : true,
+    "labels" : [ "taskdock" ],
+    "merge_requests_count" : 0,
+    "assignees" : [ ],
+    "imported" : false,
+    "closed_at" : "2026-12-10T15:23:06.579Z",
+    "due_date" : null,
+    "user_notes_count" : 1,
+    "milestone" : null,
+    "task_completion_status" : {
+      "count" : 0,
+      "completed_count" : 0
+    },
+    "iid" : 6,
+    "issue_type" : "issue",
+    "service_desk_reply_to" : null,
+    "discussion_locked" : null,
+    "time_stats" : {
+      "time_estimate" : 0,
+      "total_time_spent" : 0,
+      "human_time_estimate" : null,
+      "human_total_time_spent" : null
+    },
+    "type" : "ISSUE",
+    "state" : "closed",
+    "moved_to_id" : null,
+    "references" : {
+      "short" : "#6",
+      "relative" : "#6",
+      "full" : "grp/app#6"
+    },
+    "title" : "Write check",
+    "author" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "updated_at" : "2026-12-10T15:23:06.583Z",
+    "confidential" : false,
+    "upvotes" : 0,
+    "downvotes" : 0,
+    "has_tasks" : true,
+    "closed_by" : {
+      "id" : 1,
+      "username" : "person-1",
+      "public_email" : null,
+      "name" : "person-2",
+      "state" : "active",
+      "locked" : false,
+      "avatar_url" : "person-3",
+      "web_url" : "person-4"
+    },
+    "start_date" : null,
+    "id" : 6,
+    "task_status" : "0 of 0 checklist items completed",
+    "severity" : "UNKNOWN",
+    "web_url" : "http://gitlab.example.com/grp/app/-/work_items/6",
+    "project_id" : 1,
+    "_links" : {
+      "self" : "http://gitlab.example.com/api/v4/projects/1/issues/6",
+      "notes" : "http://gitlab.example.com/api/v4/projects/1/issues/6/notes",
+      "award_emoji" : "http://gitlab.example.com/api/v4/projects/1/issues/6/award_emoji",
+      "project" : "http://gitlab.example.com/api/v4/projects/1",
+      "closed_as_duplicate_of" : null
+    },
+    "imported_from" : "none",
+    "assignee" : null,
+    "created_at" : "2026-12-10T15:23:01.303Z"
+  }
+} ]

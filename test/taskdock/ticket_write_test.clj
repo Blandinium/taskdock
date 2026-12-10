@@ -660,3 +660,91 @@
               (is (str/includes? (:err r) "change was made"))
               (is (str/includes? (:err r) "comment failed"))
               (is (= ["status" "note" "assign"] (mapv #(get-in % [:change :op]) (audit root)))))))))))
+
+(defn- gitlab-write-handler [state {:keys [uri method json query]}]
+  (let [issues "/api/v4/projects/alice%2Fproject/issues"
+        issue (str issues "/42")
+        notes (str issue "/notes")
+        users {1 {:id 1 :username "alice"} 2 {:id 2 :username "bob"}}]
+    (cond
+      (and (= method :post) (= uri issues))
+      [201 (swap! state merge (select-keys json [:title :description])
+                  {:labels (str/split (:labels json) #",")})]
+
+      (and (= method :get) (= uri issue)) [200 @state]
+
+      (and (= method :post) (= uri notes))
+      [201 (:note (swap! state assoc :note (assoc json :id 12)))]
+
+      (and (= method :get) (= uri (str notes "/12"))) [200 (:note @state)]
+
+      (and (= method :get) (= uri "/api/v4/user")) [200 (users 1)]
+
+      (and (= method :get) (= uri "/api/v4/users"))
+      (let [{:strs [username search]} (tu/query-params query)]
+        [200 (filterv #(if username
+                         (= (:username %) username)
+                         (str/includes? (:username %) search))
+                      (vals users))])
+
+      (and (= method :put) (= uri issue))
+      [200 (swap! state
+                  (fn [current]
+                    (cond-> current
+                      (:state_event json) (assoc :state (if (= "close" (:state_event json))
+                                                         "closed" "opened"))
+                      (:remove_labels json) (update :labels #(filterv (complement
+                                                                      (set (str/split (:remove_labels json) #","))) %))
+                      (:add_labels json) (update :labels conj (:add_labels json))
+                      (:assignee_ids json) (assoc :assignees (mapv users (:assignee_ids json))))))]
+
+      :else [404 {:message "not found"}])))
+
+(deftest gitlab-ticket-writes
+  (tu/with-isolated-config
+    (let [state (atom {:iid 42 :web_url "https://example.com/alice/project/-/issues/42"
+                       :state "opened" :assignees []})]
+      (tu/with-fake-server [srv #(gitlab-write-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :gitlab :base-url (:url srv)
+                                                   :project "alice/default"
+                                                   :create {:project "alice/project" :labels ["taskdock"]}
+                                                   :users {"reviewer" "bob"}
+                                                   :statuses {"wip" "In Progress"}
+                                                   :status-labels ["In Progress" "Blocked"]}}})
+              ref "alice/project#42"
+              create ["create" "--title" "Example" "--text" "Example description"]
+              run! (fn [& args]
+                     (let [r (apply ticket root (concat args ["--apply" "--approved" "Test write"]))]
+                       (is (= 0 (:exit r)) (pr-str r))
+                       (:out r)))
+              write-count #(count (filter (comp #{:post :put} :method) @(:requests srv)))]
+          (is (= 1 (:exit (apply ticket root (concat create ["--type" "Task"])))))
+          (is (empty? @(:requests srv)))
+          (is (str/includes? (apply run! create) ref))
+          (is (= ["taskdock"] (:labels @state)))
+          (is (= "Example description" (:description @state)))
+          (is (str/includes? (run! "note" ref "--text" "Example note") "#note_12"))
+          (is (= "Example note" (get-in @state [:note :body])))
+          (run! "assign" ref "reviewer")
+          (is (= ["bob"] (mapv :username (:assignees @state))))
+          (let [before (write-count)]
+            (is (str/includes? (run! "assign" ref "bob") "Nothing to do"))
+            (is (str/includes? (run! "assign" ref "bo") "Nothing to do"))
+            (is (= 1 (:exit (ticket root "assign" ref "missing" "--apply" "--approved" "Test write"))))
+            (is (= before (write-count))))
+          (run! "assign" ref "me")
+          (is (= ["alice"] (mapv :username (:assignees @state))))
+          (run! "assign" ref "none")
+          (is (empty? (:assignees @state)))
+          (run! "status" ref "wip")
+          (is (= ["taskdock" "In Progress"] (:labels @state)))
+          (run! "status" ref "blocked")
+          (is (= ["taskdock" "Blocked"] (:labels @state)))
+          (let [before (write-count)]
+            (is (str/includes? (run! "status" ref "BLOCKED") "Nothing to do"))
+            (is (= before (write-count))))
+          (run! "status" ref "closed")
+          (is (= "closed" (:state @state)))
+          (is (= ["taskdock"] (:labels @state)))
+          (run! "status" ref "open")
+          (is (= "opened" (:state @state))))))))

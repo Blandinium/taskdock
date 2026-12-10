@@ -5,12 +5,13 @@
 
   Seed: a root token (`gitlab-rails runner`), a second user, a group with two projects, labels,
   milestones, issues (open, closed, assigned, with notes), an issue link, and merge requests in
-  each state: open, draft, closed, merged. Then the read checks (adapters and CLI); with
+  each state: open, draft, closed, merged. Then the read and ticket write checks; with
   --record the responses become fixtures in test/resources/fixtures/gitlab/.
 
   The container's external URL is http://gitlab.example.com, so the URLs GitLab puts in its
   answers are already free of local host names."
   (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [taskdock.cli :as cli]
             [taskdock.githost.core :as githost]
@@ -192,6 +193,53 @@
                  (expect! (zero? (:exit r)) (:err r))
                  (expect! (str/includes? (:out r) "## 9.0: 1 open") (:out r)))))))
 
+(defn- write-checks!
+  "Exercise the CLI against the seeded GitLab project and record its scrubbed responses."
+  [url dir]
+  (let [tmp (fs/create-temp-dir)
+        root (str (fs/path tmp "ws"))
+        tf (str (fs/path tmp "token"))
+        host (str/replace url #"^https?://" "")
+        responses (atom [])
+        run! (fn [op & args]
+               (let [{:keys [exit out err]}
+                     (apply run-cli "ticket" op "--root" root "--by" "gitlab-it"
+                            "--apply" "--approved" "write to the disposable GitLab project" args)]
+                 (expect! (zero? exit) err)
+                 out))
+        record! (fn [{:keys [method url body]}]
+                  (when (and (#{:post :put} method) (seq body))
+                    (let [path (.getRawPath (java.net.URI. url))
+                          entry {:method method :path path :body (json/parse-string body true)}]
+                      (swap! responses conj (ck/scrub-json entry host [token])))))]
+    (try
+      (spit tf token)
+      (expect! (zero? (:exit (run-cli "init" root))) "could not initialize write workspace")
+      (spit (str (fs/path root "config.edn"))
+            (pr-str {:tickets {:adapter :gitlab :base-url url :token-file tf :project "grp/app"
+                               :create {:labels ["taskdock"]}
+                               :status-labels ["in progress" "blocked"]}}))
+      (binding [http/*recorder* (when dir record!)]
+        (when-let [ref (check! "ticket create"
+                              #(let [out (run! "create" "--title" "Write check" "--text" "Temporary issue.")
+                                     ref (re-find #"grp/app#\d+" out)]
+                                 (expect! ref out)
+                                 (println "      created" (str/trim out))
+                                 ref))]
+          (check! "ticket note" #(expect! (str/includes? (run! "note" ref "--text" "A *plain* note")
+                                                       "#note_")
+                                         "no note URL"))
+          (doseq [user ["bob" "me" "none"]]
+            (check! (str "ticket assign " user) #(run! "assign" ref user)))
+          (doseq [status ["in progress" "blocked" "closed" "open" "closed"]]
+            (check! (str "ticket status " status)
+                    #(let [out (run! "status" ref status)]
+                       (expect! (str/includes? out (str "status: " status)) out))))))
+      (when (and dir (not-any? #{:fail} @ck/results))
+        (spit (str (fs/path dir "write-responses.json"))
+              (json/generate-string @responses {:pretty true})))
+      (finally (fs/delete-tree tmp)))))
+
 (defn -main
   "Start, seed, check, record (with --record), remove (unless --keep)."
   [& args]
@@ -209,7 +257,8 @@
               dir (when record? (str (fs/path "test" "resources" "fixtures" "gitlab")))]
           (when dir (fs/delete-tree dir))
           (ck/with-recording [dir (str/replace url #"^https?://" "") [token]]
-            (checks! url ids)))
+            (checks! url ids))
+          (write-checks! url dir))
         (catch Exception e
           (println "FAIL  setup:" (ex-message e))
           (swap! ck/results conj :fail))

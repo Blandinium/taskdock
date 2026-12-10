@@ -1,6 +1,5 @@
 (ns taskdock.tickets.gitlab
-  "GitLab issues adapter, read side: issues by query map, my open issues, issues by ref with
-  their last note, whoami. Auth: the `PRIVATE-TOKEN` header.
+  "GitLab issues adapter for reading issues and planning, applying and verifying ticket writes. Auth: the `PRIVATE-TOKEN` header.
 
   `:base-url` is the GitLab web root (`https://gitlab.example.com`); the API is under `/api/v4`.
   `:query` is a map of `/issues` parameters. With `\"project_id\"` it reads that project's
@@ -11,7 +10,8 @@
   in-progress state: open issues are :todo, closed ones :done."
   (:require [clojure.string :as str]
             [taskdock.http :as http]
-            [taskdock.tickets.core :as core]))
+            [taskdock.tickets.core :as core]
+            [taskdock.util :as u]))
 
 (defn web-base [cfg] (str/replace (str (:base-url cfg)) #"/+$" ""))
 
@@ -52,19 +52,26 @@
    :updated (:updated_at issue)
    :url (:web_url issue)})
 
+(defn- issues-path [project]
+  (str "/projects/" (http/enc project) "/issues"))
+
+(defn- issue-path [{:keys [project num]}]
+  (str (issues-path project) "/" num))
+
 (defn- last-note
   "The newest note on an issue that a person wrote (system notes such as `changed the
   description` are skipped)."
-  [c project num]
-  (let [ns (http/json! c {:path (str "/projects/" (http/enc project) "/issues/" num "/notes")
+  [c path]
+  (let [ns (http/json! c {:path (str path "/notes")
                           :query {"sort" "desc" "order_by" "created_at" "per_page" 20}})]
     (when-let [n (first (remove :system ns))]
       {:author (get-in n [:author :username]) :at (:created_at n)})))
 
-(defn- get-issue [c {:keys [project num]}]
+(defn- get-issue [c {:keys [project num] :as parsed}]
   (try
-    (let [is (http/json! c {:path (str "/projects/" (http/enc project) "/issues/" num)})]
-      (assoc (->ticket is) :last-note (last-note c project num)))
+    (let [path (issue-path parsed)
+          is (http/json! c {:path path})]
+      (assoc (->ticket is) :last-note (last-note c path)))
     (catch Exception e
       (if (http/not-found? e) {:id (str project "#" num) :missing true} (throw e)))))
 
@@ -73,17 +80,132 @@
   [c q]
   (let [q (into {} (map (fn [[k v]] [(name k) v]) q))
         [path params] (cond
-                        (q "project_id") [(str "/projects/" (http/enc (q "project_id")) "/issues") (dissoc q "project_id")]
+                        (q "project_id") [(issues-path (q "project_id")) (dissoc q "project_id")]
                         (q "group_id") [(str "/groups/" (http/enc (q "group_id")) "/issues") (dissoc q "group_id")]
                         :else ["/issues" q])]
     (mapv ->ticket (paged c path params))))
 
+(defn- ci [value]
+  (str/lower-case (str/trim (str value))))
+
+(defn- resolve-alias [aliases target]
+  (or (some (fn [[k v]] (when (= (ci k) (ci target)) v)) aliases) target))
+
+(defn- status-labels [cfg labels]
+  (let [configured (set (map ci (:status-labels cfg)))]
+    (filterv #(configured (ci %)) labels)))
+
+(defn- active-status [{:keys [state labels]} cfg]
+  (if (= "closed" state) "closed" (or (first (status-labels cfg labels)) "open")))
+
+(defn- status-plan [cfg issue target]
+  (let [targets (into ["open" "closed"] (:status-labels cfg))
+        after (some #(when (= (ci %) (ci (resolve-alias (:statuses cfg) target))) %) targets)]
+    (when-not after
+      (u/fail! u/exit-error (str "unknown GitLab status: " target
+                                ". Available statuses: " (str/join ", " targets))))
+    (let [label? (not (#{"open" "closed"} after))
+          state (if (= "closed" after) "closed" "opened")
+          current-labels (status-labels cfg (:labels issue))
+          remove-labels (if label? (remove #(= after %) current-labels) current-labels)
+          add-label? (and label? (not (some #{after} current-labels)))
+          ;; Send a label delta so a concurrent change to an unrelated label survives.
+          body (cond-> {}
+                 (not= state (:state issue)) (assoc :state_event (if (= "closed" state) "close" "reopen"))
+                 add-label? (assoc :add_labels after)
+                 (seq remove-labels) (assoc :remove_labels (str/join "," remove-labels)))]
+      {:before (active-status issue cfg) :after after :noop? (empty? body)
+       :body body :gitlab-state state :gitlab-status-labels (if label? #{after} #{})})))
+
+(defn- assignees [issue]
+  (or (:assignees issue) (when-let [user (:assignee issue)] [user])))
+
+(defn- find-user! [c username]
+  (let [target (str/trim (str username))
+        _ (when (str/blank? target)
+            (u/fail! u/exit-error "assignee is required"))
+        exact (http/json! c {:path "/users" :query {"username" target}})
+        matches (if (seq exact)
+                  exact
+                  ;; GitLab's search also matches display names and emails. Only usernames qualify.
+                  (filter #(str/includes? (ci (:username %)) (ci target))
+                          (paged c "/users" {"search" target})))]
+    (when-not (= 1 (count matches))
+      (u/fail! u/exit-error (str "expected one GitLab user for " target ". Matches: "
+                                (or (not-empty (str/join ", " (take 10 (map :username matches))))
+                                    "none"))))
+    (first matches)))
+
+(defn- assignee-plan [cfg c issue target]
+  (let [user (case (ci target)
+               "none" nil
+               "me" (http/json! c {:path "/user"})
+               (find-user! c (resolve-alias (:users cfg) target)))
+        ids (if user [(:id user)] [])
+        current (assignees issue)]
+    {:before (not-empty (str/join ", " (map :username current))) :after (:username user)
+     :noop? (= ids (mapv :id current)) :body {:assignee_ids ids}}))
+
+(defn- plan-write [cfg c {:keys [op ref project type target] :as req}]
+  (if (= :create op)
+    (do
+      (when type (u/fail! u/exit-error "--type is unavailable for GitLab"))
+      (let [project (or project (get-in cfg [:create :project]) (:project cfg))]
+        (when (str/blank? project)
+          (u/fail! u/exit-error "give --project or configure a default GitLab project"))
+        (assoc req :project project)))
+    (let [parsed (or (parse-ref (:project cfg) ref)
+                     (u/fail! u/exit-error (str "invalid GitLab issue ref: " ref)))
+          issue (http/json! c {:path (issue-path parsed)})
+          plan (assoc req :title (:title issue))]
+      (case op
+        :note plan
+        :status (merge plan (status-plan cfg issue target))
+        :assign (merge plan (assignee-plan cfg c issue target))))))
+
+(defn- apply-write [cfg c {:keys [op ref project title text labels body]}]
+  (if (= :create op)
+    (let [issue (http/json! c {:method :post :path (issues-path project)
+                               :body (cond-> {:title title :description text}
+                                       (seq labels) (assoc :labels (str/join "," labels)))})]
+      {:ref (or (get-in issue [:references :full])
+                (when-let [iid (:iid issue)] (str project "#" iid)))})
+    (let [path (issue-path (parse-ref (:project cfg) ref))]
+      (if (= :note op)
+        (let [note (http/json! c {:method :post :path (str path "/notes") :body {:body text}})]
+          {:ref ref :comment-id (:id note)})
+        (do (http/json! c {:method :put :path path :body body})
+            {:ref ref})))))
+
+(defn- verify-write [cfg c {:keys [op text after body gitlab-state gitlab-status-labels]}
+                     {:keys [ref comment-id]}]
+  (when-let [{:keys [project num] :as parsed} (and ref (parse-ref (:project cfg) ref))]
+    (let [path (issue-path parsed)]
+      (if (= :note op)
+        (when comment-id
+          (let [note (http/json! c {:path (str path "/notes/" comment-id)})]
+            (when (and (= comment-id (:id note)) (= text (:body note)))
+              {:ref ref :comment-id comment-id
+               :url (str (web-base cfg) "/" project "/-/issues/" num "#note_" comment-id)})))
+        (let [issue (http/json! c {:path path})
+              result {:ref ref :url (:web_url issue)}]
+          (case op
+            :create (when (= num (:iid issue)) result)
+            :status (when (and (= gitlab-state (:state issue))
+                               (= gitlab-status-labels (set (status-labels cfg (:labels issue)))))
+                      (assoc result :status after))
+            :assign (when (= (:assignee_ids body) (mapv :id (assignees issue)))
+                      (assoc result :assignee (some-> issue assignees first :username)))))))))
+
 (defn adapter
-  "The GitLab issues adapter for cfg: a map of read functions (see taskdock.tickets.core)."
+  "The GitLab issues adapter for cfg: a map of read and write functions (see taskdock.tickets.core)."
   [cfg]
   (let [c (delay (client cfg))
         dp (:project cfg)]
     {:kind :gitlab
+     :plan-write (fn [req] (plan-write cfg @c req))
+     :apply-write (fn [plan] (apply-write cfg @c plan))
+     :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
      :search (fn [q _opts] (search* @c (core/query-map q)))
      :mine (fn [_opts] (search* @c {"scope" "assigned_to_me" "state" "opened"}))
      :get-tickets (fn [ids]
