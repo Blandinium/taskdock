@@ -16,7 +16,8 @@
            [java.nio.file StandardOpenOption]))
 
 (def ^:private op-gate
-  {:create :ticket-create :note :ticket-note :status :ticket-update :assign :ticket-update})
+  {:create :ticket-create :note :ticket-note :edit :ticket-update :status :ticket-update
+   :assign :ticket-update})
 
 (defn- text-input! [{:keys [opts] :as ctx}]
   (let [{:keys [text text-file]} opts]
@@ -51,6 +52,12 @@
                text)})
     (cond-> {:op op :ref (check-ref! tcfg (cmd/arg! ctx 0 "REF"))}
       (= :note op) (assoc :text (text-input! ctx))
+      (= :edit op) (merge (let [{:keys [title text text-file]} (:opts ctx)]
+                            (when-not (or title text text-file)
+                              (u/fail! u/exit-error "give --title, --text or --text-file"))
+                            (cond-> {}
+                              title (assoc :new-title (cmd/opt! ctx :title))
+                              (or text text-file) (assoc :text (text-input! ctx)))))
       (= :status op) (assoc :target (cmd/arg! ctx 1 "STATUS"))
       (= :assign op) (assoc :target (cmd/arg! ctx 1 "USER")))))
 
@@ -107,6 +114,11 @@
   (case (:op plan)
     :create (select-keys plan [:op :title])
     :note {:op :note :first-line (or (first (str/split-lines (:text plan))) "")}
+    :edit (cond-> {:op :edit}
+            (contains? plan :after-title) (assoc :before (:before-title plan)
+                                                 :after (:after-title plan))
+            (contains? plan :after-text)
+            (assoc :description-first-line (or (first (str/split-lines (:after-text plan))) "")))
     (select-keys plan [:op :before :after])))
 
 (defn- apply-plan! [{:keys [ws by approved item adapter]} checks plan]
@@ -147,6 +159,13 @@
                                               (display (not-empty (str/join ", " labels)))))
                                        "\nDescription:\n" text)
                   (= op :note) (str target "\nComment:\n" text)
+                  (= op :edit) (str target
+                                    (when (contains? plan :after-title)
+                                      (str "\nTitle: " (:before-title plan) " -> " (:after-title plan)))
+                                    (if (contains? plan :after-text)
+                                      (str "\nCurrent description:\n" (display (not-empty (:before-text plan)))
+                                           "\nNew description:\n" (:after-text plan))
+                                      "\nDescription: unchanged"))
                   :else (str target "\n" (if (= op :status) "Status" "Assignee")
                              ": " (display before) " -> " (display after)))]
     {:text (str (when-not noop? "Draft\n") details
@@ -160,7 +179,8 @@
                                                         :else "not granted")))
                                            checks)))))
      :data {:draft (not noop?) :no-op (boolean noop?) :changes
-            (mapv #(select-keys % [:op :ref :title :text :project :type :labels :before :after])
+            (mapv #(select-keys % [:op :ref :title :text :project :type :labels :before :after
+                                   :before-title :after-title :before-text :after-text])
                   plans)
             :gates checks}}))
 
@@ -168,6 +188,7 @@
   (case op
     :create (str ref " " url)
     :note (str "Comment: " url)
+    :edit (str ref " edited: " url)
     :status (str ref " status: " (display status))
     :assign (str ref " assignee: " (display assignee))))
 
@@ -211,6 +232,10 @@
         adapter (tickets/adapter tcfg)
         _ (when-not (every? #(fn? (get adapter %)) [:plan-write :apply-write :verify-write])
             (u/fail! u/exit-error "the configured ticket adapter does not support writes"))
+        ;; Adapters without :ops support the original four writes.
+        _ (when-not (contains? (:ops adapter #{:create :note :status :assign}) op)
+            (u/fail! u/exit-error (str "ticket " (name op)
+                                       " is not available for this ticket system")))
         plan ((:plan-write adapter) req)
         follow-up (when (and (not (:noop? plan)) (contains? opts :note))
                     ((:plan-write adapter) {:op :note :ref (:ref req) :text (cmd/opt! ctx :note)}))
@@ -226,6 +251,9 @@
 
 (defn note "Draft or post a ticket comment." [ctx]
   (run-write ctx :note 1))
+
+(defn edit "Draft or change a ticket's title or description." [ctx]
+  (run-write ctx :edit 1))
 
 (defn status "Draft or change a ticket's status." [ctx]
   (run-write ctx :status 2))

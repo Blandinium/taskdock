@@ -18,11 +18,23 @@
 
 ;; ------------------------------------------------------------- secrets
 
+(defn- cmd-line
+  "The first line of what cmd prints, trimmed, or nil. what names the config key in errors. The
+  output is never put in an error message: for :token-cmd it is the secret."
+  [what cmd]
+  (let [r (try (apply p/sh cmd)
+               (catch Exception e
+                 (u/fail! u/exit-error (str what " failed: " (ex-message e)))))]
+    (when-not (zero? (:exit r))
+      (u/fail! u/exit-error (str what " exited " (:exit r))))
+    (some-> (:out r) str/split-lines first str/trim not-empty)))
+
 (defn read-secret
   "A token from config: `:token-file` (first line, trimmed; `~` allowed), else the env var named
-  by `:token-env`. nil when neither is set. A configured file that cannot be read fails, so a
-  typo in the path is not taken for `no token`."
-  [{:keys [token-file token-env]}]
+  by `:token-env`, else the first line of what `:token-cmd` prints (such as
+  `[\"gh\" \"auth\" \"token\"]`). nil when none is set. A configured source that gives no token
+  fails, so a typo in a path or a name is not taken for `no token`."
+  [{:keys [token-file token-env token-cmd]}]
   (cond
     token-file
     (let [f (fsx/expand-home token-file)]
@@ -31,19 +43,17 @@
       (some-> (slurp (str f)) str/split-lines first str/trim not-empty))
     token-env
     (or (not-empty (System/getenv token-env))
-        (u/fail! u/exit-error (str "env " token-env " (from :token-env) is not set")))))
+        (u/fail! u/exit-error (str "env " token-env " (from :token-env) is not set")))
+    (seq token-cmd)
+    (or (cmd-line ":token-cmd" token-cmd)
+        (u/fail! u/exit-error ":token-cmd printed no token"))))
 
 (defn read-email
   "The Jira Cloud account email: `:email`, else the first line of what `:email-cmd` prints."
   [{:keys [email email-cmd]}]
   (or email
       (when (seq email-cmd)
-        (let [r (try (apply p/sh email-cmd)
-                     (catch Exception e
-                       (u/fail! u/exit-error (str ":email-cmd failed: " (ex-message e)))))]
-          (when-not (zero? (:exit r))
-            (u/fail! u/exit-error (str ":email-cmd exited " (:exit r))))
-          (some-> (:out r) str/split-lines first str/trim not-empty)))))
+        (cmd-line ":email-cmd" email-cmd))))
 
 (defn basic-auth
   "The value of a Basic Authorization header."

@@ -11,6 +11,7 @@
     taskdock.cli-test
     taskdock.phase2-test
     taskdock.adapters-test
+    taskdock.adf-test
     taskdock.ticket-write-test
     taskdock.redmine-write-test
     taskdock.views-test

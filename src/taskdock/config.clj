@@ -139,6 +139,8 @@
    [[:tickets :base-url] opt-str? "a URL string"]
    [[:tickets :token-file] opt-str? "a path string"]
    [[:tickets :token-env] opt-str? "an env var name"]
+   [[:tickets :token-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
+   [[:tickets :text-format] #(contains? #{nil :plain :markdown} %) ":plain or :markdown"]
    [[:tickets :email] opt-str? "a string"]
    [[:tickets :email-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
    [[:tickets :deployment] #(contains? #{nil :cloud :datacenter} %) ":cloud or :datacenter (Jira)"]
@@ -152,6 +154,7 @@
    [[:git-host :base-url] opt-str? "a URL string"]
    [[:git-host :token-file] opt-str? "a path string"]
    [[:git-host :token-env] opt-str? "an env var name"]
+   [[:git-host :token-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
    [[:git-host :project-aliases] #(or (nil? %) (and (map? %) (every? string? (keys %)) (every? string? (vals %))))
     "a map of short name to group/project strings"]
    [[:gates] map? "a map"]

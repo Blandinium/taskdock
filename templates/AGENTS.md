@@ -135,6 +135,7 @@ taskdock ticket create --title T --text-file F --item ITEM   # unrelated bug, or
 taskdock ticket assign REF USER --note "..." --item ITEM     # hand the rest on, or ask for review
 taskdock ticket status REF STATUS --item ITEM                # finished: then post the Result
 taskdock ticket note REF --text-file F --item ITEM
+taskdock ticket edit REF --text-file F --item ITEM           # the description is out of date (Jira)
 ```
 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
@@ -199,7 +200,8 @@ taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr R
 taskdock move ID --to WORKSPACE [--apply]
 taskdock ticket create --title T (--text T | --text-file F) [--item ID] [--apply] [--approved W]
 taskdock ticket note REF (--text T | --text-file F)    taskdock ticket status REF STATUS [--note T]
-taskdock ticket assign REF USER [--note T]   (each: [--item ID] [--apply] [--approved W])
+taskdock ticket edit REF [--title T] [--text-file F]    taskdock ticket assign REF USER [--note T]
+                                             (each: [--item ID] [--apply] [--approved W])
 taskdock refs ID    taskdock tickets    taskdock mrs
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES

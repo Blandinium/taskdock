@@ -120,6 +120,21 @@
   (is (str/includes? (err-text #(http/read-secret {:token-file "/nonexistent/taskdock/token"})) "cannot read token file"))
   (is (str/includes? (err-text #(http/read-secret {:token-env "TASKDOCK_NO_SUCH_VAR_X"})) "is not set")))
 
+(deftest token-from-command
+  (is (= "tok-123" (http/read-secret {:token-cmd ["echo" "tok-123"]})))
+  (is (= "tok-123" (http/read-secret {:token-cmd ["printf" "  tok-123  \nsecond\n"]})))
+  (testing "a file or an env var comes first"
+    (is (str/includes? (err-text #(http/read-secret {:token-file "/nonexistent/taskdock/token"
+                                                     :token-cmd ["echo" "x"]}))
+                       "cannot read token file")))
+  (testing "failures never show the output"
+    (let [msg (err-text #(http/read-secret {:token-cmd ["sh" "-c" "echo secret-out; exit 3"]}))]
+      (is (str/includes? msg ":token-cmd exited 3") msg)
+      (is (not (str/includes? msg "secret-out")) msg))
+    (is (str/includes? (err-text #(http/read-secret {:token-cmd ["true"]})) "printed no token"))
+    (is (str/includes? (err-text #(http/read-secret {:token-cmd ["/nonexistent/taskdock-cmd"]}))
+                       ":token-cmd failed"))))
+
 ;; ------------------------------------------------------------- Redmine
 
 (deftest redmine-maps-closed-and-in-progress

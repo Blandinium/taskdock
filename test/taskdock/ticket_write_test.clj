@@ -7,6 +7,7 @@
             [taskdock.http :as http]
             [taskdock.test-util :as tu]
             [taskdock.tickets.core :as tickets]
+            [taskdock.tickets.adf :as adf]
             [taskdock.tickets.jira :as jira]))
 
 (def ^:private cfg
@@ -773,3 +774,87 @@
           (is (= ["taskdock"] (:labels @state)))
           (run! "status" ref "open")
           (is (= "opened" (:state @state))))))))
+
+(defn- jira-edit-handler
+  "A Jira Cloud issue PROJ-1 whose summary and description can be read and replaced. The saved
+  description has its text nodes split, as Jira may do."
+  [state r]
+  (let [{:keys [uri method json]} r
+        split (fn split [node]
+                (cond-> node
+                  (seq (:content node))
+                  (update :content #(vec (mapcat (fn [n]
+                                                   (if (and (= "text" (:type n)) (> (count (:text n)) 1))
+                                                     [(assoc n :text (subs (:text n) 0 1))
+                                                      (assoc n :text (subs (:text n) 1))]
+                                                     [(split n)]))
+                                                 %)))))]
+    (cond
+      (and (= method :get) (= uri "/rest/api/3/issue/PROJ-1"))
+      [200 {:key "PROJ-1" :fields (select-keys @state [:summary :description])}]
+
+      (and (= method :put) (= uri "/rest/api/3/issue/PROJ-1"))
+      (do (swap! state merge (cond-> (:fields json)
+                               (get-in json [:fields :description])
+                               (update :description split)))
+          (swap! state update :puts (fnil conj []) (:fields json))
+          [204 ""])
+
+      (and (= method :post) (= uri "/rest/api/3/issue/PROJ-1/comment"))
+      (do (swap! state assoc :comment (:body json)) [201 {:id "7"}])
+
+      (= uri "/rest/api/3/issue/PROJ-1/comment/7")
+      [200 {:id "7" :body (split (:comment @state))}]
+
+      :else [404 {:message "not found"}])))
+
+(deftest jira-edit-and-markdown
+  (tu/with-isolated-config
+    (let [state (atom {:summary "Old title"
+                       :description (jira/text->adf "Old text")})]
+      (tu/with-fake-server [srv #(jira-edit-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
+                                                    :deployment :cloud :text-format :markdown}}})
+              id (claim root "PROJ-1" ["ticket-update" "Edit PROJ-1"])
+              md "## Goal\n\n- one `a`\n  - two\n\nSee **IN-23**."
+              args ["edit" "PROJ-1" "--title" "New title" "--text" md "--item" id]]
+          (testing "the draft shows the old and the new text and writes nothing"
+            (let [{:keys [exit out]} (apply ticket root args)]
+              (is (= 0 exit))
+              (is (str/includes? out "Title: Old title -> New title"))
+              (is (str/includes? out "Current description:\nOld text"))
+              (is (str/includes? out (str "New description:\n" md)))
+              (is (str/includes? out "ticket-update: granted"))
+              (is (nil? (:puts @state)))))
+          (testing "apply sends ADF, and the read-back accepts split text nodes"
+            (let [r (apply ticket root (concat args ["--apply"]))]
+              (is (= 0 (:exit r)) (pr-str r))
+              (is (str/includes? (:out r) "PROJ-1 edited: "))
+              (is (= [{:summary "New title" :description (adf/markdown->adf md)}] (:puts @state)))
+              (is (= {:op "edit" :before "Old title" :after "New title"
+                      :description-first-line "## Goal"}
+                     (:change (last (audit root)))))))
+          (testing "the same text again is a no-op"
+            (let [{:keys [exit out]} (apply ticket root (concat args ["--apply"]))]
+              (is (= 0 exit))
+              (is (str/includes? out "Nothing to do"))
+              (is (= 1 (count (:puts @state))))))
+          (testing "a title alone leaves the description"
+            (let [r (ticket root "edit" "PROJ-1" "--title" "Third" "--item" id "--apply")]
+              (is (= 0 (:exit r)) (pr-str r))
+              (is (= {:summary "Third"} (last (:puts @state))))))
+          (testing "edit needs something to change"
+            (is (= 1 (:exit (ticket root "edit" "PROJ-1" "--item" id)))))
+          (testing "comments are Markdown too"
+            (let [r (ticket root "note" "PROJ-1" "--text" "Done in **ci**." "--apply"
+                            "--approved" "Post it")]
+              (is (= 0 (:exit r)) (pr-str r))
+              (is (= (adf/markdown->adf "Done in **ci**.") (:comment @state))))))))))
+
+(deftest edit-needs-an-adapter-that-supports-it
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config cfg})]
+      (with-redefs [tickets/adapter (constantly (stub (atom []) {}))]
+        (let [{:keys [exit err]} (ticket root "edit" "#42" "--title" "X")]
+          (is (= 1 exit))
+          (is (str/includes? err "ticket edit is not available")))))))

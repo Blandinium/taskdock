@@ -1,5 +1,5 @@
 (ns taskdock.tickets.jira
-  "Jira adapter: ticket reads and writes (create, note, status transitions, and assign).
+  "Jira adapter: ticket reads and writes (create, note, edit, status transitions, and assign).
 
   Jira Cloud and Jira Data Center differ in auth, search, and user fields:
   - Cloud: Basic auth `email:api-token`; search is `POST /rest/api/3/search/jql`, paged with
@@ -10,9 +10,13 @@
     paged with `startAt` and `total`. Users are identified by `name` and searched via
     `username=`.
   `:deployment :cloud | :datacenter` in `:tickets` picks one; without it, an email (or
-  `:email-cmd`) or an `*.atlassian.net` URL means Cloud."
+  `:email-cmd`) or an `*.atlassian.net` URL means Cloud.
+
+  Text (descriptions and comments): Data Center takes it as it is (wiki markup). Cloud takes ADF:
+  plain paragraphs by default, or converted from Markdown with `:text-format :markdown`."
   (:require [clojure.string :as str]
             [taskdock.http :as http]
+            [taskdock.tickets.adf :as adf]
             [taskdock.tickets.core :as core]
             [taskdock.util :as u]))
 
@@ -379,6 +383,50 @@
           {:op :assign :ref ref :title title :before cur-display :after next-display
            :jira-assignee-id next-id})))))
 
+(defn- markdown? [cfg] (= :markdown (:text-format cfg)))
+
+(defn- jira-text
+  "text as Jira takes it: as it is on Data Center, ADF on Cloud (see the ns docstring)."
+  [cfg text]
+  (cond
+    (not (cloud? cfg)) text
+    (markdown? cfg) (adf/markdown->adf text)
+    :else (text->adf text)))
+
+(defn- shown-text
+  "A description or comment as text, to show in a draft and to compare after a write: the ADF
+  rendered as Markdown-like text on Cloud, the stored string on Data Center."
+  [cfg v]
+  (if (cloud? cfg) (or (adf/->text v) "") (str v)))
+
+(defn- same-text?
+  "true when the text sent and the value read back say the same thing. Jira Cloud may split
+  and join text nodes, so documents are compared by their text."
+  [cfg sent got]
+  (= (str/trim (shown-text cfg sent)) (str/trim (shown-text cfg got))))
+
+(defn- plan-edit
+  "Plan a new summary (new-title) and/or a new description (text). A field that is not given,
+  or already has that value, does not change; with no change at all the plan is a no-op."
+  [cfg c {:keys [ref new-title text] :as req}]
+  (let [issue (try
+                (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref))
+                               :query {:fields "summary,description"}})
+                (catch Exception e
+                  (if (http/not-found? e)
+                    (u/fail! u/exit-error (str "Jira ticket not found: " ref))
+                    (throw e))))
+        title (get-in issue [:fields :summary])
+        current (get-in issue [:fields :description])
+        doc (when text (jira-text cfg text))
+        title? (and new-title (not= new-title title))
+        text? (and text (not (same-text? cfg doc current)))]
+    (cond-> (assoc req :title title :before-title title
+                   :before-text (shown-text cfg current))
+      title? (assoc :after-title new-title)
+      text? (assoc :after-text (shown-text cfg doc) :jira-description doc)
+      (not (or title? text?)) (assoc :noop? true))))
+
 (defn- plan-write [cfg c {:keys [op ref project type target] :as req}]
   (case op
     :note (let [ticket (get-one cfg c ref)]
@@ -395,16 +443,23 @@
                                    "Jira issue type is required: pass --type or set :tickets :create :type in the config")
                               "; valid types: " (if (seq names) (str/join ", " names) "none"))))
               (assoc req :type (:name chosen) :jira-type-id (:id chosen)))
+    :edit (plan-edit cfg c req)
     :status (plan-status cfg c ref target)
     :assign (plan-assign cfg c ref target)
     (u/fail! u/exit-error (str "Jira does not support " (name op)))))
 
-(defn- jira-text [cfg text]
-  (if (cloud? cfg) (text->adf text) text))
-
 (defn- apply-write [cfg c {:keys [op ref text project title labels jira-type-id
-                                  jira-transition-id jira-resolution jira-assignee-id]}]
+                                  jira-transition-id jira-resolution jira-assignee-id
+                                  after-title jira-description] :as plan}]
   (case op
+    :edit (do
+            (http/json! c {:method :put
+                           :path (str (api cfg) "/issue/" (http/enc ref))
+                           :body {:fields (cond-> {}
+                                            (contains? plan :after-title) (assoc :summary after-title)
+                                            (contains? plan :jira-description)
+                                            (assoc :description jira-description))}})
+            {:ref ref})
     :note (let [comment (http/json! c {:method :post
                                        :path (str (api cfg) "/issue/" (http/enc ref) "/comment")
                                        :body {:body (jira-text cfg text)}})]
@@ -430,7 +485,8 @@
                                      {:name jira-assignee-id})})
               {:ref ref})))
 
-(defn- verify-write [cfg c {:keys [op text after jira-assignee-id]} {:keys [ref comment-id]}]
+(defn- verify-write [cfg c {:keys [op text after jira-assignee-id after-title jira-description] :as plan}
+                     {:keys [ref comment-id]}]
   (when (and ref (or (not= op :note) comment-id))
     (let [url (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" ref)]
       (case op
@@ -442,12 +498,19 @@
                     body (:body comment)]
                 (when (and (= (str comment-id) (str (:id comment)))
                            ;; Jira Cloud can normalize the ADF without changing the saved text.
-                           (if (cloud? cfg)
-                             (= (str/replace text "\r\n" "\n") (adf->text body))
-                             (= text body)))
+                           (cond
+                             (not (cloud? cfg)) (= text body)
+                             (markdown? cfg) (same-text? cfg (jira-text cfg text) body)
+                             :else (= (str/replace text "\r\n" "\n") (adf->text body))))
                   {:ref ref :comment-id comment-id
                    :url (str url "?focusedCommentId=" (http/enc comment-id)
                              "#comment-" (http/enc comment-id))}))
+        :edit (let [f (:fields (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref))
+                                               :query {:fields "summary,description"}}))]
+                (when (and (or (not (contains? plan :after-title)) (= after-title (:summary f)))
+                           (or (not (contains? plan :jira-description))
+                               (same-text? cfg jira-description (:description f))))
+                  {:ref ref :url url}))
         :status (let [issue (get-issue! cfg c ref)
                       live (get-in issue [:fields :status :name])]
                   (when (and live (= (str/lower-case (str after)) (str/lower-case (str live))))
@@ -459,10 +522,11 @@
                     {:ref ref :url url :assignee (jira-user-display cfg cur-user)}))))))
 
 (defn adapter
-  "The Jira adapter for cfg: read functions and create, comment, status, and assign writes."
+  "The Jira adapter for cfg: read functions and create, comment, edit, status, and assign writes."
   [cfg]
   (let [c (delay (client cfg))]
     {:kind :jira
+     :ops #{:create :note :edit :status :assign}
      :search (fn [jql _opts] (search* cfg @c jql))
      :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
      :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))

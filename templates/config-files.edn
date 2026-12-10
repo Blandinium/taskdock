@@ -25,7 +25,9 @@
  :fields []
 
  ;; Ticket system that items mention: `refs`, `tickets`,
- ;; `link` checks. Tokens come from :token-file (first line) or the env var :token-env.
+ ;; `link` checks. Tokens come from :token-file (first line), the env var :token-env, or the
+ ;; first line a command prints, :token-cmd (e.g. ["gh" "auth" "token"]).
+ ;; Jira Cloud: :text-format :markdown reads ticket text as Markdown (default :plain).
  :tickets {:adapter :none}    ; :none | :jira | :redmine | :github | :gitlab
  ;; Jira Cloud (basic auth email:token; Data Center: leave out :email, or :deployment :datacenter):
  ;; {:adapter :jira :base-url "https://example.atlassian.net" :token-file "~/tokens/jira.token"

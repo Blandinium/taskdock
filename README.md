@@ -232,7 +232,8 @@ line. Then add a `:tickets` map to the workspace `config.edn`:
 ```
 
 - The token never goes on the command line. Instead of `:token-file` you can name an
-  environment variable that holds it: `:token-env "JIRA_TOKEN"`.
+  environment variable that holds it, `:token-env "JIRA_TOKEN"`, or a command that prints it,
+  `:token-cmd ["pass" "jira"]`.
 - Jira Cloud logs in with your email and the token. For Jira Data Center, use a personal access
   token and leave out `:email`.
 - `:query` is plain JQL: the tickets `taskdock tickets` shows, in its order. Quote the project
@@ -303,8 +304,8 @@ Not shown: 9.1 1
 
 ### Write to a ticket
 
-Four commands write to a ticket: `ticket create`, `ticket status`, `ticket assign` and
-`ticket note`. Each works in two steps. Without `--apply` it reads the live ticket and prints
+Five commands write to a ticket: `ticket create`, `ticket edit` (Jira only), `ticket status`,
+`ticket assign` and `ticket note`. Each works in two steps. Without `--apply` it reads the live ticket and prints
 the exact change as a draft, and writes nothing. With `--apply` it writes, but only when every
 gate the write needs is passed, in one of two ways:
 
@@ -924,6 +925,23 @@ taskdock ticket note REF (--text T | --text-file F) [--item ID] [--apply] [--app
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 
+#### `ticket edit`
+
+Draft or replace a ticket's title or description (Jira).
+
+```text
+taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--apply] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | do it (else show a draft) |
+| `--approved` | the user's approval in their words |
+| `--item` | item for grants and audit |
+| `--text` | the new description, in full |
+| `--text-file` | file with the new description, or - for stdin |
+| `--title` | new ticket title |
+
 #### `ticket status`
 
 Draft or change a ticket's status.
@@ -1219,6 +1237,8 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:base-url` | the server, `https://example.atlassian.net`. GitHub: only for GitHub Enterprise. |
 | `:token-file` | a file whose first line is the API token, `"~/tokens/jira.token"` |
 | `:token-env` | or: an environment variable that holds the token |
+| `:token-cmd` | or: a command that prints the token, `["gh" "auth" "token"]` |
+| `:text-format` | Jira Cloud: `:plain` (default) or `:markdown`, how `ticket create`, `edit` and `note` text becomes ADF |
 | `:query` | the tickets `taskdock tickets` shows: JQL (Jira), a search string (GitHub), or a map of query parameters (Redmine, GitLab) |
 | `:ref-regex` | the pattern for ticket refs in item text; default: the adapter's own (`PROJ-123`, `#12`) |
 | `:email`, `:email-cmd` | Jira Cloud: the account email, or a command that prints it |
@@ -1239,7 +1259,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 |---|---|
 | `:adapter` | `:none` (default), `:gitlab` or `:github` |
 | `:base-url` | the server; GitHub: only for GitHub Enterprise |
-| `:token-file`, `:token-env` | the token, as for `:tickets` |
+| `:token-file`, `:token-env`, `:token-cmd` | the token, as for `:tickets` |
 | `:project-aliases` | GitLab: short names for projects, `{"server" "group/server"}`, so items can say `server!123` |
 
 **`:gates`.** Leave it empty for the built-in lists, which the workspace `AGENTS.md` prints in
@@ -1292,8 +1312,12 @@ Every adapter takes its token from one of:
 
 - `:token-file "~/tokens/jira.token"`: the first line of the file (`~` works).
 - `:token-env "JIRA_TOKEN"`: an environment variable.
+- `:token-cmd ["gh" "auth" "token"]`: the first line of what a command prints. Use it for a
+  CLI that already holds the token, or for a password manager.
 
-When a key is set but the file cannot be read or the variable is empty, the command fails. Keep
+They are tried in that order. When a key is set but the file cannot be read, the variable is
+empty, or the command fails or prints nothing, the command fails. taskdock never shows what
+`:token-cmd` prints, not even in an error. Keep
 token files out of the workspace and out of git. taskdock removes tokens from its error
 messages, and never stores them in its cache or in `writes.log`.
 
@@ -1421,8 +1445,20 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   by display name or email. An alias in `:users` may also hold a username (Data Center) or an
   accountId (Cloud), which match exactly.
 - **Create.** `--project` is the project key. `--type` is the issue type (`Task`, `Bug`), and it
-  is required. `--label` sets labels. Data Center gets the text as it is (wiki markup). On Cloud
-  it becomes plain paragraphs; there is no Markdown conversion.
+  is required. `--label` sets labels.
+- **Text.** Data Center gets the text of `create`, `edit` and `note` as it is (wiki markup).
+  Cloud takes Atlassian Document Format (ADF). By default each paragraph becomes a plain ADF
+  paragraph and each newline a line break, so `**x**` stays literal. With
+  `:text-format :markdown` the text is read as Markdown: headings, paragraphs, bullet and
+  numbered lists (nested by indentation), fenced code blocks, block quotes, tables, rules, and
+  inline code, bold, `*italic*`, `~~strike~~` and links. A single newline inside a paragraph is
+  a space, as in Markdown.
+- **Edit.** `ticket edit REF` replaces the summary (`--title`), the description (`--text` or
+  `--text-file`), or both. It needs `ticket-update`. The draft shows the current and the new
+  description, on Cloud rendered as Markdown-like text. A field that already has that value is
+  not sent; with nothing to change the command exits 0 and writes nothing. The read-back
+  compares the text, so Jira may split or join text nodes. Other ticket systems refuse
+  `ticket edit` with exit 1.
 - **Your tickets** (no `:query`): assigned to you and not done.
 
 ### Redmine
