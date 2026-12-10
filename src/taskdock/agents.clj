@@ -24,7 +24,10 @@
 ;;   commands: 2 min default, 10 min max; every Bash call gets CLAUDE_CODE_SESSION_ID.
 ;; - Codex CLI (developers.openai.com/codex): reads AGENTS.md per folder and ~/.codex/AGENTS.md;
 ;;   no documented wake-up when a background command ends; long commands are polled in windows
-;;   of up to 5 min (`background_terminal_max_timeout`); no session id for commands.
+;;   of up to 5 min (`background_terminal_max_timeout`); no session id for commands. Its
+;;   workspace-write sandbox writes only inside the project: the state folder (sessions) needs
+;;   `writable_roots` in ~/.codex/config.toml (`~` is expanded; checked by use on 2026-12-10), and
+;;   it applies to sessions started after the change.
 ;; - Copilot CLI (docs.github.com/copilot): reads AGENTS.md, CLAUDE.md,
 ;;   .github/copilot-instructions.md and ~/.copilot/copilot-instructions.md (`@` imports only
 ;;   relative, never `~/`); background shells and their limits are not documented; no session id.
@@ -38,7 +41,19 @@
             :by "`--by \"claude-$CLAUDE_CODE_SESSION_ID\"` on every command (the variable is set in each Bash call)"}
    :codex {:title "Codex CLI"
            :reads "`AGENTS.md`"
-           :global "~/.codex/AGENTS.md"}
+           :global "~/.codex/AGENTS.md"
+           ;; :sandbox, for the agent: what to do when its sandbox blocks taskdock. :setup, for
+           ;; the user (`agent docs`): how to allow it once.
+           :sandbox (str "In the workspace-write sandbox, taskdock must be able to write its state "
+                         "folder (`~/.local/state/taskdock`, or `TASKDOCK_STATE_DIR`) and this "
+                         "workspace. If `session new` or another command says it cannot write there, "
+                         "stop and tell the user; do not work around it.")
+           :setup (str "Codex CLI's workspace-write sandbox only writes inside the project. Allow "
+                       "taskdock's state folder (and any workspace outside the project) in "
+                       "`~/.codex/config.toml`, then start new Codex sessions (running ones keep "
+                       "their sandbox):\n\n"
+                       "    [sandbox_workspace_write]\n"
+                       "    writable_roots = [\"~/.local/state/taskdock\"]\n")}
    :copilot {:title "GitHub Copilot CLI"
              :reads "`AGENTS.md`, `.github/copilot-instructions.md`"
              :global "~/.copilot/copilot-instructions.md"}
@@ -63,7 +78,8 @@
          "`; run it again while it exits 2 (you keep your place in the queue)")))
 
 (defn agents-table
-  "The per-agent table of the workspace AGENTS.md, from config `:agents`."
+  "The per-agent table of the workspace AGENTS.md, from config `:agents`, then a line for each
+  configured agent whose sandbox can block taskdock."
   [cfg]
   (str "| Agent | Reads | Wait for locks | Your --by |\n|---|---|---|---|\n"
        (str/join "\n"
@@ -71,7 +87,11 @@
                    (str "| " (get-in facts [k :title] (name k))
                         " | " (get-in facts [k :reads] "`AGENTS.md`")
                         " | " (wait-text k a)
-                        " | " (by-text k) " |")))))
+                        " | " (by-text k) " |")))
+       (str/join "" (for [[k _] (:agents cfg)
+                          :let [t (get-in facts [k :sandbox])]
+                          :when t]
+                      (str "\n\n" (get-in facts [k :title]) ": " t)))))
 
 (defn docs
   "The text of `taskdock agent docs AGENT`: lines for the agent's global instructions, so it
@@ -88,7 +108,9 @@
                                          (catch Exception _ "?"))])
                                reg))
         where (get-in facts [k :global])]
-    (str "Add these lines to "
+    (str ;; Setup for the user comes first, so it is not taken for part of the lines to paste.
+         (when-let [setup (get-in facts [k :setup])] (str "First, once: " setup "\nThen add"))
+         (if (get-in facts [k :setup]) " these lines to " "Add these lines to ")
          (if where (str "`" where "`, which " (get-in facts [k :title]) " reads in every project")
              (str "the global instructions of " agent))
          ":\n\n"

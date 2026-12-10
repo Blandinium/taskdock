@@ -57,12 +57,21 @@
           (is (str/starts-with? (:out (apply ok args)) "taskdock: a todo queue") (str args)))
         (is (str/starts-with? (:out (ok "-h" "list")) "Usage: taskdock list"))
         (is (str/starts-with? (:out (ok "list" "--help")) "Usage: taskdock list"))
-        (is (str/starts-with? (:out (ok "lock" "-h" "take")) "Usage: taskdock lock take")))
+        (is (str/starts-with? (:out (ok "lock" "-h" "take")) "Usage: taskdock lock take"))
+        (testing "a group word alone with -h lists the group's commands"
+          (doseq [args [["session" "-h"] ["--json" "session" "--help"]]]
+            (let [out (:out (apply ok args))]
+              (is (str/starts-with? out "Usage: taskdock session <command>") (str args))
+              (is (str/includes? out "session new") (str args))
+              (is (not (str/includes? out "lock take")) (str args))))))
       (testing "errors name the command words, never the flags"
         (let [r (run-cli "--by" "alice" "frobnicate" "T1")]
           (is (= 1 (:exit r)))
           (is (str/includes? (:err r) "unknown command: frobnicate. ")))
-        (is (str/includes? (:err (run-cli "-q" "lock" "--json" "frob")) "unknown command: lock frob. "))
+        (is (str/includes? (:err (run-cli "-q" "lock" "--json" "frob")) "unknown command: lock frob. Run taskdock lock -h"))
+        (let [r (run-cli "session")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "session needs a command: new, list, end. Run taskdock session -h")))
         (is (str/includes? (:err (run-cli "--by" "alice")) "no command given"))
         (testing "only global flags may come before the command"
           (doseq [args [["--wait" "start" id] ["lock" "--why" "x" "take" "y"]]]

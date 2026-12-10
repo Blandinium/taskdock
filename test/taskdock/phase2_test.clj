@@ -4,6 +4,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.config :as config]
             [taskdock.lock :as lock]
             [taskdock.session :as session]
             [taskdock.test-util :as tu :refer [run-cli add!]]
@@ -124,6 +125,17 @@
       (is (re-matches #"codex-\d{8}-\d{4}-[0-9a-f]{4}" id))
       (is (= :live (:state (session/read-session id))))
       (is (= 1 (:exit (run-cli "session" "new" "--agent" "Bad Agent"))))
+      (when-not (u/windows?)
+        (testing "a read-only state folder (a sandbox) is named in plain words"
+          (let [d (session/sessions-dir)]
+            (fs/set-posix-file-permissions d "r-xr-xr-x")
+            (try
+              (let [r (run-cli "session" "new" "--agent" "codex" "--root" a)]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) (str "taskdock keeps its sessions in " (config/state-dir))))
+                (is (str/includes? (:err r) "TASKDOCK_STATE_DIR"))
+                (is (not (str/includes? (:err r) "Exception"))))
+              (finally (fs/set-posix-file-permissions d "rwxr-xr-x"))))))
       (let [t1 (add! a "a") o1 (add! b "b")]
         (run-cli "claim" "--root" a t1 "--by" id)
         (run-cli "lock" "take" "staging-1" "--root" a "--by" id)
@@ -235,7 +247,9 @@
         (is (zero? (:exit r)))
         (is (str/includes? (:out r) "~/.codex/AGENTS.md"))
         (is (str/includes? (:out r) (str "- me: " root)))
-        (is (str/includes? (:out r) "--timeout 4m")))
+        (is (str/includes? (:out r) "--timeout 4m"))
+        (is (str/includes? (:out r) "writable_roots = [\"~/.local/state/taskdock\"]")))
+      (is (str/includes? md "Codex CLI: In the workspace-write sandbox"))
       (is (str/includes? (:out (run-cli "agent" "docs" "claude")) "run_in_background")))))
 
 (deftest resources-count-waiters

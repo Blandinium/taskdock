@@ -195,6 +195,13 @@ another --by claimed it); 4 needs a manual fix.")
        (when (seq (:spec c)) (str "\nFlags:\n" (str/join "\n" (flag-lines (:spec c))) "\n"))
        "\nGlobal flags:\n" (str/join "\n" (flag-lines global-spec)) "\n"))
 
+(defn group-help
+  "`taskdock <group> -h` (lock, session, agent): the group's commands, one line each."
+  [g]
+  (let [cs (filter #(= g (first (:cmd %))) commands)]
+    (str "Usage: taskdock " g " <command> [flags]   (taskdock " g " <command> -h for its flags)\n\n"
+         (str/join "" (map #(format "  %-18s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
+
 (defn find-command
   "The command that args start with, or nil. Longer names are tried first, so
   `lock take` wins over a one-word command."
@@ -307,10 +314,39 @@ another --by claimed it); 4 needs a manual fix.")
     (empty? words)
     (u/fail! u/exit-error "no command given. Run taskdock -h")
 
+    ;; A group word alone (`taskdock session`): name its commands instead of a bare "unknown".
+    (and (= 1 (count words)) (group-word? (first words)))
+    (u/fail! u/exit-error (str (first words) " needs a command: "
+                               (str/join ", " (keep #(when (= (first words) (first (:cmd %))) (second (:cmd %))) commands))
+                               ". Run taskdock " (first words) " -h"))
+
     :else
-    (u/fail! u/exit-error (str "unknown command: "
-                               (str/join " " (if (group-word? (first words)) words (take 1 words)))
-                               ". Run taskdock -h"))))
+    (let [g (when (group-word? (first words)) (first words))]
+      (u/fail! u/exit-error (str "unknown command: " (str/join " " (if g words (take 1 words)))
+                                 ". Run taskdock " (when g (str g " ")) "-h")))))
+
+(defn fs-error-message
+  "A plain-language line for a java.nio.file error (an IOException whose message is `FILE` or
+  `FILE: reason`), or nil for any other exception. When the file is in the user state folder it
+  also says how to fix that: agents in a sandbox (Codex CLI's workspace-write mode, for one) often
+  cannot write outside the project, and the state folder is outside it. babashka does not expose
+  java.nio.file.FileSystemException, so the class is matched by name and the message parsed."
+  [^Exception e]
+  (let [cls (.getName (class e))]
+    (when (and (instance? java.io.IOException e) (str/starts-with? cls "java.nio.file."))
+      (let [[f reason] (str/split (str (ex-message e)) #": " 2)
+            reason (or reason
+                       (case cls
+                         "java.nio.file.AccessDeniedException" "permission denied"
+                         "java.nio.file.NoSuchFileException" "no such file or folder"
+                         "java.nio.file.FileAlreadyExistsException" "already exists"
+                         (str/replace cls #"^java\.nio\.file\." "")))
+            state (str (config/state-dir))]
+        (str "cannot use " f ": " (str/lower-case reason)
+             (when (str/starts-with? f state)
+               (str ". taskdock keeps its sessions in " state " and must be able to write there."
+                    " In a sandbox, allow writes to that folder, or set TASKDOCK_STATE_DIR to a"
+                    " writable folder (the same one for every session on this machine)")))))))
 
 (defn run
   "Run one command; returns the exit code."
@@ -325,9 +361,15 @@ another --by claimed it); 4 needs a manual fix.")
                           (or (empty? args)
                               (= "help" (first (:words found)))
                               (and (empty? (:words found))
-                                   (:h (parse-opts (:pre found) global-spec)))))]
+                                   (:h (parse-opts (:pre found) global-spec)))))
+          ;; `taskdock session -h`: a group word alone with -h lists the group's commands.
+          group (when (and (nil? c) (= 1 (count (:words found))) (group-word? (first (:words found)))
+                           (:h (parse-opts (:pre found) global-spec)))
+                  (first (:words found)))]
       (cond
         main-help? (do (print (main-help)) (flush) u/exit-ok)
+
+        group (do (print (group-help group)) (flush) u/exit-ok)
 
         (nil? c) (no-command! found)
 
@@ -365,13 +407,15 @@ another --by claimed it); 4 needs a manual fix.")
                        :user-config ucfg}]
               (print-result ((:run c) ctx) (:json opts)))))))
     ;; Expected failures (u/fail!) carry their exit code. Anything else is a bug or an I/O error:
-    ;; print it in one line, exit 1.
+    ;; print it in one line, exit 1. A file error (a read-only sandbox, a full disk) says which
+    ;; file and why in plain words, not as a Java exception.
     (catch clojure.lang.ExceptionInfo e
       (if-let [code (u/exit-code e)]
         (do (u/warn! (str "taskdock: " (ex-message e))) code)
         (do (u/warn! (str "taskdock: " (ex-message e))) u/exit-error)))
     (catch Exception e
-      (u/warn! (str "taskdock: " (.getName (class e)) ": " (ex-message e)))
+      (u/warn! (str "taskdock: " (or (fs-error-message e)
+                                     (str (.getName (class e)) ": " (ex-message e)))))
       u/exit-error)))
 
 (defn -main
