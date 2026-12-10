@@ -271,7 +271,7 @@
             (is (str/includes? (:out fix) "warn: AGENTS.md differs"))
             (is (= before (slurp agents-path)) "doctor --fix never touches AGENTS.md"))
           (let [ref (run-cli "refresh" "--root" root)]
-            (is (= 1 (:exit ref)))
+            (is (zero? (:exit ref)) "a diff is not an error")
             (is (str/includes? (:out ref) "--- AGENTS.md (current)"))
             (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
             (is (str/includes? (:out ref) "-Code work is done when its merge request is open"))
@@ -300,8 +300,8 @@
             (is (= edited-agents (slurp agents-path)) "doctor --fix preserves hand edits"))
           (let [ref (run-cli "refresh" "--root" root)
                 ref-json (run-cli "refresh" "--root" root "--json")]
-            (is (= 1 (:exit ref)))
-            (is (= 1 (:exit ref-json)))
+            (is (zero? (:exit ref)))
+            (is (zero? (:exit ref-json)))
             (is (= ["AGENTS.md" "CLAUDE.md" ".github/copilot-instructions.md"]
                    (:changed (json/parse-string (:out ref-json) true))))
             (is (str/includes? (:out ref) "-## Local note"))

@@ -486,8 +486,9 @@
 (defn refresh
   "`taskdock refresh [--apply]`: diff AGENTS.md, CLAUDE.md and .github/copilot-instructions.md
   against what templates and config.edn would write now. Without --apply, prints the diff and
-  writes nothing (exit 1 when anything differs, 0 when up to date). With --apply, rewrites each
-  differing file atomically."
+  writes nothing. With --apply, rewrites each differing file atomically. Exit 0 either way, as
+  `doctor` does for the same finding: exit 1 means an error, and the output (or --json
+  :up-to-date) says whether anything differs."
   [ctx]
   (let [ws (cmd/ws! ctx)
         apply? (boolean (get-in ctx [:opts :apply]))
@@ -521,7 +522,7 @@
                     "\nnothing written; run taskdock refresh --apply to rewrite")
          :data {:up-to-date false :changed labels :written []
                 :diffs (zipmap labels diffs)}
-         :exit u/exit-error}))))
+         :exit u/exit-ok}))))
 
 ;; ------------------------------------------------------------- import
 
