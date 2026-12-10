@@ -45,7 +45,12 @@ claim.
 
    ```sh
    taskdock grant ITEM commit,push --note "<what the user said>"
+   taskdock grant ITEM none --note "<what the user said>"    # nothing granted
    ```
+
+   Then write the user's answers to your questions into the item file (`taskdock path ITEM`),
+   under the prompt, as `**Answers:**` with the date. Editing an item's text is allowed. If your
+   session stops, the next agent that takes the item reads them there.
 
 3. When answered, lock the item's resources. This blocks until all are free, first come first
    served:
@@ -78,7 +83,8 @@ claim.
    ```
 
    It releases your locks and queue places in every workspace, and lists the items you still
-   have in progress.
+   have in progress. If the user then gives you more work, go on with the same id: the next
+   `claim`, `start`, `grant`, `ask` or `lock take` reopens the session. End it again when done.
 
 "Pick up the next item" = `claim`. "Next 3 items" = claim, finish and close them one after the
 other. Never claim several at once.
@@ -112,7 +118,8 @@ session takes them.
 
 Only when the user asks. Use `taskdock add`. The prompt must stand on its own: the agent that
 runs it shares neither your context nor your memory, and may be a different tool. Name repos,
-branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path.
+branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path. `add` prints the new item's path; the file name is its
+id (`.../open/{{prefix}}12.md` is `{{prefix}}12`), so a next `add --waits-on` can use it.
 {{fields}}
 
 ## Code work
@@ -148,7 +155,7 @@ says it is allowed.
 taskdock claim [ID] [--start] [--skip IDS] [--skip-version V] [--where N=V]
 taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
-taskdock grant ID GATES --note T
+taskdock grant ID GATES|none --note T
 taskdock done ID --result T       taskdock drop ID --result T
 taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
 taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--field N=V]

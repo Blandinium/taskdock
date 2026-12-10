@@ -103,6 +103,11 @@
         (is (= 1 (:exit (apply run-cli "grant" "--root" root a "merge" s1))) "not grantable")
         (is (= 1 (:exit (apply run-cli "grant" "--root" root a "frobnicate" s1))) "unknown gate")
         (is (= 1 (:exit (apply run-cli "grant" "--root" root a s1))) "no gates")
+        (is (= 1 (:exit (apply run-cli "grant" "--root" root a "none,commit" s1))) "none goes alone")
+        (is (zero? (:exit (apply run-cli "grant" "--root" root a "none" "--note" "ask me each time" s1))))
+        (is (re-find #"Granted:\*\* none \(\d{4}-\d{2}-\d{2}: ask me each time\)" (item-text root a)))
+        (is (zero? (:exit (apply run-cli "release" "--root" root a s1))))
+        (is (zero? (:exit (apply run-cli "claim" "--root" root a s1))))
         (is (zero? (:exit (apply run-cli "grant" "--root" root a "commit,push" "--note" "alice in chat" s1))))
         (is (zero? (:exit (apply run-cli "grant" "--root" root a "deploy" s1))))
         (is (re-find #"Granted:\*\* commit, push \(\d{4}-\d{2}-\d{2}: alice in chat\); deploy \(\d{4}-\d{2}-\d{2}\)"
@@ -144,7 +149,11 @@
         (is (= :ended (:state (session/read-session id))))
         (is (fs/exists? (fs/path a "in-progress" (str t1 ".md"))) "items stay where they are")
         (is (str/includes? (:out (run-cli "doctor" "--root" a)) (str "session " id " has ended but still claims " t1)))
-        (is (fs/exists? (fs/path b "open" (str o1 ".md"))))))))
+        (is (fs/exists? (fs/path b "open" (str o1 ".md"))))
+        (testing "more work under the ended id reopens the session, so its locks do not look stale"
+          (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--item" t1 "--root" a "--by" id))))
+          (is (= :live (:state (session/read-session id))))
+          (is (not (str/includes? (:out (run-cli "lock" "list" "--root" a)) "STALE?"))))))))
 
 (deftest several-workspaces
   (tu/with-isolated-config

@@ -100,8 +100,8 @@
     :desc "give a claimed item back: to open; release its locks" :run cmd/release :id-arg true :spec {}}
    {:cmd ["drop"] :group "Items: lifecycle" :usage "drop ID --result T"
     :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true :spec {:result (s "why")}}
-   {:cmd ["grant"] :group "Items: lifecycle" :usage "grant ID GATES [--note T]"
-    :desc "record gates the user granted ahead for this item" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
+   {:cmd ["grant"] :group "Items: lifecycle" :usage "grant ID GATES|none [--note T]"
+    :desc "record gates the user granted ahead for this item (none: nothing granted)" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
    {:cmd ["move"] :group "Items: lifecycle" :usage "move ID --to WORKSPACE [--apply]"
     :desc "move an open or blocked item to another workspace" :run move/move :id-arg true :spec (merge {:to (s "target workspace")} apply-spec)}
    ;; items: content

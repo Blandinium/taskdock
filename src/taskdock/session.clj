@@ -66,16 +66,21 @@
 
 (defn touch!
   "Note that session by used ws. The first command of an unknown --by records it with agent
-  `other` (spec 5.5). The human (:user :by) is not a session and is never recorded."
+  `other` (spec 5.5). An ended session is marked live again: an agent such as Claude Code keeps
+  its id (`claude-$CLAUDE_CODE_SESSION_ID`) after `session end` when the user gives it more work,
+  and its new locks must not look stale. The human (:user :by) is not a session and is never
+  recorded."
   [by ws]
   (when-not (= by (get-in ws [:config :user :by]))
     (let [e (when ws (ws-entry ws))
-          cur (read-session by)]
+          cur (read-session by)
+          new-ws? (fn [m] (and e (not (some #(= (:root %) (:root e)) (:workspaces m)))))]
       ;; Write only when something is new: most commands of a session change nothing here.
-      (when (or (nil? cur) (and e (not (some #(= (:root %) (:root e)) (:workspaces cur)))))
+      (when (or (nil? cur) (= :ended (:state cur)) (new-ws? cur))
         (update! by (fn [m] (cond-> m
-                              (and e (not (some #(= (:root %) (:root e)) (:workspaces m))))
-                              (update :workspaces (fnil conj []) e))))))))
+                              (= :ended (:state m)) (-> (assoc :state :live :reopened (u/stamp-str))
+                                                        (dissoc :ended))
+                              (new-ws? m) (update :workspaces (fnil conj []) e))))))))
 
 (defn queue-since
   "The first queue time stored for key, or nil."

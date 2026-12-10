@@ -459,14 +459,22 @@
 
 (defn grant
   "Record gates the user granted ahead for this item (spec 4.5): `Granted: commit, push
-  (2026-12-07: note)`. Only gates in :grantable; a second grant adds to the line."
+  (2026-12-07: note)`. Only gates in :grantable; a second grant adds to the line. `none`
+  records that the user granted nothing (`Granted: none (2026-12-07: note)`), so the answer is
+  on the item like any other and the next agent does not ask again."
   [ctx]
   (let [ws (ws! ctx)
         by (session! ctx)
         gs (gates/parse-gates (str/join " " (rest (:args ctx))))
-        _ (when (empty? gs) (u/fail! u/exit-error "name the gates: taskdock grant ID commit,push"))
+        _ (when (empty? gs)
+            (u/fail! u/exit-error "name the gates: taskdock grant ID commit,push (or none)"))
+        none? (= [:none] gs)
+        _ (when (and (not none?) (some #{:none} gs))
+            (u/fail! u/exit-error "none goes alone: taskdock grant ID none"))
         eff (gates/effective (get-in ws [:config :gates]))
         known (set (map :id (concat (:approval eff) (:forbidden eff))))
+        ;; The checks below skip `none`: it names no gate.
+        gs (if none? [] gs)
         _ (when-let [bad (seq (remove known gs))]
             (u/fail! u/exit-error (str "unknown gate: " (str/join ", " (map name bad)))))
         _ (when-let [bad (seq (remove (set (:grantable eff)) gs))]
@@ -476,7 +484,8 @@
         note (some-> (get-in ctx [:opts :note]) str str/trim not-empty)
         _ (when (and note (re-find #"[\r\n]" note)) (u/fail! u/exit-error "--note is one line"))
         it (in-progress-of! ctx ws by "grant gates for")
-        entry (str (str/join ", " (map gates/gate-name gs)) " (" (u/date-str) (when note (str ": " note)) ")")
+        entry (str (if none? "none" (str/join ", " (map gates/gate-name gs)))
+                   " (" (u/date-str) (when note (str ": " note)) ")")
         it' (files/rewrite! ws (:id it)
                             {:update (fn [doc]
                                        (let [cur (item/field doc "Granted")]
