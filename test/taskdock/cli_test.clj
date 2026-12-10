@@ -15,6 +15,22 @@
       (is (str/starts-with? (:out r) (str "Usage: taskdock " (str/join " " (:cmd c)))))))
   (is (str/includes? (:out (run-cli "-h")) "Exit codes")))
 
+(deftest readme-command-reference
+  (testing "the reference names every command and every flag"
+    (let [md (cli/reference-markdown)]
+      (doseq [c cli/commands]
+        (is (str/includes? md (str "#### `" (str/join " " (:cmd c)) "`")) (str (:cmd c)))
+        (doseq [k (keys (merge cli/global-spec (:spec c)))]
+          (is (re-find (re-pattern (str "`--?" (name k) "[`,]")) md) (str (:cmd c) " " k))))))
+  (testing "README.md holds what bb docs writes"
+    ;; Fails when a command, flag, usage line or description changed in cli.clj and README.md
+    ;; was not regenerated, or when someone edited the generated part by hand.
+    (let [readme (slurp "README.md")]
+      (is (= readme (cli/with-reference readme))
+          "README.md command reference differs from the CLI: run bb docs")))
+  (testing "a missing marker is an error, not a guess"
+    (is (thrown? clojure.lang.ExceptionInfo (cli/with-reference "# README\n")))))
+
 (deftest usage-errors-exit-1
   (is (= 1 (:exit (run-cli "frobnicate"))))
   (tu/with-isolated-config

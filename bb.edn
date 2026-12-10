@@ -27,6 +27,14 @@
          :extra-paths ["it"]
          :requires ([taskdock.it.smoke :as smoke])
          :task (apply smoke/-main *command-line-args*)}
+  docs {:doc "Rewrite the README command reference from the command table in src/taskdock/cli.clj"
+        :requires ([taskdock.cli :as cli])
+        :task (let [old (slurp "README.md")
+                    new (cli/with-reference old)]
+                (if (= old new)
+                  (println "README.md: command reference up to date")
+                  (do (spit "README.md" new)
+                      (println "README.md: command reference rewritten"))))}
   taskdock {:doc "Run taskdock from this checkout"
             :requires ([taskdock.cli :as cli])
             :task (apply cli/-main *command-line-args*)}}}
