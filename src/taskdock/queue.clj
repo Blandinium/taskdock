@@ -119,13 +119,29 @@
   [live]
   (frequencies (mapcat :resources live)))
 
+(defn- hh-mm
+  "The local time of epoch ms as HH:mm."
+  [ms]
+  (.format (java.time.LocalTime/ofInstant (java.time.Instant/ofEpochMilli ms) (java.time.ZoneId/systemDefault))
+           (java.time.format.DateTimeFormatter/ofPattern "HH:mm")))
+
 (defn queue-line
   "`staging-2: queued behind alice-1 for T41 (since 10:31)` for a blocking entry."
   [n e]
   (str n ": queued behind " (:by e)
        (when (:item e) (str " for " (:item e)))
-       (when (:ms e)
-         (str " (since " (.format (java.time.LocalTime/ofInstant (java.time.Instant/ofEpochMilli (:ms e))
-                                                              (java.time.ZoneId/systemDefault))
-                                  (java.time.format.DateTimeFormatter/ofPattern "HH:mm"))
-              ")"))))
+       (when (:ms e) (str " (since " (hh-mm (:ms e)) ")"))))
+
+(defn waiter-line
+  "`waiting: T41 alice-1 (since 10:31)` for one waiter, as shown under a held lock."
+  [e]
+  (str "waiting: " (when (:item e) (str (:item e) " ")) (:by e)
+       (when (:ms e) (str " (since " (hh-mm (:ms e)) ")"))))
+
+(defn with-waiters
+  "Each lock with :waiters, the lines of the live entries (oldest first) that want it, so
+  `lock list` and `status` show who waits before a lock is released."
+  [locks live]
+  (mapv (fn [l] (assoc l :waiters (vec (keep #(when (some #{(:name l)} (:resources %)) (waiter-line %))
+                                             live))))
+        locks))

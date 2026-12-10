@@ -139,7 +139,7 @@
                     (filter #(= :blocked (:state %)) items))
      :locks (mapv (fn [l] {:name (:name l) :item (:item l) :workspace (:workspace l)
                            :age (u/age-since (:since l)) :holder (:holder l) :why (:why l)
-                           :title (:title (lookup (:item l)))})
+                           :title (:title (lookup (:item l))) :waiters (:waiters l)})
                   locks)}))
 
 ;; Sections in screen order. `status --only` takes one of these keys.
@@ -147,7 +147,7 @@
   [[:needs-you "NEEDS YOU"] [:in-progress "IN PROGRESS"] [:ready "READY"]
    [:waiting "WAITING ON ITEMS"] [:blocked "BLOCKED"] [:locks "LOCKS"]])
 
-(defn- with-notes
+(defn with-notes
   "Table rows, each followed by its indented note lines."
   [rows notes]
   (let [lines (table rows "  ")
@@ -178,10 +178,10 @@
                                                             (when (:unblocked? %) "             <-- UNBLOCKED?")))
                                   (and (:unblocked? %) (empty? (:mrs %))) (conj "<-- UNBLOCKED?"))
                                rows))
-    :locks (table (mapv #(vector (:name %) (or (:item %) "-") (:age %) (or (:holder %) "?")
-                                 (if (:title %) (str "(" (:title %) ")") (or (:why %) "")))
-                        rows)
-                  "  ")))
+    :locks (with-notes (mapv #(vector (:name %) (or (:item %) "-") (:age %) (or (:holder %) "?")
+                                      (if (:title %) (str "(" (:title %) ")") (or (:why %) "")))
+                             rows)
+                       (mapv #(or (:waiters %) []) rows))))
 
 (defn status-text
   "The status screen. only: a section key, or nil for all."

@@ -741,7 +741,10 @@
         _ (when (and only (not (some #(= only (first %)) report/section-titles)))
             (u/fail! u/exit-error (str "bad --section; use one of: " (str/join ", " (map (comp name first) report/section-titles)))))
         per (vec (for [{:keys [ws items lookup]} (scope ctx)]
-                   (let [locks (lock/list-locks (locks-dir ws))
+                   (let [;; Waiters show under the lock they want. A read-only view may
+                         ;; delete stale queue entries (spec 2.6).
+                         locks (queue/with-waiters (lock/list-locks (locks-dir ws))
+                                                   (queue/live-entries! (locks-dir ws)))
                          ;; Several workspaces may share one locks folder: in a multi-workspace
                          ;; view each lock shows once, under the workspace that took it.
                          locks (if all? (filter #(or (nil? (:workspace %)) (= (:workspace %) (:name ws))) locks) locks)]
@@ -811,16 +814,20 @@
     :else (not= :in-progress (:state (lookup (:item l))))))
 
 (defn lock-list
-  "Every held lock, with age and the STALE? hint."
+  "Every held lock, with age, the STALE? hint, and under it the sessions that wait for it."
   [ctx]
   (let [ws (ws! ctx)
         lookup (lookup-fn (files/load-all ws))
-        locks (lock/list-locks (locks-dir ws))
-        rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws lookup l))) locks)]
-    {:text (str/join "\n" (report/table (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
-                                                       (:age %) (or (:holder %) "?") (or (:why %) "-")
-                                                       (if (:stale %) "STALE?" ""))
-                                              rows) ""))
+        ;; A read-only view, but it may delete stale queue entries (spec 2.6).
+        locks (queue/with-waiters (lock/list-locks (locks-dir ws)) (queue/live-entries! (locks-dir ws)))
+        rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws lookup l))) locks)
+        lines (report/with-notes (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
+                                                (:age %) (or (:holder %) "?") (or (:why %) "-")
+                                                (if (:stale %) "STALE?" ""))
+                                       rows)
+                                 (mapv :waiters rows))]
+    ;; with-notes indents by two; this table never did, so trim that back off.
+    {:text (str/join "\n" (map #(subs % 2) lines))
      :data rows}))
 
 (defn resources

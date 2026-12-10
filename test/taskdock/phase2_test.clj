@@ -255,3 +255,20 @@
         (let [r (run-cli "lock" "take" "staging-1" "--root" root "--by" "h-2")]
           (is (= 2 (:exit r)))
           (is (str/includes? (:err r) "queued behind w-1")))))))
+
+(deftest lock-waiters-shown
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})]
+      (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "alice-1" "--why" "deploy"))))
+      ;; A queue entry as a waiting `start T5 --wait` leaves it (no pid: never judged stale).
+      (fs/create-dirs (fs/path root "locks" ".queue"))
+      (spit (str (fs/path root "locks" ".queue" (str (System/currentTimeMillis) "-bob-1.edn")))
+            (pr-str {:resources ["staging-1"] :by "bob-1" :item "T5"}))
+      (doseq [args [["lock" "list"] ["status" "--section" "locks"]]]
+        (let [out (:out (apply run-cli (concat args ["--root" root])))
+              lines (str/split-lines out)
+              i (first (keep-indexed #(when (str/includes? %2 "staging-1") %1) lines))]
+          (is (re-find #"^\s+waiting: T5 bob-1 \(since \d\d:\d\d\)$" (nth lines (inc i) "")) out)))
+      (is (= ["waiting: T5 bob-1"]
+             (map #(str/replace % #" \(since.*" "")
+                  (:waiters (first (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)))))))))
