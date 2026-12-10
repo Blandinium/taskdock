@@ -22,6 +22,7 @@
             [taskdock.store.files :as files]
             [taskdock.tickets.core :as tickets]
             [taskdock.util :as u]
+            [taskdock.watch :as watch]
             [taskdock.workspaces :as wss]))
 
 ;; ------------------------------------------------------------- context helpers
@@ -359,7 +360,7 @@
     {:wait (:wait opts) :timeout-ms timeout-ms :why (:why opts)}))
 
 (defn claim
-  "Claim an item: the given ID if it is ready, else the first ready item that passes the
+  "Claim the given open ID, or the first ready item that passes the
   filters. Without an ID, losing a race for one candidate just moves on to the next.
   --start also locks its resources in the same call (spec 5.1)."
   [ctx]
@@ -381,18 +382,24 @@
           (when (= :in-progress (:state it))
             (u/fail! u/exit-conflict (str id " is already claimed by " (:claimed-by it))))
           (files/check-state! it #{:open} "claim")
-          (when-let [unmet (seq (deps/unmet-waits it lk))]
-            (u/fail! u/exit-unavailable (str id " is not ready: waits on " (report/waits-text unmet))))
-          (let [it (claim-one! ws id by)]
-            (if-not start?
-              (ok it nil)
-              (let [r (start-item! ws it by wo)]
-                (cond
-                  (:ok r) (ok it r)
-                  ;; A --timeout waiter keeps its claim (and its place in the queue): the next
-                  ;; round is `start`, since the item is now claimed.
-                  (:timeout r) (not-locked id r (str "\nthe claim stays: run taskdock start " id " --wait --timeout ..."))
-                  :else (do (give-back! ws id) (not-locked id r (str "\ngave " id " back"))))))))
+          (let [unmet (not-empty (deps/unmet-waits it lk))]
+            (when (and start? unmet)
+              (u/fail! u/exit-unavailable (str id " is not ready: waits on " (report/waits-text unmet))))
+            (let [it (claim-one! ws id by)]
+              (if-not start?
+                (let [r (ok it nil)]
+                  (if unmet
+                    (do (when-not (:json opts)
+                          (u/warn! (str id " waits on " (report/waits-text unmet))))
+                        (assoc-in r [:data :waits] unmet))
+                    r))
+                (let [r (start-item! ws it by wo)]
+                  (cond
+                    (:ok r) (ok it r)
+                    ;; A --timeout waiter keeps its claim (and its place in the queue): the next
+                    ;; round is `start`, since the item is now claimed.
+                    (:timeout r) (not-locked id r (str "\nthe claim stays: run taskdock start " id " --wait --timeout ..."))
+                    :else (do (give-back! ws id) (not-locked id r (str "\ngave " id " back")))))))))
         (let [fl (filters ws opts)
               cands (filter #(and (deps/ready? % lk) (not (deps/skip-reason % fl (versions-cfg ws)))) items)]
           ;; Another session may claim a candidate between our read and our rename; that is
@@ -422,18 +429,64 @@
     (files/check-holder! ws it by)
     it))
 
+(defn- dependency-watch-dirs
+  "Watch the live folders that can lose a dependency to an atomic done/drop rename,
+  and the current workspace where the waiting item can be edited or released."
+  [ctx ws unmet]
+  (let [roots (into #{(:root ws)}
+                    (keep #(some-> (wss/for-id (:user-config ctx) (:id %)) :root fs/path))
+                    unmet)]
+    (vec (for [root roots
+               state deps/live-states
+               :let [dir (files/state-dir {:root root} state)]
+               :when (fs/directory? dir)]
+           dir))))
+
+(defn- wait-for-dependencies!
+  "Return the current item and any unfinished dependencies at the deadline. Arm and recheck
+  before sleeping, so a completion between the initial read and the watch is seen."
+  [ctx ws by wait deadline]
+  (let [snapshot (fn []
+                   (let [it (in-progress-of! ctx ws by "start")]
+                     [it (when (seq (:waits it))
+                           (deps/unmet-waits it (wss/current-lookup ws (:user-config ctx))))]))]
+    (loop [previous nil]
+      (let [[it unmet] (snapshot)
+            remaining (when deadline (- deadline (u/epoch-ms)))]
+        (if (or (empty? unmet) (not wait) (and remaining (<= remaining 0)))
+          [it unmet]
+          (do
+            (when-not previous
+              (when (seq (mine ws by))
+                (u/fail! u/exit-error "release your locks before waiting on dependencies"))
+              (watch/check-available!))
+            (when (not= previous unmet)
+              (let [note (str "waits on " (report/waits-text unmet))]
+                (set-phase! ws (:id it) "waiting-items" note)
+                (u/warn! (str (:id it) " " note))))
+            (watch/wait-for-change! (dependency-watch-dirs ctx ws unmet) remaining
+                                    #(let [[_ current] (snapshot)] (not= unmet current)))
+            (recur unmet)))))))
+
 (defn start
-  "Lock every resource of a claimed item (spec 5.1): `start ID [--wait] [--timeout]`. Also
+  "Wait for a claimed item's dependencies, then lock its resources (spec 5.1). Also
   \"back to work\" after await-approval: when the session holds them all, it only sets working."
   [ctx]
   (let [ws (ws! ctx)
         by (session! ctx)
-        wo (wait-opts ctx)
-        it (in-progress-of! ctx ws by "start")
-        r (start-item! ws it by wo)]
-    (if (:ok r)
-      {:text (locked-text it r) :data {:id (:id it) :path (:path (:item r)) :locked (:taken r)}}
-      (not-locked (:id it) r))))
+        {:keys [wait timeout-ms] :as wo} (wait-opts ctx)
+        deadline (when timeout-ms (+ (u/epoch-ms) timeout-ms))
+        [it unmet] (wait-for-dependencies! ctx ws by wait deadline)
+        id (:id it)]
+    (if (seq unmet)
+      {:text (str id (if wait " is still waiting on " " waits on ") (report/waits-text unmet))
+       :data {:id id :waits unmet :timeout (boolean wait)}
+       :exit u/exit-unavailable :to-err true}
+      (let [remaining (when deadline (max 0 (- deadline (u/epoch-ms))))
+            r (start-item! ws it by (assoc wo :timeout-ms remaining))]
+        (if (:ok r)
+          {:text (locked-text it r) :data {:id id :path (:path (:item r)) :locked (:taken r)}}
+          (not-locked id r))))))
 
 (defn notify!
   "Run :notify-cmd with the message as its last argument. Never wait for it: a slow or broken

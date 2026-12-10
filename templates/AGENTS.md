@@ -30,6 +30,10 @@ claim.
    taskdock claim [--skip T5,T7] [--where Area=infra]
    ```
 
+   To claim an open item with unfinished dependencies, name it with `taskdock claim ID`.
+   The command prints its path and reports the unfinished IDs. Ask your questions as usual.
+   A claim without an ID or with `--start` skips items with unfinished dependencies.
+
    An item with nothing to ask can be claimed and locked in one call:
    `taskdock claim --start` (it skips items whose resources are held).
 
@@ -52,8 +56,9 @@ claim.
    under the prompt, as `**Answers:**` with the date. Editing an item's text is allowed. If your
    session stops, the next agent that takes the item reads them there.
 
-3. When answered, lock the item's resources. This blocks until all are free, first come first
-   served:
+3. When answered, start the item. This first waits for its dependencies to finish (done or
+   dropped, including in other workspaces), then queues for its resources, first come
+   first served:
 
    ```sh
    taskdock start ITEM --wait
@@ -61,7 +66,10 @@ claim.
 
    Run it as the table under "Per agent" says: in the background if your agent is told when a
    background command exits; else in the foreground with `--timeout`, and run it again while it
-   exits 2. Running it again keeps your place in the queue. Exit 0 means you hold the locks.
+   exits 2. The timeout covers both dependencies and locks. A blocked, released or
+   approval-stuck dependency keeps holding up the item. Timeout output shows what is
+   unfinished or which resource is held. Running it again keeps your place in the lock
+   queue once you join it. Exit 0 means you hold the locks.
 
 4. Work until "Done when" holds. Lock anything outside the item's resources first with
    `taskdock lock take NAME --item ITEM --why "..."`, and release it after.

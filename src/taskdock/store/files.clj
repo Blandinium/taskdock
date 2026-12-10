@@ -139,7 +139,11 @@
   (loop [tries 0]
     (let [es (find-entries ws id)]
       (or (some #(load-entry ws %) es)
-          (when (and (seq es) (< tries 5)) (recur (inc tries)))))))
+          ;; A release can move an item from in-progress to open during the scan, after
+          ;; the open path was already checked. Its ID marker survives that rename.
+          (when (or (and (seq es) (< tries 5))
+                    (and (zero? tries) (fs/exists? (fs/path (ids-dir ws) id))))
+            (recur (inc tries)))))))
 
 (defn get-item!
   "The item, or exit 1 when no item has that id."

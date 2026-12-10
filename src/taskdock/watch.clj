@@ -1,5 +1,5 @@
 (ns taskdock.watch
-  "Block until a file in a folder is deleted or renamed away, with the platform's own waiter:
+  "Block on directory changes with the platform's own waiter:
   `inotifywait` (Linux), `fswatch` (macOS), PowerShell FileSystemWatcher (Windows). No polling.
 
   bb exposes java.nio WatchService but not the event kinds it needs, so taskdock runs a native
@@ -36,6 +36,7 @@
        "$w=New-Object IO.FileSystemWatcher $d;"
        "Register-ObjectEvent $w Deleted | Out-Null;"
        "Register-ObjectEvent $w Renamed | Out-Null;"
+       "if($env:TASKDOCK_WATCH_ARRIVALS -eq '1'){Register-ObjectEvent $w Created | Out-Null};"
        "$w.EnableRaisingEvents=$true;$ws+=$w}};"
        "[Console]::Error.WriteLine('Watches established.');[Console]::Error.Flush();"
        "$e=Wait-Event -Timeout $env:TASKDOCK_WATCH_SECS;"
@@ -44,25 +45,28 @@
 (defn waiter
   "The waiter for this platform, watching every folder in dirs: {:cmd [...] :env {...}
   :armed-line regex-or-nil}, or nil if its tool is missing."
-  [dirs secs]
+  [dirs secs arrivals?]
   (let [dirs (mapv str dirs)]
     (case (os)
       ;; -t is the timeout in seconds. inotifywait prints "Watches established." on stderr once
       ;; the watches are live, exits 0 on an event and 2 on timeout. It watches only the direct
       ;; children of each folder, so the queue folder is passed on its own.
       :linux (when (fs/which "inotifywait")
-               {:cmd (into ["inotifywait" "-e" "delete" "-e" "moved_from" "-t" (str secs)] dirs)
+               {:cmd (into ["inotifywait" "-e" (if arrivals? "delete,moved_from,create,moved_to" "delete,moved_from")
+                             "-t" (str secs)] dirs)
                 :armed-line #"Watches established"})
       :macos (when (fs/which "fswatch")
                ;; -1: exit after the first batch of events. fswatch has no timeout flag; the
                ;; `.waitFor` timeout below ends it instead. It prints no "armed" line, so a
                ;; release in the moment before the watch is live can be missed; the safety wake
                ;; bounds that.
-               {:cmd (into ["fswatch" "-1" "--latency" "0.1" "--event" "Removed" "--event" "Renamed"] dirs)
+               {:cmd (into (cond-> ["fswatch" "-1" "--latency" "0.1" "--event" "Removed" "--event" "Renamed"]
+                               arrivals? (into ["--event" "Created" "--event" "MovedTo"])) dirs)
                 :armed-line nil})
       :windows (when-let [ps (or (fs/which "pwsh") (fs/which "powershell"))]
                  {:cmd [(str ps) "-NoProfile" "-NonInteractive" "-Command" ps-script]
-                  :env {"TASKDOCK_WATCH_DIRS" (str/join "\n" dirs) "TASKDOCK_WATCH_SECS" (str secs)}
+                  :env {"TASKDOCK_WATCH_DIRS" (str/join "\n" dirs) "TASKDOCK_WATCH_SECS" (str secs)
+                        "TASKDOCK_WATCH_ARRIVALS" (if arrivals? "1" "0")}
                   :armed-line #"Watches established"}))))
 
 (defn missing-tool-message
@@ -76,7 +80,7 @@
 (defn check-available!
   "Fail with exit 1 when this platform's waiter tool is missing."
   []
-  (when-not (waiter ["."] 1)
+  (when-not (waiter ["."] 1 false)
     (u/fail! u/exit-error (missing-tool-message))))
 
 (defn- kill!
@@ -84,16 +88,16 @@
   [proc]
   (try (p/destroy-tree proc) (catch Exception _ nil)))
 
-(defn wait-for-delete!
+(defn- wait-for-event!
   "Arm a watcher on dirs (one folder or several), then call (recheck). If recheck returns
   truthy, return :recheck at once. Otherwise block until a file in one of the folders is deleted
   or renamed away (:event), or until timeout-ms (capped at the safety wake) passes (:timeout).
-  Never polls."
-  [dirs timeout-ms recheck]
+  With arrivals? also wake on creates and renames into a folder."
+  [dirs timeout-ms recheck arrivals?]
   (let [ms (long (max 1 (min (or timeout-ms safety-wake-ms) safety-wake-ms)))
         ;; The tools take whole seconds; round up so the tool never gives up before we do.
         secs (max 1 (long (Math/ceil (/ ms 1000.0))))
-        {:keys [cmd env armed-line]} (or (waiter (if (sequential? dirs) dirs [dirs]) secs)
+        {:keys [cmd env armed-line]} (or (waiter (if (sequential? dirs) dirs [dirs]) secs arrivals?)
                                          (u/fail! u/exit-error (missing-tool-message)))
         proc (p/process cmd (cond-> {:out :pipe :err :pipe}
                               env (assoc :extra-env env)))
@@ -124,3 +128,13 @@
       (finally
         (kill! proc)
         (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil))))))
+
+(defn wait-for-delete!
+  "Watch for deletions and renames away, rechecking after arming before blocking."
+  [dirs timeout-ms recheck]
+  (wait-for-event! dirs timeout-ms recheck false))
+
+(defn wait-for-change!
+  "Watch for arrivals and departures, rechecking after arming before blocking."
+  [dirs timeout-ms recheck]
+  (wait-for-event! dirs timeout-ms recheck true))

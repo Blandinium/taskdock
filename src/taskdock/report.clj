@@ -106,10 +106,13 @@
   (let [in-prog (filter #(= :in-progress (:state %)) items)
         ;; Phases where an agent has stopped and waits for the user.
         needs? #(#{"asking" "approval"} (:phase %))
-        row (fn [it] (let [pi (phase-info (:phase-line it))]
-                       {:id (:id it) :workspace (:workspace it) :title (:title it)
-                        :phase (or (:phase it) "-") :age (phase-age it)
-                        :by (:claimed-by it) :note (:note pi)}))
+        row (fn [it] (let [pi (phase-info (:phase-line it))
+                           unmet (not-empty (deps/unmet-waits it lookup))]
+                       (cond-> {:id (:id it) :workspace (:workspace it) :title (:title it)
+                                :phase (or (:phase it) "-") :age (phase-age it)
+                                :by (:claimed-by it)
+                                :note (when-not (= "waiting-items" (:phase it)) (:note pi))}
+                         unmet (assoc :waits unmet))))
         locks-by-holder (group-by :holder locks)]
     ;; An item shows up in one of needs-you / in-progress, and possibly in ready, waiting or
     ;; blocked. Locks are listed on their own and, for a working item, next to it.
@@ -155,14 +158,21 @@
         pad (str "  " (apply str (repeat (inc (count (str (ffirst rows)))) " ")))]
     (vec (mapcat (fn [l ns] (cons l (map #(str pad " " %) ns))) lines notes))))
 
+(defn- progress-notes
+  "Keep question and approval notes alongside the current unfinished dependencies."
+  [{:keys [note waits]}]
+  (cond-> []
+    note (conj note)
+    (seq waits) (conj (str "waits on " (waits-text waits)))))
+
 (defn section-lines
   "Text lines for one status section."
   [k rows]
   (case k
     :needs-you (with-notes (mapv (juxt :id :phase :age :by :title) rows)
-                           (mapv #(if (:note %) [(:note %)] []) rows))
+                           (mapv progress-notes rows))
     :in-progress (with-notes (mapv (juxt :id :phase :age :by :title) rows)
-                             (mapv #(if (:note %) [(:note %)] []) rows))
+                             (mapv progress-notes rows))
     :ready (with-notes (mapv (juxt :id :title) rows)
                        (mapv #(cond-> []
                                 (:needs %) (conj (str "needs you: " (:needs %)))

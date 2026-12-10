@@ -117,7 +117,7 @@
         (is (= ["T1"] (map #(first (str/split % #"\s+")) (str/split-lines (:out r)))))
         (is (str/includes? (:err r) "skip T3")))
       (is (str/ends-with? (:out (run-cli "claim" "--root" root "--by" "s-1" "--skip" "T1")) "T3.md"))
-      (is (= 2 (:exit (run-cli "claim" "--root" root b "--by" "s-1"))) "not ready")
+      (is (= 2 (:exit (run-cli "claim" "--root" root b "--by" "s-1" "--start"))) "still skips unmet waits with --start")
       (is (str/ends-with? (:out (run-cli "claim" "--root" root "--by" "s-1")) "T1.md"))
       (is (= 2 (:exit (run-cli "claim" "--root" root "--by" "s-1"))) "nothing ready"))))
 

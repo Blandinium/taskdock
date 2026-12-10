@@ -53,8 +53,8 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 - Item commands are bare verbs (`claim`, `done`, `set`). Resource, session, agent and ticket
   commands are a noun group (`lock take`, `session end`, `ticket note`).
 - Read-only commands never change state. Commands that change an item print its new path.
-- "wait" only ever means waiting for a lock: `--wait [--timeout]`, exit 0 = you have it, 2 =
-  timed out. Item dependencies use `depend`.
+- `--wait [--timeout]` waits for locks and, on `start`, for unfinished item dependencies first.
+  Exit 0 means you have the locks. Exit 2 means the wait timed out. Set dependencies with `depend`.
 
 ## Comments
 

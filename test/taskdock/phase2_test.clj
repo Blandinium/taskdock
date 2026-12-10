@@ -181,9 +181,10 @@
         (is (= 1 (:exit (run-cli "show" "XYZ1" "--root" me))) "an unknown prefix stays here: no such item"))
       (testing "a cross-workspace wait holds the item back until the other item is done"
         (is (str/includes? (:out (run-cli "list" "--root" me)) "[waits on OPS1]"))
-        (is (= 2 (:exit (run-cli "claim" t1 "--root" me "--by" "s-1"))))
+        (is (zero? (:exit (run-cli "claim" t1 "--root" me "--by" "s-1"))))
+        (is (= 2 (:exit (run-cli "start" t1 "--root" me "--by" "s-1"))))
         (run-cli "done" o1 "--result" "ok" "--root" me "--by" "s-1")
-        (is (zero? (:exit (run-cli "claim" t1 "--root" me "--by" "s-1")))))
+        (is (zero? (:exit (run-cli "start" t1 "--root" me "--by" "s-1")))))
       (testing "--all-workspaces"
         (let [l (json/parse-string (:out (run-cli "list" "--all-workspaces" "--root" me "--all" "--json")) true)]
           (is (= #{"me" "infra"} (set (map :workspace l)))))

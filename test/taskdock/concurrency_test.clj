@@ -234,3 +234,54 @@
           (is (zero? (:exit r)) (:err r))
           (is (= "s-a" (:holder (lock/read-lock shared "staging-1"))))
           (is (str/includes? (slurp (str (fs/path a "in-progress" (str ta ".md")))) "Phase:** working")))))))
+
+(deftest start-waits-for-cross-workspace-dependencies
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          ops (tu/make-ws {:prefix "OPS" :name "ops"})
+          done-id (add! ops "finish elsewhere")
+          drop-id (add! ops "drop elsewhere")
+          item (add! root "wait for both" "--waits-on" (str done-id "," drop-id)
+                     "--resources" "staging-1")
+          start (fn [& args]
+                  (apply tu/spawn (tu/env) "start" item "--root" root "--by" "waiter-1" args))
+          path (fs/path root "in-progress" (str item ".md"))]
+      (is (= 2 (:exit (run-cli "claim" "--root" root "--by" "other-1"))))
+      (is (= 2 (:exit (run-cli "claim" "--root" root "--by" "other-1" "--start" item))))
+      (let [r (tu/result (tu/spawn (tu/env) "claim" item "--root" root "--by" "waiter-1"))]
+        (is (zero? (:exit r)) (:err r))
+        (is (= (str path) (:out r)))
+        (is (str/includes? (:err r) "waits on OPS1 (open), OPS2 (open)")))
+      (is (str/includes? (:out (run-cli "status" "--root" root "-q"))
+                         "waits on OPS1 (open), OPS2 (open)"))
+      (is (zero? (:exit (run-cli "claim" done-id "--root" ops "--by" "worker-1"))))
+      (is (zero? (:exit (run-cli "await-approval" done-id "--root" ops "--by" "worker-1"
+                                "--note" "review"))))
+      (is (zero? (:exit (run-cli "block" drop-id "--root" ops "--by" "worker-1"
+                                "--reason" "review"))))
+      (let [r (tu/result (start))]
+        (is (= 2 (:exit r)))
+        (is (str/includes? (:err r) "waits on OPS1 (in-progress), OPS2 (blocked)")))
+      (let [r (tu/result (start "--wait" "--timeout" "2s"))]
+        (is (= 2 (:exit r)))
+        (is (str/includes? (:err r) "still waiting on OPS1 (in-progress), OPS2 (blocked)"))
+        (is (nil? (holder root "staging-1"))))
+      (let [p (start "--wait" "--timeout" "30s")]
+        (Thread/sleep (tu/arm-ms))
+        (is (nil? (holder root "staging-1")))
+        (is (empty? (tu/queue-files (fs/path root "locks"))))
+        (is (zero? (:exit (run-cli "done" done-id "--root" ops "--by" "worker-1" "--result" "finished"))))
+        (is (tu/wait-until 10000 #(str/includes? (slurp (str path)) "waits on OPS2 (blocked)")))
+        (is (nil? (holder root "staging-1")) "one unmet dependency still prevents taking locks")
+        (Thread/sleep (tu/arm-ms))
+        (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "holder-1"))))
+        (is (zero? (:exit (run-cli "drop" drop-id "--root" ops "--by" "worker-1" "--result" "dropped"))))
+        (queued! root "waiter-1")
+        (is (= "holder-1" (holder root "staging-1")))
+        (let [t0 (System/currentTimeMillis)
+              limit (if (str/includes? (str/lower-case (System/getProperty "os.name")) "mac") 5000 2000)]
+          (release! root "staging-1" "holder-1")
+          (let [r (deref p limit nil)]
+            (is (= 0 (:exit r)) (:err r))
+            (is (< (- (System/currentTimeMillis) t0) limit))
+            (is (= "waiter-1" (holder root "staging-1")))))))))

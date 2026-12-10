@@ -69,6 +69,24 @@
             (when (and p (not= own-prefix p))
               (get (items-of p) id)))))))
 
+(defn current-lookup
+  "Look up current items by ID for an operation that needs a fresh view after each wake.
+  Cache workspace configuration for this lookup, not item state across wakes."
+  [ws ucfg]
+  (let [own-prefix (config/prefix ws)
+        names (delay (prefixes ucfg))
+        workspace (memoize
+                   (fn [prefix]
+                     (if (= prefix own-prefix)
+                       ws
+                       (when-let [n (get @names prefix)]
+                         (try
+                           (config/load-workspace (get (config/registry ucfg) n) ucfg {:name n})
+                           (catch clojure.lang.ExceptionInfo _ nil))))))]
+    (memoize (fn [id]
+               (when-let [w (workspace (ids/id-prefix id))]
+                 (files/find-item w id))))))
+
 (defn known-prefix?
   "true when prefix is this workspace's or a registered one's."
   [ws ucfg prefix]

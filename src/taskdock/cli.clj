@@ -87,12 +87,14 @@
                   :prompt-file (s "file with the prompt, or - for stdin")
                   :include (many "append blocks/<name>.md to the prompt; repeatable")})}
    {:cmd ["claim"] :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
-    :desc "claim the first ready item (or ID); prints its path" :run cmd/claim :id-arg true
+    :desc "claim the first ready item or name an open ID; prints its path" :run cmd/claim :id-arg true
     :spec (merge filter-spec wait-spec
                  {:start (b "also lock its resources (start) in the same call")
                   :why (s "why, for the lock bodies")})}
    {:cmd ["start"] :group "Items: lifecycle" :usage "start ID [--wait] [--timeout D]"
-    :desc "lock every resource of the item, all or nothing" :run cmd/start :id-arg true :spec wait-spec}
+    :desc "check item dependencies, then lock every resource, all or nothing"
+    :run cmd/start :id-arg true
+    :spec (assoc wait-spec :wait (b "wait for unfinished dependencies, then for held resources"))}
    {:cmd ["ask"] :group "Items: lifecycle" :usage "ask ID --note T" :desc "phase asking; notify the user"
     :run cmd/ask :id-arg true :spec {:note (s "what you ask")}}
    {:cmd ["await-approval"] :group "Items: lifecycle" :usage "await-approval ID --note T"
