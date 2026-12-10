@@ -4,7 +4,8 @@
   Jira Cloud and Jira Data Center differ in auth, search, and user fields:
   - Cloud: Basic auth `email:api-token`; search is `POST /rest/api/3/search/jql`, paged with
     `nextPageToken` (the old `/rest/api/3/search` with `startAt` is gone from Cloud). Users are
-    identified by `accountId` and searched via `query=`.
+    identified by `accountId` and searched via `query=` (displayName and email prefixes) or
+    `accountId=` (exact).
   - Data Center: a bearer token (personal access token); search is `POST /rest/api/2/search`,
     paged with `startAt` and `total`. Users are identified by `name` and searched via
     `username=`.
@@ -291,10 +292,15 @@
       :else (str login))))
 
 (defn- assignable-users
-  "Search assignable Jira users for ref using query= on Cloud or username= on Data Center."
-  [cfg c ref q]
-  (let [params (if (cloud? cfg) {:issueKey ref :query q} {:issueKey ref :username q})]
-    (vec (http/json! c {:path (str (api cfg) "/user/assignable/search") :query params}))))
+  "Search assignable Jira users for ref using query= on Cloud or username= on Data Center.
+  With by-account-id? (Cloud only) search with accountId= instead, an exact match."
+  ([cfg c ref q] (assignable-users cfg c ref q false))
+  ([cfg c ref q by-account-id?]
+   (let [params (cond
+                  by-account-id? {:issueKey ref :accountId q}
+                  (cloud? cfg) {:issueKey ref :query q}
+                  :else {:issueKey ref :username q})]
+     (vec (http/json! c {:path (str (api cfg) "/user/assignable/search") :query params})))))
 
 (defn- match-ci-eq [s field u]
   (when-let [v (not-empty (str (get u field)))]
@@ -307,13 +313,21 @@
 (defn- resolve-assign-user
   "Resolve USER (alias value or free-text name/email) to a single assignable Jira user."
   [cfg c ref needle alias?]
-  (let [users (assignable-users cfg c ref needle)
-        s (str/lower-case needle)
+  (let [s (str/lower-case needle)
+        exact? #(or (match-ci-eq s :accountId %)
+                    (match-ci-eq s :name %)
+                    (match-ci-eq s :emailAddress %))
+        found (assignable-users cfg c ref needle)
+        ;; On Cloud, query= matches only displayName and email, so an alias that holds an
+        ;; accountId finds nobody there. Then search again with accountId= (exact). Skip it for
+        ;; values with @ or spaces: those are emails or names, never accountIds.
+        users (if (and alias? (cloud? cfg)
+                       (not-any? exact? found)
+                       (not (re-find #"[@\s]" needle)))
+                (into found (remove (set found)) (assignable-users cfg c ref needle true))
+                found)
         matches (if alias?
-                  (or (seq (filter #(or (match-ci-eq s :accountId %)
-                                        (match-ci-eq s :name %)
-                                        (match-ci-eq s :emailAddress %))
-                                   users))
+                  (or (seq (filter exact? users))
                       (seq (filter #(match-ci-eq s :displayName %) users))
                       (seq (filter #(match-ci-sub s :displayName %) users)))
                   (or (seq (filter #(or (match-ci-eq s :displayName %)

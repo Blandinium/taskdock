@@ -353,6 +353,21 @@
         (is (not (str/includes? msg token)))
         (is (not (str/includes? msg email)))))))
 
+(defn- assignable-match?
+  "Whether fake user u answers an assignable search with params, roughly as Jira does:
+  accountId= matches exactly; query= (Cloud) matches a prefix of a displayName word or of
+  the email; username= (Data Center) also matches a prefix of the name."
+  [params u]
+  (let [prefix? (fn [q v] (and v (str/starts-with? (str/lower-case v) (str/lower-case q))))
+        words #(str/split (str (:displayName %)) #"\s+")]
+    (if-let [id (get params "accountId")]
+      (= id (:accountId u))
+      (let [q (or (get params "query") (get params "username"))]
+        (or (some #(prefix? q %) (words u))
+            (prefix? q (:displayName u))
+            (prefix? q (:emailAddress u))
+            (and (get params "username") (prefix? q (:name u))))))))
+
 (defn- jira-workflow-handler
   "Fake Jira Cloud/DC handler supporting issue read, transitions, project statuses, assignable search, assignee, and comments."
   [state r]
@@ -377,7 +392,7 @@
       [200 (:project-statuses @state)]
 
       (re-matches #"/rest/api/[23]/user/assignable/search" uri)
-      [200 (:assignable @state)]
+      [200 (filterv #(assignable-match? params %) (:assignable @state))]
 
       (re-matches #"/rest/api/[23]/issue/PROJ-1/assignee" uri)
       (do
@@ -528,19 +543,46 @@
                 (is (= 0 (:exit noop)))
                 (is (str/includes? (:out noop) "Already at Alice"))))
 
-            (testing "alias looks up via assignable/search using query= on Cloud and username= on DC"
+            (testing "alias: username= on DC; on Cloud an accountId alias falls back to accountId="
               (let [n (count (:calls @state))
                     r (ticket root "assign" "PROJ-1" "bob" "--item" id "--apply")
-                    search-call (some #(when (str/ends-with? (:uri %) "/user/assignable/search") %)
+                    searches (filterv #(str/ends-with? (:uri %) "/user/assignable/search")
                                       (drop n (:calls @state)))]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (str/includes? (:out r) "PROJ-1 assignee: Bob Example"))
                 (is (= (if (= deployment :cloud)
-                         {"issueKey" "PROJ-1" "query" alias-val}
-                         {"issueKey" "PROJ-1" "username" alias-val})
-                       (:params search-call)))
+                         [{"issueKey" "PROJ-1" "query" alias-val}
+                          {"issueKey" "PROJ-1" "accountId" alias-val}]
+                         [{"issueKey" "PROJ-1" "username" alias-val}])
+                       (mapv :params searches)))
                 (is (= (if (= deployment :cloud) {:accountId "acc-bob"} {:name "bob.smith"})
                        (:last-assignee @state)))))
+
+            (testing "already assigned to that user: says so, no PUT, exit 0"
+              (let [n (count (:calls @state))
+                    r (ticket root "assign" "PROJ-1" "bob" "--item" id "--apply")]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (str/includes? (:out r) "Already at Bob Example"))
+                (is (empty? (filter #(= :put (:method %)) (drop n (:calls @state)))))))
+
+            (testing "Cloud alias that holds an email is found by query= alone"
+              (when (= deployment :cloud)
+                (let [root2 (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
+                                                            :deployment :cloud
+                                                            :users {"carol" "Carol.Hidden@example.com"}}}})
+                      _ (swap! state update :assignable conj
+                               {:accountId "acc-carol3" :displayName "Carol H"
+                                :emailAddress "carol.hidden@example.com"})
+                      id2 (claim root2 "PROJ-1" ["ticket-update" "Assign ticket"])
+                      n (count (:calls @state))
+                      r (ticket root2 "assign" "PROJ-1" "carol" "--item" id2)
+                      searches (filterv #(str/ends-with? (:uri %) "/user/assignable/search")
+                                        (drop n (:calls @state)))]
+                  (is (= 0 (:exit r)) (pr-str r))
+                  (is (str/includes? (:out r) "Carol H"))
+                  (is (= [{"issueKey" "PROJ-1" "query" "Carol.Hidden@example.com"}]
+                         (mapv :params searches)))
+                  (swap! state update :assignable pop))))
 
             (testing "unique name prefers whole name over part"
               (let [r (ticket root "assign" "PROJ-1" "Alice" "--item" id "--apply")]
