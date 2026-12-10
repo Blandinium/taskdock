@@ -143,15 +143,29 @@
 
 ;; ------------------------------------------------------------- add
 
+(defn- read-title!
+  "Read the required one-line --title."
+  [ctx]
+  (let [title (str/trim (str (opt! ctx :title)))]
+    (when (re-find #"[\r\n]" title)
+      (u/fail! u/exit-error "the title is one line"))
+    title))
+
+(defn- read-prompt-file!
+  "Read prompt text from a UTF-8 file or stdin, like --prompt-file on add."
+  [prompt-file]
+  (if (= "-" prompt-file)
+    (slurp *in*)
+    (let [path (fs/expand-home prompt-file)]
+      (if (fs/exists? path)
+        (slurp (str path) :encoding "UTF-8")
+        (u/fail! u/exit-error (str "no prompt file " prompt-file))))))
+
 (defn- read-prompt
   "The new item's prompt: the --prompt-file text (`-` reads stdin) followed by each --include
   block from <root>/blocks/, joined by blank lines. Exit 1 if that is empty."
   [{:keys [prompt-file include]} ws]
-  (let [main (when prompt-file
-               (if (= "-" prompt-file)
-                 (slurp *in*)
-                 (or (some-> prompt-file fs/expand-home str (#(when (fs/exists? %) (slurp % :encoding "UTF-8"))))
-                     (u/fail! u/exit-error (str "no prompt file " prompt-file)))))
+  (let [main (when prompt-file (read-prompt-file! prompt-file))
         blocks (mapv (fn [b]
                        (let [p (fs/path (:root ws) "blocks" (str (str/replace b #"\.md$" "") ".md"))]
                          (if (fs/exists? p)
@@ -169,8 +183,7 @@
   [ctx]
   (let [ws (ws! ctx)
         {:keys [opts]} ctx
-        title (str/trim (str (opt! ctx :title)))
-        _ (when (re-find #"[\r\n]" title) (u/fail! u/exit-error "the title is one line"))
+        title (read-title! ctx)
         items (files/load-all ws)
         lk (lookup ctx ws items)
         known (comp some? lk)
@@ -722,6 +735,28 @@
           v (item/field (:doc it) "Related")]
       ;; Print the path like every changing command; --json keeps the new Related value.
       {:text (:path it) :data {:id id :related v :path (:path it)}})))
+
+(defn edit
+  "Replace an open item's title and prompt together without changing its fields."
+  [ctx]
+  (let [ws (ws! ctx)
+        id (canon! ws (arg! ctx 0 "ID"))
+        title (read-title! ctx)
+        prompt-file (opt! ctx :prompt-file)]
+    ;; Refuse closed or claimed items before potentially blocking on stdin. The store
+    ;; rechecks the state when writing, as the item can be claimed while we read.
+    (files/check-state! (files/get-item! ws id) #{:open} "edit")
+    (let [prompt (str/trim (read-prompt-file! prompt-file))]
+      (when (str/blank? prompt)
+        (u/fail! u/exit-error "the item needs a non-blank prompt"))
+      (let [replace-content (fn [doc]
+                              (let [header (item/header-index doc)
+                                    marker (item/prompt-index doc)]
+                                (when-not (and header (or (nil? marker) (< header marker)))
+                                  (u/fail! u/exit-manual (str id " has no item header: fix it by hand")))
+                                (item/replace-title-and-prompt doc title prompt)))
+            it (files/rewrite! ws id {:states #{:open} :verb "edit" :update replace-content})]
+        {:text (:path it) :data {:id id :path (:path it)}}))))
 
 (defn set-field
   "Set an extra field: `taskdock set ID NAME VALUE`."

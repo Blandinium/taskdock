@@ -10,16 +10,18 @@
       done/2026-01/T20.md         finished, filed by month
       dropped/2026-01/T21.md      given up, filed by month
       ids/T26                     empty marker: id T26 was handed out (never deleted)
+      ids/.T26.write-lock         stable file for the item's short-lived write lock
 
-  Claiming is moving open/T26.md to in-progress/: when two sessions race, exactly one rename
-  succeeds and the other sees the source gone."
+   Claiming is moving open/T26.md to in-progress/. Item writers take the same short-lived
+   lock so a rewrite cannot recreate the open file after a claim."
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.ids :as ids]
             [taskdock.item :as item]
-            [taskdock.util :as u]))
+            [taskdock.util :as u])
+  (:import [java.io RandomAccessFile]))
 
 (def states [:open :in-progress :blocked :done :dropped])
 (def state-names {:open "open" :in-progress "in-progress" :blocked "blocked"
@@ -188,6 +190,24 @@
     (fs/path (state-dir ws state) (u/month-str) (str id ".md"))
     (fs/path (state-dir ws state) (str id ".md"))))
 
+;; CLI processes use the OS lock. Serialize in-process writers too, since Java file locks
+;; are process-wide. The monitor is normally uncontended: the CLI runs one command per process.
+(def ^:private write-monitor (Object.))
+
+(defn- with-item-write
+  "Run f with exclusive write access to this item, or exit 3 if another process is writing."
+  [ws id f]
+  (locking write-monitor
+    (let [dir (fsx/ensure-dir! (ids-dir ws))
+          path (fs/path dir (str "." id ".write-lock"))]
+      ;; Keep the file so all writers lock the same inode, even across renames. The OS
+      ;; drops the lock on process exit; it never needs manual cleanup after a crash.
+      (with-open [file (RandomAccessFile. (str path) "rw")]
+        ;; Closing the file also closes its channel and releases the lock.
+        (when-not (.tryLock (.getChannel file))
+          (u/fail! u/exit-conflict (str id " is being changed by another session; try again")))
+        (f)))))
+
 (defn- rewrite-path!
   "Read path, apply f to its doc, write it back atomically. Exit 3 if the file is gone.
   An unchanged doc is not written, so the file's bytes and time stay as they were."
@@ -197,8 +217,8 @@
         doc (item/parse text)
         doc' (f doc)]
     (when (not= doc doc')
-      ;; Narrow the window: if another session moved the file while we read it, writing would
-      ;; create a second copy at the old path.
+      ;; Older taskdock processes do not acquire the write lock; still catch a move by one
+      ;; of them that finished while we read.
       (when-not (fs/exists? path)
         (u/fail! u/exit-conflict (str path " is gone: another session moved it")))
       (fsx/atomic-write! path (item/render doc')))
@@ -222,30 +242,33 @@
 
 (defn transition!
   "Move an item to another state with one atomic rename, then rewrite it with update.
-  Returns the item as it is after the change.
-  The rename is the change: whoever renames first wins, and the loser gets exit 3. The rewrite
-  afterwards (Claimed, Result, ...) happens on a file only the winner now owns."
+   Returns the item as it is after the change. The write lock covers both the move and
+   its metadata update, so an edit sees the source before the move or the new state."
   [ws id {:keys [from to verb update]}]
-  (let [it (get-item! ws id)]
-    (check-state! it from verb)
-    (let [src (fs/path (:path it))
-          dst (target-path ws to id)]
-      (case (fsx/move! src dst)
-        :gone (u/fail! u/exit-conflict (str id " was moved by another session (it was " (state-names (:state it)) ")"))
-        ;; Two copies of one id: a person has to decide which is right.
-        :target-exists (u/fail! u/exit-manual (str "cannot move " src ": " dst " exists. Fix it by hand (see taskdock doctor)."))
-        :ok nil)
-      (let [doc (rewrite-path! dst (or update identity))]
-        (doc->item ws {:path dst :state to :file-id id} doc)))))
+  (with-item-write ws id
+    (fn []
+      (let [it (get-item! ws id)
+            src (fs/path (:path it))
+            dst (target-path ws to id)]
+        (check-state! it from verb)
+        (case (fsx/move! src dst)
+          :gone (u/fail! u/exit-conflict (str id " was moved by another session (it was " (state-names (:state it)) ")"))
+          ;; Two copies of one id: a person has to decide which is right.
+          :target-exists (u/fail! u/exit-manual (str "cannot move " src ": " dst " exists. Fix it by hand (see taskdock doctor)."))
+          :ok nil)
+        (let [doc (rewrite-path! dst (or update identity))]
+          (doc->item ws {:path dst :state to :file-id id} doc))))))
 
 (defn rewrite!
   "Change an item's text without moving it, in any of the allowed states (nil: any state).
-  \"In place\" means same folder; the write itself is still temp file plus rename."
+   \"In place\" means same folder; the write itself is still temp file plus rename."
   [ws id {:keys [states verb update]}]
-  (let [it (get-item! ws id)]
-    (when states (check-state! it states verb))
-    (let [doc (rewrite-path! (:path it) update)]
-      (doc->item ws {:path (:path it) :state (:state it) :file-id id} doc))))
+  (with-item-write ws id
+    (fn []
+      (let [it (get-item! ws id)]
+        (when states (check-state! it states verb))
+        (let [doc (rewrite-path! (:path it) update)]
+          (doc->item ws {:path (:path it) :state (:state it) :file-id id} doc))))))
 
 (defn create-item!
   "Write a new item file into open/ (or another live state). Exit 4 if the file is there.

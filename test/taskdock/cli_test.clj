@@ -1,8 +1,10 @@
 (ns taskdock.cli-test
-  (:require [cheshire.core :as json]
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.cli :as cli]
+            [taskdock.item :as item]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
 
 (deftest every-command-has-help
@@ -97,6 +99,53 @@
         (is (= 1 (:exit (run-cli "list" "--root" root "--where" "Area=infra" "--json" "--state" "nonsense"))))
         (is (= [] (json/parse-string (:out (run-cli "list" "--root" root "--where" "Area=infra" "--json")))))
         (is (= 1 (count (json/parse-string (:out (run-cli "list" "--root" root "--where" "area=WEB" "--json"))))))))))
+
+(deftest edit-open-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "Old title")
+          path (str (fs/path root "open" (str id ".md")))
+          prompt-file (str (fs/path root "replacement.txt"))
+          fields (str "\r\n- **Added:** 2026-01-05\r\n"
+                      "- **Waits on:** -\n- **Custom:**  exact  spacing  \r\n"
+                      "\r\n<!-- retained -->\r\n **Prompt:**  \r\n")
+          original (str "### " id " - Old title\r\n" fields "\r\n> Old prompt\r\n")
+          expected (str "### " id " - New title\r\n" fields
+                        "\r\n> First line\r\n>\r\n> - **Custom:** prompt text\r\n")
+          edit #(apply run-cli "edit" "--root" root id %&)]
+      (spit path original)
+      (spit prompt-file "First line\n\n- **Custom:** prompt text\n")
+      (testing "validation leaves the original bytes intact"
+        (doseq [args [["--title" "New title"] ["--prompt-file" prompt-file]
+                      ["--title" "A\nB" "--prompt-file" prompt-file]
+                      ["--title" "New title" "--prompt-file" (str prompt-file ".missing")]
+                      ["--title" "New title" "--prompt-file" prompt-file "--include" "example"]]]
+          (is (= 1 (:exit (apply edit args))) (str args)))
+        (is (= 1 (:exit (with-in-str "\n " (edit "--title" "New title" "--prompt-file" "-")))))
+        (is (= original (slurp path))))
+      (testing "file input replaces both parts and preserves the exact fields and line endings"
+        (let [r (edit "--title" "New title" "--prompt-file" prompt-file)
+              text (slurp path)
+              doc (item/parse text)]
+          (is (zero? (:exit r)) (:err r))
+          (is (= path (:out r)))
+          (is (= expected text (item/render doc)))
+          (is (= (item/fields (item/parse original)) (item/fields doc)))
+          (is (= "First line\n\n- **Custom:** prompt text" (item/prompt doc)))))
+      (testing "stdin also works, including an older item without a prompt marker"
+        (spit path (str "### " id " - Legacy title\r\n\r\n- **Custom:**  untouched "))
+        (let [r (with-in-str "Stdin prompt\n" (edit "--title" "New title" "--prompt-file" "-" "--json"))]
+          (is (zero? (:exit r)) (:err r))
+          (is (= {:id id :path path} (json/parse-string (:out r) true)))
+          (is (= (str "### " id " - New title\r\n\r\n- **Custom:**  untouched "
+                      "\r\n\r\n**Prompt:**\r\n\r\n> Stdin prompt\r\n")
+                 (slurp path)))))
+      (testing "claimed and blocked items cannot be edited, even by their holder"
+        (is (zero? (:exit (run-cli "claim" "--root" root id "--by" "alice"))))
+        (is (= 3 (:exit (edit "--by" "alice" "--title" "Changed" "--prompt-file" prompt-file))))
+        (is (zero? (:exit (run-cli "block" "--root" root id "--by" "alice" "--reason" "pending"))))
+        (is (= 3 (:exit (edit "--title" "Changed" "--prompt-file" prompt-file))))
+        (is (str/starts-with? (:out (run-cli "show" "--root" root id)) (str "### " id " - New title")))))))
 
 (deftest depend-link-next-claim
   (tu/with-isolated-config

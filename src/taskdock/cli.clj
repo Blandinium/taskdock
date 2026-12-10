@@ -116,6 +116,9 @@
    ;; items: content
    {:cmd ["show"] :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
    {:cmd ["path"] :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
+   {:cmd ["edit"] :group "Items: content" :usage "edit ID --title T --prompt-file F"
+    :desc "replace an open item's title and prompt" :run cmd/edit :id-arg true
+    :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")}}
    {:cmd ["depend"] :group "Items: content" :usage "depend ID --on IDS | --off IDS"
     :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
     :spec {:on (many "ids to wait on") :off (many "ids to stop waiting on")}}

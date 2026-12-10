@@ -3,6 +3,7 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.fsx :as fsx]
             [taskdock.lock :as lock]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
 
@@ -23,6 +24,27 @@
       (is (empty? (fs/list-dir (fs/path root "open"))))
       (doseq [f (fs/list-dir (fs/path root "in-progress"))]
         (is (= 1 (count (re-seq #"\*\*Claimed:\*\*" (slurp (str f))))))))))
+
+(deftest claim-cannot-move-an-item-during-edit
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "Before")
+          claim ["claim" "--root" root id "--by" "alice"]
+          write! fsx/atomic-write!]
+      ;; Try the claim at the last possible moment before the edit replaces the file.
+      (with-redefs [fsx/atomic-write!
+                    (fn [path text]
+                      (let [r (tu/result (apply tu/spawn (env) claim))]
+                        (is (= 3 (:exit r)) (pr-str r))
+                        (is (str/includes? (:err r) "is being changed")))
+                      (write! path text))]
+        (let [r (with-in-str "Updated prompt" (run-cli "edit" "--root" root id "--title" "After" "--prompt-file" "-"))]
+          (is (zero? (:exit r)) (:err r))))
+      (is (zero? (:exit (apply run-cli claim))) "retry after the edit can claim the item")
+      (is (empty? (fs/list-dir (fs/path root "open"))))
+      (let [text (:out (run-cli "show" "--root" root id))]
+        (is (str/starts-with? text (str "### " id " - After")))
+        (is (str/ends-with? text "> Updated prompt"))))))
 
 (deftest ten-lockers-one-name
   (tu/with-isolated-config
