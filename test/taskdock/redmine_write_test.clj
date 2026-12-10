@@ -72,7 +72,9 @@
               write-count #(count (filter (comp #{:post :put} :method) @(:requests srv)))]
           (testing "create validates the project's trackers and keeps the description verbatim"
             (let [args ["--title" "Example issue" "--text" text]]
-              (is (= 0 (:exit (apply draft "create" args))))
+              (let [r (apply draft "create" args)]
+                (is (= 0 (:exit r)) (:err r))
+                (is (not (str/includes? (:out r) "Labels"))))
               (is (= 1 (:exit (apply draft "create" "--type" "Task" args))))
               (is (= 1 (:exit (apply draft "create" "--project" "missing" args))))
               (is (zero? (write-count)))

@@ -108,7 +108,9 @@
       (u/fail! u/exit-error
                (str (if type (str "unknown Redmine tracker: " type) "Redmine tracker is required")
                     "; valid trackers: " (str/join ", " (map :name trackers)))))
-    (assoc req :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker))))
+    ;; Redmine has no labels: drop the key so the draft leaves out its Labels line.
+    (-> (dissoc req :labels)
+        (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker)))))
 
 (defn- plan-status [cfg c req issue]
   (let [statuses (:issue_statuses (http/json! c {:path "/issue_statuses.json"}))

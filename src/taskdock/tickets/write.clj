@@ -140,7 +140,11 @@
                   noop? (str target "\nAlready at " (display after) ". Nothing to do.")
                   (= op :create) (str "Create: " title "\nProject: " project
                                        "\nType: " (display type)
-                                       "\nLabels: " (display (not-empty (str/join ", " labels)))
+                                       ;; An adapter without labels (Redmine) leaves
+                                       ;; :labels out of its plan; so does the draft.
+                                       (when (contains? plan :labels)
+                                         (str "\nLabels: "
+                                              (display (not-empty (str/join ", " labels)))))
                                        "\nDescription:\n" text)
                   (= op :note) (str target "\nComment:\n" text)
                   :else (str target "\n" (if (= op :status) "Status" "Assignee")
