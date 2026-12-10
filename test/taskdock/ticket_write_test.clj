@@ -189,19 +189,22 @@
                                                   {:type "text" :text "Second"}]}
                     {:type "paragraph" :content [{:type "text" :text "**Plain**"}]}]}
          (jira/text->adf "First\nSecond\n\n**Plain**")))
-  (is (= [{:type "paragraph" :content []}]
+  (is (= [{:type "paragraph"}]
          (:content (jira/text->adf ""))))
   (is (= (jira/text->adf "a\nb\n\nc") (jira/text->adf "a\r\nb\r\n\r\nc"))))
 
 (defn- jira-handler [state r]
   (let [{:keys [uri method json]} r]
     (cond
-      (re-find #"/issue/createmeta/(PROJ|ALT)/issuetypes$" uri)
-      [200 {:values [{:id "1" :name "Task"} {:id "2" :name "Bug"}] :isLast true}]
-
-      (str/ends-with? uri "/issue/createmeta")
-      [200 {:projects [{:key ((tu/query-params (:query r)) "projectKeys")
-                        :issuetypes [{:id "1" :name "Task"} {:id "2" :name "Bug"}]}]}]
+      (re-matches #"/rest/api/[23]/issue/createmeta/(PROJ|ALT)/issuetypes" uri)
+      (let [start ((tu/query-params (:query r)) "startAt")
+            types (case start
+                    "0" [{:id "1" :name "Task"}]
+                    "1" [{:id "2" :name "Bug"}]
+                    [])]
+        [200 (if (str/starts-with? uri "/rest/api/3/")
+               {:issueTypes types :startAt (parse-long start) :maxResults 1 :total 2}
+               {:values types :startAt (parse-long start) :maxResults 1 :isLast (not= "0" start)})])
 
       (and (= method :post) (str/ends-with? uri "/issue"))
       (do (swap! state assoc :issue json) [201 {:key "PROJ-99"}])
@@ -210,7 +213,19 @@
       (do (swap! state assoc :comment (:body json)) [201 {:id "123"}])
 
       (str/ends-with? uri "/comment/123")
-      [200 {:id "123" :body (:comment @state)}]
+      [200 {:id "123"
+            :body (if (str/starts-with? uri "/rest/api/3/")
+                    ;; The saved document has the same text but different text node boundaries.
+                    {:type "doc" :version 1
+                     :content [{:type "paragraph"
+                                :content [{:type "text" :text "Hello"}
+                                          {:type "hardBreak"}
+                                          {:type "text" :text "world"}]}
+                               {:type "paragraph"}
+                               {:type "paragraph"
+                                :content [{:type "text" :text "All "}
+                                          {:type "text" :text "done"}]}]}
+                    (:comment @state))}]
 
       (re-find #"/issue/PROJ-\d+$" uri)
       [200 {:key (last (str/split uri #"/")) :fields {:summary "Example"}}]
@@ -252,8 +267,9 @@
                 (is (= {:key "ALT"} (get-in @state [:issue :fields :project])))
                 (is (= {:id "2"} (get-in @state [:issue :fields :issuetype])))
                 (is (= ["one" "two"] (get-in @state [:issue :fields :labels])))))
-            (testing "comment draft and verified write"
-              (let [args ["note" "PROJ-1" "--text" "Hello\nworld" "--item" id]
+             (testing "comment draft and verified write"
+               (let [text "Hello\r\nworld\r\n\r\n\r\n\r\nAll done"
+                     args ["note" "PROJ-1" "--text" text "--item" id]
                     n (count @(:requests srv))]
                 (is (= 0 (:exit (apply ticket root args))))
                 (is (not-any? #(= :post (:method %)) (drop n @(:requests srv))))
@@ -261,33 +277,39 @@
                   (is (= 0 (:exit r)) (pr-str r))
                   (is (= "123" (:comment-id (json/parse-string (:out r) true))))
                   (is (str/includes? (:out r) "#comment-123"))
-                  (is (= (if (= deployment :cloud) (jira/text->adf "Hello\nworld") "Hello\nworld")
-                         (:comment @state))))))))))))
+                   (is (= (if (= deployment :cloud) (jira/text->adf text) text)
+                          (:comment @state))))))))))))
 
 (deftest jira-create-validates-project-and-type
   (tu/with-isolated-config
-    (tu/with-fake-server [srv #(jira-handler (atom {}) %)]
-      (let [base {:adapter :jira :base-url (:url srv) :deployment :cloud}
-            root (tu/make-ws {:config {:tickets (assoc-in base [:create :project] "PROJ")}})
-            no-project (tu/make-ws {:config {:tickets base}})
-            args ["create" "--title" "Example" "--text" "Body"]]
-        (doseq [extra [[] ["--type" "Invalid"]]]
-          (let [r (apply ticket root (concat args extra))]
-            (is (= 1 (:exit r)))
-            (is (str/includes? (:err r) "Task, Bug"))))
-        (is (= 1 (:exit (apply ticket no-project args))))
-        (is (empty? (filter #(= :post (:method %)) @(:requests srv))))))))
+    (let [state (atom {})]
+      (tu/with-fake-server [srv #(jira-handler state %)]
+        (let [base {:adapter :jira :base-url (:url srv) :deployment :cloud}
+              root (tu/make-ws {:config {:tickets (assoc-in base [:create :project] "PROJ")}})
+              no-project (tu/make-ws {:config {:tickets base}})
+              args ["create" "--title" "Example" "--text" "Body"]]
+          (doseq [[extra message] [[[] "pass --type or set :tickets :create :type in the config"]
+                                   [["--type" "Invalid"] "unknown Jira issue type: Invalid"]]]
+            (let [r (apply ticket root (concat args extra))]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) message))
+              (is (str/includes? (:err r) "Task, Bug"))))
+          (is (= 1 (:exit (apply ticket no-project args))))
+          (is (empty? (filter #(= :post (:method %)) @(:requests srv))))
+          (let [r (apply ticket root (concat args ["--type" "Task" "--apply" "--approved" "Create it"]))]
+            (is (= 0 (:exit r)) (pr-str r))
+            (is (not (contains? (get-in @state [:issue :fields]) :labels)))))))))
 
-(deftest jira-cloud-create-types-are-paged
-  (tu/with-fake-server [srv (fn [r]
-                              (if (= "0" ((tu/query-params (:query r)) "startAt"))
-                                [200 {:values [{:id "1" :name "Task"}] :total 2}]
-                                [200 {:values [{:id "2" :name "Bug"}] :total 2}]))]
-    (let [a (jira/adapter {:base-url (:url srv) :deployment :cloud})
-          plan ((:plan-write a) {:op :create :project "PROJ" :type "Bug"})]
-      (is (= "2" (:jira-type-id plan)))
-      (is (= ["0" "1"] (mapv #((tu/query-params (:query %)) "startAt")
-                             @(:requests srv)))))))
+(deftest jira-create-types-are-paged
+  (doseq [[deployment api-version] [[:cloud 3] [:datacenter 2]]]
+    (tu/with-fake-server [srv #(jira-handler (atom {}) %)]
+      (let [a (jira/adapter {:base-url (:url srv) :deployment deployment})
+            plan ((:plan-write a) {:op :create :project "PROJ" :type "Bug"})
+            requests @(:requests srv)]
+        (is (= "2" (:jira-type-id plan)))
+        (is (= (repeat 2 (str "/rest/api/" api-version "/issue/createmeta/PROJ/issuetypes"))
+               (map :uri requests)))
+        (is (= ["0" "1"] (mapv #((tu/query-params (:query %)) "startAt") requests)))))))
 
 (deftest jira-write-retries-and-scrubs-errors
   (let [token "fake-secret-token" email "alice@example.com"

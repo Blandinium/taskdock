@@ -130,34 +130,44 @@
   [text]
   {:type "doc" :version 1
    :content (mapv (fn [paragraph]
-                    {:type "paragraph"
-                     :content (->> (str/split paragraph #"\r?\n" -1)
-                                   (map (fn [line]
-                                          (if (empty? line) [] [{:type "text" :text line}])))
-                                   (interpose [{:type "hardBreak"}])
-                                   (apply concat)
-                                   vec)})
-                  (str/split (str text) #"\r?\n\r?\n" -1))})
+                     (let [content (->> (str/split paragraph #"\r?\n" -1)
+                                        (map (fn [line]
+                                               (if (empty? line) [] [{:type "text" :text line}])))
+                                        (interpose [{:type "hardBreak"}])
+                                        (apply concat)
+                                        vec)]
+                       (cond-> {:type "paragraph"}
+                         (seq content) (assoc :content content))))
+                   (str/split (str text) #"\r?\n\r?\n" -1))})
 
-(defn- issue-types [cfg c project]
-  (if (cloud? cfg)
+(defn- adf->text
+  "Read back the plain text of a Jira comment, regardless of how its text nodes are split."
+  [doc]
+  (when (= "doc" (:type doc))
+    (str/join "\n\n"
+              (for [paragraph (:content doc)]
+                (apply str (for [{:keys [type text]} (:content paragraph)]
+                             (case type
+                               "text" text
+                               "hardBreak" "\n"
+                               nil)))))))
+
+(defn- issue-types
+  "List all creatable issue types for a project, using either Jira pagination shape."
+  [cfg c project]
+  (let [path (str (api cfg) "/issue/createmeta/" (http/enc project) "/issuetypes")]
     (loop [start 0 types []]
-      (let [page (http/json! c {:path (str (api cfg) "/issue/createmeta/"
-                                           (http/enc project) "/issuetypes")
+      (let [page (http/json! c {:path path
                                 :query {:startAt start :maxResults 50}})
-            values (:values page)
+            values (or (:issueTypes page) (:values page))
             types (into types values)
-            next-start (+ start (count values))]
+            ;; The server can cap the page size below what we requested.
+            next-start (+ (or (:startAt page) start) (count values))]
         (if (or (:isLast page) (empty? values)
+                (<= next-start start)
                 (and (:total page) (>= next-start (:total page))))
           types
-          (recur next-start types))))
-    (let [meta (http/json! c {:path (str (api cfg) "/issue/createmeta")
-                              :query {:projectKeys project :expand "projects.issuetypes"}})]
-      (or (some #(when (= (str/upper-case project) (str/upper-case (str (:key %))))
-                   (:issuetypes %))
-                (:projects meta))
-          (u/fail! u/exit-error (str "Jira project not found: " project))))))
+          (recur next-start types))))))
 
 (defn- plan-write [cfg c {:keys [op ref project type] :as req}]
   (case op
@@ -172,7 +182,7 @@
               (when-not chosen
                 (u/fail! u/exit-error
                          (str (if type (str "unknown Jira issue type: " type)
-                                  "Jira issue type is required")
+                                   "Jira issue type is required: pass --type or set :tickets :create :type in the config")
                               "; valid types: " (if (seq names) (str/join ", " names) "none"))))
               (assoc req :type (:name chosen) :jira-type-id (:id chosen)))
     (u/fail! u/exit-error (str "Jira does not yet support " (name op)))))
@@ -186,11 +196,12 @@
                                        :path (str (api cfg) "/issue/" (http/enc ref) "/comment")
                                        :body {:body (jira-text cfg text)}})]
             {:ref ref :comment-id (:id comment)})
-    :create (let [issue (http/json! c {:method :post :path (str (api cfg) "/issue")
-                                       :body {:fields {:project {:key project}
-                                                       :issuetype {:id jira-type-id}
-                                                       :summary title :labels labels
-                                                       :description (jira-text cfg text)}}})]
+     :create (let [issue (http/json! c {:method :post :path (str (api cfg) "/issue")
+                                        :body {:fields (cond-> {:project {:key project}
+                                                                :issuetype {:id jira-type-id}
+                                                                :summary title
+                                                                :description (jira-text cfg text)}
+                                                         (seq labels) (assoc :labels labels))}})]
               {:ref (:key issue)})))
 
 (defn- verify-write [cfg c {:keys [op text]} {:keys [ref comment-id]}]
@@ -200,10 +211,14 @@
         :create (let [issue (get-one cfg c ref)]
                   (when (and (not (:missing issue)) (= ref (:id issue)))
                     {:ref ref :url url}))
-        :note (let [comment (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref)
-                                                       "/comment/" (http/enc comment-id))})]
-                (when (and (= (str comment-id) (str (:id comment)))
-                           (= (jira-text cfg text) (:body comment)))
+         :note (let [comment (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref)
+                                                        "/comment/" (http/enc comment-id))})
+                     body (:body comment)]
+                 (when (and (= (str comment-id) (str (:id comment)))
+                            ;; Jira Cloud can normalize the ADF without changing the saved text.
+                            (if (cloud? cfg)
+                              (= (str/replace text "\r\n" "\n") (adf->text body))
+                              (= text body)))
                   {:ref ref :comment-id comment-id
                    :url (str url "?focusedCommentId=" (http/enc comment-id)
                              "#comment-" (http/enc comment-id))}))))))
