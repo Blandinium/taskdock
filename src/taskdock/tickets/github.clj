@@ -1,6 +1,6 @@
 (ns taskdock.tickets.github
-  "GitHub issues adapter, read side: issue search, my open issues, issues by ref with their
-  last comment, whoami. Auth: a bearer token (a fine-grained or classic personal access token);
+  "GitHub issues adapter for reading issues and planning, applying and verifying issue writes.
+  Auth: a bearer token (a fine-grained or classic personal access token);
   without one, public repos are read anonymously, with GitHub's low rate limit.
 
   `:query` is search qualifiers (`repo:owner/repo is:issue is:open label:taskdock`), sent to
@@ -10,9 +10,11 @@
   request (spec 4.3).
 
   GitHub has no in-progress state: open issues are :todo, closed ones :done."
-  (:require [clojure.string :as str]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [taskdock.http :as http]
-            [taskdock.tickets.core :as core]))
+            [taskdock.tickets.core :as core]
+            [taskdock.util :as u]))
 
 (def default-base "https://api.github.com")
 
@@ -89,8 +91,127 @@
     (catch Exception e
       (if (http/not-found? e) {:id (str repo "#" num) :missing true} (throw e)))))
 
+(defn- issue-path [{:keys [repo num]}]
+  (str "/repos/" repo "/issues/" num))
+
+(defn- login [c]
+  (:login (http/json! c {:path "/user"})))
+
+(defn- fold [s]
+  (some-> s str/trim str/lower-case))
+
+(defn- target-name [aliases target]
+  (or (some (fn [[k v]] (when (= (fold (name k)) (fold target)) v)) aliases)
+      target))
+
+(def ^:private close-reasons {"closed" "completed" "not planned" "not_planned"})
+
+(defn- label-names [issue]
+  (mapv :name (:labels issue)))
+
+(defn- issue-status [issue managed]
+  (if (= "closed" (:state issue))
+    (if (= "not_planned" (:state_reason issue)) "not planned" "closed")
+    (or (some managed (map fold (label-names issue))) "open")))
+
+(defn- status-plan [cfg issue target]
+  (let [managed (into {} (map (juxt fold identity)) (:status-labels cfg))
+        target (fold (target-name (:statuses cfg) target))
+        reason (close-reasons target)
+        label (managed target)
+        _ (when-not (or reason label (= "open" target))
+            (u/fail! u/exit-error
+                     (str "Unknown GitHub status. Choose: "
+                          (str/join ", " (into ["open" "closed" "not planned"] (:status-labels cfg))))))
+        state (if reason "closed" "open")
+        labels (label-names issue)
+        next-labels (cond-> (filterv #(not (managed (fold %))) labels)
+                      (and label (not reason)) (conj label))
+        state-change? (or (not= state (:state issue))
+                          (and reason (not= reason (:state_reason issue))))
+        body (cond-> {}
+               state-change? (assoc :state state)
+               (and state-change? reason) (assoc :state_reason reason)
+               (not= (set (map fold labels)) (set (map fold next-labels))) (assoc :labels next-labels))]
+    {:before (issue-status issue managed) :after (or label target) :noop? (empty? body)
+     :body body :expected-state state :expected-reason reason
+     :managed-labels (set (keys managed))
+     :expected-labels (if (and label (not reason)) #{(fold label)} #{})}))
+
+(defn- assignees [issue]
+  (mapv :login (:assignees issue)))
+
+(defn- assign-plan [cfg c repo issue target]
+  (let [user (target-name (:users cfg) target)
+        next-users (case (fold user)
+                     "none" []
+                     "me" (if-let [me (login c)] [me]
+                            (u/fail! u/exit-error "GitHub did not return the token's login"))
+                     [user])
+        current (assignees issue)
+        noop? (= (mapv fold current) (mapv fold next-users))]
+    (when (and (seq next-users) (not noop?))
+      (try
+        (http/request! c {:path (str "/repos/" repo "/assignees/" (http/enc (first next-users)))})
+        (catch Exception e
+          (if (http/not-found? e)
+            (u/fail! u/exit-error (str "Not assignable in " repo ": " (first next-users)))
+            (throw e)))))
+    {:before (not-empty (str/join ", " current)) :after (first next-users) :noop? noop?
+     :body {:assignees next-users}}))
+
+(defn- plan-write [cfg c {:keys [op ref project type labels target] :as req}]
+  (if (= :create op)
+    (let [repo (or project (get-in cfg [:create :project]) (:repo cfg))]
+      (when (or type (get-in cfg [:create :type]))
+        (u/fail! u/exit-error "GitHub issues do not support --type"))
+      (when-not (and repo (re-matches #"[\w.-]+/[\w.-]+" repo))
+        (u/fail! u/exit-error "GitHub issue creation requires a project in owner/repo form"))
+      (assoc req :project repo :labels (vec (or labels (get-in cfg [:create :labels])))))
+    (let [{:keys [repo num] :as parsed} (or (parse-ref (:repo cfg) ref)
+                                          (u/fail! u/exit-error (str "Invalid GitHub issue ref: " ref)))
+          issue (http/json! c {:path (issue-path parsed)})]
+      ;; GitHub exposes PRs through the issues API too. Ticket writes only target issues.
+      (when (:pull_request issue)
+        (u/fail! u/exit-error (str "GitHub ref is a pull request: " ref)))
+      (merge req {:ref (str repo "#" num) :title (:title issue) :issue parsed}
+             (case op
+               :note {}
+               :status (status-plan cfg issue target)
+               :assign (assign-plan cfg c repo issue target))))))
+
+(defn- apply-write [c {:keys [op ref project title text labels issue body]}]
+  (case op
+    :create (let [created (http/json! c {:method :post :path (str "/repos/" project "/issues")
+                                        :body {:title title :body text :labels labels}})]
+              {:ref (str project "#" (:number created)) :url (:html_url created)})
+    :note (let [comment (http/json! c {:method :post :path (str (issue-path issue) "/comments")
+                                      :body {:body text}})]
+            {:ref ref :comment-id (:id comment)})
+    (do (http/json! c {:method :patch :path (issue-path issue) :body body})
+        {:ref ref})))
+
+(defn- verify-write [c {:keys [op title text labels after body expected-state expected-reason
+                              managed-labels expected-labels]} {:keys [ref comment-id]}]
+  (let [{:keys [repo] :as parsed} (parse-ref nil ref)]
+    (if (= op :note)
+      (let [comment (http/json! c {:path (str "/repos/" repo "/issues/comments/" comment-id)})]
+        (when (= text (:body comment)) {:ref ref :url (:html_url comment)}))
+      (let [issue (http/json! c {:path (issue-path parsed)})
+            result {:ref ref :url (:html_url issue)}]
+        (case op
+          :create (when (and (= title (:title issue)) (= (or text "") (or (:body issue) ""))
+                             (set/subset? (set (map fold labels)) (set (map fold (label-names issue)))))
+                    result)
+          :assign (when (= (mapv fold (:assignees body)) (mapv fold (assignees issue)))
+                    (assoc result :assignee (first (assignees issue))))
+          :status (when (and (= expected-state (:state issue))
+                             (or (nil? expected-reason) (= expected-reason (:state_reason issue)))
+                             (= expected-labels (into #{} (filter managed-labels) (map fold (label-names issue)))))
+                    (assoc result :status after)))))))
+
 (defn adapter
-  "The GitHub issues adapter for cfg: a map of read functions (see taskdock.tickets.core)."
+  "The GitHub issues adapter for cfg, implementing the read and write contract in tickets.core."
   [cfg]
   (let [c (delay (client cfg))
         default-repo (:repo cfg)]
@@ -106,4 +227,7 @@
                      (str (html-base cfg) "/" repo "/issues/" num)))
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (when-let [{:keys [repo num]} (parse-ref default-repo ref)] (str repo "#" num)))
-     :whoami (fn [] (:login (http/json! @c {:path "/user"})))}))
+     :whoami (fn [] (login @c))
+     :plan-write (fn [req] (plan-write cfg @c req))
+     :apply-write (fn [plan] (apply-write @c plan))
+     :verify-write (fn [plan receipt] (verify-write @c plan receipt))}))

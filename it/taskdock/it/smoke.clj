@@ -1,7 +1,8 @@
 (ns taskdock.it.smoke
   "`bb smoke <adapter>`: read-only checks against a server the user names (spec 8.2). It calls
   every read function of the adapter once, prints one line per check (`ok`, `FAIL <reason>`,
-  `skip <why>`) and exits 0 only if nothing failed. It never writes.
+  `skip <why>`) and exits 0 only if nothing failed. GitHub also supports opt-in write checks
+  with `--write --project owner/repo` for explicitly allowlisted repositories.
 
   Target, from env vars (A = JIRA, GITHUB, REDMINE or GITLAB):
     TASKDOCK_SMOKE_A_URL         server root (GitHub: API root, default https://api.github.com)
@@ -41,9 +42,9 @@
 
 (defn config
   "The adapter config built from the env vars, or nil with the missing vars printed."
-  [a]
+  [a project-override]
   (let [url (env a "URL")
-        project (env a "PROJECT")
+        project (or project-override (env a "PROJECT"))
         q (env a "QUERY")
         q (if (and q (#{:redmine :gitlab} a)) (edn/read-string q) q)
         need (cond-> []
@@ -127,21 +128,66 @@
                        r)
                      (ck/skip "no pull request ref"))))))))
 
+(defn- write-refusal [a project]
+  (let [allowed (->> (str/split (or (System/getenv "TASKDOCK_SMOKE_WRITE_PROJECTS") "") #"[,\s]+")
+                     (map str/lower-case)
+                     set)]
+    (cond
+      (not= a :github) "--write is available for GitHub"
+      (not (and project (re-matches #"[\w.-]+/[\w.-]+" project))) "--write requires --project owner/repo"
+      (not (allowed (str/lower-case project))) "project must be in TASKDOCK_SMOKE_WRITE_PROJECTS"
+      (not (env a "TOKEN_FILE")) "--write requires TASKDOCK_SMOKE_GITHUB_TOKEN_FILE")))
+
+(defn- write-checks! [cfg]
+  (let [statuses (if-let [configured (env :github "STATUSES")]
+                   (mapv str/trim (str/split configured #"," -1))
+                   ["closed" "open" "not planned"])
+        ad (tickets/adapter cfg)
+        run! (fn [request]
+               (let [plan ((:plan-write ad) request)]
+                 (if (:noop? plan)
+                   (ck/skip "already at the requested value")
+                   (let [receipt ((:apply-write ad) plan)]
+                     ;; Print the URL before verification so cleanup is possible even on failure.
+                     (when (= :create (:op request))
+                       (println "      created" (or (:url receipt) ((:url ad) (:ref receipt)))))
+                     (let [result ((:verify-write ad) plan receipt)]
+                       (expect! result (str "read-back did not confirm " (:op request) " for " (:ref receipt)))
+                       result)))))]
+    (when-let [{:keys [ref]}
+               (check! "ticket create"
+                       #(run! {:op :create :title "taskdock smoke test" :text "Temporary issue for adapter write checks."}))]
+      (check! "ticket note" #(run! {:op :note :ref ref :text "taskdock smoke test comment"}))
+      (doseq [user ["me" "none"]]
+        (check! (str "ticket assign " user) #(run! {:op :assign :ref ref :target user})))
+      (doseq [status statuses]
+        (check! (str "ticket status " status) #(run! {:op :status :ref ref :target status}))))))
+
 (defn -main
+  "Run smoke checks against the configured server. Writes require an explicit allowlisted target."
   [& args]
   (let [[adapter & more] args
-        a (some-> adapter keyword)]
+        a (some-> adapter keyword)
+        write? (some #{"--write"} more)
+        project (second (drop-while #(not= "--project" %) more))
+        refusal (when write? (write-refusal a project))]
     (cond
       (not (#{:jira :github :redmine :gitlab} a))
       (do (println "usage: bb smoke jira|github|redmine|gitlab [--record DIR]   (env: see it/README.md)")
+          (println "     bb smoke github --write --project owner/repo [--record DIR]")
+          (System/exit 1))
+      refusal
+      (do (println (str "FAIL  " refusal))
           (System/exit 1))
       :else
-      (if-let [cfg (config a)]
+      (if-let [cfg (config a (when write? project))]
         (let [dir (second (drop-while #(not= "--record" %) more))
               host (some-> (:base-url cfg) (str/replace #"^https?://" "") (str/replace #"/.*$" ""))
               secrets (cond-> [] (:email cfg) (conj (:email cfg))
                         (:token-file cfg) (conj (str/trim (slurp (str (babashka.fs/expand-home (:token-file cfg)))))))]
-          (println (str "taskdock smoke " (name a) " (read-only)"))
-          (ck/with-recording [dir host secrets] (checks! a cfg))
+          (println (str "taskdock smoke " (name a) (if write? " (including writes)" " (read-only)")))
+          (ck/with-recording [dir host secrets]
+            (checks! a cfg)
+            (when write? (write-checks! cfg)))
           (System/exit (ck/summary!)))
         (System/exit 1)))))

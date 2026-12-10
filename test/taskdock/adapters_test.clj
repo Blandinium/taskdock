@@ -176,6 +176,76 @@
         (is (= "acme/app#6" (:ref m))))
       (is (= "Bearer gh-tok" (get-in (first @(:requests srv)) [:headers "authorization"]))))))
 
+(deftest github-issue-writes
+  (let [path "/repos/alice/app/issues"
+        issue-path (str path "/5")
+        url "https://example.com/alice/app/issues/5"
+        issue (atom nil)
+        comment (atom nil)]
+    (tu/with-fake-server
+      [srv (fn [{:keys [method uri json]}]
+             (cond
+               (= [method uri] [:post path])
+               [201 (reset! issue (merge json {:number 5 :html_url url :state "open"
+                                               :labels (mapv #(hash-map :name %) (:labels json))
+                                               :assignees [{:login "bob"} {:login "alice"}]}))]
+               (= [method uri] [:get issue-path]) [200 @issue]
+               (= [method uri] [:patch issue-path])
+               [200 (swap! issue merge (cond-> json
+                                         (contains? json :labels)
+                                         (update :labels #(mapv (fn [label] {:name label}) %))
+                                         (contains? json :assignees)
+                                         (update :assignees #(mapv (fn [user] {:login user}) %))))]
+               (= [method uri] [:post (str issue-path "/comments")])
+               [201 (reset! comment (assoc json :id 42 :html_url (str url "#issuecomment-42")))]
+               (= [method uri] [:get (str path "/comments/42")]) [200 @comment]
+               (= [method uri] [:get "/user"]) [200 {:login "alice"}]
+               (= [method uri] [:get "/repos/alice/app/assignees/alice"]) [204 ""]
+               :else [404 {:message "Not Found"}]))]
+      (tu/with-isolated-config
+        (let [root (tu/make-ws {:config {:tickets {:adapter :github :base-url (:url srv)
+                                                  :repo "alice/other" :create {:project "alice/app"}
+                                                  :statuses {"wip" "in progress"}
+                                                  :status-labels ["in progress" "blocked"]}}})
+              run! (fn [op & args]
+                     (apply tu/run-cli "ticket" op "--root" root "--by" "github-test"
+                            "--approved" "Write to the fake server" "--apply" args))
+              ok! (fn [op & args]
+                    (let [{:keys [exit out err]} (apply run! op args)]
+                      (is (zero? exit) err)
+                      out))
+              writes #(filterv (fn [r] (#{:post :patch} (:method r))) @(:requests srv))
+              create ["--title" "Example" "--text" "Original body" "--label" "bug" "--label" "blocked"]
+              status! #(ok! "status" "alice/app#5" %)
+              assign! #(ok! "assign" "alice/app#5" %)]
+          (is (= 1 (:exit (apply run! "create" (concat create ["--type" "Task"])))))
+          (is (empty? @(:requests srv)))
+          (is (str/includes? (apply ok! "create" create) url))
+          (is (= {:title "Example" :body "Original body" :labels ["bug" "blocked"]}
+                 (:json (last (writes)))))
+          (is (str/includes? (ok! "note" "alice/app#5" "--text" "Hello") "#issuecomment-42"))
+          (assign! "me")
+          (is (= {:assignees ["alice"]} (:json (last (writes)))))
+          (let [before (writes)]
+            (is (str/includes? (assign! "ALICE") "Already at"))
+            (is (= before (writes))))
+          (assign! "none")
+          (is (= {:assignees []} (:json (last (writes)))))
+          (status! "wip")
+          (is (= {:labels ["bug" "in progress"]} (:json (last (writes)))))
+          (let [before (writes)]
+            (is (str/includes? (status! "IN PROGRESS") "Already at"))
+            (is (= before (writes))))
+          (status! "closed")
+          (is (= {:state "closed" :state_reason "completed" :labels ["bug"]} (:json (last (writes)))))
+          (status! "open")
+          (is (= {:state "open"} (:json (last (writes)))))
+          (status! "not planned")
+          (is (= {:state "closed" :state_reason "not_planned"} (:json (last (writes)))))
+          (let [before (writes)]
+            (is (str/includes? (status! "not planned") "Already at"))
+            (is (= before (writes)))))))))
+
 ;; ------------------------------------------------------------- GitLab
 
 (deftest gitlab-pages-and-mr-refs
