@@ -2,7 +2,7 @@
 
 taskdock is a todo queue for parallel coding agents, written in babashka. This file is for agents
 that change the tool itself. (The `AGENTS.md` that `taskdock init` writes into a workspace comes
-from `templates/AGENTS.md`.)
+from `templates/AGENTS.md`.) `README.md` describes what users see: commands, config, adapters.
 
 ## Run
 
@@ -10,13 +10,18 @@ from `templates/AGENTS.md`.)
 bb test                      # all tests; localhost only
 bb test taskdock.ids-test    # one namespace
 bb lint                      # clj-kondo as a pod, downloaded on first use
+bb docs                      # rewrite the README command reference from the command table
 bin/taskdock -h              # or: bb taskdock -h
 bb it redmine                # live test in a container (docker or podman); also: bb it gitlab
 bb smoke jira                # read-only checks against your own server; see it/README.md
 ```
 
+After changing a command, its flags or its help text in `cli.clj`, run `bb docs`: a test in
+`taskdock.cli-test` fails while the README differs.
+
 In a sandbox that blocks localhost sockets (Codex's workspace-write sandbox does), the
-fake-server tests in `taskdock.adapters-test` and `taskdock.views-test` fail at server startup.
+fake-server tests in `taskdock.adapters-test`, `taskdock.views-test`,
+`taskdock.ticket-write-test` and `taskdock.redmine-write-test` fail at server startup.
 Ask to run `bb test` outside the sandbox; meanwhile run the other namespaces one by one.
 
 Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-tools) on Linux,
@@ -27,8 +32,8 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | Namespace | Holds |
 |---|---|
 | `cli` | dispatch, flag splitting, help, exit codes; the command table |
-| `commands` | item, view and lock commands |
-| `admin` | init, config, doctor, import, the workspace AGENTS.md |
+| `commands` | item, list and status, lock, resource and session commands |
+| `admin` | init, config, doctor, refresh, import, the workspace AGENTS.md |
 | `agents` | per-agent facts, the AGENTS.md agent table, `agent docs` |
 | `move` | `move` between registered workspaces |
 | `config` | user config, registry, finding the workspace, config checks, resources |
@@ -43,14 +48,15 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | `watch` | blocking wait on the native file watcher |
 | `fsx` | create-exclusive, atomic rename and rewrite, Windows retries |
 | `gates` | approval gate lists |
-| `report` | list and status output |
-| `tickets.core`, `githost.core` | ref patterns, the adapter contract, `adapter` from config |
-| tickets.write | ticket write commands, drafts, gates, and audit log |
-| `tickets.{jira,redmine,github,gitlab}` | ticket adapters, read side |
+| `report` | output of list, next, status, lock list and resources |
+| `tickets.core`, `githost.core` | ref patterns, query parsing, `adapter` from config |
+| `tickets.write` | ticket write commands: drafts, gates, apply, audit log, verify |
+| `tickets.{jira,redmine,github,gitlab}` | ticket adapters: reads and writes |
 | `githost.{gitlab,github}` | merge-request adapters (read only) |
 | `http` | JSON requests, tokens, 429 retries, the parallel pool; secrets scrubbed from errors |
 | `lookups` | live ticket and MR state for items: canonical refs, the cache, `-q` |
 | `views` | `refs`, `tickets`, `mrs`, MR states in `status` |
+| `util` | errors with exit codes, time, durations, host name |
 
 ## Naming rules
 
