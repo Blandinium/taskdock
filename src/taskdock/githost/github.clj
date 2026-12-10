@@ -26,7 +26,8 @@
     (when repo (str repo "#" num))))
 
 (defn ->mr
-  "One GitHub pull request (from the pulls API) as the map of spec 4.3."
+  "One GitHub pull request (from the pulls API) as the map `:mr-info`
+  returns (see taskdock.githost.core)."
   [pr]
   {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
    :state (cond (:merged_at pr) :merged (= "closed" (:state pr)) :closed :else :opened)

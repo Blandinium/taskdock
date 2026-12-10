@@ -6,8 +6,9 @@
   the background and is told when it exits runs `start --wait` that way: one call, no tokens
   while it waits. The others run `start --wait --timeout <max-block>` in the foreground and run
   it again while it exits 2; the timeout must stay below the agent's own limit for one command.
-  Config `:agents` (spec 4.4) holds :background-wait and :max-block; `facts` below holds what the
-  config does not: which files each agent reads and how it can name its session.
+  Config `:agents` (README, Config reference) holds :background-wait and :max-block; `facts`
+  below holds what the config does not: which files each agent reads and how it can name its
+  session.
 
   `spawn` (`taskdock agent spawn`) starts several sessions of one agent, each in its own tmux
   window (or Windows Terminal tab), with a first prompt that points it at the workspace."

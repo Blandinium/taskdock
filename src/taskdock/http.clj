@@ -74,8 +74,9 @@
   (reduce (fn [acc sec] (str/replace acc sec "***")) (str s) secrets))
 
 ;; Tests shorten this to keep a Retry-After test fast; it caps what a server may ask for.
-;; The live tests bind this to record each successful response as a fixture (spec 8.2):
-;; called with {:client-name :method :url :status :body}, the body as the server sent it.
+;; The live tests bind this to record each successful response as a fixture (`--record`, see
+;; it/README.md). It is called with {:client-name :method :url :status :body}, the body as the
+;; server sent it.
 (def ^:dynamic *recorder* nil)
 
 (def ^:dynamic *max-retry-wait-ms* 60000)
@@ -173,7 +174,7 @@
 
 ;; ------------------------------------------------------------- parallel
 
-;; At most this many requests run at once (spec 4.2: a small pool, 4-8).
+;; At most this many requests run at once (a small pool, 4-8).
 (def pool-size 6)
 
 (defn pmap-pool

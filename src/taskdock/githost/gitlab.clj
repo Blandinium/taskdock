@@ -30,7 +30,8 @@
     (when project (str project "!" num))))
 
 (defn ->mr
-  "One GitLab merge request as the map of spec 4.3."
+  "One GitLab merge request as the map `:mr-info` returns (see
+  taskdock.githost.core)."
   [mr]
   {:ref (or (get-in mr [:references :full]) (str "!" (:iid mr)))
    :state (case (:state mr) "merged" :merged "closed" :closed :opened)

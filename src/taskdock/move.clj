@@ -1,5 +1,5 @@
 (ns taskdock.move
-  "`taskdock move ID --to WORKSPACE` (spec 4.7), between registered workspaces.
+  "`taskdock move ID --to WORKSPACE`, between registered workspaces.
 
   The item gets a new id in the target, with a `Moved from:` line. The old item gets
   `Moved to:` and goes to dropped/ with Result `moved to <new id>`. Waits on the old id follow

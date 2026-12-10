@@ -1,5 +1,5 @@
 (ns taskdock.it.container
-  "Containers for the live adapter tests (spec 8.2), with Docker or podman.
+  "Containers for the live adapter tests (it/README.md), with Docker or podman.
 
   Only commands both engines share are used: run, port, exec, logs, rm. TASKDOCK_CONTAINER
   picks the engine (`docker` or `podman`); otherwise the first one found on PATH. A test waits

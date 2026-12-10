@@ -1,6 +1,6 @@
 (ns taskdock.workspaces
-  "Several workspaces (spec section 4.7): the registered workspaces, which one an id names, and
-  item lookups that reach across workspaces.
+  "Several workspaces (README, Concepts: Several workspaces): the registered workspaces, which
+  one an id names, and item lookups that reach across workspaces.
 
   Each registered workspace has its own id prefix, so an id such as OPS7 names one workspace.
   That is what lets a `Waits on` line name an item elsewhere, and lets `taskdock done OPS7` run
@@ -46,7 +46,8 @@
 (defn lookup
   "id -> item over this workspace's items, then over the registered workspace that id names.
   Other workspaces are loaded only when an id needs them, and once per lookup.
-  An id of an unknown workspace gives nil, which holds nothing back (spec 2.4)."
+  An id of an unknown workspace gives nil, which holds nothing back: a wait on
+  an item taskdock cannot find does not block."
   [ws items ucfg]
   (let [own (into {} (map (juxt :id identity) items))
         own-prefix (config/prefix ws)

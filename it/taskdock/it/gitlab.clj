@@ -1,6 +1,6 @@
 (ns taskdock.it.gitlab
   "`bb it gitlab`: the GitLab issue and merge-request adapters against a real GitLab CE in a
-  container (spec 8.2). It needs about 4 GB of RAM and several minutes to boot, so CI does not
+  container (it/README.md). It needs about 4 GB of RAM and several minutes to boot, so CI does not
   run it.
 
   Seed: a root token (`gitlab-rails runner`), a second user, a group with two projects, labels,

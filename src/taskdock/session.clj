@@ -1,12 +1,12 @@
 (ns taskdock.session
-  "Agent sessions (spec section 5.5): one EDN file per session in the user's state folder,
-  <state>/sessions/<by>.edn. The file lives outside every workspace, so one session id works
-  in several workspaces at once.
+  "Agent sessions (README, Concepts: Agent sessions): one EDN file per session in the user's
+  state folder, <state>/sessions/<by>.edn. The file lives outside every workspace, so one
+  session id works in several workspaces at once.
 
   A session file holds:
       {:id :agent :started \"YYYY-MM-DD HH:MM\" :cwd :host :state :live|:ended
        :workspaces [{:name :root :locks-dir}]   every workspace this session used
-       :queue {\"<key>\" epoch-ms}}               first queue time per wait (keep-place, 5.6)
+       :queue {\"<key>\" epoch-ms}}               first queue time per wait (keep-place)
 
   The file says who a session is and where it worked. What it holds (locks, claims, queue
   entries) is never stored here: that is read from the workspaces themselves, so the file can
@@ -66,7 +66,7 @@
 
 (defn touch!
   "Note that session by used ws. The first command of an unknown --by records it with agent
-  `other` (spec 5.5). An ended session is marked live again: an agent such as Claude Code keeps
+  `other`. An ended session is marked live again: an agent such as Claude Code keeps
   its id (`claude-$CLAUDE_CODE_SESSION_ID`) after `session end` when the user gives it more work,
   and its new locks must not look stale. The human (:user :by) is not a session and is never
   recorded."

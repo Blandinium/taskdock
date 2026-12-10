@@ -96,9 +96,10 @@
 
 (defn tickets
   "`taskdock tickets [--versions 8.1,9.0] [--query Q]`: the query's tickets (or yours) by
-  version with the items that cover them, then the items whose tickets are all done (spec 4.2).
+  version with the items that cover them, then the items whose tickets are all done.
   Versions are whole names as the ticket system has them: `--versions` matches them exactly and
-  a ticket counts under its first version only. A documented limit, kept on purpose (spec 4.2)."
+  a ticket counts under its first version only. A documented limit, kept on purpose (README,
+  Limits)."
   [ctx]
   (let [ws (cmd/ws! ctx)
         e (env ctx ws)
@@ -152,7 +153,7 @@
 
 (defn mrs
   "`taskdock mrs`: your open merge requests with the items that mention them, then the live
-  items whose MR refs are all merged or closed (spec 4.3)."
+  items whose MR refs are all merged or closed."
   [ctx]
   (let [ws (cmd/ws! ctx)
         e (env ctx ws)

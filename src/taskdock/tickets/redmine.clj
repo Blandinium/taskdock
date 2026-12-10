@@ -31,7 +31,8 @@
   (set (keep #(when (:is_closed %) (:id %)) (:issue_statuses (http/json! c {:path "/issue_statuses.json"})))))
 
 (defn ->ticket
-  "One Redmine issue as a ticket map (spec 4.2). closed-ids: see closed-status-ids."
+  "One Redmine issue as a ticket map (see taskdock.tickets.core). closed-ids: see
+  closed-status-ids."
   [cfg closed-ids issue]
   (let [st (:status issue)
         closed (if (contains? st :is_closed) (:is_closed st) (contains? closed-ids (:id st)))

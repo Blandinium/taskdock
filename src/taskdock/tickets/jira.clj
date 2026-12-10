@@ -54,7 +54,7 @@
   {"new" :todo "indeterminate" :in-progress "done" :done})
 
 (defn ->ticket
-  "One Jira issue (search or get result) as a ticket map (spec 4.2)."
+  "One Jira issue (search or get result) as a ticket map (see taskdock.tickets.core)."
   [cfg issue]
   (let [f (:fields issue)
         last-c (some-> f :comment :comments last)]

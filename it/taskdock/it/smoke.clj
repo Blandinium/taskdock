@@ -1,5 +1,5 @@
 (ns taskdock.it.smoke
-  "`bb smoke <adapter>`: read-only checks against a server the user names (spec 8.2). It calls
+  "`bb smoke <adapter>`: read-only checks against a server the user names (it/README.md). It calls
   every read function of the adapter once, prints one line per check (`ok`, `FAIL <reason>`,
   `skip <why>`) and exits 0 only if nothing failed. Jira and GitHub also have opt-in write checks,
   `--write --project KEY|owner/repo`, for a project named in TASKDOCK_SMOKE_WRITE_PROJECTS.

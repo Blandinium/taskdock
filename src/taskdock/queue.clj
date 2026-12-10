@@ -1,5 +1,5 @@
 (ns taskdock.queue
-  "The fair queue of lock waiters (spec section 5.2): one file per waiter in <locks>/.queue/.
+  "The fair queue of lock waiters (README, Concepts: Locks): one file per waiter in <locks>/.queue/.
 
   All-or-nothing waits can starve a waiter that needs two resources behind a stream of waiters
   that need one: whenever one of its two is free, the other is held. So a waiter writes an entry
@@ -71,7 +71,8 @@
                (entries locks-dir))))
 
 (defn remove-stale!
-  "Delete stale entries; returns them. Read-only commands may call this (spec 2.6)."
+  "Delete stale entries; returns them. Read-only commands may call this: a
+  stale entry belongs to a waiter that no longer runs."
   [locks-dir]
   (vec (filter (fn [e] (when (stale? e) (fsx/delete! (:path e)) true)) (entries locks-dir))))
 

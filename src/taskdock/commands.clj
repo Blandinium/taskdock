@@ -77,7 +77,7 @@
   (let [m (into {} (map (juxt :id identity) items))] #(get m %)))
 
 (defn lookup
-  "id -> item over ws's items, then over the registered workspace an id names (spec 4.7)."
+  "id -> item over ws's items, then over the registered workspace an id names."
   [ctx ws items]
   (wss/lookup ws items (or (:user-config ctx) {})))
 
@@ -250,7 +250,7 @@
 
 (defn- claim-update
   "The rewrite after a claim: `Claimed: by, stamp`. No phase: the item shows under NEEDS YOU
-  only once the agent runs `ask` (the user's choice; spec 5.3 had claim set `asking`)."
+  only once the agent runs `ask`."
   [by]
   (fn [doc] (item/set-field doc "Claimed" (str by ", " (u/stamp-str)))))
 
@@ -273,14 +273,14 @@
 (defn fair? [ws] (= :fifo (get-in ws [:config :fairness])))
 
 (defn- wait-key
-  "The key a wait's first queue time is stored under in the session file (keep-place, 5.6)."
+  "The key a wait's first queue time is stored under in the session file (keep-place)."
   [ws item-id names]
   (if item-id
     (str (:name ws) "/" item-id)
     (str (:name ws) "/locks:" (str/join "," (sort names)))))
 
 (defn- wait-printer
-  "on-wait: say on stderr what we wait for, once per change (spec 2.5)."
+  "on-wait: say on stderr what we wait for, once per change."
   [r]
   (u/warn! (str "waiting for " (:held r) ":"))
   (if-let [e (:queued r)]
@@ -322,7 +322,7 @@
   (set (map :name (filter #(= (:holder %) by) (lock/list-locks (:locks-dir ws))))))
 
 (defn start-item!
-  "Lock every resource of in-progress item it for by, all or nothing (spec 5.1). Returns the
+  "Lock every resource of in-progress item it for by, all or nothing. Returns the
   take result plus :item (the item after its phase change); with nothing to take, {:ok true}.
   - No resources, or by holds them all already (back from await-approval): phase working.
   - Holding some but not all: with --wait that would hold some while waiting for others, the
@@ -375,7 +375,7 @@
 (defn claim
   "Claim the given open ID, or the first ready item that passes the
   filters. Without an ID, losing a race for one candidate just moves on to the next.
-  --start also locks its resources in the same call (spec 5.1)."
+  --start also locks its resources in the same call."
   [ctx]
   (let [ws (ws! ctx)
         by (session! ctx)
@@ -482,7 +482,7 @@
             (recur unmet)))))))
 
 (defn start
-  "Wait for a claimed item's dependencies, then lock its resources (spec 5.1). Also
+  "Wait for a claimed item's dependencies, then lock its resources. Also
   \"back to work\" after await-approval: when the session holds them all, it only sets working."
   [ctx]
   (let [ws (ws! ctx)
@@ -532,10 +532,10 @@
   (phase-cmd ctx "approval" "await approval for"))
 
 (defn grant
-  "Record gates the user granted ahead for this item (spec 4.5): `Granted: commit, push
-  (2026-12-07: note)`. Only gates in :grantable; a second grant adds to the line. `none`
-  records that the user granted nothing (`Granted: none (2026-12-07: note)`), so the answer is
-  on the item like any other and the next agent does not ask again."
+  "Record gates the user granted ahead for this item (README, Concepts: Grants):
+  `Granted: commit, push (2026-12-07: note)`. Only gates in :grantable; a second grant adds to
+  the line. `none` records that the user granted nothing (`Granted: none (2026-12-07: note)`),
+  so the answer is on the item like any other and the next agent does not ask again."
   [ctx]
   (let [ws (ws! ctx)
         by (session! ctx)
@@ -854,7 +854,7 @@
             (u/fail! u/exit-error (str "bad --section; use one of: " (str/join ", " (map (comp name first) report/section-titles)))))
         per (vec (for [{:keys [ws items lookup]} (scope ctx)]
                    (let [;; Waiters show under the lock they want. A read-only view may
-                         ;; delete stale queue entries (spec 2.6).
+                         ;; delete stale queue entries.
                          locks (queue/with-waiters (lock/list-locks (locks-dir ws))
                                                    (queue/live-entries! (locks-dir ws)))
                          ;; Several workspaces may share one locks folder: in a multi-workspace
@@ -930,7 +930,7 @@
   [ctx]
   (let [ws (ws! ctx)
         lookup (lookup-fn (files/load-all ws))
-        ;; A read-only view, but it may delete stale queue entries (spec 2.6).
+        ;; A read-only view, but it may delete stale queue entries.
         locks (queue/with-waiters (lock/list-locks (locks-dir ws)) (queue/live-entries! (locks-dir ws)))
         rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws lookup l))) locks)
         lines (report/with-notes (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
@@ -948,7 +948,7 @@
   (let [ws (ws! ctx)
         spec (config/resource-spec ws)
         locks (into {} (map (juxt :name identity) (lock/list-locks (locks-dir ws))))
-        ;; A read-only view, but it may delete stale queue entries (spec 2.6), so the count is
+        ;; A read-only view, but it may delete stale queue entries, so the count is
         ;; of waiters that still run.
         waiting (queue/waiter-counts (queue/live-entries! (locks-dir ws)))
         ;; Pattern-matched resources have no fixed list; show those that are held right now.
@@ -1006,7 +1006,7 @@
   (filter #(and (= :in-progress (:state %)) (= by (:claimed-by %))) (files/load-all ws)))
 
 (defn session-end
-  "End this session (spec 5.5): in every workspace and locks folder it used, release every lock
+  "End this session: in every workspace and locks folder it used, release every lock
   it holds and delete its queue entries; mark it ended; list the items it still has in progress.
   Those stay where they are: the agent closes, blocks or releases them, or tells the user."
   [ctx]
@@ -1034,7 +1034,7 @@
 
 (defn session-list
   "Live sessions: id, agent, workspaces, items with their phase, age, locks held. A session is
-  live until `session end`, or while it holds a lock, a claim or a queue entry (spec 5.5), so
+  live until `session end`, or while it holds a lock, a claim or a queue entry, so
   a --by that never ran `session new` shows up too, with agent `?`. Without --all-workspaces,
   only sessions that used or hold something in this workspace."
   [ctx]

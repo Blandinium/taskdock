@@ -4,7 +4,7 @@
   (:import [java.time LocalDateTime Duration]
            [java.time.format DateTimeFormatter]))
 
-;; Exit codes (spec section 2.6). Scripts and agents branch on these, so they never change.
+;; Exit codes (README, Command reference). Scripts and agents branch on these, so they never change.
 (def exit-ok 0)          ; done
 (def exit-error 1)       ; usage error or unexpected failure
 (def exit-unavailable 2) ; nothing to do: no ready item, lock not free, wait timed out

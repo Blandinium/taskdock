@@ -229,7 +229,7 @@
                                (str/join ", " (keys (registry ucfg)))))))
 
 (defn find-workspace
-  "Which workspace a command runs in, and which rule chose it (section 4.1).
+  "Which workspace a command runs in, and which rule chose it.
   Returns {:root abs-path-string :name name-or-nil :rule text} or nil.
   The first rule that applies wins: --root, --workspace, env TASKDOCK_ROOT, env
   TASKDOCK_WORKSPACE, a `.taskdock.edn` in this folder or a parent, the user's default."

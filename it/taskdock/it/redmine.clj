@@ -1,5 +1,5 @@
 (ns taskdock.it.redmine
-  "`bb it redmine`: the Redmine adapter against a real Redmine in a container (spec 8.2).
+  "`bb it redmine`: the Redmine adapter against a real Redmine in a container (it/README.md).
 
   Starts the official `redmine` image (SQLite), enables the REST API and makes an API key with
   `rails runner`, loads the default statuses and trackers, then seeds through the API: a

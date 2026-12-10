@@ -41,7 +41,7 @@
           (when default-project {:project default-project :num (parse-long n)})))))
 
 (defn ->ticket
-  "One GitLab issue as a ticket map (spec 4.2)."
+  "One GitLab issue as a ticket map (see taskdock.tickets.core)."
   [issue]
   {:id (or (get-in issue [:references :full]) (str "#" (:iid issue)))
    :title (:title issue)

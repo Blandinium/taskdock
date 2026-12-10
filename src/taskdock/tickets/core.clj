@@ -2,7 +2,7 @@
   "Ticket adapters: shared parts. The ref patterns (pure), the parsing of a query given as
   text, and `adapter`, which builds the adapter a workspace config names.
 
-  An adapter is a map of functions (spec 4.2):
+  An adapter is a map of functions:
   - `(:search a) query opts` and `(:mine a) opts`: tickets, in the order the system returns them.
     opts `{:notes? true}` asks for each ticket's last note where that costs extra requests.
   - `(:get-tickets a) refs`: one ticket per ref, in the same order; `{:id :missing true}` for a

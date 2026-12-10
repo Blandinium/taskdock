@@ -73,7 +73,7 @@
 ;; Every command, in help order. :cmd is the words that name it (one or two), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
 ;; without a workspace (init makes one). :id-arg means its first positional arg is an item id,
-;; which may pick the workspace (an id with another registered workspace's prefix, spec 4.1).
+;; which may pick the workspace (an id with another registered workspace's prefix).
 (def commands
   [;; items: lifecycle
    {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R] [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T] [--done T] [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
@@ -500,7 +500,7 @@
                   found (when-not (:no-ws c) (config/find-workspace opts ucfg))
                   ws (when found (config/load-workspace (:root found) ucfg found))
                   ;; An id from another registered workspace selects that workspace for this
-                  ;; one command (spec 4.1). `26` and ids with this workspace's prefix stay here.
+                  ;; one command. `26` and ids with this workspace's prefix stay here.
                   ws (or (when (:id-arg c)
                            (let [p (some-> (first pargs) ids/id-prefix)]
                              (when (and p (not= p (some-> ws config/prefix)))

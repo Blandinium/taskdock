@@ -1,5 +1,6 @@
 (ns taskdock.gates
-  "Approval gates (section 4.5): the built-in lists, the workspace's changes to them, grants."
+  "Approval gates (README, Concepts: Gates): the built-in lists, the workspace's changes to
+  them, grants."
   (:require [clojure.string :as str]))
 
 ;; Gates are actions an agent must not take on its own. Before one, it parks the item in phase

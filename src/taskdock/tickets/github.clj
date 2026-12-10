@@ -7,7 +7,7 @@
   `GET /search/issues` with `advanced_search=true`. Refs are `owner/repo#123`, or `#123` in the
   repo `:repo` names. On GitHub issues and pull requests share numbers: a ref that turns out to
   be a pull request comes back with `:pull-request true`, and the views treat it as a merge
-  request (spec 4.3).
+  request.
 
   GitHub has no in-progress state: open issues are :todo, closed ones :done."
   (:require [clojure.set :as set]

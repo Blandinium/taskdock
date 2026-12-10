@@ -50,8 +50,8 @@
 ;; ------------------------------------------------------------- refs in items
 
 (defn item-text
-  "The text of an item that refs are looked for in: its title and every field (spec 2.6:
-  `refs` reads all fields). The prompt is not read: it often mentions tickets only as context."
+  "The text of an item that refs are looked for in: its title and every field
+  (`refs` reads all fields). The prompt is not read: it often mentions tickets only as context."
   [it]
   (str/join "\n" (cons (:title it) (map second (item/fields (:doc it))))))
 

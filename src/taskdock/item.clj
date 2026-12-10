@@ -1,5 +1,5 @@
 (ns taskdock.item
-  "Parse and render the item format (section 2.3). Pure.
+  "Parse and render the item format (README, Concepts: Items). Pure.
 
   A doc is {:lines [...] :crlf? bool}. Lines are split on LF only and keep any CR, so render
   gives back the exact bytes, whatever line ends the file uses. Only lines the tool changes are

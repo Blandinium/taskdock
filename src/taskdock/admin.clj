@@ -197,7 +197,7 @@
         ;; [entry item] pairs; the item is nil if the file vanished while we read.
         loaded (map (fn [e] [e (files/load-entry ws e)]) entries)
         items (keep second loaded)
-        ;; Waits may name items of other registered workspaces (4.7).
+        ;; Waits may name items of other registered workspaces.
         lookup (wss/lookup ws items ucfg)
         spec (config/resource-spec ws)
         defs (cmd/field-defs ws)

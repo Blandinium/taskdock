@@ -2,7 +2,7 @@
   "Git-host adapters: shared parts. The merge-request ref patterns (pure), and `adapter`,
   which builds the adapter a workspace config names.
 
-  An adapter is a map of read-only functions (spec 4.3): `(:mr-info a) ref` ->
+  An adapter is a map of read-only functions: `(:mr-info a) ref` ->
   `{:ref :state (:opened :merged :closed) :merged-at :title :url :draft}` (or `{:missing true}`,
   `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
   `(:my-open-mrs a)`. The adapters live in taskdock.githost.{gitlab,github}."
