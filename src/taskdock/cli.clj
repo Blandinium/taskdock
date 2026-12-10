@@ -188,6 +188,8 @@
     :run admin/show-config :spec {}}
    {:cmd ["doctor"] :group "Workspace and agents" :usage "doctor [--fix] [--all-workspaces]" :desc "consistency check"
     :run admin/doctor :spec {:fix (b "remove stale queue entries, add missing id markers") :all-workspaces (b "every registered workspace")}}
+   {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh [--apply]" :desc "diff or rewrite workspace agent instructions"
+    :run admin/refresh :spec {:apply (b "rewrite the files that differ")}}
    {:cmd ["import"] :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
     :run admin/import-root :spec {}}
    {:cmd ["agent" "docs"] :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"

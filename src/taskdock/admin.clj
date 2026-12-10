@@ -1,5 +1,5 @@
 (ns taskdock.admin
-  "Workspace commands: init, config, doctor, import; the workspace AGENTS.md."
+  "Workspace commands: init, config, doctor, refresh, import; the workspace AGENTS.md."
   (:require [babashka.fs :as fs]
             [clojure.pprint :as pp]
             [clojure.string :as str]
@@ -72,6 +72,23 @@
                           ". Give them with `--field NAME=VALUE`.")
                      "")})))
 
+(defn- agent-files
+  "The agent instruction files written by `init` and checked by `refresh`."
+  [ws]
+  (let [root (:root ws)]
+    [{:rel ["AGENTS.md"]
+      :path (fs/path root "AGENTS.md")
+      :label "AGENTS.md"
+      :expected (agents-md ws)}
+     {:rel ["CLAUDE.md"]
+      :path (fs/path root "CLAUDE.md")
+      :label "CLAUDE.md"
+      :expected (template "CLAUDE.md")}
+     {:rel [".github" "copilot-instructions.md"]
+      :path (fs/path root ".github" "copilot-instructions.md")
+      :label ".github/copilot-instructions.md"
+      :expected (template "copilot-instructions.md")}]))
+
 ;; ------------------------------------------------------------- init
 
 (defn- register!
@@ -131,9 +148,8 @@
       ;; Load the config just written: AGENTS.md is filled from it.
       (let [ws (config/load-workspace root)]
         (fsx/ensure-dir! (:locks-dir ws))
-        (write! ["AGENTS.md"] (agents-md ws))
-        (write! ["CLAUDE.md"] (template "CLAUDE.md"))
-        (write! [".github" "copilot-instructions.md"] (template "copilot-instructions.md"))
+        (doseq [{:keys [rel expected]} (agent-files ws)]
+          (write! rel expected))
         (write! ["blocks" "example.md"] (template "blocks/example.md"))
         ;; cache/ holds ticket and MR lookups (taskdock.lookups): never worth committing.
         (write! [".gitignore"] "cache/\n")
@@ -291,9 +307,22 @@
           (filter #(> (count (val %)) 1))
           (map (fn [[pfx ws]] {:level :error :msg (str "workspaces " (str/join ", " (map first ws)) " share prefix " pfx)}))))))
 
+(defn- problems-agents-md
+  "Warn when the workspace AGENTS.md is missing or differs from templates/AGENTS.md + config.edn.
+  Never :fixable: the file may hold hand edits, so `doctor --fix` leaves it alone."
+  [ws]
+  (let [p (fs/path (:root ws) "AGENTS.md")
+        expected (agents-md ws)]
+    (cond
+      (not (fs/exists? p))
+      [{:level :warn :msg "AGENTS.md is missing; run taskdock refresh --apply"}]
+
+      (not= (slurp (str p) :encoding "UTF-8") expected)
+      [{:level :warn :msg "AGENTS.md differs from templates/AGENTS.md and config.edn; run taskdock refresh --apply (or taskdock refresh to see the diff)"}])))
+
 (defn- problems-ws
-  "Every problem of one workspace's own: file system, config, items. Its locks folder is
-  checked apart, because several workspaces may share one."
+  "Every problem of one workspace's own: file system, config, items, AGENTS.md. Its locks folder
+  is checked apart, because several workspaces may share one."
   [ws ucfg]
   (let [;; A file system problem is reported like any other, not thrown.
         fs-problem (try (config/check-filesystem! ws) nil
@@ -302,6 +331,7 @@
     (concat fs-problem
             (map #(hash-map :level :error :msg (str "config: " %)) errors)
             (map #(hash-map :level :warn :msg (str "config: " %)) warnings)
+            (problems-agents-md ws)
             (problems-files ws ucfg))))
 
 (defn- fix!
@@ -342,6 +372,156 @@
      :data {:problems (mapv (fn [[w p]] (cond-> (select-keys p [:level :msg]) w (assoc :workspace (:name w)))) left)
             :fixed fixed}
      :exit (if bad? u/exit-manual u/exit-ok)}))
+
+;; ------------------------------------------------------------- refresh
+
+(defn- split-lines
+  "Split text on LF/CRLF, dropping a single trailing empty line so diffs stay clean at EOF."
+  [s]
+  (if (empty? s)
+    []
+    (let [v (str/split s #"\r?\n" -1)]
+      (if (and (> (count v) 1) (= "" (peek v)))
+        (pop v)
+        v))))
+
+(defn- lcs-ops
+  "Line diff between vectors old-v and new-v as {:op (:eq|:del|:add) :line :old-pos :new-pos}
+  maps, where :old-pos and :new-pos are the 1-based line numbers before the op."
+  [old-v new-v]
+  (let [m (count old-v)
+        n (count new-v)
+        ;; Trim matching prefix and suffix so the DP table only covers the changed region.
+        p (loop [i 0]
+            (if (and (< i m) (< i n) (= (nth old-v i) (nth new-v i)))
+              (recur (inc i))
+              i))
+        s (loop [i 0]
+            (if (and (< (+ p i) m) (< (+ p i) n)
+                     (= (nth old-v (- m 1 i)) (nth new-v (- n 1 i))))
+              (recur (inc i))
+              i))
+        mid-old (subvec old-v p (- m s))
+        mid-new (subvec new-v p (- n s))
+        om (count mid-old)
+        on (count mid-new)
+        stride (inc on)
+        dp (int-array (* (inc om) stride))
+        _ (doseq [i (range (dec om) -1 -1)
+                  j (range (dec on) -1 -1)]
+            (aset-int dp (+ (* i stride) j)
+                      (if (= (nth mid-old i) (nth mid-new j))
+                        (inc (aget dp (+ (* (inc i) stride) (inc j))))
+                        (max (aget dp (+ (* (inc i) stride) j))
+                             (aget dp (+ (* i stride) (inc j)))))))
+        mid-ops (loop [i 0 j 0 acc (transient [])]
+                  (cond
+                    (and (< i om) (< j on))
+                    (if (= (nth mid-old i) (nth mid-new j))
+                      (recur (inc i) (inc j) (conj! acc [:eq (nth mid-old i)]))
+                      ;; Prefer deletions before additions when tied, matching standard unified diff.
+                      (if (>= (aget dp (+ (* (inc i) stride) j))
+                              (aget dp (+ (* i stride) (inc j))))
+                        (recur (inc i) j (conj! acc [:del (nth mid-old i)]))
+                        (recur i (inc j) (conj! acc [:add (nth mid-new j)]))))
+                    (< i om) (recur (inc i) j (conj! acc [:del (nth mid-old i)]))
+                    (< j on) (recur i (inc j) (conj! acc [:add (nth mid-new j)]))
+                    :else (persistent! acc)))
+        raw (concat (map #(vector :eq %) (subvec old-v 0 p))
+                    mid-ops
+                    (map #(vector :eq %) (subvec old-v (- m s) m)))]
+    (loop [[op & more] raw
+           old-pos 1
+           new-pos 1
+           acc (transient [])]
+      (if-not op
+        (persistent! acc)
+        (let [[kind line] op]
+          (recur more
+                 (if (= kind :add) old-pos (inc old-pos))
+                 (if (= kind :del) new-pos (inc new-pos))
+                 (conj! acc {:op kind :line line :old-pos old-pos :new-pos new-pos})))))))
+
+(defn- format-hunk
+  "Format one unified diff hunk from a slice of `lcs-ops`."
+  [slice]
+  (let [old-count (count (filter #(#{:eq :del} (:op %)) slice))
+        new-count (count (filter #(#{:eq :add} (:op %)) slice))
+        first-op (first slice)
+        old-start (if (zero? old-count) (dec (:old-pos first-op)) (:old-pos first-op))
+        new-start (if (zero? new-count) (dec (:new-pos first-op)) (:new-pos first-op))
+        header (format "@@ -%d,%d +%d,%d @@" old-start old-count new-start new-count)
+        body (map (fn [{:keys [op line]}]
+                    (str (case op :eq " " :del "-" :add "+") line))
+                  slice)]
+    (str/join "\n" (cons header body))))
+
+(defn unified-diff
+  "Pure-Clojure unified diff of old-text (nil when missing) against new-text for label.
+  Runs without an external diff binary so it works identically on Windows."
+  [label old-text new-text]
+  (let [old-v (if (some? old-text) (split-lines old-text) [])
+        new-v (split-lines new-text)
+        header (str "--- " label (if (some? old-text) " (current)" " (missing)")
+                    "\n+++ " label " (template)")]
+    (if (= old-v new-v)
+      (str header "\n(differs only in line endings or trailing newline)")
+      (let [ops (lcs-ops old-v new-v)
+            ctx 3
+            changes (keep-indexed (fn [i o] (when (not= :eq (:op o)) i)) ops)
+            groups (reduce (fn [gs idx]
+                             (let [last-g (peek gs)]
+                               (if (and last-g (<= (- idx (peek last-g)) (inc (* 2 ctx))))
+                                 (conj (pop gs) (conj last-g idx))
+                                 (conj gs [idx]))))
+                           []
+                           changes)
+            hunks (map (fn [g]
+                         (let [start (max 0 (- (first g) ctx))
+                               end (min (count ops) (+ (peek g) ctx 1))]
+                           (format-hunk (subvec ops start end))))
+                       groups)]
+        (str header "\n" (str/join "\n" hunks))))))
+
+(defn refresh
+  "`taskdock refresh [--apply]`: diff AGENTS.md, CLAUDE.md and .github/copilot-instructions.md
+  against what templates and config.edn would write now. Without --apply, prints the diff and
+  writes nothing (exit 1 when anything differs, 0 when up to date). With --apply, rewrites each
+  differing file atomically."
+  [ctx]
+  (let [ws (cmd/ws! ctx)
+        apply? (boolean (get-in ctx [:opts :apply]))
+        entries (keep (fn [{:keys [path label expected]}]
+                        (let [current (when (fs/exists? path)
+                                        (slurp (str path) :encoding "UTF-8"))]
+                          (when (not= current expected)
+                            {:path path :label label :current current :expected expected})))
+                      (agent-files ws))]
+    (cond
+      (empty? entries)
+      {:text "up to date"
+       :data {:up-to-date true :changed [] :written []}
+       :exit u/exit-ok}
+
+      apply?
+      (do
+        (doseq [{:keys [path expected]} entries]
+          (fsx/atomic-write! path expected))
+        (let [labels (mapv :label entries)]
+          {:text (str "wrote: " (str/join ", " labels))
+           :data {:up-to-date false :changed labels :written labels}
+           :exit u/exit-ok}))
+
+      :else
+      (let [diffs (mapv (fn [{:keys [label current expected]}]
+                          (unified-diff label current expected))
+                        entries)
+            labels (mapv :label entries)]
+        {:text (str (str/join "\n" diffs)
+                    "\nnothing written; run taskdock refresh --apply to rewrite")
+         :data {:up-to-date false :changed labels :written []
+                :diffs (zipmap labels diffs)}
+         :exit u/exit-error}))))
 
 ;; ------------------------------------------------------------- import
 

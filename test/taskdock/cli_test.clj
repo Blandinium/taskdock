@@ -3,6 +3,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.admin :as admin]
             [taskdock.cli :as cli]
             [taskdock.item :as item]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
@@ -26,7 +27,7 @@
   (tu/with-isolated-config
     (let [root (tu/make-ws)]
       (add! root "a")
-      (doseq [args [["list"] ["status"] ["next"] ["show" "T1"] ["path" "T1"] ["lock" "list"] ["resources"] ["config"] ["doctor"]]]
+      (doseq [args [["list"] ["status"] ["next"] ["show" "T1"] ["path" "T1"] ["lock" "list"] ["resources"] ["config"] ["doctor"] ["refresh"]]]
         (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1" "-q" "--json"]))]
           (is (zero? (:exit r)) (str args " " (:err r)))
           (is (some? (json/parse-string (:out r))) (str args " prints JSON")))))))
@@ -216,3 +217,95 @@
         (is (str/includes? (:out r) "cycle T7 -> T8 -> T7")))
       (run-cli "doctor" "--root" root "--fix")
       (is (not (str/includes? (:out (run-cli "doctor" "--root" root)) "missing marker"))))))
+
+(deftest refresh-and-doctor-agents-md
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          agents-path (str (fs/path root "AGENTS.md"))
+          claude-path (str (fs/path root "CLAUDE.md"))
+          copilot-path (str (fs/path root ".github" "copilot-instructions.md"))]
+      (testing "up to date"
+        (let [doc (run-cli "doctor" "--root" root)
+              ref (run-cli "refresh" "--root" root)
+              app (run-cli "refresh" "--root" root "--apply")]
+          (is (zero? (:exit doc)))
+          (is (= "ok" (:out doc)))
+          (is (zero? (:exit ref)))
+          (is (= "up to date" (:out ref)))
+          (is (zero? (:exit app)))
+          (is (= "up to date" (:out app)))))
+
+      (testing "out of date from config change: doctor warns, --fix leaves it alone, refresh diffs then applies"
+        (let [cfile (str (fs/path root "config.edn"))
+              before (slurp agents-path)]
+          (spit cfile (pr-str (assoc (read-string (slurp cfile)) :done-at :mr-merged)))
+          (let [doc (run-cli "doctor" "--root" root)]
+            (is (zero? (:exit doc)) "warning only, not error")
+            (is (str/includes? (:out doc) "warn: AGENTS.md differs"))
+            (is (str/includes? (:out doc) "taskdock refresh")))
+          (let [fix (run-cli "doctor" "--root" root "--fix")]
+            (is (zero? (:exit fix)))
+            (is (str/includes? (:out fix) "warn: AGENTS.md differs"))
+            (is (= before (slurp agents-path)) "doctor --fix never touches AGENTS.md"))
+          (let [ref (run-cli "refresh" "--root" root)]
+            (is (= 1 (:exit ref)))
+            (is (str/includes? (:out ref) "--- AGENTS.md (current)"))
+            (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
+            (is (str/includes? (:out ref) "-Code work is done when its merge request is open"))
+            (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
+            (is (not (str/includes? (:out ref) "CLAUDE.md")))
+            (is (= before (slurp agents-path)) "refresh without --apply writes nothing"))
+          (let [app (run-cli "refresh" "--root" root "--apply")]
+            (is (zero? (:exit app)) (:err app))
+            (is (= "wrote: AGENTS.md" (:out app)))
+            (is (str/includes? (slurp agents-path) "when its merge request is merged.")))
+          (is (zero? (:exit (run-cli "refresh" "--root" root))))
+          (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
+
+      (testing "hand-edited files and missing file"
+        (let [orig-agents (slurp agents-path)
+              edited-agents (str orig-agents "\n## Local note\nKeep this.\n")
+              edited-claude "@AGENTS.md\n# custom line\n"]
+          (spit agents-path edited-agents)
+          (spit claude-path edited-claude)
+          (fs/delete copilot-path)
+          (let [doc (run-cli "doctor" "--root" root)]
+            (is (zero? (:exit doc)))
+            (is (str/includes? (:out doc) "warn: AGENTS.md differs")))
+          (let [fix (run-cli "doctor" "--root" root "--fix")]
+            (is (zero? (:exit fix)))
+            (is (= edited-agents (slurp agents-path)) "doctor --fix preserves hand edits"))
+          (let [ref (run-cli "refresh" "--root" root)
+                ref-json (run-cli "refresh" "--root" root "--json")]
+            (is (= 1 (:exit ref)))
+            (is (= 1 (:exit ref-json)))
+            (is (= ["AGENTS.md" "CLAUDE.md" ".github/copilot-instructions.md"]
+                   (:changed (json/parse-string (:out ref-json) true))))
+            (is (str/includes? (:out ref) "-## Local note"))
+            (is (str/includes? (:out ref) "-# custom line"))
+            (is (str/includes? (:out ref) "--- .github/copilot-instructions.md (missing)"))
+            (is (= edited-agents (slurp agents-path)))
+            (is (= edited-claude (slurp claude-path)))
+            (is (not (fs/exists? copilot-path))))
+          (let [app (run-cli "refresh" "--root" root "--apply")]
+            (is (zero? (:exit app)) (:err app))
+            (is (= "wrote: AGENTS.md, CLAUDE.md, .github/copilot-instructions.md" (:out app)))
+            (is (= orig-agents (slurp agents-path)))
+            (is (= (admin/template "CLAUDE.md") (slurp claude-path)))
+            (is (fs/exists? copilot-path)))
+          (is (zero? (:exit (run-cli "refresh" "--root" root))))
+          (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
+
+      (testing "missing AGENTS.md warns in doctor"
+        (fs/delete agents-path)
+        (let [doc (run-cli "doctor" "--root" root)]
+          (is (zero? (:exit doc)))
+          (is (str/includes? (:out doc) "warn: AGENTS.md is missing"))
+          (is (str/includes? (:out doc) "taskdock refresh")))
+        (is (zero? (:exit (run-cli "refresh" "--root" root "--apply"))))
+        (is (= "ok" (:out (run-cli "doctor" "--root" root)))))
+
+      (testing "unified-diff line-ending fallback"
+        (let [d (admin/unified-diff "AGENTS.md" "a\r\nb\r\n" "a\nb\n")]
+          (is (str/includes? d "--- AGENTS.md (current)"))
+          (is (str/includes? d "line endings or trailing newline")))))))
