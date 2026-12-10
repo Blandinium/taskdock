@@ -43,5 +43,3 @@ bb smoke jira
 `--record it/recorded/jira` also saves each response with people, the host and the token
 replaced. Read through the files before you share them: field values such as summaries and
 comments are kept.
-
-`bb smoke <adapter> --write --project TEST` (ticket-backed checks) comes in phase 4.

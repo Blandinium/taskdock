@@ -26,12 +26,12 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | `commands` | item, view and lock commands |
 | `admin` | init, config, doctor, import, the workspace AGENTS.md |
 | `agents` | per-agent facts, the AGENTS.md agent table, `agent docs` |
-| `move` | `move` between file-backed workspaces |
+| `move` | `move` between registered workspaces |
 | `config` | user config, registry, finding the workspace, config checks, resources |
-| `ids` | ids, keys, ranges, order (pure) |
+| `ids` | ids, ranges, order (pure) |
 | `item` | the item format, byte-exact round trip (pure) |
 | `deps` | waits, readiness, cycles, filters (pure) |
-| `store.files` | file-backed store: states, atomic moves, new ids, rewrites |
+| `store.files` | the item store: states, atomic moves, new ids, rewrites |
 | `lock` | locks, all or nothing, waiting (with the fair queue) |
 | `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
 | `session` | session files in the user state folder, keep-place queue times |
@@ -49,8 +49,8 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 
 ## Naming rules
 
-- Item commands are bare verbs (`claim`, `done`, `set`). Resource, session and agent commands
-  are a noun group (`lock take`, `session end`).
+- Item commands are bare verbs (`claim`, `done`, `set`). Resource, session, agent and ticket
+  commands are a noun group (`lock take`, `session end`, `ticket note`).
 - Read-only commands never change state. Commands that change an item print its new path.
 - "wait" only ever means waiting for a lock: `--wait [--timeout]`, exit 0 = you have it, 2 =
   timed out. Item dependencies use `depend`.

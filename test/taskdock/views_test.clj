@@ -33,7 +33,8 @@
     (cond
       (= "/rest/api/3/search/jql" uri)
       (let [jql (get-in r [:json :jql])
-            ks (if-let [[_ in] (re-find #"key in \(([^)]*)\)" jql)] (str/split in #",") (sort (keys jira-issues)))]
+            ks (if-let [[_ in] (re-find #"key in \(([^)]*)\)" jql)] (map #(str/replace % "\"" "") (str/split in #","))
+                 (sort (keys jira-issues)))]
         [200 {:issues (vec (keep jira-issues ks)) :isLast true}])
 
       (str/starts-with? uri "/api/v4/projects/")

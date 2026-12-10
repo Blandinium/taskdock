@@ -7,6 +7,7 @@
             [taskdock.githost.core :as githost]
             [taskdock.http :as http]
             [taskdock.tickets.core :as tickets]
+            [taskdock.tickets.jira :as jira]
             [taskdock.test-util :as tu]))
 
 (defn- token-file
@@ -60,6 +61,15 @@
       (is (= ["PROJ-1" "PROJ-2"] (map :id ts)))
       (is (every? #(= "/rest/api/2/search" (:uri %)) @(:requests srv)))
       (is (= "Bearer dc-pat" (get-in (first @(:requests srv)) [:headers "authorization"]))))))
+
+(deftest jira-quotes-keys-in-jql
+  ;; `IN` is a JQL keyword: a bare `key in (IN-1)` or `project = IN` is HTTP 400.
+  (is (= "\"IN\"" (jira/jql-str "IN")))
+  (is (= "\"a\\\"b\\\\c\"" (jira/jql-str "a\"b\\c")))
+  (tu/with-fake-server [srv (fn [_] [200 {:issues [] :isLast true}])]
+    (let [a (tickets/adapter {:adapter :jira :base-url (:url srv) :email "a@example.com" :token-file (token-file "t")})]
+      ((:get-tickets a) ["IN-1" "IN-2"])
+      (is (= "key in (\"IN-1\",\"IN-2\")" (get-in (first @(:requests srv)) [:json :jql]))))))
 
 (deftest jira-get-tickets-falls-back-when-a-key-is-unknown
   ;; JQL `key in (...)` fails as a whole (400) when one key does not exist.

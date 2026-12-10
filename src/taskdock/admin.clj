@@ -52,8 +52,7 @@
         gate-list (fn [gs] (str/join "\n" (map #(str "- `" (name (:id %)) "`: " (:desc %)) gs)))
         fields (:fields cfg)]
     (fill (template "AGENTS.md")
-          {:kind (if (config/files? ws) "file-backed" "ticket-backed")
-           :prefix (config/prefix ws)
+          {:prefix (config/prefix ws)
            :user (or (get-in cfg [:user :name]) "the user")
            :grantable (str/join ", " (map #(str "`" (name %) "`") (:grantable g)))
            :approval (gate-list (:approval g))
@@ -101,11 +100,8 @@
   (let [{:keys [opts args]} ctx
         dir (or (first args) (u/fail! u/exit-error "missing DIR"))
         root (fsx/resolve-path (fs/cwd) dir)
-        prefix (str/upper-case (or (:prefix opts) "T"))
-        kind (keyword (or (:items opts) "files"))]
+        prefix (str/upper-case (or (:prefix opts) "T"))]
     (when-not (ids/valid-prefix? prefix) (u/fail! u/exit-error "--prefix: 1-8 ASCII letters"))
-    (when-not (#{:files :tickets} kind) (u/fail! u/exit-error "--items: files or tickets"))
-    (when (= kind :tickets) (u/fail! u/exit-error "ticket-backed workspaces are not built yet (phase 4)"))
     (when (and (fs/exists? root) (seq (fs/list-dir root)) (not (:force opts)))
       (u/fail! u/exit-error (str root " is not empty; use --force to add the missing parts")))
     ;; Registered workspaces must not share a prefix: ids then name their workspace.
@@ -177,7 +173,7 @@
 ;; ------------------------------------------------------------- doctor
 
 (defn- problems-files
-  "Every problem doctor finds in a file-backed workspace, as {:level :msg} maps. Levels:
+  "Every problem doctor finds in a workspace, as {:level :msg} maps. Levels:
   :error (exit 4), :fixable (an error --fix repairs), :warn and :info (exit 0)."
   [ws ucfg]
   (let [entries (files/item-entries ws)
@@ -200,10 +196,10 @@
      (mapcat (fn [[e it]]
                (let [k (ids/parse-key (:file-id e))]
                  (cond-> []
-                   (not (and k (= :file (:kind k)) (= (str (:project k) (:num k)) (:file-id e))))
+                   (not (and k (= (str (:prefix k) (:num k)) (:file-id e))))
                    (conj {:level :error :msg (str (:path e) ": file name is not an id like " prefix "12")})
-                   (and k (= :file (:kind k)) (not= prefix (:project k)))
-                   (conj {:level :error :msg (str (:path e) ": id has prefix " (:project k) ", this workspace uses " prefix)})
+                   (and k (not= prefix (:prefix k)))
+                   (conj {:level :error :msg (str (:path e) ": id has prefix " (:prefix k) ", this workspace uses " prefix)})
                    (:parse-error it) (conj {:level :error :msg (str (:path e) ": " (:parse-error it))})
                    (and (:header-id it) (not= (:header-id it) (:file-id e)))
                    (conj {:level :error :msg (str (:path e) ": header says " (:header-id it) ", file name says " (:file-id e))})
@@ -224,9 +220,9 @@
                (concat
                 (map #(hash-map :level :warn :msg (str (:id it) ": cannot read \"" % "\" in Waits on")) (:waits-bad it))
                 (keep (fn [w]
-                        (let [k (ids/parse-key w)]
+                        (let [p (ids/id-prefix w)]
                           (cond
-                            (and (= :file (:kind k)) (not (wss/known-prefix? ws ucfg (:project k))))
+                            (and p (not (wss/known-prefix? ws ucfg p)))
                             {:level :warn :msg (str (:id it) ": waits on " w ", in an unknown workspace (holds nothing back)")}
                             (nil? (lookup w))
                             {:level :warn :msg (str (:id it) ": waits on " w ", which does not exist")}
@@ -325,9 +321,8 @@
   [ctx]
   (let [ucfg (:user-config ctx)
         all? (get-in ctx [:opts :all-workspaces])
-        wss (if all? (wss/scope (:ws ctx) ucfg true) [(cmd/files-ws! ctx)])
-        _ (when (empty? wss) (cmd/files-ws! ctx))
-        wss (filter config/files? wss)
+        wss (if all? (wss/scope (:ws ctx) ucfg true) [(cmd/ws! ctx)])
+        _ (when (empty? wss) (cmd/ws! ctx))
         ;; [ws problem] pairs. A locks folder shared by several workspaces is checked once,
         ;; under the first of them.
         ps (vec (concat
@@ -356,7 +351,6 @@
   state folder and their ids, so they must use this workspace's prefix."
   [ctx]
   (let [ws (cmd/ws! ctx)
-        _ (when-not (config/files? ws) (u/fail! u/exit-error "import works only in a file-backed workspace"))
         src (fsx/resolve-path (fs/cwd) (or (first (:args ctx)) (u/fail! u/exit-error "missing DIR")))
         _ (when (= (str src) (str (:root ws))) (u/fail! u/exit-error "DIR is this workspace"))
         _ (when-not (fs/directory? src) (u/fail! u/exit-error (str src " is not a folder")))
@@ -367,7 +361,7 @@
         loaded (mapv (fn [e] [e (files/load-entry sws e)]) entries)
         bad (keep (fn [[e it]]
                     (let [k (ids/parse-key (:file-id e))]
-                      (cond (not (and k (= :file (:kind k)) (= prefix (:project k))))
+                      (cond (not (and k (= prefix (:prefix k))))
                             (str (:path e) ": not an id with prefix " prefix)
                             (:parse-error it) (str (:path e) ": " (:parse-error it)))))
                   loaded)

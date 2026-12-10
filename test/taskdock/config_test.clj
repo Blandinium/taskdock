@@ -7,6 +7,8 @@
 (deftest config-checks
   (is (empty? (:errors (config/check {}))))
   (is (= ["unknown config key :colour (ignored)"] (:warnings (config/check {:colour "red"}))))
+  (is (= ["config key :items is gone (every workspace is file-backed): delete the line"]
+         (:warnings (config/check {:items :files}))))
   (is (re-find #"id-prefix" (first (:errors (config/check {:id-prefix "T1"})))))
   (is (re-find #"resources :static" (first (:errors (config/check {:resources {:static "x"}})))))
   (is (re-find #"clashes with a built-in" (first (:errors (config/check {:fields [{:name "Waits on"}]})))))

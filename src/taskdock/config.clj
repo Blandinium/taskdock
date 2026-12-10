@@ -87,8 +87,7 @@
 ;; code can read any key without checking for nil. See templates/config-files.edn for what each
 ;; key means.
 (def defaults
-  {:items :files
-   :id-prefix "T"
+  {:id-prefix "T"
    :locks-dir "locks"
    :user {}
    :resources {:static [] :git-repos-under []}
@@ -105,7 +104,7 @@
 
 ;; Keys that may appear in a workspace config; others get an "unknown key" warning (a typo
 ;; should not silently do nothing).
-(def known-keys (set (concat (keys defaults) [:ticket-items])))
+(def known-keys (set (keys defaults)))
 
 (defn- str-vec? [x] (and (vector? x) (every? string? x)))
 (defn- opt-str? [x] (or (nil? x) (string? x)))
@@ -114,8 +113,7 @@
 (def ^:private checks
   "[key-path predicate what-it-must-be]. Each check runs on the merged config, so a missing
   key is checked against its default (see `check`)."
-  [[[:items] #{:files :tickets} ":files or :tickets"]
-   [[:id-prefix] ids/valid-prefix? "1-8 ASCII letters"]
+  [[[:id-prefix] ids/valid-prefix? "1-8 ASCII letters"]
    [[:locks-dir] string? "a string"]
    [[:user] map? "a map"]
    [[:user :name] #(or (nil? %) (string? %)) "a string"]
@@ -138,7 +136,6 @@
    [[:tickets :email-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
    [[:tickets :deployment] #(contains? #{nil :cloud :datacenter} %) ":cloud or :datacenter (Jira)"]
    [[:tickets :query] #(or (nil? %) (string? %) (map? %)) "a string (Jira, GitHub) or a map (Redmine, GitLab)"]
-   [[:tickets :query-all] #(or (nil? %) (string? %) (map? %)) "a string or a map"]
    [[:tickets :ref-regex] #(or (nil? %) (and (string? %) (regex-ok? %))) "a regex string"]
    [[:tickets :repo] opt-str? "owner/repo (GitHub)"]
    [[:tickets :project] opt-str? "group/project (GitLab)"]
@@ -195,7 +192,13 @@
                               (str (str/join " " path) ": must be " what ", got " (pr-str v)))))
                         checks)
                   (when (vector? (:fields merged)) (check-fields (:fields merged))))
-          warnings (keep (fn [k] (when-not (known-keys k) (str "unknown config key " k " (ignored)")))
+          warnings (keep (fn [k]
+                           (cond
+                             (known-keys k) nil
+                             ;; Older configs (from `init` before ticket-backed workspaces were
+                             ;; dropped) carry `:items :files`; say why it is gone.
+                             (= k :items) "config key :items is gone (every workspace is file-backed): delete the line"
+                             :else (str "unknown config key " k " (ignored)")))
                          (keys raw))]
       {:errors (vec errors) :warnings (vec warnings)})))
 
@@ -284,11 +287,6 @@
   "The workspace's id prefix, upper case."
   [ws]
   (str/upper-case (get-in ws [:config :id-prefix] "T")))
-
-(defn files?
-  "true for a file-backed workspace (items are Markdown files, not tickets)."
-  [ws]
-  (= :files (get-in ws [:config :items])))
 
 ;; ------------------------------------------------------------- resources
 ;; A resource is anything two agents must not use at once: a test server, a repo checkout, a

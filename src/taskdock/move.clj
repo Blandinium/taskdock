@@ -1,32 +1,29 @@
 (ns taskdock.move
-  "`taskdock move ID --to WORKSPACE` (spec 4.7), between file-backed workspaces.
+  "`taskdock move ID --to WORKSPACE` (spec 4.7), between registered workspaces.
 
   The item gets a new id in the target, with a `Moved from:` line. The old item gets
   `Moved to:` and goes to dropped/ with Result `moved to <new id>`. Waits on the old id follow
   the move (deps/follow-moves), so nothing that waited on it is lost.
 
   Without --apply it only prints the draft (gate :move-item: the agent shows it to the user
-  first). Ticket-backed workspaces come in phase 4."
+  first)."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.item :as item]
             [taskdock.store.files :as files]
-            [taskdock.util :as u]
-            [taskdock.workspaces :as wss]))
+            [taskdock.util :as u]))
 
 (defn- target!
-  "The target workspace by registry name, file-backed and not the source."
+  "The target workspace by registry name; not the source."
   [ctx ws n]
   (let [ucfg (:user-config ctx)
         p (or (get (config/registry ucfg) n)
               (u/fail! u/exit-error (str "unknown workspace \"" n "\". Registered: "
                                          (str/join ", " (keys (config/registry ucfg))))))
-        t (wss/with-prefixes (config/load-workspace p ucfg {:name n}) ucfg)]
+        t (config/load-workspace p ucfg {:name n})]
     (when (= (str (:root t)) (str (:root ws)))
       (u/fail! u/exit-error (str "the item is in " n " already")))
-    (when-not (config/files? t)
-      (u/fail! u/exit-error "moves to ticket-backed workspaces come in phase 4"))
     t))
 
 (defn- moved-doc
@@ -41,9 +38,9 @@
       (item/set-field "Moved from" old-id)))
 
 (defn move
-  "Move an open or blocked item to another registered file-backed workspace."
+  "Move an open or blocked item to another registered workspace."
   [ctx]
-  (let [ws (cmd/files-ws! ctx)
+  (let [ws (cmd/ws! ctx)
         id (cmd/canon! ws (cmd/arg! ctx 0 "ID"))
         to (cmd/opt! ctx :to)
         t (target! ctx ws to)

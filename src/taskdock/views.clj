@@ -44,7 +44,7 @@
 (defn refs
   "`taskdock refs ID`: each ticket and MR ref of the item, with its live state."
   [ctx]
-  (let [ws (cmd/files-ws! ctx)
+  (let [ws (cmd/ws! ctx)
         it (files/get-item! ws (cmd/canon! ws (cmd/arg! ctx 0 "ID")))
         e (env ctx ws)
         {:keys [tickets mrs]} (item-refs e it)
@@ -96,9 +96,11 @@
 
 (defn tickets
   "`taskdock tickets [--versions 8.1,9.0] [--query Q]`: the query's tickets (or yours) by
-  version with the items that cover them, then the items whose tickets are all done (spec 4.2)."
+  version with the items that cover them, then the items whose tickets are all done (spec 4.2).
+  Versions are whole names as the ticket system has them: `--versions` matches them exactly and
+  a ticket counts under its first version only. A documented limit, kept on purpose (spec 4.2)."
   [ctx]
-  (let [ws (cmd/files-ws! ctx)
+  (let [ws (cmd/ws! ctx)
         e (env ctx ws)
         {:keys [opts]} ctx
         q (or (:query opts) (get-in ws [:config :tickets :query]))
@@ -152,7 +154,7 @@
   "`taskdock mrs`: your open merge requests with the items that mention them, then the live
   items whose MR refs are all merged or closed (spec 4.3)."
   [ctx]
-  (let [ws (cmd/files-ws! ctx)
+  (let [ws (cmd/ws! ctx)
         e (env ctx ws)
         {ms :mrs cached-at :cached-at} (lk/my-mrs! e)
         items (live-items ws)

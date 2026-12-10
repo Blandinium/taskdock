@@ -112,7 +112,7 @@
                             (catch Exception e (ex-message e)))]
                (expect! (and msg (str/includes? msg "401")) (str msg))
                (expect! (not (str/includes? msg bad)) msg)))
-    ;; The CLI on a file-backed workspace that reads this Redmine.
+    ;; The CLI on a workspace that reads this Redmine.
     (let [root (str (fs/path (fs/create-temp-dir) "ws"))
           _ (run-cli "init" root)
           _ (spit (str (fs/path root "config.edn"))

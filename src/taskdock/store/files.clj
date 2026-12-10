@@ -56,7 +56,7 @@
 (defn waits-ctx
   "The context `ids/parse-list` needs to read this workspace's `Waits on` lists."
   [ws]
-  {:prefix (config/prefix ws) :file-prefixes (:file-prefixes ws #{})})
+  {:prefix (config/prefix ws)})
 
 (defn split-names
   "A comma list of resource names, lower case; [] for a no-value."
@@ -164,7 +164,7 @@
   (let [p (config/prefix ws)
         nums (->> (concat (map :file-id (item-entries ws)) (marker-ids ws))
                   (keep #(ids/parse-key %))
-                  (filter #(and (= :file (:kind %)) (= p (:project %))))
+                  (filter #(= p (:prefix %)))
                   (map :num))
         start (inc (reduce max 0 nums))]
     (fsx/ensure-dir! (ids-dir ws))

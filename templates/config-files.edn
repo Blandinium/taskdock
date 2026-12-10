@@ -1,9 +1,6 @@
-;; taskdock workspace config (file-backed). Every key is optional; the values below are the
-;; defaults unless marked. Run `taskdock config` to see the config in effect.
-{;; :files = items are Markdown files in this folder. :tickets = items are tickets (later phase).
- :items :files
-
- ;; Prefix of every id (T1, T2, ...): 1-8 letters. Set by `init --prefix`. Do not change it later.
+;; taskdock workspace config. Every key is optional; the values below are the defaults unless
+;; marked. Run `taskdock config` to see the config in effect.
+{;; Prefix of every id (T1, T2, ...): 1-8 letters. Set by `init --prefix`. Do not change it later.
  :id-prefix "{{prefix}}"
 
  ;; The locks folder, relative to this folder or absolute. Point several workspaces at one
@@ -27,13 +24,13 @@
  ;;                          {:name "Area" :default "infra"}]
  :fields []
 
- ;; Ticket system that items mention (read-only in a file-backed workspace): `refs`, `tickets`,
+ ;; Ticket system that items mention: `refs`, `tickets`,
  ;; `link` checks. Tokens come from :token-file (first line) or the env var :token-env.
  :tickets {:adapter :none}    ; :none | :jira | :redmine | :github | :gitlab
  ;; Jira Cloud (basic auth email:token; Data Center: leave out :email, or :deployment :datacenter):
  ;; {:adapter :jira :base-url "https://example.atlassian.net" :token-file "~/tokens/jira.token"
  ;;  :email-cmd ["git" "config" "user.email"]   ; or :email "alice@example.com"
- ;;  :query "project = PROJ AND statusCategory != Done ORDER BY Rank"}
+ ;;  :query "project = \"PROJ\" AND statusCategory != Done ORDER BY Rank"}   ; quote the key: IN, AND, ... are reserved
  ;; Redmine (:query is a map of /issues.json parameters, or {"query_id" 12}):
  ;; {:adapter :redmine :base-url "https://redmine.example.com" :token-file "~/tokens/redmine.token"
  ;;  :query {"project_id" "proj" "status_id" "open" "sort" "priority:desc,id"}

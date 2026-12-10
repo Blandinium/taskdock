@@ -31,7 +31,7 @@
     {:exit @exit :out (str/trim out) :err (str/trim (str err))}))
 
 (defn make-ws
-  "A file-backed workspace in a temp folder. opts: :prefix, :config (merged into config.edn),
+  "A workspace in a temp folder. opts: :prefix, :config (merged into config.edn),
   :name (register it under this name in the user config)."
   [& [{:keys [prefix config name]}]]
   (let [d (temp-dir)

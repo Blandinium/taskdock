@@ -32,7 +32,7 @@
 (def forbidden
   [{:id :approve-mr :desc "approve a merge request or pull request"}
    {:id :force-push :desc "force-push, or rewrite history others may have pulled"}
-   {:id :break-lock :desc "`taskdock lock release --force`, or delete lock, claim or queue files"}
+   {:id :break-lock :desc "`taskdock lock release --force`, or delete lock or queue files"}
    {:id :bypass-checks :desc "skip hooks, CI, formatters or tests (`--no-verify`, skip flags) to get past a failure"}
    {:id :secrets :desc "print, copy, commit or send credentials"}])
 

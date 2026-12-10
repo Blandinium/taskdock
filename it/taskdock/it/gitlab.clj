@@ -163,7 +163,7 @@
     (check! "my-open-mrs: open and draft"
             #(let [ms ((:my-open-mrs h))]
                (expect! (= #{(str "grp/server!" m-open) (str "grp/server!" m-draft)} (set (map :ref ms))) (pr-str (map :ref ms)))))
-    ;; The CLI on a file-backed workspace that reads this GitLab.
+    ;; The CLI on a workspace that reads this GitLab.
     (let [root (str (fs/path (fs/create-temp-dir) "ws"))
           _ (run-cli "init" root)
           _ (spit (str (fs/path root "config.edn"))

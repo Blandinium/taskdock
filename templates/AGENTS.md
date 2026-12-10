@@ -1,6 +1,6 @@
 # How agents use this workspace
 
-This is a taskdock workspace ({{kind}}, ids like `{{prefix}}1`). Many agent sessions share it.
+This is a taskdock workspace (ids like `{{prefix}}1`). Many agent sessions share it.
 {{user}} is the user.
 
 ## Read first
@@ -137,7 +137,7 @@ says it is allowed.
 ## Never
 
 - Move, rename or create item files by hand. Editing an item's text is fine.
-- Edit or delete lock, claim or queue files, or break a lock.
+- Edit or delete lock or queue files, or break a lock.
 - Add features or fields to taskdock.
 - Poll in a loop of your own: `--wait` blocks for you.
 - Print tokens or other secrets.

@@ -25,7 +25,7 @@
   "A query over the whole project, when TASKDOCK_SMOKE_A_QUERY is not set."
   [a project]
   (case a
-    :jira (str "project = " project " ORDER BY key DESC")
+    :jira (str "project = " (jira/jql-str project) " ORDER BY key DESC")
     :github (str "repo:" project " is:issue")
     :redmine {"project_id" project "status_id" "*" "sort" "id:desc"}
     :gitlab {"project_id" project "order_by" "created_at" "sort" "desc"}))
@@ -135,8 +135,6 @@
       (not (#{:jira :github :redmine :gitlab} a))
       (do (println "usage: bb smoke jira|github|redmine|gitlab [--record DIR]   (env: see it/README.md)")
           (System/exit 1))
-      (some #{"--write"} more)
-      (do (println "bb smoke --write comes with ticket-backed workspaces (phase 4)") (System/exit 1))
       :else
       (if-let [cfg (config a)]
         (let [dir (second (drop-while #(not= "--record" %) more))

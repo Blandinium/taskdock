@@ -34,14 +34,6 @@
   (or ws (u/fail! u/exit-error
                   "no workspace: pass --root DIR or --workspace NAME, set TASKDOCK_ROOT, add a .taskdock.edn, or set :default-workspace in the user config")))
 
-(defn files-ws!
-  "The workspace, which must be file-backed."
-  [ctx]
-  (let [ws (ws! ctx)]
-    (when-not (config/files? ws)
-      (u/fail! u/exit-error "ticket-backed workspaces are not built yet (phase 4)"))
-    ws))
-
 (defn by!
   "The session name (--by or TASKDOCK_BY), checked against `u/by-pattern`."
   [{:keys [by]}]
@@ -174,7 +166,7 @@
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
   use up an id. --blocks makes existing items wait on the new one."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         {:keys [opts]} ctx
         title (str/trim (str (opt! ctx :title)))
         _ (when (re-find #"[\r\n]" title) (u/fail! u/exit-error "the title is one line"))
@@ -363,7 +355,7 @@
   filters. Without an ID, losing a race for one candidate just moves on to the next.
   --start also locks its resources in the same call (spec 5.1)."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         by (session! ctx)
         {:keys [opts]} ctx
         start? (:start opts)
@@ -426,7 +418,7 @@
   "Lock every resource of a claimed item (spec 5.1): `start ID [--wait] [--timeout]`. Also
   \"back to work\" after await-approval: when the session holds them all, it only sets working."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         by (session! ctx)
         wo (wait-opts ctx)
         it (in-progress-of! ctx ws by "start")
@@ -447,7 +439,7 @@
 (defn- phase-cmd
   "ask and await-approval: set the phase with the note, notify the user."
   [ctx phase verb]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         by (session! ctx)
         it (in-progress-of! ctx ws by verb)
         note (one-line-opt! ctx :note)
@@ -469,7 +461,7 @@
   "Record gates the user granted ahead for this item (spec 4.5): `Granted: commit, push
   (2026-12-07: note)`. Only gates in :grantable; a second grant adds to the line."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         by (session! ctx)
         gs (gates/parse-gates (str/join " " (rest (:args ctx))))
         _ (when (empty? gs) (u/fail! u/exit-error "name the gates: taskdock grant ID commit,push"))
@@ -501,7 +493,7 @@
   "The shared part of done, drop, block, unblock and release: check state and holder, move the
   item, then release every lock taken for it."
   [ctx {:keys [from to verb update]}]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         it (files/get-item! ws id)]
     (files/check-state! it from verb)
@@ -559,7 +551,7 @@
 (defn show
   "The item's text as it is on disk; with --json, its parsed fields and prompt."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         items (files/load-all ws)
         lk (lookup ctx ws items)
@@ -570,7 +562,7 @@
 (defn path
   "The item's file path, wherever it is now."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         it (files/get-item! ws (canon! ws (arg! ctx 0 "ID")))]
     {:text (:path it) :data {:id (:id it) :path (:path it)}}))
 
@@ -578,7 +570,7 @@
   "Add (--on) or remove (--off) waits of an item. Ids that could not be parsed are kept in the
   line, so a hand-written entry is never lost."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         {:keys [opts]} ctx
         on (id-list ws (:on opts))
@@ -622,7 +614,7 @@
   "Add ticket and merge-request refs to `Related:`, without duplicates. Refs are checked
   against the workspace's adapter patterns."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         {:keys [opts]} ctx
         tcfg (get-in ws [:config :tickets])
@@ -646,7 +638,7 @@
 (defn set-field
   "Set an extra field: `taskdock set ID NAME VALUE`."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         n (str/trim (arg! ctx 1 "NAME"))
         v (str/trim (arg! ctx 2 "VALUE"))
@@ -658,7 +650,7 @@
 (defn unset-field
   "Remove an extra field. Built-in and required fields cannot be removed this way."
   [ctx]
-  (let [ws (files-ws! ctx)
+  (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         n (str/trim (arg! ctx 1 "NAME"))]
     (when (item/reserved-field? n)
@@ -676,10 +668,10 @@
   [ctx]
   (let [wss (if (get-in ctx [:opts :all-workspaces])
               (wss/scope (:ws ctx) (:user-config ctx) true)
-              [(files-ws! ctx)])]
+              [(ws! ctx)])]
     ;; No registry and no workspace here: the usual "no workspace" error.
-    (when (empty? wss) (files-ws! ctx))
-    (vec (for [w wss :when (config/files? w)]
+    (when (empty? wss) (ws! ctx))
+    (vec (for [w wss]
            (let [items (files/load-all w)]
              {:ws w :items items :lookup (lookup ctx w items)})))))
 
@@ -688,7 +680,6 @@
   --all-workspaces, every registered workspace, with a workspace column."
   [ctx]
   (let [{:keys [opts]} ctx
-        _ (when (:query opts) (u/fail! u/exit-error "--query is only for ticket-backed workspaces"))
         all? (:all-workspaces opts)
         states (if-let [s (:state opts)]
                  (set (map #(or (files/parse-state %) (u/fail! u/exit-error (str "bad state: " %)))
@@ -812,7 +803,7 @@
   "Every held lock, with age and the STALE? hint."
   [ctx]
   (let [ws (ws! ctx)
-        lookup (if (config/files? ws) (lookup-fn (files/load-all ws)) (constantly nil))
+        lookup (lookup-fn (files/load-all ws))
         locks (lock/list-locks (locks-dir ws))
         rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws lookup l))) locks)]
     {:text (str/join "\n" (report/table (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
@@ -882,9 +873,7 @@
 (defn- in-progress-by
   "In-progress items of ws claimed by by."
   [ws by]
-  (if (config/files? ws)
-    (filter #(and (= :in-progress (:state %)) (= by (:claimed-by %))) (files/load-all ws))
-    []))
+  (filter #(and (= :in-progress (:state %)) (= by (:claimed-by %))) (files/load-all ws)))
 
 (defn session-end
   "End this session (spec 5.5): in every workspace and locks folder it used, release every lock
@@ -927,7 +916,7 @@
         locks (group-by :holder (mapcat lock/list-locks dirs))
         queued (group-by :by (mapcat queue/live-entries! dirs))
         items (group-by :claimed-by (mapcat (fn [w] (filter #(= :in-progress (:state %))
-                                                             (if (config/files? w) (files/load-all w) [])))
+                                                             (files/load-all w)))
                                             wss))
         recorded (into {} (map (juxt :id identity) (session/all-sessions)))
         holds? #(or (seq (locks %)) (seq (queued %)) (seq (items %)))

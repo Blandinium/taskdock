@@ -24,6 +24,12 @@
 
 (defn- api [cfg] (if (cloud? cfg) "/rest/api/3" "/rest/api/2"))
 
+(defn jql-str
+  "s as a quoted JQL string. Always quote values: a bare project key or issue key that is a JQL
+  reserved word (`IN`, `AND`, `ORDER`, ...) makes the whole query fail with HTTP 400."
+  [s]
+  (str "\"" (str/replace (str s) #"[\\\"]" #(str "\\" %)) "\""))
+
 (defn client
   "The HTTP client for cfg (`:tickets` of the workspace config)."
   [cfg]
@@ -109,7 +115,7 @@
         results (http/pmap-pool
                  (fn [batch]
                    (try
-                     (search* cfg c (str "key in (" (str/join "," batch) ")"))
+                     (search* cfg c (str "key in (" (str/join "," (map jql-str batch)) ")"))
                      (catch Exception e
                        (if (= 400 (http/status-of e))
                          (http/pmap-pool #(get-one cfg c %) batch)

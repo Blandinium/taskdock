@@ -36,19 +36,12 @@
 
 (defn for-id
   "The registered workspace that id names by its prefix, as a found map {:root :name :rule},
-  or nil (not a file id, or no workspace has that prefix)."
+  or nil (not an id, or no workspace has that prefix)."
   [ucfg id]
-  (let [k (ids/parse-key id)]
-    (when (= :file (:kind k))
-      (when-let [n (get (prefixes ucfg) (:project k))]
-        {:root (get (config/registry ucfg) n) :name n
-         :rule (str "id " id ": prefix " (:project k) " is workspace " n)}))))
-
-(defn with-prefixes
-  "ws with :file-prefixes set to every registered prefix, so its `Waits on` lists read ranges in
-  other workspaces' prefixes (OPS3-5) as ranges."
-  [ws ucfg]
-  (assoc ws :file-prefixes (set (keys (prefixes ucfg)))))
+  (when-let [p (ids/id-prefix id)]
+    (when-let [n (get (prefixes ucfg) p)]
+      {:root (get (config/registry ucfg) n) :name n
+       :rule (str "id " id ": prefix " p " is workspace " n)})))
 
 (defn lookup
   "id -> item over this workspace's items, then over the registered workspace that id names.
@@ -65,18 +58,16 @@
                                  (try
                                    (let [w (config/load-workspace (get (config/registry ucfg) found) ucfg
                                                                   {:name found})]
-                                     (if (config/files? w)
-                                       (into {} (map (juxt :id identity) (files/load-all (with-prefixes w ucfg))))
-                                       {}))
+                                     (into {} (map (juxt :id identity) (files/load-all w))))
                                    (catch Exception _ {}))
                                  {})]
                          (swap! others assoc prefix m)
                          m)))]
     (fn [id]
       (or (get own id)
-          (let [k (ids/parse-key id)]
-            (when (and (= :file (:kind k)) (not= own-prefix (:project k)))
-              (get (items-of (:project k)) id)))))))
+          (let [p (ids/id-prefix id)]
+            (when (and p (not= own-prefix p))
+              (get (items-of p) id)))))))
 
 (defn known-prefix?
   "true when prefix is this workspace's or a registered one's."
@@ -89,7 +80,7 @@
   [ws ucfg all?]
   (if-not all?
     (if ws [ws] [])
-    (let [reg (mapv #(with-prefixes % ucfg) (registered ucfg))]
+    (let [reg (registered ucfg)]
       (if (and ws (not (some #(= (str (:root %)) (str (:root ws))) reg)))
         (into [ws] reg)
         (if (seq reg) reg (if ws [ws] []))))))
