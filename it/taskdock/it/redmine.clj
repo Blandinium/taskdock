@@ -4,7 +4,7 @@
   Starts the official `redmine` image (SQLite), enables the REST API and makes an API key with
   `rails runner`, loads the default statuses and trackers, then seeds through the API: a
   project, versions, a second user, issues in several statuses, a relation and notes. It runs
-  the read checks (adapter and CLI), records the responses as fixtures in
+  read and write checks (adapter and CLI), records the responses as fixtures in
   test/resources/fixtures/redmine/ (with --record), and removes the container."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
@@ -142,6 +142,51 @@
                  (expect! (zero? (:exit r)) (:err r))
                  (expect! (str/includes? (:out r) "(cached") (:out r)))))))
 
+(defn- write-checks!
+  "Exercise the CLI against the disposable project and collect scrubbed write responses."
+  [url key dir]
+  (let [tmp (fs/create-temp-dir)
+        root (str (fs/path tmp "ws"))
+        token (str (fs/path tmp "token"))
+        host (str/replace url #"^https?://" "")
+        responses (atom [])
+        run! (fn [op & args]
+               (let [{:keys [exit out err]}
+                     (apply run-cli "ticket" op "--root" root "--by" "redmine-it"
+                            "--apply" "--approved" "write to the disposable Redmine project" args)]
+                 (expect! (zero? exit) err)
+                 out))
+        record! (fn [{:keys [method url body]}]
+                  (when (seq body)
+                    (let [path (str (.getRawPath (java.net.URI. url)))
+                          entry {:method method :path path :body (json/parse-string body true)}]
+                      (swap! responses conj (ck/scrub-json entry host [key])))))]
+    (try
+      (spit token key)
+      (expect! (zero? (:exit (run-cli "init" root))) "could not initialize write workspace")
+      (spit (str (fs/path root "config.edn"))
+            (pr-str {:tickets {:adapter :redmine :base-url url :token-file token
+                               :create {:project "proj" :type "Bug"}}}))
+      (binding [http/*recorder* (when dir record!)]
+        (when-let [ref
+                   (check! "ticket create"
+                           #(let [out (run! "create" "--title" "Write check" "--text" "First\n\n*Second*")
+                                  ref (re-find #"#\d+" out)]
+                              (expect! ref out)
+                              (println "      created" (str url "/issues/" (subs ref 1)))
+                              ref))]
+          (check! "ticket note" #(expect! (str/includes? (run! "note" ref "--text" "A *plain* note")
+                                                       "#change-")
+                                         "no journal URL"))
+          (check! "ticket assign me" #(run! "assign" ref "me"))
+          (check! "ticket assign none" #(run! "assign" ref "none"))
+          (doseq [status ["In Progress" "Resolved" "Closed"]]
+            (check! (str "ticket status " status) #(run! "status" ref status)))))
+      (when dir
+        (spit (str (fs/path dir "write-responses.json"))
+              (json/generate-string @responses {:pretty true})))
+      (finally (fs/delete-tree tmp)))))
+
 (defn -main
   "Start, seed, check, record (with --record), remove. Exit 0 only if nothing failed."
   [& args]
@@ -158,6 +203,7 @@
           (when dir (fs/delete-tree dir))
           (ck/with-recording [dir (str/replace url #"^https?://" "") [key]]
             (checks! url key ids))
+          (write-checks! url key dir)
           (when keep?
             (let [f (str (fs/create-temp-file {:prefix "redmine-key-"}))]
               (spit f key)

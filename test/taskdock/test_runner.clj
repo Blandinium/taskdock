@@ -12,6 +12,7 @@
     taskdock.phase2-test
     taskdock.adapters-test
     taskdock.ticket-write-test
+    taskdock.redmine-write-test
     taskdock.views-test
     taskdock.concurrency-test])
 

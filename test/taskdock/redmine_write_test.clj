@@ -1,0 +1,118 @@
+(ns taskdock.redmine-write-test
+  "Exercise Redmine ticket writes through the CLI against a stateful fake server."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.test-util :as tu]))
+
+(defn- handler [state {:keys [uri method json query]}]
+  (let [statuses [{:id 1 :name "New"} {:id 2 :name "In Progress"}
+                  {:id 5 :name "Closed" :is_closed true}]
+        users {1 {:id 1 :name "Alice Example" :login "alice"}
+               2 {:id 2 :name "Bob Example" :login "bob"}
+               3 {:id 3 :name "Bob Exampleton" :login "bobby"}}]
+    (cond
+      (= uri "/projects/proj.json")
+      [200 {:project {:id 7 :identifier "proj" :trackers [{:id 4 :name "Bug"}]}}]
+
+      (and (= uri "/issues.json") (= method :post))
+      (do (swap! state assoc :created (:issue json)) [201 {:issue {:id 43}}])
+
+      (= uri "/issues/43.json")
+      [200 {:issue (assoc (:created @state) :id 43)}]
+
+      (= uri "/issue_statuses.json")
+      [200 {:issue_statuses statuses}]
+
+      (= uri "/users/current.json")
+      [200 {:user {:id 1 :login "alice" :firstname "Alice" :lastname "Example"}}]
+
+      (re-matches #"/users/[123]\.json" uri)
+      [200 {:user (users (parse-long (re-find #"\d+" uri)))}]
+
+      (= uri "/projects/7/memberships.json")
+      (let [offset (parse-long ((tu/query-params query) "offset"))
+            ids (case offset 0 [1] 2 [2 3] [])]
+        [200 {:total_count 4
+              :memberships (cond-> (mapv #(hash-map :user (dissoc (users %) :login)) ids)
+                             (zero? offset) (conj {:group {:id 10 :name "Example"}}))}])
+
+      (= uri "/issues/42.json")
+      (if (= method :put)
+        (let [{:keys [notes status_id assigned_to_id] :as fields} (:issue json)]
+          (when (and notes (not (:ignore-note? @state)))
+            (swap! state update :journals conj {:id 101 :notes notes}))
+          (when (= 2 status_id)
+            (swap! state assoc :status-id status_id))
+          (when (contains? fields :assigned_to_id)
+            (swap! state assoc :assignee-id assigned_to_id))
+          [204 nil])
+        [200 {:issue {:id 42 :project {:id 7} :subject "Example issue"
+                      :status (some #(when (= (:status-id @state) (:id %)) %) statuses)
+                      :assigned_to (some-> (users (:assignee-id @state)) (dissoc :login))
+                      :journals (when (= "journals" ((tu/query-params query) "include"))
+                                  (:journals @state))}}])
+
+      :else [404 {:error "not found"}])))
+
+(defn- run-ticket [root op args & options]
+  (apply tu/run-cli (concat ["ticket" op "--by" "redmine-test" "--root" root] args options)))
+
+(deftest redmine-writes
+  (tu/with-isolated-config
+    (let [state (atom {:status-id 1 :journals [{:id 100 :notes "First\n\n*Second*"}]})
+          text "First\n\n*Second*"
+          approval ["--apply" "--approved" "write to the test project"]]
+      (tu/with-fake-server [srv #(handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                 :create {:project "proj" :type "Bug"}
+                                                 :statuses {"wip" "In Progress"}
+                                                 :users {"reviewer" "bob"}}}})
+              draft (fn [op & args] (run-ticket root op args))
+              apply! (fn [op & args] (apply run-ticket root op args approval))
+              write-count #(count (filter (comp #{:post :put} :method) @(:requests srv)))]
+          (testing "create validates the project's trackers and keeps the description verbatim"
+            (let [args ["--title" "Example issue" "--text" text]]
+              (is (= 0 (:exit (apply draft "create" args))))
+              (is (= 1 (:exit (apply draft "create" "--type" "Task" args))))
+              (is (= 1 (:exit (apply draft "create" "--project" "missing" args))))
+              (is (zero? (write-count)))
+              (is (= 0 (:exit (apply apply! "create" "--type" "bug" args))))
+              (is (= {:project_id 7 :tracker_id 4 :subject "Example issue" :description text}
+                     (:created @state)))))
+          (testing "note requires a new journal even if an earlier note has the same text"
+            (swap! state assoc :ignore-note? true)
+            (is (= 4 (:exit (apply! "note" "#42" "--text" text))))
+            (swap! state dissoc :ignore-note?)
+            (let [r (apply! "note" "#42" "--text" text)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "/issues/42#change-101"))
+              (is (= text (-> @state :journals last :notes)))))
+          (testing "status aliases, no-ops, and silently ignored changes"
+            (is (= 0 (:exit (apply! "status" "#42" "WIP"))))
+            (let [before (write-count)]
+              (is (= 0 (:exit (apply! "status" "#42" "in progress" "--note" "no change"))))
+              (is (= before (write-count))))
+            (let [r (apply! "status" "#42" "Closed")]
+              (is (= 4 (:exit r)))
+              (is (str/includes? (:err r) "read-back did not show the status write"))))
+          (testing "whole names and logins take precedence over partial matches"
+            (is (= 0 (:exit (apply! "assign" "#42" "BOB EXAMPLE"))))
+            (is (= 2 (:assignee-id @state)))
+            (let [before (write-count)]
+              (is (= 0 (:exit (apply! "assign" "#42" "reviewer"))))
+              (is (= before (write-count))))
+            (is (= 0 (:exit (apply! "assign" "#42" "BY"))))
+            (is (= 3 (:assignee-id @state)))
+            (doseq [target ["example" "missing"]]
+              (let [r (draft "assign" "#42" target)]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) "Bob Example (bob)"))
+                (is (str/includes? (:err r) "Bob Exampleton (bobby)")))))
+          (testing "assign me, unassign, and already unassigned"
+            (is (= 0 (:exit (apply! "assign" "#42" "me"))))
+            (is (= 1 (:assignee-id @state)))
+            (is (= 0 (:exit (apply! "assign" "#42" "none"))))
+            (is (nil? (:assignee-id @state)))
+            (let [before (write-count)]
+              (is (= 0 (:exit (apply! "assign" "#42" "none"))))
+              (is (= before (write-count))))))))))

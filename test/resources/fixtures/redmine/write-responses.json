@@ -1,0 +1,777 @@
+[ {
+  "method" : "get",
+  "path" : "/projects/proj.json",
+  "body" : {
+    "project" : {
+      "description" : null,
+      "homepage" : "",
+      "name" : "Proj",
+      "updated_on" : "2026-12-10T15:08:24Z",
+      "trackers" : [ {
+        "id" : 1,
+        "name" : "Bug"
+      }, {
+        "id" : 2,
+        "name" : "Feature"
+      }, {
+        "id" : 3,
+        "name" : "Support"
+      } ],
+      "created_on" : "2026-12-10T15:08:24Z",
+      "is_public" : true,
+      "status" : 1,
+      "id" : 1,
+      "identifier" : "proj",
+      "inherit_members" : false
+    }
+  }
+}, {
+  "method" : "post",
+  "path" : "/issues.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "journals" : [ ],
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "journals" : [ {
+        "id" : 8,
+        "user" : {
+          "id" : 1,
+          "name" : "person-1"
+        },
+        "notes" : "A *plain* note",
+        "created_on" : "2026-12-10T15:08:28Z",
+        "updated_on" : "2026-12-10T15:08:28Z",
+        "private_notes" : false,
+        "details" : [ ]
+      } ],
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/users/current.json",
+  "body" : {
+    "user" : {
+      "admin" : true,
+      "lastname" : "person-1",
+      "passwd_changed_on" : null,
+      "mail" : "alice@example.com",
+      "twofa_scheme" : null,
+      "updated_on" : "2026-12-10T15:07:36Z",
+      "login" : "person-2",
+      "api_key" : "***",
+      "created_on" : "2026-12-10T15:07:36Z",
+      "last_login_on" : null,
+      "firstname" : "person-3",
+      "status" : 1,
+      "id" : 1
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "assigned_to" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:28Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "assigned_to" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:29Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:29Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 1,
+        "name" : "New",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issue_statuses.json",
+  "body" : {
+    "issue_statuses" : [ {
+      "id" : 1,
+      "name" : "New",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 2,
+      "name" : "In Progress",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 3,
+      "name" : "Resolved",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 4,
+      "name" : "Feedback",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 5,
+      "name" : "Closed",
+      "is_closed" : true,
+      "description" : null
+    }, {
+      "id" : 6,
+      "name" : "Rejected",
+      "is_closed" : true,
+      "description" : null
+    } ]
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:29Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 2,
+        "name" : "In Progress",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:29Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 2,
+        "name" : "In Progress",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issue_statuses.json",
+  "body" : {
+    "issue_statuses" : [ {
+      "id" : 1,
+      "name" : "New",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 2,
+      "name" : "In Progress",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 3,
+      "name" : "Resolved",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 4,
+      "name" : "Feedback",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 5,
+      "name" : "Closed",
+      "is_closed" : true,
+      "description" : null
+    }, {
+      "id" : 6,
+      "name" : "Rejected",
+      "is_closed" : true,
+      "description" : null
+    } ]
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:29Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 3,
+        "name" : "Resolved",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:29Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : null,
+      "status" : {
+        "id" : 3,
+        "name" : "Resolved",
+        "is_closed" : false
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+}, {
+  "method" : "get",
+  "path" : "/issue_statuses.json",
+  "body" : {
+    "issue_statuses" : [ {
+      "id" : 1,
+      "name" : "New",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 2,
+      "name" : "In Progress",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 3,
+      "name" : "Resolved",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 4,
+      "name" : "Feedback",
+      "is_closed" : false,
+      "description" : null
+    }, {
+      "id" : 5,
+      "name" : "Closed",
+      "is_closed" : true,
+      "description" : null
+    }, {
+      "id" : 6,
+      "name" : "Rejected",
+      "is_closed" : true,
+      "description" : null
+    } ]
+  }
+}, {
+  "method" : "get",
+  "path" : "/issues/6.json",
+  "body" : {
+    "issue" : {
+      "description" : "First\r\n\r\n*Second*",
+      "is_private" : false,
+      "due_date" : null,
+      "total_estimated_hours" : null,
+      "estimated_hours" : null,
+      "updated_on" : "2026-12-10T15:08:29Z",
+      "done_ratio" : 0,
+      "author" : {
+        "id" : 1,
+        "name" : "person-1"
+      },
+      "created_on" : "2026-12-10T15:08:28Z",
+      "priority" : {
+        "id" : 2,
+        "name" : "Normal"
+      },
+      "project" : {
+        "id" : 1,
+        "name" : "Proj"
+      },
+      "start_date" : "2026-12-10",
+      "closed_on" : "2026-12-10T15:08:29Z",
+      "status" : {
+        "id" : 5,
+        "name" : "Closed",
+        "is_closed" : true
+      },
+      "id" : 6,
+      "subject" : "Write check",
+      "tracker" : {
+        "id" : 1,
+        "name" : "Bug"
+      }
+    }
+  }
+} ]

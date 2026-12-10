@@ -1,6 +1,5 @@
 (ns taskdock.tickets.redmine
-  "Redmine adapter, read side: issues by query map, my open issues, issues by number with their
-  last note, whoami. Auth: the `X-Redmine-API-Key` header.
+  "Redmine adapter: issue queries, journals, identity, and verified ticket writes. Auth: the `X-Redmine-API-Key` header.
 
   `:query` is a map of `/issues.json` parameters, such as
   `{\"project_id\" \"proj\" \"status_id\" \"open\" \"sort\" \"priority:desc,id\"}`, or
@@ -11,7 +10,8 @@
   [\"In Progress\"], case ignored), else :todo."
   (:require [clojure.string :as str]
             [taskdock.http :as http]
-            [taskdock.tickets.core :as core]))
+            [taskdock.tickets.core :as core]
+            [taskdock.util :as u]))
 
 (defn client
   "The HTTP client for cfg (`:tickets` of the workspace config)."
@@ -73,8 +73,158 @@
         (http/pmap-pool #(:issue (http/json! c {:path (str "/issues/" (:id %) ".json") :query {"include" "journals"}}))
                         issues)))
 
+(defn- issue-url [cfg id]
+  (str (str/replace (str (:base-url cfg)) #"/+$" "") "/issues/" (num-of id)))
+
+(defn- issue-path [ref]
+  (str "/issues/" (num-of ref) ".json"))
+
+(defn- issue! [c ref journals?]
+  (:issue (http/json! c (cond-> {:path (issue-path ref)}
+                         journals? (assoc :query {"include" "journals"})))))
+
+(defn- current-user [c]
+  (:user (http/json! c {:path "/users/current.json"})))
+
+(defn- ci [value]
+  (str/lower-case (str value)))
+
+(defn- resolve-alias [aliases target]
+  (let [target (str/trim target)]
+    (str/trim (str (or (some (fn [[k v]] (when (= (ci k) (ci target)) v)) aliases)
+                       target)))))
+
+(defn- plan-create [c {:keys [project type labels] :as req}]
+  (when (seq labels)
+    (u/fail! u/exit-error "Redmine does not support issue labels"))
+  (let [live (:project (http/json! c {:path (str "/projects/" (http/enc project) ".json")
+                                    :query {"include" "trackers"}}))
+        trackers (:trackers live)
+        tracker (some #(when (= (ci type) (ci (:name %))) %) trackers)]
+    (when-not (= project (:identifier live))
+      (u/fail! u/exit-error (str "unknown Redmine project identifier: " project)))
+    (when-not tracker
+      (u/fail! u/exit-error
+               (str (if type (str "unknown Redmine tracker: " type) "Redmine tracker is required")
+                    "; valid trackers: " (str/join ", " (map :name trackers)))))
+    (assoc req :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker))))
+
+(defn- plan-status [cfg c req issue]
+  (let [statuses (:issue_statuses (http/json! c {:path "/issue_statuses.json"}))
+        target (resolve-alias (:statuses cfg) (:target req))
+        status (some #(when (= (ci target) (ci (:name %))) %) statuses)]
+    (when-not status
+      (u/fail! u/exit-error (str "unknown Redmine status: " target
+                                "; valid statuses: " (str/join ", " (map :name statuses)))))
+    (assoc req :before (get-in issue [:status :name]) :after (:name status)
+           :status-id (:id status) :noop? (= (:id status) (get-in issue [:status :id])))))
+
+(defn- project-members
+  "Return the project's users, excluding group memberships and deduplicating by user ID."
+  [c project-id]
+  (let [path (str "/projects/" project-id "/memberships.json")]
+    (loop [offset 0 users []]
+      (let [{:keys [memberships total_count]}
+            (http/json! c {:path path :query {"limit" 100 "offset" offset}})
+            next-offset (+ offset (count memberships))
+            users (into users (keep :user) memberships)]
+        (if (or (empty? memberships) (>= next-offset (or total_count next-offset)))
+          (into [] (vals (into (sorted-map) (map (juxt :id identity)) users)))
+          (recur next-offset users))))))
+
+(defn- with-login [c member]
+  ;; Memberships normally expose only the display name. User profiles may hide the login
+  ;; or be inaccessible to ordinary accounts, so retain the membership in those cases.
+  (if (:login member)
+    member
+    (try
+      (let [login (get-in (http/json! c {:path (str "/users/" (:id member) ".json")}) [:user :login])]
+        (assoc member :login login))
+      (catch Exception e
+        (if (#{403 404} (:http/status (ex-data e))) member (throw e))))))
+
+(defn- candidate-name [{:keys [id name login]}]
+  (str name " (" (or login (str "user #" id)) ")"))
+
+(defn- find-member [c project-id target]
+  (let [users (http/pmap-pool #(with-login c %) (project-members c project-id))
+        ;; Surface a failed profile query rather than silently treating that login as absent.
+        _ (when-let [failed (first (filter http/failed? users))]
+            (u/fail! u/exit-error (:error failed)))
+        match (fn [pred] (filterv #(some (fn [value] (pred (ci value) (ci target)))
+                                       (keep % [:name :login])) users))
+        exact (match =)
+        matches (if (seq exact) exact (match str/includes?))]
+    (if (= 1 (count matches))
+      (first matches)
+      (u/fail! u/exit-error
+               (str (if (seq matches) "ambiguous Redmine assignee: " "unknown Redmine assignee: ")
+                    target "; candidates: "
+                    (or (not-empty (str/join ", " (map candidate-name (take 10 (or (seq matches) users)))))
+                        "none"))))))
+
+(defn- plan-assign [cfg c req issue]
+  (let [target (str/trim (:target req))
+        current (:assigned_to issue)
+        user (case (ci target)
+               "none" nil
+               "me" (let [{:keys [id firstname lastname login]} (current-user c)]
+                      (when-not id
+                        (u/fail! u/exit-error "Redmine current user has no ID"))
+                      {:id id :name (or (not-empty (str/trim (str firstname " " lastname))) login)})
+               (do
+                 (when (str/blank? target)
+                   (u/fail! u/exit-error "assignee is required"))
+                 (find-member c (get-in issue [:project :id]) (resolve-alias (:users cfg) target))))]
+    (assoc req :before (:name current) :after (:name user) :assignee-id (:id user)
+           :noop? (= (:id current) (:id user)))))
+
+(defn- plan-write [cfg c {:keys [op ref] :as req}]
+  (if (= :create op)
+    (plan-create c req)
+    (let [issue (issue! c ref false)
+          req (assoc req :ref (str "#" (:id issue)) :title (:subject issue))]
+      (case op
+        :note req
+        :status (plan-status cfg c req issue)
+        :assign (plan-assign cfg c req issue)))))
+
+(defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id]}]
+  (if (= :create op)
+    (let [id (get-in (http/json! c {:method :post :path "/issues.json"
+                                   :body {:issue {:project_id project-id :tracker_id tracker-id
+                                                  :subject title :description text}}})
+                     [:issue :id])]
+      {:ref (when id (str "#" id))})
+    ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
+    ;; note with the same text cannot satisfy verification, even after a secondary write.
+    (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref true)))))
+          fields (case op
+                   :note {:notes text}
+                   :status {:status_id status-id}
+                   :assign {:assigned_to_id assignee-id})]
+      (http/json! c {:method :put :path (issue-path ref) :body {:issue fields}})
+      {:ref ref :journal-ids journal-ids})))
+
+(defn- verify-write [cfg c {:keys [op text status-id assignee-id]} {:keys [ref journal-ids]}]
+  (when ref
+    (let [issue (issue! c ref (= op :note))
+          url (issue-url cfg ref)
+          result {:ref ref :url url}]
+      (case op
+        :create (when (= (num-of ref) (:id issue)) result)
+        :note (when-let [journal (some #(when (and (:id %) (not (journal-ids (:id %)))
+                                                   (= text (:notes %))) %)
+                                       (:journals issue))]
+                (assoc result :comment-id (:id journal) :url (str url "#change-" (:id journal))))
+        ;; Redmine may accept a PUT and silently ignore a disallowed workflow transition.
+        :status (when (= status-id (get-in issue [:status :id]))
+                  (assoc result :status (get-in issue [:status :name])))
+        :assign (when (= assignee-id (get-in issue [:assigned_to :id]))
+                  (assoc result :assignee (get-in issue [:assigned_to :name])))))))
+
 (defn adapter
-  "The Redmine adapter for cfg: a map of read functions (see taskdock.tickets.core)."
+  "The Redmine adapter for cfg: read functions and create, note, status, and assign writes."
   [cfg]
   (let [c (delay (client cfg))
         closed (delay (try (closed-status-ids @c) (catch Exception _ #{})))
@@ -100,7 +250,10 @@
                                          (by-num n) (->ticket cfg @closed (by-num n))
                                          :else {:id (str "#" n) :missing true})))
                             ids)))
-     :url (fn [id] (str (str/replace (str (:base-url cfg)) #"/+$" "") "/issues/" (num-of id)))
+     :url (fn [id] (issue-url cfg id))
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (some->> (num-of ref) (str "#")))
-     :whoami (fn [] (get-in (http/json! @c {:path "/users/current.json"}) [:user :id]))}))
+     :plan-write (fn [req] (plan-write cfg @c req))
+     :apply-write (fn [plan] (apply-write @c plan))
+     :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
+     :whoami (fn [] (:id (current-user @c)))}))
