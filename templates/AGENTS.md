@@ -34,6 +34,9 @@ claim.
    The command prints its path and reports the unfinished IDs. Ask your questions as usual.
    A claim without an ID or with `--start` skips items with unfinished dependencies.
 
+   When nothing is ready, `claim` exits 2. That is not an error, even if your shell shows a
+   failed command: run `taskdock status`, tell the user what it shows, and stop.
+
    A `Blocked by:` line that ends in `(unblocked DATE)` is history: the item is no longer
    blocked, so do not act on it.
 
