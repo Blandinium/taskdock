@@ -107,14 +107,16 @@
     (holder-line r)))
 
 (defn- attempt!
-  "One try: yield to an older overlapping queue entry (when fair), else try-take!.
-  A result blocked by the queue is {:ok false :held name :queued entry}."
-  [locks-dir names body fair me]
+  "One try: yield to an older overlapping queue entry (when fair), else try-take! with the
+  lock body rendered from m. A result blocked by the queue is {:ok false :held name :queued entry}."
+  [locks-dir names m fair me]
   (let [b (when fair (queue/blocker (queue/live-entries! locks-dir) me names))]
     (if b
       ;; Name the first resource we share with the waiter ahead, for the messages.
       {:ok false :held (first (filter (set (:resources b)) (sort names))) :queued b}
-      (try-take! locks-dir names body))))
+      ;; Render the body now, not once before a wait: `since` must be when the lock file
+      ;; is made, so the ages in `status` and `lock list` count from the take, not the wait start.
+      (try-take! locks-dir names (render-body m)))))
 
 (defn- blocked-key
   "What a failed attempt waits on. on-wait reports it only when it changes, so the user sees
@@ -149,14 +151,13 @@
   ;; Each round: read the queue, try to take everything. If blocked, arm a watcher on the locks
   ;; folder and the queue folder and sleep until a file is deleted (a release, or a waiter
   ;; leaving the queue), then try again. Between rounds this session holds nothing.
-  (let [body (render-body m)
-        deadline (when timeout-ms (+ (u/epoch-ms) timeout-ms))
+  (let [deadline (when timeout-ms (+ (u/epoch-ms) timeout-ms))
         qdir (queue/queue-dir locks-dir)]
     ;; Fail now, not after the first clash, if this machine cannot wait.
     (when wait (watch/check-available!))
     (fsx/ensure-dir! locks-dir)
     (if-not wait
-      (attempt! locks-dir names body fair nil)
+      (attempt! locks-dir names m fair nil)
       ;; A fair waiter queues before its first try, so a waiter that runs again with its old
       ;; time is ahead of everyone who queued after it, from the first try on.
       (let [me (when fair
@@ -174,7 +175,7 @@
             ;; whoever removed it meant this wait to end.
             (when (and me (not (fs/exists? (:path me))))
               (u/fail! u/exit-error "the queue entry of this wait was removed (session end?): stopped waiting"))
-            (let [r (attempt! locks-dir names body fair me)]
+            (let [r (attempt! locks-dir names m fair me)]
               (if (:ok r)
                 r
                 (let [k (blocked-key r)

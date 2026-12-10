@@ -2,6 +2,7 @@
   (:require [babashka.fs :as fs]
             [clojure.test :refer [deftest is]]
             [taskdock.lock :as lock]
+            [taskdock.util :as u]
             [taskdock.test-util :as tu]))
 
 (deftest body-round-trip
@@ -30,3 +31,25 @@
     (lock/try-take! d ["z"] (lock/render-body {:holder "a-1" :item "T1" :workspace "other"}))
     (is (= ["x" "y"] (lock/release-item-locks! d "w" "T1")) "only this workspace's item locks")
     (is (fs/exists? (fs/path d "z")))))
+
+(deftest since-is-the-take-time
+  ;; A waiter starts at 10:00 and gets the lock at 10:05: its lock file must say 10:05.
+  ;; The clock is the root value of u/*now*, so the waiter's thread sees it change.
+  (let [d (tu/temp-dir)
+        start (java.time.LocalDateTime/of 2026 12 10 10 0)
+        taken (.plusMinutes start 5)
+        waiting (promise)]
+    (lock/try-take! d ["x"] (lock/render-body {:holder "other"}))
+    (alter-var-root #'u/*now* (constantly start))
+    (try
+      (let [w (future (lock/take! d ["x"] {:holder "a-1"}
+                                  {:wait true :timeout-ms 20000 :on-wait (fn [_] (deliver waiting true))}))]
+        (is (deref waiting 10000 false) "the waiter waits")
+        (alter-var-root #'u/*now* (constantly taken))
+        (lock/release! d ["x"] "other" false)
+        (is (:ok (deref w 20000 nil)))
+        (let [l (lock/read-lock d "x")]
+          (is (= "a-1" (:holder l)))
+          (is (not (.isBefore (u/parse-stamp (:since l)) taken))
+              (str "since " (:since l) " is before the take at " (u/stamp-str taken)))))
+      (finally (alter-var-root #'u/*now* (constantly nil))))))
