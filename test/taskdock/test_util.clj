@@ -13,11 +13,13 @@
 (defn temp-dir [] (str (fs/create-temp-dir {:prefix "taskdock-test-"})))
 
 (defmacro with-isolated-config
-  "Run body with a fresh user config and state folder."
+  "Run body with a fresh user config and state folder, and workspace discovery starting in an
+  empty temp folder, so a `.taskdock.edn` around the checkout (dog-fooding) is not found."
   [& body]
   `(let [d# (temp-dir)]
      (binding [config/*config-dir* (str (fs/path d# "cfg"))
-               config/*state-dir* (str (fs/path d# "state"))]
+               config/*state-dir* (str (fs/path d# "state"))
+               config/*cwd* (str (fs/create-dirs (fs/path d# "cwd")))]
        ~@body)))
 
 (defn run-cli
@@ -90,7 +92,8 @@
 (defn spawn
   "Start taskdock as a real process. env: extra env vars."
   [env & args]
-  (p/process (apply bb-cmd args) {:out :string :err :string :extra-env env}))
+  ;; Run in an empty folder, so a `.taskdock.edn` around the checkout is not found.
+  (p/process (apply bb-cmd args) {:out :string :err :string :extra-env env :dir (temp-dir)}))
 
 (defn result [proc]
   (let [r @proc] {:exit (:exit r) :out (str/trim (:out r)) :err (str/trim (:err r))}))

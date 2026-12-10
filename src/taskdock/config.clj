@@ -20,6 +20,9 @@
 
 (def ^:dynamic *config-dir* "Override for tests." nil)
 (def ^:dynamic *state-dir* "Override for tests." nil)
+(def ^:dynamic *cwd*
+  "Override for tests: the folder workspace discovery starts from. Without it, a test run in a
+  checkout that has its own `.taskdock.edn` would find that workspace." nil)
 
 (defn user-config-dir
   "The user config folder: a test override, then TASKDOCK_CONFIG_DIR, then the platform's
@@ -227,7 +230,7 @@
   The first rule that applies wins: --root, --workspace, env TASKDOCK_ROOT, env
   TASKDOCK_WORKSPACE, a `.taskdock.edn` in this folder or a parent, the user's default."
   [{:keys [root workspace]} ucfg]
-  (let [cwd (fs/cwd)]
+  (let [cwd (or (some-> *cwd* fs/path) (fs/cwd))]
     (cond
       root {:root (str (fsx/resolve-path cwd root)) :rule "--root"}
       workspace (by-name ucfg workspace "--workspace")
