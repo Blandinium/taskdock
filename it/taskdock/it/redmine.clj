@@ -178,6 +178,14 @@
           (check! "ticket note" #(expect! (str/includes? (run! "note" ref "--text" "A *plain* note")
                                                        "#change-")
                                          "no journal URL"))
+          (check! "ticket edit" #(expect! (str/includes? (run! "edit" ref "--title" "Write check, edited"
+                                                               "--text" "New\n\n*text*")
+                                                         " edited: ")
+                                           "no edited line"))
+          ;; Redmine stores CRLF: the same text again must still be a no-op.
+          (check! "ticket edit again is a no-op"
+                  #(expect! (str/includes? (run! "edit" ref "--text" "New\n\n*text*") "Nothing to do")
+                            "not a no-op"))
           (check! "ticket assign me" #(run! "assign" ref "me"))
           (check! "ticket assign none" #(run! "assign" ref "none"))
           (doseq [status ["In Progress" "Resolved" "Closed"]]

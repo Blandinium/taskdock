@@ -304,7 +304,7 @@ Not shown: 9.1 1
 
 ### Write to a ticket
 
-Five commands write to a ticket: `ticket create`, `ticket edit` (Jira only), `ticket status`,
+Five commands write to a ticket: `ticket create`, `ticket edit` (Jira, Redmine), `ticket status`,
 `ticket assign` and `ticket note`. Each works in two steps. Without `--apply` it reads the live ticket and prints
 the exact change as a draft, and writes nothing. With `--apply` it writes, but only when every
 gate the write needs is passed, in one of two ways:
@@ -927,7 +927,7 @@ taskdock ticket note REF (--text T | --text-file F) [--item ID] [--apply] [--app
 
 #### `ticket edit`
 
-Draft or replace a ticket's title or description (Jira).
+Draft or replace a ticket's title or description (Jira, Redmine).
 
 ```text
 taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--apply] [--approved WORDS]
@@ -1457,7 +1457,7 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   `--text-file`), or both. It needs `ticket-update`. The draft shows the current and the new
   description, on Cloud rendered as Markdown-like text. A field that already has that value is
   not sent; with nothing to change the command exits 0 and writes nothing. The read-back
-  compares the text, so Jira may split or join text nodes. Other ticket systems refuse
+  compares the text, so Jira may split or join text nodes. GitHub and GitLab refuse
   `ticket edit` with exit 1.
 - **Your tickets** (no `:query`): assigned to you and not done.
 
@@ -1481,6 +1481,11 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   Listing all users would need admin rights.
 - **Create.** `--project` is the project identifier (`proj`), `--type` the tracker (`Bug`),
   required. Redmine has no labels: `--label` exits 1.
+- **Edit.** `ticket edit REF` replaces the subject (`--title`), the description (`--text` or
+  `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
+  conversion. A field that already has that value is not sent; with nothing to change the
+  command exits 0 and writes nothing. Redmine stores line breaks as CRLF, so the comparison and
+  the read-back ignore line endings.
 - **Your tickets** (no `:query`): open and assigned to you.
 
 ### GitHub issues

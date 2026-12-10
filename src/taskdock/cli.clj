@@ -158,7 +158,7 @@
     :spec (merge ticket-write-spec ticket-text-spec)}
    {:cmd ["ticket" "edit"] :group "Ticket writes"
     :usage "ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--apply] [--approved WORDS]"
-    :desc "draft or replace a ticket's title or description (Jira)" :run ticket-write/edit
+    :desc "draft or replace a ticket's title or description (Jira, Redmine)" :run ticket-write/edit
     :spec (merge ticket-write-spec ticket-text-spec
                  {:title (s "new ticket title") :text (s "the new description, in full")
                   :text-file (s "file with the new description, or - for stdin")})}

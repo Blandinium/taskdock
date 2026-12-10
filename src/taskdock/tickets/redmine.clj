@@ -1,5 +1,6 @@
 (ns taskdock.tickets.redmine
-  "Redmine adapter: issue queries, journals, identity, and verified ticket writes. Auth: the `X-Redmine-API-Key` header.
+  "Redmine adapter: issue queries, journals, identity, and verified ticket writes (create, note,
+  edit, status, assign). Auth: the `X-Redmine-API-Key` header.
 
   `:query` is a map of `/issues.json` parameters, such as
   `{\"project_id\" \"proj\" \"status_id\" \"open\" \"sort\" \"priority:desc,id\"}`, or
@@ -182,6 +183,30 @@
     (assoc req :before (:name current) :after (:name user) :assignee-id (:id user)
            :noop? (= (:id current) (:id user)))))
 
+(defn- lf
+  "s with LF line breaks. Redmine stores the line breaks of a description as CRLF."
+  [s]
+  (str/replace (str s) #"\r\n?" "\n"))
+
+(defn- same-text?
+  "true when two descriptions differ at most in their line endings (see lf)."
+  [a b]
+  (= (lf a) (lf b)))
+
+(defn- plan-edit
+  "Plan a new subject (new-title) and/or a new description (text), sent as it is. A field that
+  is not given, or already has that value, does not change; with no change the plan is a no-op."
+  [req issue]
+  (let [{:keys [new-title text]} req
+        title (:subject issue)
+        current (str (:description issue))
+        title? (and new-title (not= new-title title))
+        text? (and text (not (same-text? text current)))]
+    (cond-> (assoc req :before-title title :before-text (lf current))
+      title? (assoc :after-title new-title)
+      text? (assoc :after-text text)
+      (not (or title? text?)) (assoc :noop? true))))
+
 (defn- plan-write [cfg c {:keys [op ref] :as req}]
   (if (= :create op)
     (plan-create c req)
@@ -189,10 +214,12 @@
           req (assoc req :ref (str "#" (:id issue)) :title (:subject issue))]
       (case op
         :note req
+        :edit (plan-edit req issue)
         :status (plan-status cfg c req issue)
         :assign (plan-assign cfg c req issue)))))
 
-(defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id]}]
+(defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id
+                              after-title after-text] :as plan}]
   (if (= :create op)
     (let [id (get-in (http/json! c {:method :post :path "/issues.json"
                                    :body {:issue {:project_id project-id :tracker_id tracker-id
@@ -204,12 +231,17 @@
     (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref true)))))
           fields (case op
                    :note {:notes text}
+                   ;; Only the fields that change, so an unchanged one is not rewritten.
+                   :edit (cond-> {}
+                           (contains? plan :after-title) (assoc :subject after-title)
+                           (contains? plan :after-text) (assoc :description after-text))
                    :status {:status_id status-id}
                    :assign {:assigned_to_id assignee-id})]
       (http/json! c {:method :put :path (issue-path ref) :body {:issue fields}})
       {:ref ref :journal-ids journal-ids})))
 
-(defn- verify-write [cfg c {:keys [op text status-id assignee-id]} {:keys [ref journal-ids]}]
+(defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text] :as plan}
+                     {:keys [ref journal-ids]}]
   (when ref
     (let [issue (issue! c ref (= op :note))
           url (issue-url cfg ref)
@@ -220,6 +252,10 @@
                                                    (= text (:notes %))) %)
                                        (:journals issue))]
                 (assoc result :comment-id (:id journal) :url (str url "#change-" (:id journal))))
+        :edit (when (and (or (not (contains? plan :after-title)) (= after-title (:subject issue)))
+                         (or (not (contains? plan :after-text))
+                             (same-text? after-text (:description issue))))
+                result)
         ;; Redmine may accept a PUT and silently ignore a disallowed workflow transition.
         :status (when (= status-id (get-in issue [:status :id]))
                   (assoc result :status (get-in issue [:status :name])))
@@ -227,12 +263,13 @@
                   (assoc result :assignee (get-in issue [:assigned_to :name])))))))
 
 (defn adapter
-  "The Redmine adapter for cfg: read functions and create, note, status, and assign writes."
+  "The Redmine adapter for cfg: read functions and create, note, edit, status, and assign writes."
   [cfg]
   (let [c (delay (client cfg))
         closed (delay (try (closed-status-ids @c) (catch Exception _ #{})))
         tickets (fn [issues] (mapv #(->ticket cfg @closed %) issues))]
     {:kind :redmine
+     :ops #{:create :note :edit :status :assign}
      :search (fn [q opts]
                (let [q (core/query-map q)]
                  (tickets (cond->> (all-issues @c (into {} (map (fn [[k v]] [(name k) v]) q)))

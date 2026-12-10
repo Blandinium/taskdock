@@ -45,8 +45,15 @@
             (swap! state assoc :status-id status_id))
           (when (contains? fields :assigned_to_id)
             (swap! state assoc :assignee-id assigned_to_id))
+          (when (or (contains? fields :subject) (contains? fields :description))
+            (swap! state update :edits (fnil conj []) (select-keys fields [:subject :description]))
+            ;; Redmine stores the description with CRLF line breaks.
+            (swap! state merge (cond-> (select-keys fields [:subject])
+                                 (contains? fields :description)
+                                 (assoc :description (str/replace (:description fields) "\n" "\r\n")))))
           [204 nil])
-        [200 {:issue {:id 42 :project {:id 7} :subject "Example issue"
+        [200 {:issue {:id 42 :project {:id 7} :subject (:subject @state "Example issue")
+                      :description (:description @state)
                       :status (some #(when (= (:status-id @state) (:id %)) %) statuses)
                       :assigned_to (some-> (users (:assignee-id @state)) (dissoc :login))
                       :journals (when (= "journals" ((tu/query-params query) "include"))
@@ -117,4 +124,24 @@
             (is (nil? (:assignee-id @state)))
             (let [before (write-count)]
               (is (= 0 (:exit (apply! "assign" "#42" "none"))))
-              (is (= before (write-count))))))))))
+              (is (= before (write-count)))))
+          (testing "edit: the draft shows old and new, apply sends only what changes"
+            (swap! state assoc :description "Old\r\ntext")
+            (let [r (draft "edit" "#42" "--title" "New title" "--text" text)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "Title: Example issue -> New title"))
+              (is (str/includes? (:out r) "Current description:\nOld\ntext"))
+              (is (str/includes? (:out r) (str "New description:\n" text)))
+              (is (nil? (:edits @state))))
+            (let [r (apply! "edit" "#42" "--title" "New title" "--text" text)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "#42 edited: "))
+              (is (= [{:subject "New title" :description text}] (:edits @state)))))
+          (testing "edit: the same text again is a no-op, though Redmine stored CRLF"
+            (let [r (apply! "edit" "#42" "--title" "New title" "--text" text)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "Nothing to do"))
+              (is (= 1 (count (:edits @state))))))
+          (testing "edit: a title alone leaves the description"
+            (is (= 0 (:exit (apply! "edit" "#42" "--title" "Third"))))
+            (is (= {:subject "Third"} (last (:edits @state))))))))))
