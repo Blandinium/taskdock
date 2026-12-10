@@ -14,7 +14,7 @@ Pick one id at the start and keep it for the whole session. The table under "Per
 how for your agent; otherwise:
 
 ```sh
-taskdock session new --agent <claude|codex|copilot|opencode|other>
+taskdock session new --agent <claude|codex|copilot|opencode|antigravity|other>
 ```
 
 Pass it as `--by <id>` on every command (or export `TASKDOCK_BY` if your shell keeps variables

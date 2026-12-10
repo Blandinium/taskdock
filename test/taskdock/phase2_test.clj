@@ -236,7 +236,7 @@
   (tu/with-isolated-config
     (let [root (tu/make-ws {:name "me"})
           md (slurp (str (fs/path root "AGENTS.md")))]
-      (doseq [a ["Claude Code" "Codex CLI" "GitHub Copilot CLI" "opencode"]]
+      (doseq [a ["Claude Code" "Codex CLI" "GitHub Copilot CLI" "opencode" "Antigravity CLI"]]
         (is (str/includes? md (str "| " a " |")) a))
       (is (str/includes? md "CLAUDE_CODE_SESSION_ID"))
       (is (str/includes? md "--timeout 4m"))
@@ -251,6 +251,14 @@
         (is (str/includes? (:out r) "--timeout 4m"))
         (is (str/includes? (:out r) "writable_roots = [\"~/.local/state/taskdock\"]")))
       (is (str/includes? md "Codex CLI: In the workspace-write sandbox"))
+      (is (str/includes? md "Antigravity CLI: In the terminal sandbox"))
+      (let [r (run-cli "agent" "docs" "antigravity")]
+        (is (zero? (:exit r)))
+        (is (str/includes? (:out r) "~/.gemini/AGENTS.md"))
+        (is (str/includes? (:out r) "~/.gemini/antigravity-cli/settings.json"))
+        (is (str/includes? (:out r) "--timeout 4m")))
+      (is (re-matches #"antigravity-\d{8}-\d{4}-[0-9a-f]{4}"
+                      (str/trim (:out (run-cli "session" "new" "--agent" "antigravity")))))
       (is (str/includes? (:out (run-cli "agent" "docs" "claude")) "run_in_background")))))
 
 (deftest resources-count-waiters

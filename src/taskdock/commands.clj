@@ -976,7 +976,7 @@
   [ctx]
   (let [agent (str/lower-case (str/trim (str (opt! ctx :agent))))
         _ (when-not (re-matches session/agent-re agent)
-            (u/fail! u/exit-error (str "bad --agent " agent ": claude, codex, copilot, opencode or other")))
+            (u/fail! u/exit-error (str "bad --agent " agent ": claude, codex, copilot, opencode, antigravity or other")))
         ;; create-exclusive: two sessions started in the same minute draw a new suffix on a clash.
         id (loop [i 0]
              (let [id (session/new-id agent)]

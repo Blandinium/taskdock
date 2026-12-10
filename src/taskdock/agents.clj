@@ -34,6 +34,13 @@
 ;; - opencode (opencode.ai/docs): reads AGENTS.md (else CLAUDE.md) and
 ;;   ~/.config/opencode/AGENTS.md; shell `background: true` calls "notify the session when they
 ;;   finish"; foreground default 2 min; no session id.
+;; - Antigravity CLI (antigravity.google/docs, checked 2026-12-10): reads AGENTS.md or GEMINI.md
+;;   from the start folder up to the repo root, and ~/.gemini/AGENTS.md (or GEMINI.md); `/tasks`
+;;   shows background shell commands, but nothing says the session is told when one ends; no
+;;   foreground limit documented; no session id for commands. Its terminal sandbox (on in `auto`
+;;   mode) writes only to the workspace, temp folders and build caches, and hides any path that
+;;   is not mounted: extra paths are `write_file(/abs/path)` rules under `permissions.allow` in
+;;   ~/.gemini/antigravity-cli/settings.json. On 2026-12-10 it also hid bb, installed under ~.
 (def facts
   {:claude {:title "Claude Code"
             :reads "`CLAUDE.md` (here: `@AGENTS.md`)"
@@ -59,7 +66,26 @@
              :global "~/.copilot/copilot-instructions.md"}
    :opencode {:title "opencode"
               :reads "`AGENTS.md`"
-              :global "~/.config/opencode/AGENTS.md"}})
+              :global "~/.config/opencode/AGENTS.md"}
+   :antigravity {:title "Antigravity CLI"
+                 :reads "`AGENTS.md`"
+                 :global "~/.gemini/AGENTS.md"
+                 :sandbox (str "In the terminal sandbox (`auto` mode), taskdock must be able to "
+                               "run bb and write its state folder (`~/.local/state/taskdock`, or "
+                               "`TASKDOCK_STATE_DIR`) and this workspace. If a taskdock command "
+                               "cannot run or write there, stop and tell the user; do not work "
+                               "around it.")
+                 ;; The docs ask for absolute paths in sandbox rules, so the example spells out
+                 ;; a home folder; the user puts in their own.
+                 :setup (str "Antigravity CLI's terminal sandbox (on in `auto` mode) only writes "
+                             "inside the workspace and hides paths it does not mount. Allow "
+                             "taskdock's state folder (and any workspace outside the project) "
+                             "in `~/.gemini/antigravity-cli/settings.json`, with absolute paths, "
+                             "plus read access to where bb and taskdock are installed if that "
+                             "is under your home folder:\n\n"
+                             "    {\"permissions\": {\"allow\": [\n"
+                             "      \"write_file(/home/alice/.local/state/taskdock)\",\n"
+                             "      \"read_file(/home/alice/.local/bin)\"]}}\n")}})
 
 (defn- by-text
   "How agent k gets its --by."

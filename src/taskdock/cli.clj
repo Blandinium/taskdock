@@ -175,7 +175,7 @@
    {:cmd ["resources"] :group "Resources and locks" :usage "resources" :desc "every known resource: free or held" :run cmd/resources :spec {}}
    ;; sessions
    {:cmd ["session" "new"] :group "Sessions" :usage "session new --agent A" :desc "print a fresh session id"
-    :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode or other")}}
+    :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode, antigravity or other")}}
    {:cmd ["session" "list"] :group "Sessions" :usage "session list [--all-workspaces]" :desc "live sessions"
     :run cmd/session-list :spec {:all-workspaces (b "every registered workspace")}}
    {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries"

@@ -80,11 +80,15 @@
 ;; :prompt-flag is how `agent spawn` hands the first prompt to an interactive session: nil means
 ;; a positional argument (`claude "..."`, `codex "..."`); Copilot CLI takes `-i PROMPT` (`-p`
 ;; would run once and exit) and the opencode TUI `--prompt PROMPT` (vendor docs, 2026-12-08).
+;; Antigravity CLI (`agy`, checked 2026-12-10, version 1.5.28): its docs say nothing about a
+;; background shell command waking the session, nor about a limit on a foreground one, so it
+;; waits in the foreground like Copilot; `-i PROMPT` keeps the session open (`-p` prints, exits).
 (def default-agents
   {:claude {:cmd ["claude"] :background-wait true :max-block "9m"}
    :codex {:cmd ["codex"] :background-wait false :max-block "4m"}
    :copilot {:cmd ["copilot"] :background-wait false :max-block "4m" :prompt-flag "-i"}
-   :opencode {:cmd ["opencode"] :background-wait true :max-block "90s" :prompt-flag "--prompt"}})
+   :opencode {:cmd ["opencode"] :background-wait true :max-block "90s" :prompt-flag "--prompt"}
+   :antigravity {:cmd ["agy"] :background-wait false :max-block "4m" :prompt-flag "-i"}})
 
 ;; Every workspace config key with its default. The raw config is deep-merged over this, so
 ;; code can read any key without checking for nil. See templates/config-files.edn for what each
