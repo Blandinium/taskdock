@@ -1,8 +1,8 @@
 (ns taskdock.it.smoke
   "`bb smoke <adapter>`: read-only checks against a server the user names (spec 8.2). It calls
   every read function of the adapter once, prints one line per check (`ok`, `FAIL <reason>`,
-  `skip <why>`) and exits 0 only if nothing failed. GitHub also supports opt-in write checks
-  with `--write --project owner/repo` for explicitly allowlisted repositories.
+  `skip <why>`) and exits 0 only if nothing failed. Jira and GitHub also have opt-in write checks,
+  `--write --project KEY|owner/repo`, for a project named in TASKDOCK_SMOKE_WRITE_PROJECTS.
 
   Target, from env vars (A = JIRA, GITHUB, REDMINE or GITLAB):
     TASKDOCK_SMOKE_A_URL         server root (GitHub: API root, default https://api.github.com)
@@ -11,6 +11,10 @@
     TASKDOCK_SMOKE_A_QUERY       optional: the native query (EDN map for Redmine and GitLab)
     TASKDOCK_SMOKE_JIRA_EMAIL    Jira Cloud account email (leave unset for Data Center)
     TASKDOCK_SMOKE_A_MR          optional, GitHub and GitLab: a merge request ref to look up
+  With --write:
+    TASKDOCK_SMOKE_WRITE_PROJECTS  comma list of projects the write checks may write to
+    TASKDOCK_SMOKE_A_STATUSES      comma list of statuses to move the test ticket through
+    TASKDOCK_SMOKE_JIRA_TYPE       Jira issue type of the test ticket (default Task)
   `--record DIR` also writes each response to DIR, with people, hosts and the token replaced,
   for the offline fixtures. Look through DIR before you share it."
   (:require [clojure.string :as str]
@@ -128,20 +132,39 @@
                        r)
                      (ck/skip "no pull request ref"))))))))
 
-(defn- write-refusal [a project]
-  (let [allowed (->> (str/split (or (System/getenv "TASKDOCK_SMOKE_WRITE_PROJECTS") "") #"[,\s]+")
-                     (map str/lower-case)
-                     set)]
-    (cond
-      (not= a :github) "--write is available for GitHub"
-      (not (and project (re-matches #"[\w.-]+/[\w.-]+" project))) "--write requires --project owner/repo"
-      (not (allowed (str/lower-case project))) "project must be in TASKDOCK_SMOKE_WRITE_PROJECTS"
-      (not (env a "TOKEN_FILE")) "--write requires TASKDOCK_SMOKE_GITHUB_TOKEN_FILE")))
+(def write-targets
+  "The adapters with `--write` checks, and the shape `--project` must have for each. Redmine and
+  GitLab run their write checks in their containers (`bb it`), so they have none here."
+  {:jira {:re #"[A-Z][A-Z0-9_]+" :shape "KEY"}
+   :github {:re #"[\w.-]+/[\w.-]+" :shape "owner/repo"}})
 
-(defn- write-checks! [cfg]
-  (let [statuses (if-let [configured (env :github "STATUSES")]
-                   (mapv str/trim (str/split configured #"," -1))
-                   ["closed" "open" "not planned"])
+(defn write-refusal
+  "Why `bb smoke a --write --project project` must not run, or nil if it may. getenv reads an
+  env var (System/getenv in use, a map in the tests). The allowlist is a second, deliberate
+  step: a typo in --project must never write to a real project."
+  [getenv a project]
+  (let [allowed (->> (str/split (or (getenv "TASKDOCK_SMOKE_WRITE_PROJECTS") "") #"[,\s]+")
+                     (remove str/blank?)
+                     (map str/lower-case)
+                     set)
+        {:keys [re shape]} (write-targets a)
+        token-var (str "TASKDOCK_SMOKE_" (str/upper-case (name (or a :none))) "_TOKEN_FILE")]
+    (cond
+      (not re) (str "--write is available for " (str/join " and " (map name (keys write-targets))))
+      (not (and project (re-matches re project))) (str "--write requires --project " shape)
+      (not (allowed (str/lower-case project))) "project must be in TASKDOCK_SMOKE_WRITE_PROJECTS"
+      (str/blank? (getenv token-var)) (str "--write requires " token-var))))
+
+(defn- write-statuses
+  "The statuses to move the test ticket through, from TASKDOCK_SMOKE_A_STATUSES. GitHub has a
+  default because its states are fixed; Jira workflows differ, so Jira has none."
+  [a]
+  (if-let [configured (env a "STATUSES")]
+    (vec (remove str/blank? (map str/trim (str/split configured #","))))
+    (when (= a :github) ["closed" "open" "not planned"])))
+
+(defn- write-checks! [a cfg]
+  (let [statuses (write-statuses a)
         ad (tickets/adapter cfg)
         run! (fn [request]
                (let [plan ((:plan-write ad) request)]
@@ -152,16 +175,28 @@
                      (when (= :create (:op request))
                        (println "      created" (or (:url receipt) ((:url ad) (:ref receipt)))))
                      (let [result ((:verify-write ad) plan receipt)]
-                       (expect! result (str "read-back did not confirm " (:op request) " for " (:ref receipt)))
-                       result)))))]
-    (when-let [{:keys [ref]}
-               (check! "ticket create"
-                       #(run! {:op :create :title "taskdock smoke test" :text "Temporary issue for adapter write checks."}))]
+                       (expect! result (str "read-back did not confirm " (name (:op request)) " for " (:ref receipt)))
+                       (str (:ref receipt)))))))
+        create (cond-> {:op :create :title "taskdock smoke test" :text "Temporary issue for adapter write checks."}
+                 ;; Jira needs the project and an issue type to create in; GitHub takes the repo
+                 ;; from the config.
+                 (= a :jira) (assoc :project (:project cfg) :type (or (env a "TYPE") "Task")))]
+    (when-let [ref (check! "ticket create" #(run! create))]
       (check! "ticket note" #(run! {:op :note :ref ref :text "taskdock smoke test comment"}))
-      (doseq [user ["me" "none"]]
-        (check! (str "ticket assign " user) #(run! {:op :assign :ref ref :target user})))
-      (doseq [status statuses]
-        (check! (str "ticket status " status) #(run! {:op :status :ref ref :target status}))))))
+      (let [me-noop? (atom false)]
+        (check! "ticket assign me"
+                #(let [r (run! {:op :assign :ref ref :target "me"})]
+                   (when (and (map? r) (::ck/skip r)) (reset! me-noop? true))
+                   r))
+        (check! "ticket assign none" #(run! {:op :assign :ref ref :target "none"}))
+        ;; Some projects (Jira's default assignee, for one) assign a new ticket to its creator,
+        ;; which makes the first `me` a no-op. Assign again so the `me` path really runs.
+        (when @me-noop?
+          (check! "ticket assign me (after none)" #(run! {:op :assign :ref ref :target "me"}))))
+      (if (seq statuses)
+        (doseq [status statuses]
+          (check! (str "ticket status " status) #(run! {:op :status :ref ref :target status})))
+        (check! "ticket status" #(ck/skip (str "set TASKDOCK_SMOKE_" (str/upper-case (name a)) "_STATUSES")))))))
 
 (defn -main
   "Run smoke checks against the configured server. Writes require an explicit allowlisted target."
@@ -170,11 +205,11 @@
         a (some-> adapter keyword)
         write? (some #{"--write"} more)
         project (second (drop-while #(not= "--project" %) more))
-        refusal (when write? (write-refusal a project))]
+        refusal (when write? (write-refusal #(System/getenv %) a project))]
     (cond
       (not (#{:jira :github :redmine :gitlab} a))
       (do (println "usage: bb smoke jira|github|redmine|gitlab [--record DIR]   (env: see it/README.md)")
-          (println "     bb smoke github --write --project owner/repo [--record DIR]")
+          (println "     bb smoke jira|github --write --project KEY|owner/repo [--record DIR]")
           (System/exit 1))
       refusal
       (do (println (str "FAIL  " refusal))
@@ -188,6 +223,6 @@
           (println (str "taskdock smoke " (name a) (if write? " (including writes)" " (read-only)")))
           (ck/with-recording [dir host secrets]
             (checks! a cfg)
-            (when write? (write-checks! cfg)))
+            (when write? (write-checks! a cfg)))
           (System/exit (ck/summary!)))
         (System/exit 1)))))

@@ -87,6 +87,15 @@
          :else x))
      v)))
 
+(defn scrub-response
+  "scrub-json for the response of a GET or POST to path. A who-am-I response (Jira `/myself`,
+  GitHub and GitLab `/user`) is a person at the top level, with no `author` or `assignee` key
+  above it, so it is scrubbed as one."
+  [path j host secrets]
+  (if (and (map? j) (re-find #"/(myself|user)$" path))
+    (:user (scrub-json {:user j} host secrets))
+    (scrub-json j host secrets)))
+
 (defn recorder
   "A taskdock.http/*recorder* that writes each JSON response to dir as `<method>-<path>.json`,
   scrubbed (see scrub-json). Only the first response per method and path is kept."
@@ -98,7 +107,7 @@
             slug (-> path (str/replace #"[^A-Za-z0-9]+" "-") (str/replace #"^-|-$" ""))
             f (fs/path dir (str (name method) "-" slug ".json"))]
         (when-not (fs/exists? f)
-          (spit (str f) (json/generate-string (scrub-json j host secrets) {:pretty true})))))))
+          (spit (str f) (json/generate-string (scrub-response path j host secrets) {:pretty true})))))))
 
 (defmacro with-recording
   "Run body with every successful response recorded to dir (nil dir: no recording)."
