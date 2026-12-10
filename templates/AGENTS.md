@@ -118,8 +118,9 @@ session takes them.
 
 Only when the user asks. Use `taskdock add`. The prompt must stand on its own: the agent that
 runs it shares neither your context nor your memory, and may be a different tool. Name repos,
-branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path. `add` prints the new item's path; the file name is its
-id (`.../open/{{prefix}}12.md` is `{{prefix}}12`), so a next `add --waits-on` can use it.
+branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path.
+`add` prints the new item's path; its file name is the id (`.../open/{{prefix}}12.md` is
+`{{prefix}}12`), so a next `add --waits-on` can use it.
 {{fields}}
 
 ## Code work
