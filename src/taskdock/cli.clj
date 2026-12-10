@@ -13,6 +13,7 @@
             [taskdock.config :as config]
             [taskdock.ids :as ids]
             [taskdock.move :as move]
+            [taskdock.tickets.write :as ticket-write]
             [taskdock.util :as u]
             [taskdock.views :as views]
             [taskdock.workspaces :as wss]))
@@ -42,6 +43,12 @@
    :timeout (s "with --wait: give up after 90, 90s, 30m or 2h (exit 2)")})
 
 (def apply-spec {:apply (b "do it (else show a draft)")})
+
+(def ticket-write-spec
+  (merge apply-spec {:item (s "item for grants and audit")
+                     :approved (s "the user's approval in their words")}))
+
+(def ticket-text-spec {:text (s "full text") :text-file (s "file with the full text, or - for stdin")})
 
 (defn- agent-spawn
   "`agent spawn -n N AGENT [filters]`: check the filters the way next and claim would, then
@@ -133,6 +140,25 @@
    {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0] [--query Q]" :desc "tickets by version, with the items that cover them"
     :run views/tickets :spec {:versions (s "versions to show, comma list of whole version names as the ticket system has them") :query (s "a native query, instead of :tickets :query")}}
    {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}
+   ;; ticket writes
+   {:cmd ["ticket" "create"] :group "Ticket writes"
+    :usage "ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--item ID] [--apply] [--approved WORDS]"
+    :desc "draft or create a ticket" :run ticket-write/create
+    :spec (merge ticket-write-spec ticket-text-spec
+                 {:title (s "ticket title") :project (s "project") :type (s "ticket type")
+                  :label (many "label; repeatable") :related (many "related ticket ref; repeatable")})}
+   {:cmd ["ticket" "note"] :group "Ticket writes"
+    :usage "ticket note REF (--text T | --text-file F) [--item ID] [--apply] [--approved WORDS]"
+    :desc "draft or post a ticket comment" :run ticket-write/note
+    :spec (merge ticket-write-spec ticket-text-spec)}
+   {:cmd ["ticket" "status"] :group "Ticket writes"
+    :usage "ticket status REF STATUS [--note T] [--item ID] [--apply] [--approved WORDS]"
+    :desc "draft or change a ticket's status" :run ticket-write/status
+    :spec (assoc ticket-write-spec :note (s "comment to post after the change"))}
+   {:cmd ["ticket" "assign"] :group "Ticket writes"
+    :usage "ticket assign REF USER [--note T] [--item ID] [--apply] [--approved WORDS]"
+    :desc "draft or change a ticket's assignee" :run ticket-write/assign
+    :spec (assoc ticket-write-spec :note (s "comment to post after the change"))}
    ;; resources and locks
    {:cmd ["lock" "take"] :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
     :desc "lock by hand, all or nothing" :run cmd/lock-take

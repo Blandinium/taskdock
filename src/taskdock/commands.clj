@@ -628,6 +628,18 @@
       (when (and (:host e) (seq ms))
         (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))))
 
+(defn add-related!
+  "Append already verified refs to an item's Related field in one atomic rewrite."
+  [ws id refs]
+  (files/rewrite! ws id
+                  {:update (fn [doc]
+                             (let [cur (item/field doc "Related")
+                                   refs (distinct (concat (when-not (u/no-value? cur)
+                                                           (u/split-list cur))
+                                                         refs))]
+                               (item/set-field doc "Related" (str/join ", " refs)
+                                               {:after "Added"})))}))
+
 (defn link
   "Add ticket and merge-request refs to `Related:`, without duplicates. Refs are checked
   against the workspace's adapter patterns."
@@ -643,13 +655,7 @@
     (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
     (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
     (check-refs-exist! ctx ws ts ms)
-    (let [it (files/rewrite! ws id
-                             {:update (fn [doc]
-                                        (let [cur (let [v (item/field doc "Related")]
-                                                    (if (u/no-value? v) [] (u/split-list v)))
-                                              new (reduce (fn [acc r] (if (some #{r} acc) acc (conj acc r)))
-                                                          (vec cur) (concat ts ms))]
-                                          (item/set-field doc "Related" (str/join ", " new) {:after "Added"})))})
+    (let [it (add-related! ws id (concat ts ms))
           v (item/field (:doc it) "Related")]
       ;; Print the path like every changing command; --json keeps the new Related value.
       {:text (:path it) :data {:id id :related v :path (:path it)}})))

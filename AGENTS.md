@@ -41,6 +41,7 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | `gates` | approval gate lists |
 | `report` | list and status output |
 | `tickets.core`, `githost.core` | ref patterns, the adapter contract, `adapter` from config |
+| tickets.write | ticket write commands, drafts, gates, and audit log |
 | `tickets.{jira,redmine,github,gitlab}` | ticket adapters, read side |
 | `githost.{gitlab,github}` | merge-request adapters (read only) |
 | `http` | JSON requests, tokens, 429 retries, the parallel pool; secrets scrubbed from errors |

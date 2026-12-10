@@ -9,6 +9,22 @@
     ref the system does not know.
   - `(:url a) ref`, `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref, so two
     spellings of one ticket match), `(:whoami a)`.
+  An adapter supporting writes also supplies:
+  - `(:plan-write a) request`: read-only validation and resolution. A request has :op
+    (:create, :note, :status or :assign), :ref for existing tickets, :text for create/note,
+    :title/:project/:type/:labels for create, and :target for status/assign. Return a plan
+    containing the request, the live ticket :title, and display values :before/:after for
+    status/assign (nil is unassigned). Create shows the resolved project/type/labels.
+    Use :noop? when already at the target. Adapter-specific data stays in the plan, e.g.
+    a Jira transition and resolution, a Redmine status id or a GitHub label update.
+  - `(:apply-write a) plan`: make a single write using that plan. Return a receipt including
+    :ref for create and any identifiers needed to find the write (e.g. the new comment id).
+  - `(:verify-write a) plan receipt`: read the result from the server. Return the public
+    result map (:ref, :url, and :status or :assignee as applicable), or nil if it does not
+    match. A note's :url names the comment and a create's :url names the new ticket.
+  Adapter functions report validation/workflow errors with the normal taskdock exit codes.
+  The CLI owns gates, follow-up notes, output and auditing.
+
   A ticket is `{:id :title :status :status-category (:todo :in-progress :done) :assignee
   :version :updated :url :last-note {:author :at}}`. The adapters live in
   taskdock.tickets.{jira,redmine,github,gitlab}; they are loaded only when a workspace uses one."
