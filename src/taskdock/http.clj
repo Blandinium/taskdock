@@ -108,8 +108,8 @@
 (defn request!
   "Send one request through client c. opts: :method (:get), :path (appended to base) or :url,
   :query (map), :body (encoded as JSON), :headers. Returns {:status :headers :body} with the body
-  parsed as JSON (keyword keys) when it is JSON. A 429 or 503 with Retry-After is retried after
-  the wait, up to *max-retries* times. Any other non-2xx status throws, with :http/status."
+  parsed as JSON (keyword keys) when it is JSON. A 429, or a 503 for a non-POST request, with
+  Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw with :http/status."
   [c {:keys [method path url query body headers] :or {method :get}}]
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
@@ -131,7 +131,10 @@
                               {:http/status :unreachable})))
             status (:status resp)]
         (cond
-          (and (#{429 503} status) (get-in resp [:headers "retry-after"]) (< attempt *max-retries*))
+          ;; A POST may already have taken effect when a server returns 503; retrying could
+          ;; create a duplicate. A 429 explicitly rejects the request before processing it.
+          (and (or (= 429 status) (and (= 503 status) (not= :post method)))
+               (get-in resp [:headers "retry-after"]) (< attempt *max-retries*))
           (do (Thread/sleep (long (retry-after-ms resp))) (recur (inc attempt)))
 
           (<= 200 status 299)

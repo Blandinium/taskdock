@@ -4,8 +4,10 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.http :as http]
             [taskdock.test-util :as tu]
-            [taskdock.tickets.core :as tickets]))
+            [taskdock.tickets.core :as tickets]
+            [taskdock.tickets.jira :as jira]))
 
 (def ^:private cfg
   {:tickets {:adapter :github :repo "alice/project" :create {:labels ["default"]}}})
@@ -179,3 +181,152 @@
           (is (str/includes? (:err r) "change was made"))
           (is (str/includes? (:err r) "comment failed"))))
       (is (= ["status" "assign"] (mapv #(get-in % [:change :op]) (audit root)))))))
+
+(deftest jira-plain-text-adf
+  (is (= {:type "doc" :version 1
+          :content [{:type "paragraph" :content [{:type "text" :text "First"}
+                                                  {:type "hardBreak"}
+                                                  {:type "text" :text "Second"}]}
+                    {:type "paragraph" :content [{:type "text" :text "**Plain**"}]}]}
+         (jira/text->adf "First\nSecond\n\n**Plain**")))
+  (is (= [{:type "paragraph" :content []}]
+         (:content (jira/text->adf ""))))
+  (is (= (jira/text->adf "a\nb\n\nc") (jira/text->adf "a\r\nb\r\n\r\nc"))))
+
+(defn- jira-handler [state r]
+  (let [{:keys [uri method json]} r]
+    (cond
+      (re-find #"/issue/createmeta/(PROJ|ALT)/issuetypes$" uri)
+      [200 {:values [{:id "1" :name "Task"} {:id "2" :name "Bug"}] :isLast true}]
+
+      (str/ends-with? uri "/issue/createmeta")
+      [200 {:projects [{:key ((tu/query-params (:query r)) "projectKeys")
+                        :issuetypes [{:id "1" :name "Task"} {:id "2" :name "Bug"}]}]}]
+
+      (and (= method :post) (str/ends-with? uri "/issue"))
+      (do (swap! state assoc :issue json) [201 {:key "PROJ-99"}])
+
+      (and (= method :post) (str/ends-with? uri "/comment"))
+      (do (swap! state assoc :comment (:body json)) [201 {:id "123"}])
+
+      (str/ends-with? uri "/comment/123")
+      [200 {:id "123" :body (:comment @state)}]
+
+      (re-find #"/issue/PROJ-\d+$" uri)
+      [200 {:key (last (str/split uri #"/")) :fields {:summary "Example"}}]
+
+      :else [404 {:message "not found"}])))
+
+(deftest jira-create-and-note
+  (doseq [deployment [:cloud :datacenter]]
+    (tu/with-isolated-config
+      (let [state (atom {})]
+        (tu/with-fake-server [srv #(jira-handler state %)]
+          (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
+                                                      :deployment deployment
+                                                      :create {:project "PROJ" :type "Task"
+                                                               :labels ["default"]}}}})
+                id (claim root "PROJ-1" ["ticket-note" "Post comment"])
+                create ["create" "--title" "Example" "--text" "First\nSecond"
+                        "--related" "PROJ-12" "--related" "PROJ-15" "--item" id]]
+            (testing "draft and approval do not post"
+              (is (= 0 (:exit (apply ticket root create))))
+              (is (= 1 (:exit (apply ticket root (concat create ["--apply"])))))
+              (is (empty? (filter #(= :post (:method %)) @(:requests srv)))))
+            (testing "create uses defaults, appends related refs, and links the item"
+              (let [r (apply ticket root (concat create ["--apply" "--approved" "Create it"]))]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (str/includes? (:out r) "/browse/PROJ-99"))
+                (is (str/includes? (:out (td root "show" id)) "PROJ-99"))
+                (is (= {:project {:key "PROJ"} :issuetype {:id "1"}
+                        :summary "Example" :labels ["default"]
+                        :description (if (= deployment :cloud)
+                                       (jira/text->adf "First\nSecond\n\nRelated: PROJ-12, PROJ-15")
+                                       "First\nSecond\n\nRelated: PROJ-12, PROJ-15")}
+                       (:fields (:issue @state))))))
+            (testing "flags override config"
+              (let [r (ticket root "create" "--title" "Override" "--text" "Body"
+                              "--project" "ALT" "--type" "Bug" "--label" "one" "--label" "two"
+                              "--apply" "--approved" "Create override")]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (= {:key "ALT"} (get-in @state [:issue :fields :project])))
+                (is (= {:id "2"} (get-in @state [:issue :fields :issuetype])))
+                (is (= ["one" "two"] (get-in @state [:issue :fields :labels])))))
+            (testing "comment draft and verified write"
+              (let [args ["note" "PROJ-1" "--text" "Hello\nworld" "--item" id]
+                    n (count @(:requests srv))]
+                (is (= 0 (:exit (apply ticket root args))))
+                (is (not-any? #(= :post (:method %)) (drop n @(:requests srv))))
+                (let [r (apply ticket root (concat args ["--apply" "--json"]))]
+                  (is (= 0 (:exit r)) (pr-str r))
+                  (is (= "123" (:comment-id (json/parse-string (:out r) true))))
+                  (is (str/includes? (:out r) "#comment-123"))
+                  (is (= (if (= deployment :cloud) (jira/text->adf "Hello\nworld") "Hello\nworld")
+                         (:comment @state))))))))))))
+
+(deftest jira-create-validates-project-and-type
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv #(jira-handler (atom {}) %)]
+      (let [base {:adapter :jira :base-url (:url srv) :deployment :cloud}
+            root (tu/make-ws {:config {:tickets (assoc-in base [:create :project] "PROJ")}})
+            no-project (tu/make-ws {:config {:tickets base}})
+            args ["create" "--title" "Example" "--text" "Body"]]
+        (doseq [extra [[] ["--type" "Invalid"]]]
+          (let [r (apply ticket root (concat args extra))]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "Task, Bug"))))
+        (is (= 1 (:exit (apply ticket no-project args))))
+        (is (empty? (filter #(= :post (:method %)) @(:requests srv))))))))
+
+(deftest jira-cloud-create-types-are-paged
+  (tu/with-fake-server [srv (fn [r]
+                              (if (= "0" ((tu/query-params (:query r)) "startAt"))
+                                [200 {:values [{:id "1" :name "Task"}] :total 2}]
+                                [200 {:values [{:id "2" :name "Bug"}] :total 2}]))]
+    (let [a (jira/adapter {:base-url (:url srv) :deployment :cloud})
+          plan ((:plan-write a) {:op :create :project "PROJ" :type "Bug"})]
+      (is (= "2" (:jira-type-id plan)))
+      (is (= ["0" "1"] (mapv #((tu/query-params (:query %)) "startAt")
+                             @(:requests srv)))))))
+
+(deftest jira-write-retries-and-scrubs-errors
+  (let [token "fake-secret-token" email "alice@example.com"
+        token-path (str (fs/path (tu/temp-dir) "token"))]
+    (spit token-path token)
+    (testing "429 retries, 503 never retries a POST"
+      (doseq [status [429 503]]
+        (let [attempts (atom 0)]
+          (tu/with-fake-server [srv (fn [_]
+                                      (if (= 1 (swap! attempts inc))
+                                        [status {:message "retry"} {"Retry-After" "1"}]
+                                        [201 {:id "123"}]))]
+            (let [a (jira/adapter {:base-url (:url srv) :deployment :cloud
+                                   :email email :token-file token-path})
+                  t0 (System/currentTimeMillis)
+                  result (try ((:apply-write a) {:op :note :ref "PROJ-1" :text "Hi"})
+                              (catch Exception e e))]
+              (if (= status 429)
+                (do (is (= "123" (:comment-id result)))
+                    (is (= 2 @attempts))
+                    (is (>= (- (System/currentTimeMillis) t0) 900)))
+                (do (is (= 503 (http/status-of result)))
+                    (is (= 1 @attempts)))))))))
+    (testing "write errors do not expose credentials"
+      (tu/with-fake-server [srv (fn [r] [401 (str token " " email " "
+                                                   (get-in r [:headers "authorization"]))])]
+        (let [a (jira/adapter {:base-url (:url srv) :deployment :cloud
+                               :email email :token-file token-path})
+              msg (try ((:apply-write a) {:op :note :ref "PROJ-1" :text "Hi"})
+                       (catch Exception e (ex-message e)))]
+          (is (str/includes? msg "HTTP 401"))
+          (is (not (str/includes? msg token)))
+          (is (not (str/includes? msg email)))
+          (is (not (str/includes? msg (subs (http/basic-auth email token) 6))))))
+      (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
+            a (jira/adapter {:base-url (str "http://127.0.0.1:" port) :deployment :cloud
+                             :email email :token-file token-path})
+            msg (try ((:apply-write a) {:op :note :ref "PROJ-1" :text "Hi"})
+                     (catch Exception e (ex-message e)))]
+        (is (str/includes? msg "cannot reach"))
+        (is (not (str/includes? msg token)))
+        (is (not (str/includes? msg email)))))))

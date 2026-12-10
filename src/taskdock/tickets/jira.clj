@@ -1,6 +1,5 @@
 (ns taskdock.tickets.jira
-  "Jira adapter, read side: search by JQL, my open tickets, tickets by key with their last
-  comment, whoami.
+  "Jira adapter: ticket reads, and planning, creating and verifying issues and comments.
 
   Jira Cloud and Jira Data Center differ in auth and in the search call:
   - Cloud: Basic auth `email:api-token`; search is `POST /rest/api/3/search/jql`, paged with
@@ -126,8 +125,91 @@
     (let [by-key (into {} (map (juxt :id identity) (remove http/failed? (apply concat results))))]
       (mapv #(or (by-key %) {:id % :missing true}) ks))))
 
+(defn text->adf
+  "Convert plain text to an ADF document, preserving single newlines as hard breaks."
+  [text]
+  {:type "doc" :version 1
+   :content (mapv (fn [paragraph]
+                    {:type "paragraph"
+                     :content (->> (str/split paragraph #"\r?\n" -1)
+                                   (map (fn [line]
+                                          (if (empty? line) [] [{:type "text" :text line}])))
+                                   (interpose [{:type "hardBreak"}])
+                                   (apply concat)
+                                   vec)})
+                  (str/split (str text) #"\r?\n\r?\n" -1))})
+
+(defn- issue-types [cfg c project]
+  (if (cloud? cfg)
+    (loop [start 0 types []]
+      (let [page (http/json! c {:path (str (api cfg) "/issue/createmeta/"
+                                           (http/enc project) "/issuetypes")
+                                :query {:startAt start :maxResults 50}})
+            values (:values page)
+            types (into types values)
+            next-start (+ start (count values))]
+        (if (or (:isLast page) (empty? values)
+                (and (:total page) (>= next-start (:total page))))
+          types
+          (recur next-start types))))
+    (let [meta (http/json! c {:path (str (api cfg) "/issue/createmeta")
+                              :query {:projectKeys project :expand "projects.issuetypes"}})]
+      (or (some #(when (= (str/upper-case project) (str/upper-case (str (:key %))))
+                   (:issuetypes %))
+                (:projects meta))
+          (u/fail! u/exit-error (str "Jira project not found: " project))))))
+
+(defn- plan-write [cfg c {:keys [op ref project type] :as req}]
+  (case op
+    :note (let [ticket (get-one cfg c ref)]
+            (when (:missing ticket)
+              (u/fail! u/exit-error (str "Jira ticket not found: " ref)))
+            (assoc req :title (:title ticket)))
+    :create (let [types (issue-types cfg c project)
+                  names (mapv :name types)
+                  chosen (some #(when (= (str/lower-case (str type))
+                                         (str/lower-case (str (:name %)))) %) types)]
+              (when-not chosen
+                (u/fail! u/exit-error
+                         (str (if type (str "unknown Jira issue type: " type)
+                                  "Jira issue type is required")
+                              "; valid types: " (if (seq names) (str/join ", " names) "none"))))
+              (assoc req :type (:name chosen) :jira-type-id (:id chosen)))
+    (u/fail! u/exit-error (str "Jira does not yet support " (name op)))))
+
+(defn- jira-text [cfg text]
+  (if (cloud? cfg) (text->adf text) text))
+
+(defn- apply-write [cfg c {:keys [op ref text project title labels jira-type-id]}]
+  (case op
+    :note (let [comment (http/json! c {:method :post
+                                       :path (str (api cfg) "/issue/" (http/enc ref) "/comment")
+                                       :body {:body (jira-text cfg text)}})]
+            {:ref ref :comment-id (:id comment)})
+    :create (let [issue (http/json! c {:method :post :path (str (api cfg) "/issue")
+                                       :body {:fields {:project {:key project}
+                                                       :issuetype {:id jira-type-id}
+                                                       :summary title :labels labels
+                                                       :description (jira-text cfg text)}}})]
+              {:ref (:key issue)})))
+
+(defn- verify-write [cfg c {:keys [op text]} {:keys [ref comment-id]}]
+  (when (and ref (or (= op :create) comment-id))
+    (let [url (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" ref)]
+      (case op
+        :create (let [issue (get-one cfg c ref)]
+                  (when (and (not (:missing issue)) (= ref (:id issue)))
+                    {:ref ref :url url}))
+        :note (let [comment (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref)
+                                                       "/comment/" (http/enc comment-id))})]
+                (when (and (= (str comment-id) (str (:id comment)))
+                           (= (jira-text cfg text) (:body comment)))
+                  {:ref ref :comment-id comment-id
+                   :url (str url "?focusedCommentId=" (http/enc comment-id)
+                             "#comment-" (http/enc comment-id))}))))))
+
 (defn adapter
-  "The Jira adapter for cfg: a map of read functions (see taskdock.tickets.core)."
+  "The Jira adapter for cfg: read functions and create/comment writes."
   [cfg]
   (let [c (delay (client cfg))]
     {:kind :jira
@@ -137,5 +219,8 @@
      :url (fn [id] (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" id))
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (str/upper-case (str/trim ref)))
+     :plan-write (fn [req] (plan-write cfg @c req))
+     :apply-write (fn [plan] (apply-write cfg @c plan))
+     :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
      :whoami (fn [] (let [m (http/json! @c {:path (str (api cfg) "/myself")})]
                       (or (:accountId m) (:name m) (:key m))))}))
