@@ -541,6 +541,17 @@ share their locks, so a test server is one resource for all of them. `Waits on` 
 in other workspaces. `status`, `list`, `next`, `session list` and `doctor` take
 `--all-workspaces`, and `move` moves an open or blocked item to another workspace.
 
+To share locks, set `:locks-dir` to the same folder in each workspace's `config.edn`, and list
+the shared resources once, in `resources.edn` in that folder:
+
+```clojure
+:locks-dir "~/locks"                                  ; in every workspace's config.edn
+{:static ["staging-1" "staging-2"]}                   ; ~/locks/resources.edn
+```
+
+`init` makes a `locks/` folder in each workspace; once `:locks-dir` points elsewhere it is
+unused and you may delete it. A `Waits on` id from another workspace must exist when you add it.
+
 ## Command reference
 
 `taskdock -h` lists every command; `taskdock <command> -h` prints its usage line and flags.

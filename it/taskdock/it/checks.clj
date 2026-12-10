@@ -29,7 +29,9 @@
                             (let [v (f)]
                               (if-let [why (and (map? v) (::skip v))]
                                 [:skip why nil]
-                                [:ok (when (string? v) v) v]))
+                                ;; Trimmed: CLI output ends in a newline, which would leave
+                                ;; a blank line after the check's line.
+                                [:ok (when (string? v) (str/trim v)) v]))
                             (catch Exception e [:fail (or (ex-message e) (str (class e))) nil]))]
     (swap! results conj status)
     (println (str (case status :ok "ok  " :fail "FAIL" :skip "skip") "  " title
