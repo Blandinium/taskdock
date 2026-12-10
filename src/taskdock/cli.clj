@@ -186,7 +186,7 @@ another --by claimed it); 4 needs a manual fix.")
        (str/join "" (for [cs (partition-by :group commands)]
                       (str "\n" (:group (first cs)) ":\n"
                            (str/join "" (map #(format "  %-18s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
-       "\nGlobal flags:\n" (str/join "\n" (flag-lines global-spec)) "\n\n" exit-codes-text "\n"))
+       "\nGlobal flags (before, inside or after the command):\n" (str/join "\n" (flag-lines global-spec)) "\n\n" exit-codes-text "\n"))
 
 (defn command-help
   "`taskdock <command> -h`: usage line, description, its flags and the global flags."
@@ -214,49 +214,128 @@ another --by claimed it); 4 needs a manual fix.")
         (do (println out) (flush))))
     (or exit u/exit-ok)))
 
+(defn- flag-token?
+  "Whether an argv token is a flag. `-` alone (stdin) and negative numbers are positional."
+  [t]
+  (and (str/starts-with? t "-") (not= t "-") (not (re-matches #"-\d+" t))))
+
+(defn- spec-entry
+  "The spec entry a flag token names, by name or alias, or nil. `--by=x` names `by`."
+  [spec tok]
+  (let [n (first (str/split (str/replace tok #"^--?" "") #"=" 2))]
+    (some (fn [[k v]] (when (or (= n (name k)) (and (:alias v) (= n (name (:alias v))))) v)) spec)))
+
+(defn- takes-value?
+  "Whether a flag token eats the next token as its value: a known non-boolean flag without
+  `=value`. Unknown flags are assumed to take none, and are reported as unknown later."
+  [spec tok]
+  (and (not (str/includes? tok "="))
+       (when-let [v (spec-entry spec tok)] (not= :boolean (:coerce v)))))
+
+(defn- no-value!
+  "Usage error for a value flag that ends argv: guessing a value (or none) would hide the
+  mistake, and `taskdock list --by` should not run as nobody."
+  [tok]
+  (u/fail! u/exit-error (str tok " needs a value. Run taskdock -h")))
+
 (defn split-args
   "Split argv into flag tokens (with their values) and positional args, so flags and positional
   args may come in any order. babashka.cli alone stops reading flags at the first positional arg.
-  `--` ends the flags."
+  `--` ends the flags. A value flag with nothing after it is a usage error."
   [spec args]
-  ;; Flag name (and alias) -> spec, to know whether a flag eats the next token as its value.
-  (let [by-name (into {} (mapcat (fn [[k v]] (cond-> [[(name k) v]] (:alias v) (conj [(name (:alias v)) v])))
-                                 spec))
-        ;; `--title=x` carries its value; boolean flags take none; unknown flags are assumed to
-        ;; take none, and are reported as unknown later.
-        takes-value? (fn [tok]
-                       (let [n (str/replace tok #"^--?" "")]
-                         (and (not (str/includes? n "="))
-                              (when-let [v (by-name n)] (not= :boolean (:coerce v))))))]
-    (loop [[t & more :as ts] args flags [] pargs []]
+  (loop [[t & more :as ts] args flags [] pargs []]
+    (cond
+      (empty? ts) {:flags flags :pargs pargs}
+      (= t "--") {:flags flags :pargs (into pargs more)}
+      (flag-token? t)
       (cond
-        (empty? ts) {:flags flags :pargs pargs}
-        (= t "--") {:flags flags :pargs (into pargs more)}
-        ;; A flag. `-` alone (stdin) and negative numbers are positional.
-        (and (str/starts-with? t "-") (not= t "-") (not (re-matches #"-\d+" t)))
-        (if (and (takes-value? t) (seq more))
-          (recur (rest more) (conj flags t (first more)) pargs)
-          (recur more (conj flags t) pargs))
-        :else (recur more flags (conj pargs t))))))
+        (not (takes-value? spec t)) (recur more (conj flags t) pargs)
+        (seq more) (recur (rest more) (conj flags t (first more)) pargs)
+        :else (no-value! t))
+      :else (recur more flags (conj pargs t)))))
+
+(defn- parse-opts
+  "Parse flag tokens with babashka.cli. It reads the spec's `{:h {:alias :help}}` the other way
+  round (`--help` comes back as :help, `-h` as :h), so :help is folded into :h here."
+  [flags spec]
+  (let [opts (:opts (bcli/parse-args flags {:spec spec}))]
+    (if (contains? opts :help)
+      (-> opts (assoc :h (or (:h opts) (:help opts))) (dissoc :help))
+      opts)))
+
+(defn- group-word?
+  "Whether w is the first word of a two-word command (lock, session, agent)."
+  [w]
+  (some #(and (= 2 (count (:cmd %))) (= w (first (:cmd %)))) commands))
+
+(defn split-command
+  "Find the command in argv when global flags may come before it, between its words (`lock
+  --by a take`) or after it. Reads tokens from the start: global flags (with their values) are
+  set aside, other words are collected, up to two, the most a command name has. It stops early
+  at `--` or at a flag that is not global: only global flags may come before the command.
+
+  Returns {:cmd c :args a} where a is what the command parses (the global flags set aside, then
+  the words after the command name, then the rest of argv), or, when no command matches,
+  {:words w :stop t :pre p}: the words read, the token reading stopped at (nil at the end) and
+  the global flags set aside."
+  [args]
+  (loop [[t & more :as ts] args pre [] words []]
+    (if (or (empty? ts) (= 2 (count words)) (= t "--")
+            (and (flag-token? t) (not (spec-entry global-spec t))))
+      (if-let [c (find-command words)]
+        ;; Words past the command name are its first positional args, ahead of the rest of argv.
+        {:cmd c :args (vec (concat pre (drop (count (:cmd c)) words) ts))}
+        {:words words :stop t :pre pre})
+      (cond
+        (not (flag-token? t)) (recur more pre (conj words t))
+        ;; A global value flag takes the next token whatever it is, so `--by list` makes `list`
+        ;; the --by value, not the command: the same rule as after the command.
+        (not (takes-value? global-spec t)) (recur more (conj pre t) words)
+        (seq more) (recur (rest more) (conj pre t (first more)) words)
+        :else (no-value! t)))))
+
+(defn- no-command!
+  "Exit for argv that names no command. Only the words read for a command are shown, never
+  flags: a group word with the word after it, else the first word."
+  [{:keys [words stop]}]
+  (cond
+    ;; Only global flags may come before the command (`taskdock --wait start` is refused): say
+    ;; which flag, unless a word that is no command came first.
+    (and stop (flag-token? stop) (not= stop "--") (or (empty? words) (and (= 1 (count words)) (group-word? (first words)))))
+    (u/fail! u/exit-error (str "unknown flag before the command: " (first (str/split stop #"=" 2)) ". Run taskdock -h"))
+
+    (empty? words)
+    (u/fail! u/exit-error "no command given. Run taskdock -h")
+
+    :else
+    (u/fail! u/exit-error (str "unknown command: "
+                               (str/join " " (if (group-word? (first words)) words (take 1 words)))
+                               ". Run taskdock -h"))))
 
 (defn run
   "Run one command; returns the exit code."
   [args]
   (try
     (let [args (vec args)
-          c (find-command args)]
+          found (split-command args)
+          c (:cmd found)
+          ;; -h before any command word (`taskdock -h`, `taskdock --json -h`) asks for the main
+          ;; help; after one (`taskdock -h list`) the command parses it and prints its own help.
+          main-help? (and (nil? c)
+                          (or (empty? args)
+                              (= "help" (first (:words found)))
+                              (and (empty? (:words found))
+                                   (:h (parse-opts (:pre found) global-spec)))))]
       (cond
-        (or (empty? args) (and (nil? c) (#{"-h" "--help" "help"} (first args))))
-        (do (print (main-help)) (flush) u/exit-ok)
+        main-help? (do (print (main-help)) (flush) u/exit-ok)
 
-        (nil? c)
-        (u/fail! u/exit-error (str "unknown command: " (str/join " " (take 2 args)) ". Run taskdock -h"))
+        (nil? c) (no-command! found)
 
         :else
         (let [spec (merge global-spec (:spec c))
-              ;; Drop the command words, then separate flags from positional args.
-              {:keys [flags pargs]} (split-args spec (subvec args (count (:cmd c))))
-              opts (:opts (bcli/parse-args flags {:spec spec}))
+              ;; The command words are gone; separate flags from positional args.
+              {:keys [flags pargs]} (split-args spec (:args found))
+              opts (parse-opts flags spec)
               ;; babashka.cli accepts any flag; taskdock refuses unknown ones, so a typo is not
               ;; silently ignored.
               unknown (remove (set (keys spec)) (keys opts))]

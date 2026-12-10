@@ -29,6 +29,47 @@
           (is (zero? (:exit r)) (str args " " (:err r)))
           (is (some? (json/parse-string (:out r))) (str args " prints JSON")))))))
 
+(deftest global-flags-before-between-after
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          id (add! root "a")
+          ok (fn [& args]
+               (let [r (apply run-cli args)]
+                 (is (zero? (:exit r)) (str args " " (:err r)))
+                 r))]
+      (testing "before, between and after the command words"
+        (is (= id (get (first (json/parse-string (:out (ok "--by" "alice" "--root" root "list" "--json")))) "id")))
+        (is (str/starts-with? (:out (ok "--root" root "show" "--by" "alice" id)) (str "### " id " - a")))
+        (is (str/includes? (:out (ok (str "--root=" root) "-q" "path" id)) (str id ".md")) "--root=DIR form")
+        (ok "--root" root "lock" "--by" "alice" "take" "staging-1" "--item" id)
+        (is (str/includes? (:out (ok "lock" "--root" root "list")) "staging-1"))
+        (ok "--by" "alice" "lock" "release" "--root" root "staging-1"))
+      (testing "a value flag takes the next arg, even a command name"
+        (let [r (run-cli "--by" "list")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "no command given")))
+        (doseq [args [["--by"] ["list" "--root" root "--by"] ["--root" root "lock" "take" "x" "--why"]]]
+          (let [r (apply run-cli args)]
+            (is (= 1 (:exit r)) (str args))
+            (is (re-find #"--(by|why) needs a value" (:err r)) (str args)))))
+      (testing "help"
+        (doseq [args [["-h"] ["--json" "-h"] ["--help"] ["help"]]]
+          (is (str/starts-with? (:out (apply ok args)) "taskdock: a todo queue") (str args)))
+        (is (str/starts-with? (:out (ok "-h" "list")) "Usage: taskdock list"))
+        (is (str/starts-with? (:out (ok "list" "--help")) "Usage: taskdock list"))
+        (is (str/starts-with? (:out (ok "lock" "-h" "take")) "Usage: taskdock lock take")))
+      (testing "errors name the command words, never the flags"
+        (let [r (run-cli "--by" "alice" "frobnicate" "T1")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "unknown command: frobnicate. ")))
+        (is (str/includes? (:err (run-cli "-q" "lock" "--json" "frob")) "unknown command: lock frob. "))
+        (is (str/includes? (:err (run-cli "--by" "alice")) "no command given"))
+        (testing "only global flags may come before the command"
+          (doseq [args [["--wait" "start" id] ["lock" "--why" "x" "take" "y"]]]
+            (let [r (apply run-cli args)]
+              (is (= 1 (:exit r)) (str args))
+              (is (str/includes? (:err r) "unknown flag before the command: --") (str args)))))))))
+
 (deftest add-and-fields
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:fields [{:name "Product" :required true :values ["web" "mobile"]}
