@@ -135,7 +135,7 @@ taskdock ticket create --title T --text-file F --item ITEM   # unrelated bug, or
 taskdock ticket assign REF USER --note "..." --item ITEM     # hand the rest on, or ask for review
 taskdock ticket status REF STATUS --item ITEM                # finished: then post the Result
 taskdock ticket note REF --text-file F --item ITEM
-taskdock ticket edit REF --text-file F --item ITEM           # the description is out of date (Jira, Redmine)
+taskdock ticket edit REF --text-file F --item ITEM           # the description is out of date (Jira, Redmine, GitHub)
 ```
 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by

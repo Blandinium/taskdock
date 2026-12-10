@@ -851,6 +851,54 @@
               (is (= 0 (:exit r)) (pr-str r))
               (is (= (adf/markdown->adf "Done in **ci**.") (:comment @state))))))))))
 
+(defn- github-edit-handler
+  "A GitHub issue alice/project#42 whose title and body can be read and patched. The saved body
+  has CRLF line breaks, as after an edit in GitHub's web UI."
+  [state {:keys [uri method json]}]
+  (let [path "/repos/alice/project/issues/42"
+        issue #(assoc (select-keys @state [:title :body]) :number 42 :state "open"
+                      :html_url "https://example.com/alice/project/issues/42")]
+    (cond
+      (and (= method :get) (= uri path)) [200 (issue)]
+      (and (= method :patch) (= uri path))
+      (do (swap! state update :patches (fnil conj []) json)
+          (swap! state merge (cond-> (select-keys json [:title])
+                               (contains? json :body)
+                               (assoc :body (str/replace (:body json) "\n" "\r\n"))))
+          [200 (issue)])
+      :else [404 {:message "Not Found"}])))
+
+(deftest github-edit
+  (tu/with-isolated-config
+    (let [state (atom {:title "Old title" :body "Old\r\ntext"})]
+      (tu/with-fake-server [srv #(github-edit-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :github :base-url (:url srv)
+                                                    :repo "alice/project"}}})
+              id (claim root "#42" ["ticket-update" "Edit #42"])
+              text "## Goal\n\nSee **#7**."
+              args ["edit" "#42" "--title" "New title" "--text" text "--item" id]]
+          (testing "the draft shows the old and the new text and writes nothing"
+            (let [{:keys [exit out]} (apply ticket root args)]
+              (is (= 0 exit))
+              (is (str/includes? out "Title: Old title -> New title"))
+              (is (str/includes? out "Current description:\nOld\ntext"))
+              (is (str/includes? out (str "New description:\n" text)))
+              (is (nil? (:patches @state)))))
+          (testing "apply sends the text as it is"
+            (let [r (apply ticket root (concat args ["--apply"]))]
+              (is (= 0 (:exit r)) (pr-str r))
+              (is (str/includes? (:out r) "alice/project#42 edited: "))
+              (is (= [{:title "New title" :body text}] (:patches @state)))))
+          (testing "the same text again is a no-op, though GitHub stored CRLF"
+            (let [{:keys [exit out]} (apply ticket root (concat args ["--apply"]))]
+              (is (= 0 exit))
+              (is (str/includes? out "Nothing to do"))
+              (is (= 1 (count (:patches @state))))))
+          (testing "a title alone leaves the body"
+            (let [r (ticket root "edit" "#42" "--title" "Third" "--item" id "--apply")]
+              (is (= 0 (:exit r)) (pr-str r))
+              (is (= {:title "Third"} (last (:patches @state)))))))))))
+
 (deftest edit-needs-an-adapter-that-supports-it
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config cfg})]

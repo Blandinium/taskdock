@@ -1,5 +1,6 @@
 (ns taskdock.tickets.github
-  "GitHub issues adapter for reading issues and planning, applying and verifying issue writes.
+  "GitHub issues adapter for reading issues and planning, applying and verifying issue writes
+  (create, note, edit, status, assign).
   Auth: a bearer token (a fine-grained or classic personal access token);
   without one, public repos are read anonymously, with GitHub's low rate limit.
 
@@ -160,6 +161,26 @@
     {:before (not-empty (str/join ", " current)) :after (first next-users) :noop? noop?
      :body {:assignees next-users}}))
 
+(defn- lf
+  "s with LF line breaks. Issue bodies edited in GitHub's web UI are stored with CRLF."
+  [s]
+  (str/replace (str s) #"\r\n?" "\n"))
+
+(defn- edit-plan
+  "Plan a new title (new-title) and/or a new body (text), sent as it is. A field that is not
+  given, or already has that value, is not sent; with neither to send the plan is a no-op. Line
+  endings do not count as a change (see lf)."
+  [{:keys [new-title text]} issue]
+  (let [title? (and new-title (not= new-title (:title issue)))
+        text? (and text (not= (lf text) (lf (:body issue))))
+        body (cond-> {}
+               title? (assoc :title new-title)
+               text? (assoc :body text))]
+    (cond-> {:before-title (:title issue) :before-text (lf (:body issue))
+             :body body :noop? (empty? body)}
+      title? (assoc :after-title new-title)
+      text? (assoc :after-text text))))
+
 (defn- plan-write [cfg c {:keys [op ref project type labels target] :as req}]
   (if (= :create op)
     (let [repo (or project (get-in cfg [:create :project]) (:repo cfg))]
@@ -177,6 +198,7 @@
       (merge req {:ref (str repo "#" num) :title (:title issue) :issue parsed}
              (case op
                :note {}
+               :edit (edit-plan req issue)
                :status (status-plan cfg issue target)
                :assign (assign-plan cfg c repo issue target))))))
 
@@ -203,6 +225,10 @@
           :create (when (and (= title (:title issue)) (= (or text "") (or (:body issue) ""))
                              (set/subset? (set (map fold labels)) (set (map fold (label-names issue)))))
                     result)
+          ;; Only the fields sent are checked; the body compares without line endings.
+          :edit (when (and (or (not (contains? body :title)) (= (:title body) (:title issue)))
+                           (or (not (contains? body :body)) (= (lf (:body body)) (lf (:body issue)))))
+                  result)
           :assign (when (= (mapv fold (:assignees body)) (mapv fold (assignees issue)))
                     (assoc result :assignee (first (assignees issue))))
           :status (when (and (= expected-state (:state issue))
@@ -216,6 +242,7 @@
   (let [c (delay (client cfg))
         default-repo (:repo cfg)]
     {:kind :github
+     :ops #{:create :note :edit :status :assign}
      :search (fn [q _opts] (mapv ->ticket (search-issues @c (str q))))
      :mine (fn [_opts] (mapv ->ticket (search-issues @c "is:issue is:open assignee:@me")))
      :get-tickets (fn [ids]
