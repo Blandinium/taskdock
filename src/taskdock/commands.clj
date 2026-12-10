@@ -591,7 +591,8 @@
                                         (item/set-field doc "Waits on" v)))})
         v (item/field (:doc it) "Waits on")]
     (let [all (files/load-all ws)] (cycle-warnings! all (lookup ctx ws all)))
-    {:text v :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
+    ;; Like every command that changes an item, print its path; --json keeps the new value.
+    {:text (:path it) :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
 
 (defn- check-refs-exist!
   "With a ticket system or git host configured (and without -q), ask it about each new ref:
@@ -633,7 +634,8 @@
                                                           (vec cur) (concat ts ms))]
                                           (item/set-field doc "Related" (str/join ", " new) {:after "Added"})))})
           v (item/field (:doc it) "Related")]
-      {:text v :data {:id id :related v :path (:path it)}})))
+      ;; Print the path like every changing command; --json keeps the new Related value.
+      {:text (:path it) :data {:id id :related v :path (:path it)}})))
 
 (defn set-field
   "Set an extra field: `taskdock set ID NAME VALUE`."

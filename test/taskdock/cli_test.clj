@@ -52,12 +52,16 @@
   (tu/with-isolated-config
     (let [root (tu/make-ws)
           a (add! root "a") b (add! root "b") c (add! root "c (9.1)")]
-      (is (= "T1" (:out (run-cli "depend" "--root" root b "--on" a))))
+      ;; Like every changing command, depend and link print the item's path; --json has the value.
+      (is (str/ends-with? (:out (run-cli "depend" "--root" root b "--on" a)) "open/T2.md"))
+      (is (= "T1" (:value (json/parse-string (:out (run-cli "depend" "--root" root b "--on" a "--json")) true))))
       (is (= 1 (:exit (run-cli "depend" "--root" root b "--on" "T99"))) "refuses ids that do not exist")
       (let [r (run-cli "depend" "--root" root a "--on" b)]
         (is (str/includes? (:err r) "cycle T1 -> T2 -> T1")))
       (run-cli "depend" "--root" root a "--off" b)
-      (is (= "PROJ-1, server!12" (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--mr" "server!12" "--ticket" "PROJ-1"))))
+      (is (str/ends-with? (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--mr" "server!12" "--ticket" "PROJ-1")) "open/T1.md"))
+      (is (= "PROJ-1, server!12" (:related (json/parse-string (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--json")) true)))
+          "no duplicates; --json keeps the new Related")
       (is (= 1 (:exit (run-cli "link" "--root" root a "--mr" "not a ref"))))
       (let [r (run-cli "next" "--root" root "-n" "5" "--skip-version" "9.1")]
         (is (= ["T1"] (map #(first (str/split % #"\s+")) (str/split-lines (:out r)))))
