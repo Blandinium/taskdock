@@ -73,6 +73,21 @@ holds and how it fits in; every public function has a docstring. Inside function
 why: races, platform quirks, the order of steps, anything a reader would otherwise have to work
 out. New code follows the same style.
 
+## Constraints
+
+- Babashka only: no JVM build, Python, Node, or shell scripts with logic. Use what bb ships
+  (`babashka.fs`, `babashka.process`, `babashka.cli`, `babashka.http-client`, `cheshire`,
+  `org.httpkit.server` in tests). No pods at run time; `bb lint` may use the clj-kondo pod.
+- Linux, macOS and Windows: build paths with `babashka.fs`, never with string `/`; expand `~`
+  yourself; check process liveness with `ProcessHandle/of`. The only outside tools are the
+  native file watchers named above.
+- One filesystem: a workspace and its locks folder (and every workspace sharing it) must be on
+  one volume; refuse with exit 4 otherwise.
+- Secrets: tokens and auth emails come from files, commands or env vars, never argv. Never print
+  or log them, or request bodies.
+- Output for agents: short, one line per thing, stable columns. Errors go to stderr with the
+  documented exit codes.
+
 ## Invariants: never break these
 
 - Every state change is one atomic rename (`fsx/move!`); every rewrite is a temp file plus an
