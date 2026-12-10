@@ -352,3 +352,269 @@
         (is (str/includes? msg "cannot reach"))
         (is (not (str/includes? msg token)))
         (is (not (str/includes? msg email)))))))
+
+(defn- jira-workflow-handler
+  "Fake Jira Cloud/DC handler supporting issue read, transitions, project statuses, assignable search, assignee, and comments."
+  [state r]
+  (let [{:keys [uri method json query]} r
+        params (tu/query-params query)]
+    (swap! state update :calls (fnil conj []) {:method method :uri uri :params params :json json})
+    (cond
+      (re-matches #"/rest/api/[23]/myself" uri)
+      [200 (:myself @state)]
+
+      (re-matches #"/rest/api/[23]/issue/PROJ-1/transitions" uri)
+      (if (= method :get)
+        [200 {:transitions (:transitions @state)}]
+        (let [tid (get-in json [:transition :id])
+              tr (some #(when (= tid (:id %)) %) (:transitions @state))]
+          (swap! state assoc :last-transition json)
+          (when tr
+            (swap! state assoc :status (get-in tr [:to :name])))
+          [204 ""]))
+
+      (re-matches #"/rest/api/[23]/project/PROJ/statuses" uri)
+      [200 (:project-statuses @state)]
+
+      (re-matches #"/rest/api/[23]/user/assignable/search" uri)
+      [200 (:assignable @state)]
+
+      (re-matches #"/rest/api/[23]/issue/PROJ-1/assignee" uri)
+      (do
+        (swap! state assoc :last-assignee json)
+        (let [id (or (:accountId json) (:name json))
+              matched (when id
+                        (some #(when (= id (or (:accountId %) (:name %))) %)
+                              (:all-users @state)))]
+          (swap! state assoc :assignee matched))
+        [204 ""])
+
+      (re-matches #"/rest/api/[23]/issue/PROJ-1/comment" uri)
+      (if (:fail-comment? @state)
+        [500 {:errorMessages ["comment service down"]}]
+        (do
+          (swap! state assoc :comment (:body json))
+          [201 {:id "123"}]))
+
+      (re-matches #"/rest/api/[23]/issue/PROJ-1/comment/123" uri)
+      [200 {:id "123"
+            :body (if (str/starts-with? uri "/rest/api/3/")
+                    (jira/text->adf (or (:comment-plain @state) "Ready"))
+                    (:comment @state))}]
+
+      (re-matches #"/rest/api/[23]/issue/PROJ-1" uri)
+      [200 {:key "PROJ-1"
+            :fields (cond-> {:project {:key "PROJ"}
+                             :summary "Example"
+                             :status {:name (:status @state)}}
+                      (:assignee @state) (assoc :assignee (:assignee @state)))}]
+
+      :else [404 {:message "not found"}])))
+
+(deftest jira-status-transitions
+  (doseq [deployment [:cloud :datacenter]]
+    (tu/with-isolated-config
+      (let [state (atom {:status "To Do"
+                         :transitions [{:id "21" :name "Start Progress"
+                                        :to {:id "3" :name "In Progress"}
+                                        :fields {}}
+                                       {:id "31" :name "Resolve"
+                                        :to {:id "5" :name "Done"}
+                                        :fields {:resolution {:required true
+                                                              :name "Resolution"
+                                                              :allowedValues [{:name "Done"} {:name "Fixed"}]}}}
+                                       {:id "41" :name "Block"
+                                        :to {:id "6" :name "Blocked"}
+                                        :fields {:customfield_10010 {:required true :name "Blocker Reason"}}}]
+                         :project-statuses [{:name "Task"
+                                             :statuses [{:name "To Do"} {:name "In Progress"}
+                                                        {:name "Done"} {:name "Blocked"} {:name "Closed"}]}]})]
+        (tu/with-fake-server [srv #(jira-workflow-handler state %)]
+          (let [cfg {:tickets {:adapter :jira :base-url (:url srv) :deployment deployment
+                               :statuses {"wip" "In Progress" "done" "Done"}
+                               :resolutions {"done" "Done"}}}
+                root (tu/make-ws {:config cfg})
+                id (claim root "PROJ-1" ["ticket-update" "Update status"])]
+            (testing "draft sends no POST and transition succeeds via alias without /project/*/statuses"
+              (let [d (ticket root "status" "PROJ-1" "wip" "--item" id)]
+                (is (= 0 (:exit d)))
+                (is (str/includes? (:out d) "To Do -> In Progress"))
+                (is (empty? (filter #(= :post (:method %)) (:calls @state)))))
+              (let [r (ticket root "status" "PROJ-1" "wip" "--item" id "--apply")]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (str/includes? (:out r) "PROJ-1 status: In Progress"))
+                (is (= "In Progress" (:status @state)))
+                (is (= {:transition {:id "21"}} (:last-transition @state)))
+                (is (not-any? #(str/ends-with? (:uri %) "/project/PROJ/statuses") (:calls @state)))))
+
+            (testing "already in that status writes nothing and exits 0"
+              (let [before-calls (count (:calls @state))
+                    r (ticket root "status" "PROJ-1" "in progress" "--item" id "--apply")]
+                (is (= 0 (:exit r)))
+                (is (str/includes? (:out r) "Already at In Progress"))
+                (is (= 1 (- (count (:calls @state)) before-calls)))))
+
+            (testing "missing transition for a real project status exits 4 and lists reachable statuses"
+              (let [r (ticket root "status" "PROJ-1" "Closed" "--item" id)]
+                (is (= 4 (:exit r)))
+                (is (str/includes? (:err r) "In Progress, Done, Blocked"))))
+
+            (testing "unknown status name exits 1 and lists reachable statuses"
+              (let [r (ticket root "status" "PROJ-1" "Imaginary" "--item" id)]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) "unknown Jira status: Imaginary"))
+                (is (str/includes? (:err r) "In Progress, Done, Blocked"))))
+
+            (testing "transition requiring another field exits 4 with make the change by hand"
+              (let [r (ticket root "status" "PROJ-1" "Blocked" "--item" id)]
+                (is (= 4 (:exit r)))
+                (is (str/includes? (:err r) "Blocker Reason"))
+                (is (str/includes? (:err r) "make the change by hand"))))
+
+            (testing "transition needing resolution uses :resolutions case-insensitively"
+              (let [r (ticket root "status" "PROJ-1" "done" "--item" id "--apply")]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (= {:transition {:id "31"} :fields {:resolution {:name "Done"}}}
+                       (:last-transition @state)))))
+
+            (testing "transition needing resolution without :resolutions entry exits 4 naming key and allowed values"
+              (swap! state assoc :status "To Do")
+              (let [no-res-root (tu/make-ws {:config (update cfg :tickets dissoc :resolutions)})
+                    r (ticket no-res-root "status" "PROJ-1" "Done")]
+                (is (= 4 (:exit r)))
+                (is (str/includes? (:err r) ":tickets :resolutions"))
+                (is (str/includes? (:err r) "\"Done\""))
+                (is (str/includes? (:err r) "Done, Fixed"))
+                (is (str/includes? (:err r) "make the change by hand"))))))))))
+
+(deftest jira-assign-cloud-and-datacenter
+  (doseq [deployment [:cloud :datacenter]]
+    (tu/with-isolated-config
+      (let [alice (if (= deployment :cloud)
+                    {:accountId "acc-alice" :displayName "Alice" :emailAddress "alice@example.com"}
+                    {:name "alice" :displayName "Alice" :emailAddress "alice@example.com"})
+            alice-smith (if (= deployment :cloud)
+                          {:accountId "acc-asmith" :displayName "Alice Smith" :emailAddress "asmith@example.com"}
+                          {:name "asmith" :displayName "Alice Smith" :emailAddress "asmith@example.com"})
+            bob (if (= deployment :cloud)
+                  {:accountId "acc-bob" :displayName "Bob Example" :emailAddress "bob@example.com"}
+                  {:name "bob.smith" :displayName "Bob Example" :emailAddress "bob@example.com"})
+            carol-hidden (if (= deployment :cloud)
+                           {:accountId "acc-carol" :displayName "Carol Hidden"}
+                           {:name "carol" :displayName "Carol Hidden"})
+            state (atom {:status "In Progress"
+                         :myself alice
+                         :all-users [alice alice-smith bob carol-hidden]
+                         :assignable [alice alice-smith bob carol-hidden]})]
+        (tu/with-fake-server [srv #(jira-workflow-handler state %)]
+          (let [alias-val (if (= deployment :cloud) "acc-bob" "bob.smith")
+                root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
+                                                     :deployment deployment
+                                                     :users {"bob" alias-val}}}})
+                id (claim root "PROJ-1" ["ticket-update" "Assign ticket"])]
+            (testing "none when already unassigned writes nothing"
+              (let [r (ticket root "assign" "PROJ-1" "none" "--item" id "--apply")]
+                (is (= 0 (:exit r)))
+                (is (str/includes? (:out r) "Already at none"))
+                (is (empty? (filter #(= :put (:method %)) (:calls @state))))))
+
+            (testing "me assigns via /myself with deployment-specific body"
+              (let [r (ticket root "assign" "PROJ-1" "me" "--item" id "--apply")]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (str/includes? (:out r) "PROJ-1 assignee: Alice"))
+                (is (= (if (= deployment :cloud) {:accountId "acc-alice"} {:name "alice"})
+                       (:last-assignee @state))))
+              (let [noop (ticket root "assign" "PROJ-1" "me" "--item" id "--apply")]
+                (is (= 0 (:exit noop)))
+                (is (str/includes? (:out noop) "Already at Alice"))))
+
+            (testing "alias looks up via assignable/search using query= on Cloud and username= on DC"
+              (let [n (count (:calls @state))
+                    r (ticket root "assign" "PROJ-1" "bob" "--item" id "--apply")
+                    search-call (some #(when (str/ends-with? (:uri %) "/user/assignable/search") %)
+                                      (drop n (:calls @state)))]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (str/includes? (:out r) "PROJ-1 assignee: Bob Example"))
+                (is (= (if (= deployment :cloud)
+                         {"issueKey" "PROJ-1" "query" alias-val}
+                         {"issueKey" "PROJ-1" "username" alias-val})
+                       (:params search-call)))
+                (is (= (if (= deployment :cloud) {:accountId "acc-bob"} {:name "bob.smith"})
+                       (:last-assignee @state)))))
+
+            (testing "unique name prefers whole name over part"
+              (let [r (ticket root "assign" "PROJ-1" "Alice" "--item" id "--apply")]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (= (if (= deployment :cloud) {:accountId "acc-alice"} {:name "alice"})
+                       (:last-assignee @state)))))
+
+            (testing "none unassigns with nil accountId on Cloud or nil name on DC"
+              (let [r (ticket root "assign" "PROJ-1" "none" "--item" id "--apply")]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (str/includes? (:out r) "PROJ-1 assignee: none"))
+                (is (= (if (= deployment :cloud) {:accountId nil} {:name nil})
+                       (:last-assignee @state)))))
+
+            (testing "no match exits 1"
+              (swap! state assoc :assignable [])
+              (let [r (ticket root "assign" "PROJ-1" "Zed" "--item" id)]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) "no assignable Jira user"))))
+
+            (testing "several matches exits 1 with up to ten candidates and deployment logins"
+              (let [many (mapv (fn [i]
+                                 (if (= deployment :cloud)
+                                   {:accountId (str "acc-" i) :displayName (str "User " i)
+                                    :emailAddress (when (pos? i) (str "u" i "@example.com"))}
+                                   {:name (str "user" i) :displayName (str "User " i)}))
+                               (range 12))]
+                (swap! state assoc :assignable many)
+                (let [r (ticket root "assign" "PROJ-1" "User" "--item" id)]
+                  (is (= 1 (:exit r)))
+                  (is (str/includes? (:err r) "12 total"))
+                  (is (not (str/includes? (:err r) "User 10")))
+                  (if (= deployment :cloud)
+                    (do (is (str/includes? (:err r) "User 0 (acc-0)"))
+                        (is (str/includes? (:err r) "User 1 (u1@example.com)")))
+                    (is (str/includes? (:err r) "User 0 (user0)"))))))
+
+            (testing "Cloud user without email displays accountId in candidates and assigns by accountId"
+              (when (= deployment :cloud)
+                (swap! state assoc :assignable [carol-hidden
+                                                {:accountId "acc-carol2" :displayName "Carol Two"}])
+                (let [ambig (ticket root "assign" "PROJ-1" "Carol" "--item" id)]
+                  (is (= 1 (:exit ambig)))
+                  (is (str/includes? (:err ambig) "Carol Hidden (acc-carol)"))
+                  (is (str/includes? (:err ambig) "Carol Two (acc-carol2)")))
+                (swap! state assoc :assignable [carol-hidden])
+                (let [ok (ticket root "assign" "PROJ-1" "Carol Hidden" "--item" id "--apply")]
+                  (is (= 0 (:exit ok)) (pr-str ok))
+                  (is (= {:accountId "acc-carol"} (:last-assignee @state))))))))))))
+
+(deftest jira-status-and-assign-with-note
+  (tu/with-isolated-config
+    (let [alice {:accountId "acc-alice" :displayName "Alice" :emailAddress "alice@example.com"}
+          state (atom {:status "To Do"
+                       :myself alice
+                       :all-users [alice]
+                       :transitions [{:id "21" :name "Start" :to {:id "3" :name "In Progress"} :fields {}}]
+                       :comment-plain "Starting work"})]
+      (tu/with-fake-server [srv #(jira-workflow-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
+                                                   :deployment :cloud}}})
+              id (claim root "PROJ-1" ["ticket-update" "Update"] ["ticket-note" "Comment"])]
+          (testing "status --note applies transition first then comment"
+            (let [r (ticket root "status" "PROJ-1" "In Progress" "--note" "Starting work"
+                            "--item" id "--apply")]
+              (is (= 0 (:exit r)) (pr-str r))
+              (is (str/includes? (:out r) "PROJ-1 status: In Progress"))
+              (is (str/includes? (:out r) "#comment-123"))
+              (is (= [:post :post] (mapv :method (filter #(#{:post :put} (:method %)) (:calls @state)))))))
+          (testing "assign --note makes the change and reports failure if comment fails"
+            (swap! state assoc :fail-comment? true)
+            (let [r (ticket root "assign" "PROJ-1" "me" "--note" "Taking this"
+                            "--item" id "--apply")]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "change was made"))
+              (is (str/includes? (:err r) "comment failed"))
+              (is (= ["status" "note" "assign"] (mapv #(get-in % [:change :op]) (audit root)))))))))))

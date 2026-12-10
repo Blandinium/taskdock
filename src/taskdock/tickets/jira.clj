@@ -1,11 +1,13 @@
 (ns taskdock.tickets.jira
-  "Jira adapter: ticket reads, and planning, creating and verifying issues and comments.
+  "Jira adapter: ticket reads and writes (create, note, status transitions, and assign).
 
-  Jira Cloud and Jira Data Center differ in auth and in the search call:
+  Jira Cloud and Jira Data Center differ in auth, search, and user fields:
   - Cloud: Basic auth `email:api-token`; search is `POST /rest/api/3/search/jql`, paged with
-    `nextPageToken` (the old `/rest/api/3/search` with `startAt` is gone from Cloud).
+    `nextPageToken` (the old `/rest/api/3/search` with `startAt` is gone from Cloud). Users are
+    identified by `accountId` and searched via `query=`.
   - Data Center: a bearer token (personal access token); search is `POST /rest/api/2/search`,
-    paged with `startAt` and `total`.
+    paged with `startAt` and `total`. Users are identified by `name` and searched via
+    `username=`.
   `:deployment :cloud | :datacenter` in `:tickets` picks one; without it, an email (or
   `:email-cmd`) or an `*.atlassian.net` URL means Cloud."
   (:require [clojure.string :as str]
@@ -169,7 +171,201 @@
           types
           (recur next-start types))))))
 
-(defn- plan-write [cfg c {:keys [op ref project type] :as req}]
+(defn- get-issue!
+  "Fetch one raw Jira issue by key, failing with exit 1 if Jira says it does not exist."
+  [cfg c k]
+  (try
+    (http/json! c {:path (str (api cfg) "/issue/" (http/enc k))
+                   :query {:fields (str/join "," (conj fields "project"))}})
+    (catch Exception e
+      (if (http/not-found? e)
+        (u/fail! u/exit-error (str "Jira ticket not found: " k))
+        (throw e)))))
+
+(defn- ci-get
+  "Look up k in m matching keys case-insensitively (strings or keywords)."
+  [m k]
+  (when (and (map? m) k)
+    (let [needle (str/lower-case (str/trim (str k)))]
+      (some (fn [[mk mv]]
+              (when (= needle (str/lower-case (if (keyword? mk) (name mk) (str mk))))
+                mv))
+            m))))
+
+(defn- issue-transitions
+  "Transitions currently available for Jira issue ref, including field metadata."
+  [cfg c ref]
+  (:transitions (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref) "/transitions")
+                               :query {:expand "transitions.fields"}})))
+
+(defn- project-status-names
+  "All status names configured across issue types in project."
+  [cfg c project]
+  (->> (http/json! c {:path (str (api cfg) "/project/" (http/enc project) "/statuses")})
+       (mapcat :statuses)
+       (keep :name)
+       distinct
+       vec))
+
+(defn- plan-status
+  "Validate and plan a Jira status transition, checking aliases, reachability, and resolutions."
+  [cfg c ref target]
+  (when (str/blank? (str target))
+    (u/fail! u/exit-error "status name is required"))
+  (let [issue (get-issue! cfg c ref)
+        title (get-in issue [:fields :summary])
+        current (get-in issue [:fields :status :name])
+        desired (str/trim (str (or (ci-get (:statuses cfg) target) target)))
+        project (or (get-in issue [:fields :project :key])
+                    (first (str/split (or (:key issue) ref) #"-")))]
+    ;; Check current status before /transitions: Jira workflows normally omit self-transitions.
+    (if (and current (= (str/lower-case current) (str/lower-case desired)))
+      {:op :status :ref ref :title title :before current :after current :noop? true}
+      (let [transitions (issue-transitions cfg c ref)
+            reachable (->> transitions (keep #(get-in % [:to :name])) distinct vec)
+            tr (some #(when (= (str/lower-case desired)
+                               (str/lower-case (str (get-in % [:to :name]))))
+                        %)
+                     transitions)]
+        (when-not tr
+          ;; Query project statuses only when no transition matches, to distinguish an
+          ;; unreachable real status (exit 4) from an unknown status name (exit 1).
+          (let [known? (some #(= (str/lower-case desired) (str/lower-case %))
+                             (project-status-names cfg c project))
+                avail (if (seq reachable) (str/join ", " reachable) "none")]
+            (if known?
+              (u/fail! u/exit-manual
+                       (str "no Jira transition from " current " to " desired
+                            "; reachable statuses: " avail))
+              (u/fail! u/exit-error
+                       (str "unknown Jira status: " desired
+                            "; reachable statuses: " avail)))))
+        (let [target-name (get-in tr [:to :name])
+              req-fields (filter (fn [[_ meta]] (:required meta)) (:fields tr))
+              other-req (remove (fn [[k _]] (= :resolution k)) req-fields)]
+          (when (seq other-req)
+            (let [names (map (fn [[k meta]] (or (:name meta) (name k))) other-req)]
+              (u/fail! u/exit-manual
+                       (str "Jira transition to " target-name " requires fields ("
+                            (str/join ", " names) "); make the change by hand"))))
+          (let [needs-res? (boolean (some (fn [[k _]] (= :resolution k)) req-fields))
+                resolution (when needs-res? (ci-get (:resolutions cfg) target-name))]
+            (when (and needs-res? (str/blank? (str resolution)))
+              (let [allowed (->> (get-in tr [:fields :resolution :allowedValues])
+                                 (keep :name)
+                                 vec)]
+                (u/fail! u/exit-manual
+                         (str "Jira transition to " target-name " requires a resolution; "
+                              "add " (pr-str target-name) " to :tickets :resolutions in config "
+                              "(allowed: " (if (seq allowed) (str/join ", " allowed) "none") ") "
+                              "or make the change by hand"))))
+            (cond-> {:op :status :ref ref :title title :before current :after target-name
+                     :jira-transition-id (:id tr)}
+              resolution (assoc :jira-resolution resolution))))))))
+
+(defn- jira-user-id
+  "The identifier Jira expects when assigning an issue (accountId on Cloud, name on DC)."
+  [cfg u]
+  (when u
+    (if (cloud? cfg) (:accountId u) (or (:name u) (:key u)))))
+
+(defn- jira-user-display [cfg u]
+  (when u
+    (or (not-empty (:displayName u))
+        (not-empty (:name u))
+        (jira-user-id cfg u))))
+
+(defn- user-login
+  "Login shown in candidate lists: name on DC, else emailAddress or accountId on Cloud."
+  [cfg u]
+  (if (cloud? cfg)
+    (or (not-empty (:emailAddress u)) (:accountId u))
+    (or (not-empty (:name u)) (:key u))))
+
+(defn- format-candidate [cfg u]
+  (let [login (user-login cfg u)
+        dn (:displayName u)]
+    (cond
+      (and dn login (not= dn login)) (str dn " (" login ")")
+      dn dn
+      :else (str login))))
+
+(defn- assignable-users
+  "Search assignable Jira users for ref using query= on Cloud or username= on Data Center."
+  [cfg c ref q]
+  (let [params (if (cloud? cfg) {:issueKey ref :query q} {:issueKey ref :username q})]
+    (vec (http/json! c {:path (str (api cfg) "/user/assignable/search") :query params}))))
+
+(defn- match-ci-eq [s field u]
+  (when-let [v (not-empty (str (get u field)))]
+    (= s (str/lower-case v))))
+
+(defn- match-ci-sub [s field u]
+  (when-let [v (not-empty (str (get u field)))]
+    (str/includes? (str/lower-case v) s)))
+
+(defn- resolve-assign-user
+  "Resolve USER (alias value or free-text name/email) to a single assignable Jira user."
+  [cfg c ref needle alias?]
+  (let [users (assignable-users cfg c ref needle)
+        s (str/lower-case needle)
+        matches (if alias?
+                  (or (seq (filter #(or (match-ci-eq s :accountId %)
+                                        (match-ci-eq s :name %)
+                                        (match-ci-eq s :emailAddress %))
+                                   users))
+                      (seq (filter #(match-ci-eq s :displayName %) users))
+                      (seq (filter #(match-ci-sub s :displayName %) users)))
+                  (or (seq (filter #(or (match-ci-eq s :displayName %)
+                                        (match-ci-eq s :emailAddress %))
+                                   users))
+                      (seq (filter #(or (match-ci-sub s :displayName %)
+                                        (match-ci-sub s :emailAddress %))
+                                   users))))]
+    (cond
+      (= 1 (count matches)) (first matches)
+      (empty? matches) (u/fail! u/exit-error
+                                (str "no assignable Jira user matching " (pr-str needle) " for " ref
+                                     (when (seq users)
+                                       (str "; candidates: "
+                                            (str/join ", " (map #(format-candidate cfg %) (take 10 users)))))))
+      :else (u/fail! u/exit-error
+                     (str "ambiguous Jira user " (pr-str needle) " for " ref "; candidates: "
+                          (str/join ", " (map #(format-candidate cfg %) (take 10 matches)))
+                          (when (> (count matches) 10)
+                            (str " (" (count matches) " total)")))))))
+
+(defn- plan-assign
+  "Validate and plan a Jira assignee change for none, me, alias, or user search."
+  [cfg c ref target]
+  (when (str/blank? (str target))
+    (u/fail! u/exit-error "assignee is required"))
+  (let [issue (get-issue! cfg c ref)
+        title (get-in issue [:fields :summary])
+        cur-user (get-in issue [:fields :assignee])
+        cur-id (jira-user-id cfg cur-user)
+        cur-display (jira-user-display cfg cur-user)
+        trimmed (str/trim (str target))
+        lower (str/lower-case trimmed)]
+    (if (= "none" lower)
+      (if (nil? cur-user)
+        {:op :assign :ref ref :title title :before nil :after nil :noop? true}
+        {:op :assign :ref ref :title title :before cur-display :after nil :jira-assignee-id nil})
+      (let [chosen (if (= "me" lower)
+                     (http/json! c {:path (str (api cfg) "/myself")})
+                     (if-let [alias-val (ci-get (:users cfg) trimmed)]
+                       (resolve-assign-user cfg c ref (str/trim (str alias-val)) true)
+                       (resolve-assign-user cfg c ref trimmed false)))
+            next-id (jira-user-id cfg chosen)
+            next-display (jira-user-display cfg chosen)]
+        (when (str/blank? (str next-id))
+          (u/fail! u/exit-error (str "Jira user has no assignable id for " ref)))
+        (if (= cur-id next-id)
+          {:op :assign :ref ref :title title :before cur-display :after cur-display :noop? true}
+          {:op :assign :ref ref :title title :before cur-display :after next-display
+           :jira-assignee-id next-id})))))
+
+(defn- plan-write [cfg c {:keys [op ref project type target] :as req}]
   (case op
     :note (let [ticket (get-one cfg c ref)]
             (when (:missing ticket)
@@ -185,46 +381,71 @@
                                    "Jira issue type is required: pass --type or set :tickets :create :type in the config")
                               "; valid types: " (if (seq names) (str/join ", " names) "none"))))
               (assoc req :type (:name chosen) :jira-type-id (:id chosen)))
-    (u/fail! u/exit-error (str "Jira does not yet support " (name op)))))
+    :status (plan-status cfg c ref target)
+    :assign (plan-assign cfg c ref target)
+    (u/fail! u/exit-error (str "Jira does not support " (name op)))))
 
 (defn- jira-text [cfg text]
   (if (cloud? cfg) (text->adf text) text))
 
-(defn- apply-write [cfg c {:keys [op ref text project title labels jira-type-id]}]
+(defn- apply-write [cfg c {:keys [op ref text project title labels jira-type-id
+                                  jira-transition-id jira-resolution jira-assignee-id]}]
   (case op
     :note (let [comment (http/json! c {:method :post
                                        :path (str (api cfg) "/issue/" (http/enc ref) "/comment")
                                        :body {:body (jira-text cfg text)}})]
             {:ref ref :comment-id (:id comment)})
-     :create (let [issue (http/json! c {:method :post :path (str (api cfg) "/issue")
-                                        :body {:fields (cond-> {:project {:key project}
-                                                                :issuetype {:id jira-type-id}
-                                                                :summary title
-                                                                :description (jira-text cfg text)}
-                                                         (seq labels) (assoc :labels labels))}})]
-              {:ref (:key issue)})))
+    :create (let [issue (http/json! c {:method :post :path (str (api cfg) "/issue")
+                                       :body {:fields (cond-> {:project {:key project}
+                                                               :issuetype {:id jira-type-id}
+                                                               :summary title
+                                                               :description (jira-text cfg text)}
+                                                        (seq labels) (assoc :labels labels))}})]
+              {:ref (:key issue)})
+    :status (do
+              (http/json! c {:method :post
+                             :path (str (api cfg) "/issue/" (http/enc ref) "/transitions")
+                             :body (cond-> {:transition {:id jira-transition-id}}
+                                     jira-resolution (assoc :fields {:resolution {:name jira-resolution}}))})
+              {:ref ref})
+    :assign (do
+              (http/json! c {:method :put
+                             :path (str (api cfg) "/issue/" (http/enc ref) "/assignee")
+                             :body (if (cloud? cfg)
+                                     {:accountId jira-assignee-id}
+                                     {:name jira-assignee-id})})
+              {:ref ref})))
 
-(defn- verify-write [cfg c {:keys [op text]} {:keys [ref comment-id]}]
-  (when (and ref (or (= op :create) comment-id))
+(defn- verify-write [cfg c {:keys [op text after jira-assignee-id]} {:keys [ref comment-id]}]
+  (when (and ref (or (not= op :note) comment-id))
     (let [url (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" ref)]
       (case op
         :create (let [issue (get-one cfg c ref)]
                   (when (and (not (:missing issue)) (= ref (:id issue)))
                     {:ref ref :url url}))
-         :note (let [comment (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref)
-                                                        "/comment/" (http/enc comment-id))})
-                     body (:body comment)]
-                 (when (and (= (str comment-id) (str (:id comment)))
-                            ;; Jira Cloud can normalize the ADF without changing the saved text.
-                            (if (cloud? cfg)
-                              (= (str/replace text "\r\n" "\n") (adf->text body))
-                              (= text body)))
+        :note (let [comment (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref)
+                                                       "/comment/" (http/enc comment-id))})
+                    body (:body comment)]
+                (when (and (= (str comment-id) (str (:id comment)))
+                           ;; Jira Cloud can normalize the ADF without changing the saved text.
+                           (if (cloud? cfg)
+                             (= (str/replace text "\r\n" "\n") (adf->text body))
+                             (= text body)))
                   {:ref ref :comment-id comment-id
                    :url (str url "?focusedCommentId=" (http/enc comment-id)
-                             "#comment-" (http/enc comment-id))}))))))
+                             "#comment-" (http/enc comment-id))}))
+        :status (let [issue (get-issue! cfg c ref)
+                      live (get-in issue [:fields :status :name])]
+                  (when (and live (= (str/lower-case (str after)) (str/lower-case (str live))))
+                    {:ref ref :url url :status live}))
+        :assign (let [issue (get-issue! cfg c ref)
+                      cur-user (get-in issue [:fields :assignee])
+                      cur-id (jira-user-id cfg cur-user)]
+                  (when (= cur-id jira-assignee-id)
+                    {:ref ref :url url :assignee (jira-user-display cfg cur-user)}))))))
 
 (defn adapter
-  "The Jira adapter for cfg: read functions and create/comment writes."
+  "The Jira adapter for cfg: read functions and create, comment, status, and assign writes."
   [cfg]
   (let [c (delay (client cfg))]
     {:kind :jira
