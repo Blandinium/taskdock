@@ -42,9 +42,11 @@
   [st] (files/state-names st (some-> st name)))
 
 (defn waits-text
-  "`T24 (done), T25 (open)` for wait-states output."
+  "Format dependencies with their phase when available, falling back to their state."
   [ws]
-  (str/join ", " (map (fn [{:keys [id state]}] (str id " (" (or (state-name state) "unknown") ")")) ws)))
+  (str/join ", " (map (fn [{:keys [id state phase]}]
+                       (str id " (" (or phase (state-name state) "unknown") ")"))
+                     ws)))
 
 ;; ------------------------------------------------------------- list
 
@@ -106,8 +108,12 @@
   (let [in-prog (filter #(= :in-progress (:state %)) items)
         ;; Phases where an agent has stopped and waits for the user.
         needs? #(#{"asking" "approval"} (:phase %))
+        ;; unmet-waits resolves moved items, so look up the phase using the resolved id.
+        waits (fn [it] (mapv (fn [{:keys [id state]}]
+                               {:id id :state (state-name state) :phase (:phase (lookup id))})
+                             (deps/unmet-waits it lookup)))
         row (fn [it] (let [pi (phase-info (:phase-line it))
-                           unmet (not-empty (deps/unmet-waits it lookup))]
+                           unmet (not-empty (waits it))]
                        (cond-> {:id (:id it) :workspace (:workspace it) :title (:title it)
                                 :phase (or (:phase it) "-") :age (phase-age it)
                                 :by (:claimed-by it)
@@ -130,11 +136,11 @@
                   (filter #(deps/ready? % lookup) items))
      :waiting (vec (keep (fn [it]
                            (when (#{:open :blocked} (:state it))
-                             (let [unmet (deps/unmet-waits it lookup)]
+                             (let [unmet (waits it)]
                                (when (seq unmet)
                                  {:id (:id it) :workspace (:workspace it) :title (:title it)
                                   :state (state-name (:state it))
-                                  :waits (mapv (fn [w] {:id (:id w) :state (state-name (:state w))}) unmet)}))))
+                                  :waits unmet}))))
                          items))
      :blocked (mapv (fn [it] {:id (:id it) :workspace (:workspace it) :title (:title it)
                               :blocked-by (:blocked-by it)
@@ -179,8 +185,7 @@
                                 (seq (:resources %)) (conj (str "resources: " (str/join ", " (:resources %)))))
                              rows))
     :waiting (with-notes (mapv (juxt :id :title) rows)
-                         (mapv #(vector (str "waits on " (str/join ", " (map (fn [w] (str (:id w) " (" (:state w) ")")) (:waits %)))))
-                               rows))
+                         (mapv progress-notes rows))
     :blocked (with-notes (mapv (juxt :id :title) rows)
                          (mapv #(cond-> []
                                   (:blocked-by %) (conj (:blocked-by %))

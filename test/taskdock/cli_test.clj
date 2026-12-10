@@ -190,6 +190,29 @@
         (is (re-find #"staging-1\s+T3" out)))
       (is (= "NEEDS YOU (1)" (first (str/split-lines (:out (run-cli "status" "--root" root "--section" "needs-you")))))))))
 
+(deftest status-dependency-phases
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          _ (doseq [title ["asking" "claimed" "open" "done"]] (add! root title))
+          waiting (add! root "waiting" "--waits-on" "T1,T2,T3,T4")
+          needs-you (add! root "needs you" "--waits-on" "T1,T2,T3,T4")
+          working (add! root "working" "--waits-on" "T1,T2,T3,T4")
+          expected [{:id "T1" :state "in-progress" :phase "asking"}
+                    {:id "T2" :state "in-progress" :phase nil}
+                    {:id "T3" :state "open" :phase nil}]]
+      (doseq [id ["T1" "T2" needs-you working]]
+        (is (zero? (:exit (run-cli "claim" "--root" root id "--by" "s-1")))))
+      (doseq [id ["T1" needs-you]]
+        (is (zero? (:exit (run-cli "ask" "--root" root id "--by" "s-1" "--note" "which branch?")))))
+      (is (zero? (:exit (run-cli "done" "--root" root "T4" "--result" "finished"))))
+      (doseq [[section id] [[:waiting waiting] [:needs-you needs-you] [:in-progress working]]]
+        (let [args ["status" "--root" root "-q" "--section" (name section)]
+              out (:out (apply run-cli args))
+              rows (get (json/parse-string (:out (apply run-cli (conj args "--json"))) true) section)]
+          (is (str/includes? out "waits on T1 (asking), T2 (in-progress), T3 (open)"))
+          (is (not (str/includes? out "T4 (")))
+          (is (= expected (:waits (first (filter #(= id (:id %)) rows))))))))))
+
 (deftest import-copies-or-nothing
   (tu/with-isolated-config
     (let [src (tu/make-ws) dst (tu/make-ws)]
