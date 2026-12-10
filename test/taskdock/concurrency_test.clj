@@ -57,6 +57,7 @@
             (is (zero? (:exit r)) (:err r))
             (is (< ms limit) (str "woke after " ms " ms"))
             (is (str/includes? (:err r) "waiting for staging-2:"))
+            (is (re-find #"(?m)^waited \d+s for staging-1, staging-2$" (:err r)) "how long it took")
             (is (= ["staging-1" "staging-2"] (lock/lock-names (fs/path root "locks"))))
             (is (= "waiter-1" (:holder (lock/read-lock (fs/path root "locks") "staging-2"))))))))))
 

@@ -278,20 +278,28 @@
 (defn take-locks!
   "lock/take! for a session, with the fair queue and keep-place: the first queue time of this
   wait is stored in the session file the first time it has to wait, reused when it runs again
-  after a --timeout, and cleared once it holds the locks. on-wait is called besides the printer."
+  after a --timeout, and cleared once it holds the locks. on-wait is called besides the printer.
+  A wait that had to wait ends with `waited 5s for checkout` on stderr, before the caller
+  prints `locked:`, so the log shows how long it took."
   [ws by names body {:keys [wait timeout-ms on-wait key]}]
   (let [fair (fair? ws)
         stored (when (and wait fair) (session/queue-since by key))
         since (or stored (u/epoch-ms))
+        waited? (atom false)
         r (lock/take! (:locks-dir ws) names body
                       {:wait wait :timeout-ms timeout-ms :fair fair :since-ms since
                        :on-wait (fn [r]
+                                  (reset! waited? true)
                                   (when (and wait fair (not stored))
                                     (session/set-queue-since! by key since))
                                   (wait-printer r)
                                   (when on-wait (on-wait r)))})]
     (when (and (:ok r) wait fair)
       (session/clear-queue-since! by key))
+    ;; Counted from the first queue time, so a wait run again after --timeout reports its
+    ;; whole wait, not only the last run.
+    (when (and (:ok r) (or @waited? stored))
+      (u/warn! (str "waited " (u/fmt-wait (- (u/epoch-ms) since)) " for " (str/join ", " (:taken r)))))
     r))
 
 (defn- mine

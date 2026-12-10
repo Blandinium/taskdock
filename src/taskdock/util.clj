@@ -73,6 +73,15 @@
       ;; Past a day, minutes are noise: show days and hours.
       :else (format "%dd%02dh" (quot mins (* 24 60)) (quot (rem mins (* 24 60)) 60)))))
 
+(defn fmt-wait
+  "Milliseconds as `5s`, `3m12s`, `1h05m`: how long a lock wait took."
+  [ms]
+  (let [secs (quot (max 0 (long ms)) 1000)]
+    (cond
+      (< secs 60) (str secs "s")
+      (< secs 3600) (format "%dm%02ds" (quot secs 60) (rem secs 60))
+      :else (fmt-age (quot secs 60)))))
+
 (defn age-since
   "Age of a `YYYY-MM-DD HH:MM` stamp, formatted; `?` if it does not parse."
   [stamp]
