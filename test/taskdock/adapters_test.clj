@@ -152,7 +152,7 @@
   (tu/with-fake-server [srv (fn [r]
                               (case (:uri r)
                                 "/repos/acme/app/issues/5" [200 {:number 5 :title "Bug" :state "open" :comments 2
-                                                                 :repository_url (str "https://api.github.com/repos/acme/app")
+                                                                 :repository_url "https://api.github.com/repos/acme/app"
                                                                  :html_url "https://github.com/acme/app/issues/5"
                                                                  :milestone {:title "9.1"}}]
                                 "/repos/acme/app/issues/5/comments" [200 [{:user {:login "bob"} :created_at "2026-12-02T10:00:00Z"}]]

@@ -1,6 +1,6 @@
 (ns taskdock.lock-test
   (:require [babashka.fs :as fs]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is]]
             [taskdock.lock :as lock]
             [taskdock.test-util :as tu]))
 

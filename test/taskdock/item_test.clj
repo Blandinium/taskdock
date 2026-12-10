@@ -1,6 +1,6 @@
 (ns taskdock.item-test
   (:require [babashka.fs :as fs]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is]]
             [taskdock.item :as item]))
 
 (defn- sample [n] (slurp (str (fs/path "test" "resources" "items" n)) :encoding "UTF-8"))

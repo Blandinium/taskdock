@@ -92,7 +92,7 @@
 (deftest depend-link-next-claim
   (tu/with-isolated-config
     (let [root (tu/make-ws)
-          a (add! root "a") b (add! root "b") c (add! root "c (9.1)")]
+          a (add! root "a") b (add! root "b") _c (add! root "c (9.1)")]
       ;; Like every changing command, depend and link print the item's path; --json has the value.
       (is (str/ends-with? (:out (run-cli "depend" "--root" root b "--on" a)) "open/T2.md"))
       (is (= "T1" (:value (json/parse-string (:out (run-cli "depend" "--root" root b "--on" a "--json")) true))))
@@ -115,7 +115,7 @@
 (deftest status-sections
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
-          a (add! root "a" "--needs" "which limit" "--resources" "staging-1")
+          _a (add! root "a" "--needs" "which limit" "--resources" "staging-1")
           b (add! root "b" "--waits-on" "T1")
           _ (add! root "c")]
       (run-cli "claim" "--root" root "T3" "--by" "s-1")

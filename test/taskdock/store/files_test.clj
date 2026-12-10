@@ -1,8 +1,9 @@
 (ns taskdock.store.files-test
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is]]
             [taskdock.config :as config]
+            [taskdock.fsx :as fsx]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]))
@@ -51,23 +52,23 @@
   (tu/with-isolated-config
     (let [root (tu/make-ws)
           id (add! root "a")
-          ws (config/load-workspace root)]
+          ws (config/load-workspace root)
+          it (files/get-item! ws id)]
       ;; Another session moves the file between our read and our rename.
-      (let [it (files/get-item! ws id)]
-        (fs/move (:path it) (fs/path root "blocked" (str id ".md")))
-        (is (= :gone (taskdock.fsx/move! (:path it) (fs/path root "in-progress" (str id ".md")))))))))
+      (fs/move (:path it) (fs/path root "blocked" (str id ".md")))
+      (is (= :gone (fsx/move! (:path it) (fs/path root "in-progress" (str id ".md"))))))))
 
 (deftest lost-race-to-same-target-exits-3
   (tu/with-isolated-config
     (let [root (tu/make-ws)
           id (add! root "a")
           ws (config/load-workspace root)
-          dst (fs/path root "in-progress" (str id ".md"))]
+          dst (fs/path root "in-progress" (str id ".md"))
+          it (files/get-item! ws id)]
       ;; Another claimer renames the file to the very target we are about to use: our move sees
       ;; dst there and src gone. That is a lost race (seen on macOS), not two copies.
-      (let [it (files/get-item! ws id)]
-        (fs/move (:path it) dst)
-        (is (= :gone (taskdock.fsx/move! (:path it) dst)))))))
+      (fs/move (:path it) dst)
+      (is (= :gone (fsx/move! (:path it) dst))))))
 
 (deftest target-exists-exits-4
   (tu/with-isolated-config

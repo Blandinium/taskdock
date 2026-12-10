@@ -111,7 +111,7 @@
 
 (defn- str-vec? [x] (and (vector? x) (every? string? x)))
 (defn- opt-str? [x] (or (nil? x) (string? x)))
-(defn- regex-ok? [s] (try (re-pattern s) true (catch Exception _ false)))
+(defn- regex-ok? [s] (try (some? (re-pattern s)) (catch Exception _ false)))
 
 (def ^:private checks
   "[key-path predicate what-it-must-be]. Each check runs on the merged config, so a missing

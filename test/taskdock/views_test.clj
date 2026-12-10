@@ -1,8 +1,7 @@
 (ns taskdock.views-test
   "refs, tickets, mrs, link checks, MR states in status, the lookup cache and -q, agent spawn:
   through the CLI, against a fake Jira and a fake GitLab on localhost."
-  (:require [babashka.fs :as fs]
-            [cheshire.core :as json]
+  (:require [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
@@ -57,7 +56,7 @@
     (tu/with-fake-server [srv handler]
       (let [root (ws-with (:url srv))
             a (add! root "Fix login" "--related" "PROJ-1, server!12")
-            b (add! root "Old work" "--related" "PROJ-2")
+            _b (add! root "Old work" "--related" "PROJ-2")
             c (add! root "Speed up" "--related" "server!13")]
         (testing "refs"
           (let [r (run-cli "refs" "--root" root a)]

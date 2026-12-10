@@ -1,5 +1,5 @@
 (ns taskdock.deps-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is]]
             [taskdock.deps :as deps]))
 
 (defn- lookup [items] (let [m (into {} (map (juxt :id identity) items))] #(get m %)))

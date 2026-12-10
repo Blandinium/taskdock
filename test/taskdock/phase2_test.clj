@@ -4,10 +4,10 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [taskdock.config :as config]
             [taskdock.lock :as lock]
             [taskdock.session :as session]
-            [taskdock.test-util :as tu :refer [run-cli add!]]))
+            [taskdock.test-util :as tu :refer [run-cli add!]]
+            [taskdock.util :as u]))
 
 (defn- locks [root] (lock/lock-names (fs/path root "locks")))
 (defn- item-text [root id] (slurp (:out (run-cli "path" "--root" root id))))
@@ -245,8 +245,8 @@
       (run-cli "lock" "take" "staging-1" "--root" root "--by" "h-1")
       (fs/create-dirs q)
       ;; A live waiter (this process) and a stale one (a pid that is not running).
-      (spit (str (fs/path q "1-w-1.edn")) (pr-str {:resources ["staging-1"] :by "w-1" :host (taskdock.util/hostname) :pid (taskdock.util/pid)}))
-      (spit (str (fs/path q "2-w-2.edn")) (pr-str {:resources ["staging-1"] :by "w-2" :host (taskdock.util/hostname) :pid 999999999}))
+      (spit (str (fs/path q "1-w-1.edn")) (pr-str {:resources ["staging-1"] :by "w-1" :host (u/hostname) :pid (u/pid)}))
+      (spit (str (fs/path q "2-w-2.edn")) (pr-str {:resources ["staging-1"] :by "w-2" :host (u/hostname) :pid 999999999}))
       (is (str/includes? (:out (run-cli "doctor" "--root" root)) "stale queue entry"))
       (is (re-find #"staging-1\s+held.*1 waiting" (:out (run-cli "resources" "--root" root))))
       (is (= ["1-w-1.edn"] (tu/queue-files (fs/path root "locks"))) "the stale entry is gone")

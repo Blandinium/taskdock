@@ -1,0 +1,3 @@
+;; clj-kondo config for `bb lint`. The tools' own copied configs go to imports/ (not in git).
+{;; with-fake-server binds its first symbol to the server, as let would.
+ :lint-as {taskdock.test-util/with-fake-server clojure.core/let}}

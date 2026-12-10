@@ -111,7 +111,7 @@
   "The first prompt of a spawned session. filter-args: the --skip/--skip-version/--where flags
   as given, passed on so the session's next and claim leave the same items out."
   [ws filter-args]
-  (str "Read " (str (fs/path (:root ws) "AGENTS.md")) ", then pick up the next todo item."
+  (str "Read " (fs/path (:root ws) "AGENTS.md") ", then pick up the next todo item."
        (when (seq filter-args)
          (str " Pass these flags to taskdock next and taskdock claim: " (str/join " " filter-args) "."))))
 
@@ -137,7 +137,9 @@
 
 (def tmux-session "taskdock")
 
-(defn- run! [argv]
+(defn- sh!
+  "Run argv; exit 1 with its output when it fails."
+  [argv]
   (let [r (apply p/sh argv)]
     (when-not (zero? (:exit r))
       (u/fail! u/exit-error (str (first argv) " failed: " (str/trim (str (:err r) (:out r))))))))
@@ -161,8 +163,8 @@
         (doseq [w names]
           ;; The first window creates the detached session `taskdock`; later ones join it.
           (if (zero? (:exit (p/sh "tmux" "has-session" "-t" tmux-session)))
-            (run! (concat ["tmux" "new-window" "-d" "-t" (str tmux-session ":") "-n" w "-c" cwd] env-args argv))
-            (run! (concat ["tmux" "new-session" "-d" "-s" tmux-session "-n" w "-c" cwd] env-args argv))))
+            (sh! (concat ["tmux" "new-window" "-d" "-t" (str tmux-session ":") "-n" w "-c" cwd] env-args argv))
+            (sh! (concat ["tmux" "new-session" "-d" "-s" tmux-session "-n" w "-c" cwd] env-args argv))))
         (concat (map #(str "started " % " in tmux session " tmux-session) names)
                 [(str "attach: tmux attach -t " tmux-session)]))
 

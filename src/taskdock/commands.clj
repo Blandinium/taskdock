@@ -314,7 +314,7 @@
   - Holding some but not all: with --wait that would hold some while waiting for others, the
     one thing that can deadlock; refuse (exit 1). Without --wait, take the rest.
   - While waiting: phase waiting-locks, the note names what it waits for."
-  [ctx ws it by {:keys [wait timeout-ms why]}]
+  [ws it by {:keys [wait timeout-ms why]}]
   (let [id (:id it)
         names (config/check-resources! ws (:resources it))
         held (mine ws by)
@@ -386,7 +386,7 @@
           (let [it (claim-one! ws id by)]
             (if-not start?
               (ok it nil)
-              (let [r (start-item! ctx ws it by wo)]
+              (let [r (start-item! ws it by wo)]
                 (cond
                   (:ok r) (ok it r)
                   ;; A --timeout waiter keeps its claim (and its place in the queue): the next
@@ -404,7 +404,7 @@
                                            (if (= u/exit-conflict (u/exit-code e)) nil (throw e))))]
                         (if-not start?
                           (ok it nil)
-                          (let [r (start-item! ctx ws it by (dissoc wo :wait :timeout-ms))]
+                          (let [r (start-item! ws it by (dissoc wo :wait :timeout-ms))]
                             (if (:ok r)
                               (ok it r)
                               (do (give-back! ws (:id it))
@@ -430,7 +430,7 @@
         by (session! ctx)
         wo (wait-opts ctx)
         it (in-progress-of! ctx ws by "start")
-        r (start-item! ctx ws it by wo)]
+        r (start-item! ws it by wo)]
     (if (:ok r)
       {:text (locked-text it r) :data {:id (:id it) :path (:path (:item r)) :locked (:taken r)}}
       (not-locked (:id it) r))))

@@ -1,6 +1,6 @@
 (ns taskdock.config-test
   (:require [babashka.fs :as fs]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is]]
             [taskdock.config :as config]
             [taskdock.test-util :as tu]))
 
