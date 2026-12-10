@@ -9,7 +9,7 @@ from `templates/AGENTS.md`.)
 ```sh
 bb test                      # all tests; localhost only
 bb test taskdock.ids-test    # one namespace
-bb lint                      # clj-kondo, if installed
+bb lint                      # clj-kondo as a pod, downloaded on first use
 bin/taskdock -h              # or: bb taskdock -h
 bb it redmine                # live test in a container (docker or podman); also: bb it gitlab
 bb smoke jira                # read-only checks against your own server; see it/README.md

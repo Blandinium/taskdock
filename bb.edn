@@ -1,15 +1,21 @@
 {:paths ["src"]
  :min-bb-version "1.3.190"
  :bbin/bin {taskdock {:main-opts ["-m" "taskdock.cli"]}}
+ ;; clj-kondo as a babashka pod, for `bb lint`: downloaded on first use, so no install needed.
+ ;; Loaded only by the tasks that require it; taskdock itself never does.
+ :pods {clj-kondo/clj-kondo {:version "2026.12.07"}}
  :tasks
  {test {:doc "Run all unit, concurrency and fake-server tests (localhost only)"
         :extra-paths ["test"]
         :requires ([taskdock.test-runner :as tr])
         :task (tr/run *command-line-args*)}
-  lint {:doc "Lint with clj-kondo, if it is installed"
-        :task (if (babashka.fs/which "clj-kondo")
-                (shell "clj-kondo --lint src test")
-                (println "clj-kondo not found: skip lint"))}
+  lint {:doc "Lint src and test with clj-kondo (a pod, downloaded on first use)"
+        :requires ([pod.borkdude.clj-kondo :as kondo])
+        ;; Exit codes as the clj-kondo CLI: 2 for warnings, 3 for errors.
+        :task (let [{:keys [summary] :as r} (kondo/run! {:lint ["src" "test"]})]
+                (kondo/print! r)
+                (cond (pos? (:error summary)) (System/exit 3)
+                      (pos? (:warning summary)) (System/exit 2)))}
   it {:doc "Live adapter test in a container: bb it redmine|gitlab [--record] [--keep]"
       :extra-paths ["it"]
       :task (let [[adapter & more] *command-line-args*
