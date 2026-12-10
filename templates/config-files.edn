@@ -41,6 +41,12 @@
  ;; GitLab (:project is where a bare #12 points):
  ;; {:adapter :gitlab :base-url "https://gitlab.example.com" :token-file "~/tokens/gitlab.token"
  ;;  :project "group/project" :query {"project_id" "group/project" "state" "opened"}}
+ ;; For the `ticket` write commands, add to the map above (all optional):
+ ;;  :create {:project "PROJ" :type "Task" :labels ["from-taskdock"]}   ; defaults for `ticket create`
+ ;;  :statuses {"wip" "In Progress" "done" "Resolved"}   ; aliases for `ticket status`
+ ;;  :resolutions {"Done" "Done"}                        ; Jira: resolution per target status
+ ;;  :status-labels ["in progress" "blocked"]            ; GitHub, GitLab: statuses kept as labels
+ ;;  :users {"bob" "bob.smith"}                          ; aliases for `ticket assign`
 
  ;; Git host for merge-request states: `refs`, `mrs`, and MR states of blocked items in `status`.
  :git-host {:adapter :none}   ; :none | :gitlab | :github

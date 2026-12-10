@@ -88,7 +88,9 @@ claim.
 
 6. Close: `taskdock done ITEM --result "..."` (what changed, links, what is left). If you must
    wait on a person for long: `taskdock block ITEM --reason "..."`, which frees the resources.
-   Then say what is left and whether project docs or notes should change.
+   Item commands never write to a ticket: to close or comment on the item's tickets, use the
+   `ticket` commands (see "Tickets and merge requests"). Then say what is left and whether
+   project docs or notes should change.
 
 7. Before you stop, also after an error:
 
@@ -120,7 +122,25 @@ draft; `--apply` moves it.
 `taskdock refs ITEM` shows the tickets and merge requests an item names, with their live state.
 Record new ones with `taskdock link ITEM --ticket REF --mr REF`; it refuses a ref the server
 does not know. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
-only read; never change a ticket or merge request without the gates below.
+only read.
+
+An item may name several tickets, and a ticket several items, so each `ticket` command names
+one ticket. Without `--apply` it writes nothing and prints a draft: show it to the user. Add
+`--apply` only when every gate the draft lists is granted for the item (`--item ITEM`; the grant
+covers only tickets the item names) or with the user's yes for this write, in their words:
+`--approved "..."`.
+
+```sh
+taskdock ticket create --title T --text-file F --item ITEM   # unrelated bug, or work split off
+taskdock ticket assign REF USER --note "..." --item ITEM     # hand the rest on, or ask for review
+taskdock ticket status REF STATUS --item ITEM                # finished: then post the Result
+taskdock ticket note REF --text-file F --item ITEM
+```
+
+`create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
+the whole team); `--item` adds the new ticket to the item's `Related`. If the user also wants a
+taskdock item for it, `add` it on their word. When `assign` matches no one or several people,
+ask the user which one. Never change a merge request without the gates below.
 
 ## Locks outside an item
 
@@ -177,6 +197,10 @@ taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--field
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr REF
 taskdock move ID --to WORKSPACE [--apply]
+taskdock ticket create --title T (--text T | --text-file F) [--item ID] [--apply] [--approved W]
+taskdock ticket note REF (--text T | --text-file F)    taskdock ticket status REF STATUS [--note T]
+taskdock ticket assign REF USER [--note T]   (each: [--item ID] [--apply] [--approved W])
+taskdock refs ID    taskdock tickets    taskdock mrs
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES
 taskdock lock list  taskdock resources
