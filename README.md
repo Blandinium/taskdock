@@ -448,8 +448,9 @@ agent's questions at the end, as a dated `**Answers:**` block, so the next sessi
 item reads them. You may edit an item's text by hand, but never move, rename or create item files
 by hand.
 
-On `add`, repeat `--needs` for each question, `--done` for each check and `--related` for each
-reference. One value stays on the field line; several become indented bullets.
+On `add`, repeat `--needs` for each question and `--done` for each check: one value stays on
+the field line, several become indented bullets. Repeat `--related` for each reference: the values
+share one `Related` line, separated by commas.
 
 ### Tickets and refs
 
