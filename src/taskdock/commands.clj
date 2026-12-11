@@ -178,7 +178,11 @@
       (u/fail! u/exit-error "the item needs a prompt: --prompt-file F (or - for stdin), or --include BLOCK"))
     (str/join "\n\n" (map str/trim parts))))
 
-(defn- add-field-value [values fallback]
+(defn- add-field-value
+  "The value `add` writes for a repeatable field (--needs, --done): fallback when no value is
+  given, the value itself for one, a vector for several, which item/new-item-text writes as
+  bullets under the field. Blank values are dropped."
+  [values fallback]
   (let [entries (remove str/blank? (map str/trim values))]
     (case (count entries)
       0 fallback

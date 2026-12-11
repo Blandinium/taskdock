@@ -363,13 +363,22 @@
       (spit pf "Test prompt")
       (let [r (run-cli "add" "--root" root "--title" "-first" "--needs" "A" "--needs" "B"
                        "--done" "--link" "--done=-1" "--related" "T2" "--related" "T3"
-                       "--prompt-file" (str pf))]
+                       "--prompt-file" pf)]
         (is (zero? (:exit r)) (:err r))
         (when (zero? (:exit r))
           (let [body (slurp (:out r))]
             (doseq [expected ["T1 - -first" "**Needs from the user:**\n  - A\n  - B"
                               "**Done when:**\n  - --link\n  - -1" "**Related:** T2, T3"]]
-              (is (str/includes? body expected))))))
+              (is (str/includes? body expected))))
+          (testing "several --needs stay on one status line; --json gives them as a list"
+            (let [out (:out (run-cli "status" "--root" root "--section" "ready"))]
+              (is (str/includes? out "needs you: A; B") out)
+              (is (not-any? #(= "B" (str/trim %)) (str/split-lines out)) out))
+            (let [ready (:ready (json/parse-string (:out (run-cli "status" "--root" root "--json")) true))
+                  shown (json/parse-string (:out (run-cli "show" "--root" root "T1" "--json")) true)]
+              (is (= ["A" "B"] (:needs (first ready))))
+              (is (= ["A" "B"] (:needs-from-user shown)))
+              (is (= ["--link" "-1"] (:done-when shown)))))))
       (doseq [args [["--root" root "list" "--root" root] ["list" "-w" "x" "--workspace=y"]
                     ["list" "-h" "--help"] ["list" "-qq"]]]
         (let [r (apply run-cli args)]

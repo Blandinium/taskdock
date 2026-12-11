@@ -409,15 +409,21 @@
         :else (no-value! t))
       :else (recur more flags (conj pargs t)))))
 
-(defn- flag-tokens [token]
-  ;; babashka.cli expands grouped short switches such as -qh.
+(defn- flag-tokens
+  "The flags one token names, for the repeated-flag check: `-qh` is `-q` and `-h`, any other
+  token is itself."
+  [token]
+  ;; babashka.cli expands grouped short switches such as -qh, so the check must too, or
+  ;; `-qq` would pass as one flag.
   (if (re-matches #"-[A-Za-z]{2,}" token)
     (map #(str "-" %) (subs token 1))
     [token]))
 
 (defn- parse-opts
   "Parse flag tokens with babashka.cli. It reads the spec's `{:h {:alias :help}}` the other way
-  round (`--help` comes back as :help, `-h` as :h), so :help is folded into :h here."
+  round (`--help` comes back as :help, `-h` as :h), so :help is folded into :h here.
+  A flag given twice exits 1 unless the spec makes it repeatable; that holds for boolean
+  flags too (`-qq`, `--all --all`)."
   [flags spec]
   (reduce (fn [seen token]
             (let [{:keys [key coerce]} (spec-entry spec token)]
