@@ -249,14 +249,19 @@
   [{:keys [repo num]}]
   (str (pull-path repo num) "/reviews"))
 
-(defn- own-approvals
-  "Find the authenticated account's approvals without touching other reviewers."
+(defn- own-reviews
+  "Find the authenticated account's reviews."
   [c parsed]
   (let [id (:id (http/json! c {:path "/user"}))]
     (when-not id
       (u/fail! u/exit-error "GitHub did not identify the authenticated user"))
-    (filterv #(and (= id (get-in % [:user :id])) (= "APPROVED" (:state %)))
+    (filterv #(= id (get-in % [:user :id]))
              (paged c (review-path parsed)))))
+
+(defn- own-approvals
+  "Find all approvals the authenticated account can withdraw."
+  [c parsed]
+  (filterv #(= "APPROVED" (:state %)) (own-reviews c parsed)))
 
 (defn- submit-review!
   "Submit a review immediately using GitHub's review event."
@@ -354,10 +359,16 @@
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :own-approval (fn [ref sha]
-                     (fetch ref #(let [reviews (own-approvals @c %)]
-                                   {:approved? (boolean (seq reviews))
-                                    :approved-head? (boolean (some (fn [review] (= sha (:commit_id review)))
-                                                                   reviews))})))
+                     (fetch ref #(let [reviews (own-reviews @c %)
+                                       latest (->> reviews
+                                                   (filter (comp #{"APPROVED" "CHANGES_REQUESTED"} :state))
+                                                   (sort-by :submitted_at)
+                                                   last)]
+                                   ;; Withdrawal still dismisses approvals superseded by later reviews.
+                                   {:approved? (boolean (some (fn [review] (= "APPROVED" (:state review)))
+                                                              reviews))
+                                    :approved-head? (and (= "APPROVED" (:state latest))
+                                                         (= sha (:commit_id latest)))})))
      :merge-options merge-options
      :mr-threads (fn [ref] (fetch ref #(threads @c %)))
      :apply-write (fn [{:keys [op ref] :as plan}]

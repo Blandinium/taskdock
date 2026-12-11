@@ -381,11 +381,13 @@
       (= uri "/api/v3/user") [200 {:id 1}]
       (and (= uri reviews) (= method :post))
       (let [review {:id 87 :user {:id 1} :body (:body json) :commit_id (:commit_id json)
+                    :submitted_at "2026-12-11T12:00:00Z"
                     :state (case (:event json)
                              "COMMENT" "COMMENTED" "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVE" "APPROVED")}]
         (swap! state assoc :review review)
         [200 review])
-      (= uri reviews) [200 (conj [{:id 88 :user {:id 2} :state "APPROVED"}] (:review @state))]
+      (= uri reviews) [200 (into [{:id 88 :user {:id 2} :state "APPROVED"}]
+                                 (cons (:review @state) (:extra-reviews @state)))]
       (= uri (str reviews "/87")) [200 (:review @state)]
       (and (= uri (str reviews "/87/dismissals")) (= method :put) (= "DISMISS" (:event json)))
       (do (swap! state assoc-in [:review :state] "DISMISSED") [200 (:review @state)])
@@ -485,6 +487,17 @@
               (is (:resolved @state)))
             (swap! state assoc :resolved false)
             (when (= :github adapter)
+              (testing "a later change request on the same head requires a fresh approval"
+                (swap! state assoc :extra-reviews [{:id 89 :user {:id 1}
+                                                  :state "CHANGES_REQUESTED" :commit_id merge-head
+                                                  :submitted_at "2026-12-11T12:01:00Z"}])
+                (let [start (count @(:requests srv))
+                      result (approve "--keep-threads")
+                      writes (filter remote-write? (drop start @(:requests srv)))]
+                  (is (zero? (:exit result)) (:err result))
+                  (is (= ["APPROVE"] (mapv #(get-in % [:json :event]) writes)))
+                  (is (= merge-head (get-in (first writes) [:json :commit_id]))))
+                (swap! state dissoc :extra-reviews))
               (swap! state assoc-in [:review :commit_id] (apply str (repeat 40 "a")))
               (is (zero? (:exit (approve "--keep-threads"))))
               (is (= merge-head (get-in @state [:review :commit_id]))))
