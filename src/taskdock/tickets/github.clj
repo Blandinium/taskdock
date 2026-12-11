@@ -1,6 +1,6 @@
 (ns taskdock.tickets.github
   "GitHub issues adapter for reading issues and planning, applying and verifying issue writes
-  (create, note, edit, status, assign).
+  (create, note, edit, status, assign). A new issue can become a sub-issue of a parent issue.
   Auth: a bearer token (a fine-grained or classic personal access token);
   without one, public repos are read anonymously, with GitHub's low rate limit.
 
@@ -181,6 +181,30 @@
       title? (assoc :after-title new-title)
       text? (assoc :after-text text))))
 
+(defn- plan-parent
+  "Check the parent of a new issue: an issue (not a pull request), in repo when the ref is #N.
+  -> {:parent \"owner/repo#N\" :parent-title T :github-parent {:repo :num}}."
+  [c repo ref]
+  (let [{prepo :repo pnum :num :as parsed}
+        (or (parse-ref repo ref) (u/fail! u/exit-error (str "Invalid GitHub issue ref: " ref)))
+        issue (try (http/json! c {:path (issue-path parsed)})
+                   (catch Exception e
+                     (if (http/not-found? e)
+                       (u/fail! u/exit-error (str "GitHub issue not found: " ref))
+                       (throw e))))]
+    (when (:pull_request issue)
+      (u/fail! u/exit-error (str "GitHub parent is a pull request: " ref)))
+    {:parent (str prepo "#" pnum) :parent-title (:title issue) :github-parent parsed}))
+
+(defn- sub-issue-ids
+  "The ids of all sub-issues of the issue parsed, page by page."
+  [c parsed]
+  (loop [page 1 acc #{}]
+    (let [items (http/json! c {:path (str (issue-path parsed) "/sub_issues")
+                               :query {:per_page 100 :page page}})
+          acc (into acc (map :id) items)]
+      (if (< (count items) 100) acc (recur (inc page) acc)))))
+
 (defn- plan-write [cfg c {:keys [op ref project type labels target] :as req}]
   (if (= :create op)
     (let [repo (or project (get-in cfg [:create :project]) (:repo cfg))]
@@ -188,7 +212,8 @@
         (u/fail! u/exit-error "GitHub issues do not support --type"))
       (when-not (and repo (re-matches #"[\w.-]+/[\w.-]+" repo))
         (u/fail! u/exit-error "GitHub issue creation requires a project in owner/repo form"))
-      (assoc req :project repo :labels (vec (or labels (get-in cfg [:create :labels])))))
+      (cond-> (assoc req :project repo :labels (vec (or labels (get-in cfg [:create :labels]))))
+        (:parent req) (merge (plan-parent c repo (:parent req)))))
     (let [{:keys [repo num] :as parsed} (or (parse-ref (:repo cfg) ref)
                                           (u/fail! u/exit-error (str "Invalid GitHub issue ref: " ref)))
           issue (http/json! c {:path (issue-path parsed)})]
@@ -202,11 +227,21 @@
                :status (status-plan cfg issue target)
                :assign (assign-plan cfg c repo issue target))))))
 
-(defn- apply-write [c {:keys [op ref project title text labels issue body]}]
+(defn- apply-write [c {:keys [op ref project title text labels issue body github-parent]}]
   (case op
     :create (let [created (http/json! c {:method :post :path (str "/repos/" project "/issues")
-                                        :body {:title title :body text :labels labels}})]
-              {:ref (str project "#" (:number created)) :url (:html_url created)})
+                                        :body {:title title :body text :labels labels}})
+                  ;; A sub-issue is linked by the issue's id, not its number. The issue exists
+                  ;; by now, so an error must not hide its ref: verify-write reports it.
+                  parent-error (when github-parent
+                                 (try
+                                   (http/json! c {:method :post
+                                                  :path (str (issue-path github-parent) "/sub_issues")
+                                                  :body {:sub_issue_id (:id created)}})
+                                   nil
+                                   (catch Exception e (ex-message e))))]
+              {:ref (str project "#" (:number created)) :url (:html_url created)
+               :github-id (:id created) :parent-error parent-error})
     :note (let [comment (http/json! c {:method :post :path (str (issue-path issue) "/comments")
                                       :body {:body text}})]
             {:ref ref :comment-id (:id comment)})
@@ -214,7 +249,11 @@
         {:ref ref})))
 
 (defn- verify-write [c {:keys [op title text labels after body expected-state expected-reason
-                              managed-labels expected-labels]} {:keys [ref comment-id]}]
+                              managed-labels expected-labels parent github-parent]}
+                     {:keys [ref comment-id github-id parent-error]}]
+  (when parent-error
+    (u/fail! u/exit-manual (str ref " was created, but making it a sub-issue of " parent
+                                " failed: " parent-error)))
   (let [{:keys [repo] :as parsed} (parse-ref nil ref)]
     (if (= op :note)
       (let [comment (http/json! c {:path (str "/repos/" repo "/issues/comments/" comment-id)})]
@@ -223,7 +262,9 @@
             result {:ref ref :url (:html_url issue)}]
         (case op
           :create (when (and (= title (:title issue)) (= (or text "") (or (:body issue) ""))
-                             (set/subset? (set (map fold labels)) (set (map fold (label-names issue)))))
+                             (set/subset? (set (map fold labels)) (set (map fold (label-names issue))))
+                             (or (nil? github-parent)
+                                 (contains? (sub-issue-ids c github-parent) github-id)))
                     result)
           ;; Only the fields sent are checked; the body compares without line endings.
           :edit (when (and (or (not (contains? body :title)) (= (:title body) (:title issue)))
@@ -243,6 +284,7 @@
         default-repo (:repo cfg)]
     {:kind :github
      :ops #{:create :note :edit :status :assign}
+     :create-opts #{:parent}
      :search (fn [q _opts] (mapv ->ticket (search-issues @c (str q))))
      :mine (fn [_opts] (mapv ->ticket (search-issues @c "is:issue is:open assignee:@me")))
      :get-tickets (fn [ids]

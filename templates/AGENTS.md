@@ -150,11 +150,15 @@ taskdock ticket draft assign REF USER --note "..." --item ITEM     # hand the re
 taskdock ticket draft status REF STATUS --item ITEM                # finished: then post the Result
 taskdock ticket draft note REF --text-file F --item ITEM
 taskdock ticket draft edit REF --text-file F --item ITEM           # the description is out of date
+taskdock ticket draft set REF priority High --item ITEM           # also parent, labels +a,-b, fix-versions
+taskdock ticket draft link REF blocked-by:OTHER --item ITEM        # also blocks:REF, relates:REF
 taskdock ticket note REF --text-file F --item ITEM --apply         # the write, same arguments
 ```
 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
-the whole team); `--item` adds the new ticket to the item's `Related`. If the user also wants a
+the whole team); `--item` adds the new ticket to the item's `Related`. `create` also takes
+`--parent REF`, `--link TYPE:REF`, `--priority P` and `--assignee USER`, and refuses a title
+that an open ticket in the project already has unless you give `--allow-duplicate`. If the user also wants a
 taskdock item for it, `add` it on their word. When `assign` matches no one or several people,
 ask the user which one.
 
@@ -256,6 +260,7 @@ taskdock move ID --to WORKSPACE [--apply]
 taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
+taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE:REF
 taskdock ticket VERB ... (same arguments as the draft) --apply [--approved W]
 taskdock mr show REF    taskdock mr threads REF [--unresolved]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]

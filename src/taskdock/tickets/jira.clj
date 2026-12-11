@@ -1,5 +1,6 @@
 (ns taskdock.tickets.jira
-  "Jira adapter: ticket reads and writes (create, note, edit, status transitions, and assign).
+  "Jira adapter: ticket reads and writes (create, note, edit, status transitions, assign, field
+  changes, and typed links).
 
   Jira Cloud and Jira Data Center differ in auth, search, and user fields:
   - Cloud: Basic auth `email:api-token`; search is `POST /rest/api/3/search/jql`, paged with
@@ -295,15 +296,25 @@
       dn dn
       :else (str login))))
 
+(defn- scope-params
+  "The query parameters that limit a user search to scope: an issue key (an existing ticket) or
+  {:project KEY} (a new ticket)."
+  [scope]
+  (if (map? scope) {:project (:project scope)} {:issueKey scope}))
+
+(defn- scope-name [scope]
+  (if (map? scope) (str "project " (:project scope)) scope))
+
 (defn- assignable-users
-  "Search assignable Jira users for ref using query= on Cloud or username= on Data Center.
-  With by-account-id? (Cloud only) search with accountId= instead, an exact match."
-  ([cfg c ref q] (assignable-users cfg c ref q false))
-  ([cfg c ref q by-account-id?]
-   (let [params (cond
-                  by-account-id? {:issueKey ref :accountId q}
-                  (cloud? cfg) {:issueKey ref :query q}
-                  :else {:issueKey ref :username q})]
+  "Search users assignable in scope (see scope-params) using query= on Cloud or username= on
+  Data Center. With by-account-id? (Cloud only) search with accountId= instead, an exact match."
+  ([cfg c scope q] (assignable-users cfg c scope q false))
+  ([cfg c scope q by-account-id?]
+   (let [params (merge (scope-params scope)
+                       (cond
+                         by-account-id? {:accountId q}
+                         (cloud? cfg) {:query q}
+                         :else {:username q}))]
      (vec (http/json! c {:path (str (api cfg) "/user/assignable/search") :query params})))))
 
 (defn- match-ci-eq [s field u]
@@ -315,20 +326,22 @@
     (str/includes? (str/lower-case v) s)))
 
 (defn- resolve-assign-user
-  "Resolve USER (alias value or free-text name/email) to a single assignable Jira user."
-  [cfg c ref needle alias?]
+  "Resolve USER (alias value or free-text name/email) to a single user assignable in scope (an
+  issue key, or {:project KEY})."
+  [cfg c scope needle alias?]
   (let [s (str/lower-case needle)
         exact? #(or (match-ci-eq s :accountId %)
                     (match-ci-eq s :name %)
                     (match-ci-eq s :emailAddress %))
-        found (assignable-users cfg c ref needle)
+        ref (scope-name scope)
+        found (assignable-users cfg c scope needle)
         ;; On Cloud, query= matches only displayName and email, so an alias that holds an
         ;; accountId finds nobody there. Then search again with accountId= (exact). Skip it for
         ;; values with @ or spaces: those are emails or names, never accountIds.
         users (if (and alias? (cloud? cfg)
                        (not-any? exact? found)
                        (not (re-find #"[@\s]" needle)))
-                (into found (remove (set found)) (assignable-users cfg c ref needle true))
+                (into found (remove (set found)) (assignable-users cfg c scope needle true))
                 found)
         matches (if alias?
                   (or (seq (filter exact? users))
@@ -353,6 +366,17 @@
                           (when (> (count matches) 10)
                             (str " (" (count matches) " total)")))))))
 
+(defn- choose-user
+  "The Jira user that target names in scope (an issue key, or {:project KEY}): me, an alias from
+  :users, or a name or email to search for. `none` is handled by the caller."
+  [cfg c scope target]
+  (let [trimmed (str/trim (str target))]
+    (if (= "me" (str/lower-case trimmed))
+      (http/json! c {:path (str (api cfg) "/myself")})
+      (if-let [alias-val (ci-get (:users cfg) trimmed)]
+        (resolve-assign-user cfg c scope (str/trim (str alias-val)) true)
+        (resolve-assign-user cfg c scope trimmed false)))))
+
 (defn- plan-assign
   "Validate and plan a Jira assignee change for none, me, alias, or user search."
   [cfg c ref target]
@@ -369,11 +393,7 @@
       (if (nil? cur-user)
         {:op :assign :ref ref :title title :before nil :after nil :noop? true}
         {:op :assign :ref ref :title title :before cur-display :after nil :jira-assignee-id nil})
-      (let [chosen (if (= "me" lower)
-                     (http/json! c {:path (str (api cfg) "/myself")})
-                     (if-let [alias-val (ci-get (:users cfg) trimmed)]
-                       (resolve-assign-user cfg c ref (str/trim (str alias-val)) true)
-                       (resolve-assign-user cfg c ref trimmed false)))
+      (let [chosen (choose-user cfg c ref trimmed)
             next-id (jira-user-id cfg chosen)
             next-display (jira-user-display cfg chosen)]
         (when (str/blank? (str next-id))
@@ -427,31 +447,256 @@
       text? (assoc :after-text (shown-text cfg doc) :jira-description doc)
       (not (or title? text?)) (assoc :noop? true))))
 
-(defn- plan-write [cfg c {:keys [op ref project type target] :as req}]
+;; ---- Parent, priority, labels, fix versions, links and duplicates ----
+
+(defn- raw-issue!
+  "One raw issue with the fields fs, failing with exit 1 if Jira says it does not exist."
+  [cfg c k fs]
+  (try
+    (http/json! c {:path (str (api cfg) "/issue/" (http/enc k))
+                   :query {:fields (str/join "," fs)}})
+    (catch Exception e
+      (if (http/not-found? e)
+        (u/fail! u/exit-error (str "Jira ticket not found: " k))
+        (throw e)))))
+
+(defn- epic-link-field
+  "The id of the Epic Link custom field on Data Center (e.g. customfield_10008), or nil."
+  [cfg c]
+  (some #(when (= "com.pyxis.greenhopper.jira:gh-epic-link" (get-in % [:schema :custom])) (:id %))
+        (http/json! c {:path (str (api cfg) "/field")})))
+
+(defn- parent-field
+  "The field that holds the parent of a child issue: `parent` on Cloud (every project type) and
+  for a sub-task; on Data Center a standard issue under an epic uses the Epic Link custom field
+  instead. Not tested against a live Data Center server."
+  [cfg c child-subtask? parent-type]
+  (cond
+    (or (cloud? cfg) child-subtask?) "parent"
+    (= "epic" (str/lower-case (str parent-type)))
+    (or (epic-link-field cfg c)
+        (u/fail! u/exit-error "Jira has no Epic Link field; set the parent by hand"))
+    :else (u/fail! u/exit-error
+                   "Jira Data Center sets a parent only for a sub-task or under an epic")))
+
+(defn- parent-value
+  "The fields map that sets field (see parent-field) to parent key k."
+  [field k]
+  {(keyword field) (if (= "parent" field) {:key k} k)})
+
+(defn- read-parent
+  "The parent key in raw issue fields f, read from field (see parent-field)."
+  [f field]
+  (let [v (get f (keyword field))]
+    (if (map? v) (:key v) v)))
+
+(defn- plan-parent
+  "Check that parent ref exists. -> {:parent KEY :parent-title SUMMARY :jira-parent-field F}."
+  [cfg c ref child-subtask?]
+  (let [issue (raw-issue! cfg c ref ["summary" "issuetype"])]
+    {:parent (:key issue) :parent-title (get-in issue [:fields :summary])
+     :jira-parent-field (parent-field cfg c child-subtask? (get-in issue [:fields :issuetype :name]))}))
+
+(defn- priority-names
+  "All priority names. Cloud pages them under /priority/search; Data Center returns a list."
+  [cfg c]
+  (let [b (http/json! c (if (cloud? cfg)
+                          {:path "/rest/api/3/priority/search" :query {:maxResults 100}}
+                          {:path "/rest/api/2/priority"}))]
+    (mapv :name (if (sequential? b) b (:values b)))))
+
+(defn- plan-priority
+  "The priority name as Jira has it, matched without case, or exit 1 with the valid names."
+  [cfg c wanted]
+  (let [names (priority-names cfg c)]
+    (or (some #(when (= (str/lower-case wanted) (str/lower-case %)) %) names)
+        (u/fail! u/exit-error (str "unknown Jira priority: " wanted
+                                   "; valid priorities: " (str/join ", " names))))))
+
+(defn- project-versions
+  "All version names of project."
+  [cfg c project]
+  (mapv :name (http/json! c {:path (str (api cfg) "/project/" (http/enc project) "/versions")})))
+
+(def ^:private link-kinds
+  "How taskdock's link types map to Jira. Jira's POST /issueLink takes the blocker as
+  inwardIssue and the blocked issue as outwardIssue for type Blocks (checked on Jira Cloud in
+  2026-11), the reverse of how an issue shows its links: there, `outwardIssue: X` with type
+  Blocks means `this issue blocks X`. :out means this issue is the blocker."
+  {"blocks" {:type "Blocks" :dir :out}
+   "blocked-by" {:type "Blocks" :dir :in}
+   "relates" {:type "Relates" :dir :out}})
+
+(defn- link-type-name
+  "The name of Jira's link type that matches wanted (case is ignored), or exit 1."
+  [cfg c wanted]
+  (let [names (keep :name (:issueLinkTypes (http/json! c {:path (str (api cfg) "/issueLinkType")})))]
+    (or (some #(when (= (str/lower-case wanted) (str/lower-case %)) %) names)
+        (u/fail! u/exit-error (str "Jira has no link type " wanted
+                                   "; link types: " (str/join ", " names))))))
+
+(defn- has-link?
+  "true when issuelinks (as an issue shows them) hold a link of kind to other-key."
+  [issuelinks type-name {:keys [kind ref]}]
+  (let [{:keys [dir]} (get link-kinds kind)
+        side (if (= dir :out) :outwardIssue :inwardIssue)]
+    (boolean (some #(and (= (str/lower-case type-name) (str/lower-case (str (get-in % [:type :name]))))
+                         (or (= ref (get-in % [side :key]))
+                             ;; Relates has no direction: either side counts.
+                             (and (= "relates" kind)
+                                  (= ref (get-in % [:inwardIssue :key])))))
+                   issuelinks))))
+
+(defn- plan-links
+  "Check each link target and the link types. -> the links with :title and :jira-type."
+  [cfg c links]
+  (let [types (into {} (map (fn [t] [t (link-type-name cfg c t)]))
+                    (distinct (map #(:type (get link-kinds (:kind %))) links)))]
+    (mapv (fn [{:keys [kind ref] :as l}]
+            (let [issue (raw-issue! cfg c ref ["summary"])]
+              (assoc l :ref (:key issue) :title (get-in issue [:fields :summary])
+                     :jira-type (types (:type (get link-kinds kind))))))
+          links)))
+
+(defn- link-body
+  "The POST /issueLink body that links issue k by l (see link-kinds)."
+  [k {:keys [kind ref jira-type]}]
+  (let [[in out] (if (= :out (:dir (get link-kinds kind))) [k ref] [ref k])]
+    {:type {:name jira-type} :inwardIssue {:key in} :outwardIssue {:key out}}))
+
+(defn- norm-title [s]
+  (str/lower-case (str/join " " (str/split (str/trim (str s)) #"\s+"))))
+
+(defn- duplicates
+  "Open issues in project whose summary equals title (case and spaces aside). The JQL text search
+  only narrows the search; its special characters are dropped, and the exact check is here."
+  [cfg c project title]
+  (let [words (norm-title (str/replace (str title) #"[^\p{L}\p{N}\s]" " "))]
+    (when-not (str/blank? words)
+      (->> (search* cfg c (str "project = " (jql-str project) " AND statusCategory != Done"
+                               " AND summary ~ " (jql-str (str "\"" words "\""))))
+           (filter #(= (norm-title title) (norm-title (:title %))))
+           (mapv #(select-keys % [:id :title :status]))))))
+
+(defn- plan-create [cfg c {:keys [project type parent priority assignee links title] :as req}]
+  (let [types (issue-types cfg c project)
+        names (mapv :name types)
+        chosen (some #(when (= (str/lower-case (str type))
+                               (str/lower-case (str (:name %)))) %) types)]
+    (when-not chosen
+      (u/fail! u/exit-error
+               (str (if type (str "unknown Jira issue type: " type)
+                         "Jira issue type is required: pass --type or set :tickets :create :type in the config")
+                    "; valid types: " (if (seq names) (str/join ", " names) "none"))))
+    (let [user (when (and assignee (not= "none" (str/lower-case assignee)))
+                 (choose-user cfg c {:project project} assignee))]
+      (when (and user (str/blank? (str (jira-user-id cfg user))))
+        (u/fail! u/exit-error (str "Jira user has no assignable id: " assignee)))
+      (cond-> (assoc req :type (:name chosen) :jira-type-id (:id chosen)
+                     :duplicates (duplicates cfg c project title))
+        parent (merge (plan-parent cfg c parent (boolean (:subtask chosen))))
+        priority (assoc :priority (plan-priority cfg c priority))
+        assignee (assoc :assignee-display (jira-user-display cfg user)
+                        :jira-assignee-id (jira-user-id cfg user))
+        (seq links) (assoc :links (plan-links cfg c links))))))
+
+(defn- show-list [xs] (not-empty (str/join ", " xs)))
+
+(defn- apply-changes
+  "names after adding and removing changes, in their order, new names last."
+  [names {added :add removed :remove}]
+  (let [gone (set (map str/lower-case removed))
+        kept (vec (remove #(gone (str/lower-case %)) names))
+        have (set (map str/lower-case kept))]
+    (into kept (comp (remove #(have (str/lower-case %))) (distinct)) added)))
+
+(defn- plan-set
+  "Plan a change of one field of ref: the old and the new value, and what to send."
+  [cfg c {:keys [ref field value changes] :as req}]
+  (let [epic (when (and (= :parent field) (not (cloud? cfg))) (epic-link-field cfg c))
+        issue (raw-issue! cfg c ref (cond-> ["summary" "issuetype" "project" "parent" "priority"
+                                             "labels" "fixVersions"]
+                                      epic (conj epic)))
+        f (:fields issue)
+        base (assoc req :title (:summary f))
+        noop (fn [plan] (cond-> plan (= (:before plan) (:after plan)) (assoc :noop? true)))]
+    (case field
+      :parent (let [{:keys [parent parent-title jira-parent-field]}
+                    (plan-parent cfg c value (boolean (get-in f [:issuetype :subtask])))
+                    cur (or (read-parent f "parent") (when epic (read-parent f epic)))
+                    cur-title (when cur (get-in (raw-issue! cfg c cur ["summary"]) [:fields :summary]))]
+                (noop (assoc base :before (when cur (str cur " " cur-title))
+                             :after (str parent " " parent-title)
+                             :value parent :jira-parent-field jira-parent-field
+                             :jira-fields (parent-value jira-parent-field parent))))
+      :priority (let [p (plan-priority cfg c value)]
+                  (noop (assoc base :before (get-in f [:priority :name]) :after p :value p
+                               :jira-fields {:priority {:name p}})))
+      :labels (let [cur (vec (:labels f))
+                    after (apply-changes cur changes)]
+                (noop (assoc base :before (show-list cur) :after (show-list after) :value (show-list after)
+                             :jira-after after
+                             :jira-update {:labels (vec (concat (map (fn [l] {:add l}) (remove (set cur) after))
+                                                                (map (fn [l] {:remove l}) (remove (set after) cur))))})))
+      :fix-versions (let [known (project-versions cfg c (get-in f [:project :key]))
+                          canon (fn [v] (or (some #(when (= (str/lower-case v) (str/lower-case %)) %) known)
+                                            (u/fail! u/exit-error
+                                                     (str "unknown version in " (get-in f [:project :key]) ": " v
+                                                          "; versions: " (or (show-list known) "none")))))
+                          cur (mapv :name (:fixVersions f))
+                          after (apply-changes cur {:add (mapv canon (:add changes)) :remove (:remove changes)})]
+                      (noop (assoc base :before (show-list cur) :after (show-list after) :value (show-list after)
+                                   :jira-after after
+                                   :jira-update {:fixVersions (vec (concat (map (fn [v] {:add {:name v}}) (remove (set cur) after))
+                                                                           (map (fn [v] {:remove {:name v}}) (remove (set after) cur))))}))))))
+
+(defn- plan-link
+  "Plan new links of ref; a link that is already there is a no-op."
+  [cfg c {:keys [ref links] :as req}]
+  (let [issue (raw-issue! cfg c ref ["summary" "issuelinks"])
+        planned (plan-links cfg c links)
+        new (remove #(has-link? (get-in issue [:fields :issuelinks]) (:jira-type %) %) planned)]
+    (cond-> (assoc req :ref (:key issue) :title (get-in issue [:fields :summary]) :links (vec new))
+      (empty? new) (assoc :noop? true :links planned
+                          :after (str/join ", " (map #(str (:kind %) " " (:ref %)) planned))))))
+
+(defn- plan-write [cfg c {:keys [op ref target] :as req}]
   (case op
     :note (let [ticket (get-one cfg c ref)]
             (when (:missing ticket)
               (u/fail! u/exit-error (str "Jira ticket not found: " ref)))
             (assoc req :title (:title ticket)))
-    :create (let [types (issue-types cfg c project)
-                  names (mapv :name types)
-                  chosen (some #(when (= (str/lower-case (str type))
-                                         (str/lower-case (str (:name %)))) %) types)]
-              (when-not chosen
-                (u/fail! u/exit-error
-                         (str (if type (str "unknown Jira issue type: " type)
-                                   "Jira issue type is required: pass --type or set :tickets :create :type in the config")
-                              "; valid types: " (if (seq names) (str/join ", " names) "none"))))
-              (assoc req :type (:name chosen) :jira-type-id (:id chosen)))
+    :create (plan-create cfg c req)
     :edit (plan-edit cfg c req)
     :status (plan-status cfg c ref target)
     :assign (plan-assign cfg c ref target)
+    :set (plan-set cfg c req)
+    :link (plan-link cfg c req)
     (u/fail! u/exit-error (str "Jira does not support " (name op)))))
+
+(defn- post-links!
+  "Link issue k by each link; the first error as text, or nil. The issue exists by now, so an
+  error must not hide its key: the caller reports it after the read-back."
+  [cfg c k links]
+  (try
+    (doseq [l links]
+      (http/json! c {:method :post :path (str (api cfg) "/issueLink") :body (link-body k l)}))
+    nil
+    (catch Exception e (ex-message e))))
 
 (defn- apply-write [cfg c {:keys [op ref text project title labels jira-type-id
                                   jira-transition-id jira-resolution jira-assignee-id
-                                  after-title jira-description] :as plan}]
+                                  after-title jira-description parent jira-parent-field priority
+                                  links jira-fields jira-update] :as plan}]
   (case op
+    :set (do
+           (http/json! c {:method :put
+                          :path (str (api cfg) "/issue/" (http/enc ref))
+                          :body (cond-> {}
+                                  jira-fields (assoc :fields jira-fields)
+                                  jira-update (assoc :update jira-update))})
+           {:ref ref})
+    :link {:ref ref :link-error (post-links! cfg c ref links)}
     :edit (do
             (http/json! c {:method :put
                            :path (str (api cfg) "/issue/" (http/enc ref))
@@ -469,8 +714,17 @@
                                                                :issuetype {:id jira-type-id}
                                                                :summary title
                                                                :description (jira-text cfg text)}
-                                                        (seq labels) (assoc :labels labels))}})]
-              {:ref (:key issue)})
+                                                        (seq labels) (assoc :labels labels)
+                                                        parent (merge (parent-value jira-parent-field parent))
+                                                        priority (assoc :priority {:name priority})
+                                                        (contains? plan :jira-assignee-id)
+                                                        (assoc :assignee
+                                                               (when jira-assignee-id
+                                                                 (if (cloud? cfg)
+                                                                   {:accountId jira-assignee-id}
+                                                                   {:name jira-assignee-id}))))}})
+                  k (:key issue)]
+              {:ref k :link-error (when (seq links) (post-links! cfg c k links))})
     :status (do
               (http/json! c {:method :post
                              :path (str (api cfg) "/issue/" (http/enc ref) "/transitions")
@@ -485,14 +739,54 @@
                                      {:name jira-assignee-id})})
               {:ref ref})))
 
-(defn- verify-write [cfg c {:keys [op text after jira-assignee-id after-title jira-description] :as plan}
-                     {:keys [ref comment-id]}]
+(defn- links-there?
+  "true when issue ref shows every link of links, in its direction."
+  [cfg c ref links]
+  (let [issuelinks (get-in (raw-issue! cfg c ref ["issuelinks"]) [:fields :issuelinks])]
+    (every? #(has-link? issuelinks (:jira-type %) %) links)))
+
+(defn- created-ok?
+  "true when the new issue ref shows the parent, priority and assignee of plan."
+  [cfg c ref {:keys [parent jira-parent-field priority jira-assignee-id] :as plan}]
+  (let [f (:fields (raw-issue! cfg c ref (cond-> ["summary" "priority" "assignee"]
+                                           parent (conj jira-parent-field))))]
+    (and (or (nil? parent) (= parent (read-parent f jira-parent-field)))
+         (or (nil? priority) (= priority (get-in f [:priority :name])))
+         (or (not (contains? plan :jira-assignee-id))
+             (= jira-assignee-id (jira-user-id cfg (:assignee f)))))))
+
+(defn- set-ok?
+  "true when ref shows the new value of the field that plan changes."
+  [cfg c ref {:keys [field value jira-parent-field jira-after]}]
+  (let [f (:fields (raw-issue! cfg c ref [(case field
+                                            :parent jira-parent-field
+                                            :priority "priority"
+                                            :labels "labels"
+                                            :fix-versions "fixVersions")]))]
+    (case field
+      :parent (= value (read-parent f jira-parent-field))
+      :priority (= value (get-in f [:priority :name]))
+      :labels (= (set jira-after) (set (:labels f)))
+      :fix-versions (= (set jira-after) (set (map :name (:fixVersions f)))))))
+
+(defn- verify-write [cfg c {:keys [op text after jira-assignee-id after-title jira-description
+                                   links field value] :as plan}
+                     {:keys [ref comment-id link-error]}]
+  (when link-error
+    (u/fail! u/exit-manual (str ref (if (= :create op) " was created, but " ": ")
+                                "a link failed: " link-error)))
   (when (and ref (or (not= op :note) comment-id))
     (let [url (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" ref)]
       (case op
         :create (let [issue (get-one cfg c ref)]
-                  (when (and (not (:missing issue)) (= ref (:id issue)))
+                  (when (and (not (:missing issue)) (= ref (:id issue))
+                             (created-ok? cfg c ref plan)
+                             (or (empty? links) (links-there? cfg c ref links)))
                     {:ref ref :url url}))
+        :set (when (set-ok? cfg c ref plan)
+               {:ref ref :url url :field field :value value})
+        :link (when (links-there? cfg c ref links)
+                {:ref ref :url url :links (mapv #(select-keys % [:kind :ref :title]) links)})
         :note (let [comment (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref)
                                                        "/comment/" (http/enc comment-id))})
                     body (:body comment)]
@@ -522,11 +816,13 @@
                     {:ref ref :url url :assignee (jira-user-display cfg cur-user)}))))))
 
 (defn adapter
-  "The Jira adapter for cfg: read functions and create, comment, edit, status, and assign writes."
+  "The Jira adapter for cfg: read functions and create, comment, edit, status, assign, set (parent,
+  priority, labels, fix versions) and link writes."
   [cfg]
   (let [c (delay (client cfg))]
     {:kind :jira
-     :ops #{:create :note :edit :status :assign}
+     :ops #{:create :note :edit :status :assign :set :link}
+     :create-opts #{:parent :links :priority :assignee}
      :search (fn [jql _opts] (search* cfg @c jql))
      :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
      :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))

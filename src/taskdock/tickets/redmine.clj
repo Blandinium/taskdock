@@ -110,8 +110,16 @@
                (str (if type (str "unknown Redmine tracker: " type) "Redmine tracker is required")
                     "; valid trackers: " (str/join ", " (map :name trackers)))))
     ;; Redmine has no labels: drop the key so the draft leaves out its Labels line.
-    (-> (dissoc req :labels)
-        (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker)))))
+    (cond-> (-> (dissoc req :labels)
+                (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker)))
+      (:parent req) (merge (let [p (try (issue! c (:parent req) false)
+                                        (catch Exception e
+                                          (if (http/not-found? e)
+                                            (u/fail! u/exit-error (str "Redmine issue not found: "
+                                                                       (:parent req)))
+                                            (throw e))))]
+                             {:parent (str "#" (:id p)) :parent-title (:subject p)
+                              :parent-id (:id p)})))))
 
 (defn- plan-status [cfg c req issue]
   (let [statuses (:issue_statuses (http/json! c {:path "/issue_statuses.json"}))
@@ -219,11 +227,12 @@
         :assign (plan-assign cfg c req issue)))))
 
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id
-                              after-title after-text] :as plan}]
+                              after-title after-text parent-id] :as plan}]
   (if (= :create op)
     (let [id (get-in (http/json! c {:method :post :path "/issues.json"
-                                   :body {:issue {:project_id project-id :tracker_id tracker-id
-                                                  :subject title :description text}}})
+                                   :body {:issue (cond-> {:project_id project-id :tracker_id tracker-id
+                                                          :subject title :description text}
+                                                   parent-id (assoc :parent_issue_id parent-id))}})
                      [:issue :id])]
       {:ref (when id (str "#" id))})
     ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
@@ -240,14 +249,17 @@
       (http/json! c {:method :put :path (issue-path ref) :body {:issue fields}})
       {:ref ref :journal-ids journal-ids})))
 
-(defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text] :as plan}
+(defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id]
+                            :as plan}
                      {:keys [ref journal-ids]}]
   (when ref
     (let [issue (issue! c ref (= op :note))
           url (issue-url cfg ref)
           result {:ref ref :url url}]
       (case op
-        :create (when (= (num-of ref) (:id issue)) result)
+        :create (when (and (= (num-of ref) (:id issue))
+                           (or (nil? parent-id) (= parent-id (get-in issue [:parent :id]))))
+                  result)
         :note (when-let [journal (some #(when (and (:id %) (not (journal-ids (:id %)))
                                                    (= text (:notes %))) %)
                                        (:journals issue))]
@@ -270,6 +282,7 @@
         tickets (fn [issues] (mapv #(->ticket cfg @closed %) issues))]
     {:kind :redmine
      :ops #{:create :note :edit :status :assign}
+     :create-opts #{:parent}
      :search (fn [q opts]
                (let [q (core/query-map q)]
                  (tickets (cond->> (all-issues @c (into {} (map (fn [[k v]] [(name k) v]) q)))

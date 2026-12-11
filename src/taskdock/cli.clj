@@ -75,17 +75,23 @@
         lines (agents/spawn ws (keyword (cmd/arg! ctx 0 "AGENT")) n fargs ws-env)]
     {:text (str/join "\n" lines) :data {:agent (cmd/arg! ctx 0 "AGENT") :n n :lines (vec lines)}}))
 
-;; The five ticket writes. Each verb makes two commands: `ticket draft VERB` shows the draft
+;; The seven ticket writes. Each verb makes two commands: `ticket draft VERB` shows the draft
 ;; and never writes; `ticket VERB --apply` writes. Both take the same arguments, so they share
 ;; :args, :spec and the plan; only the write adds --apply and --approved. See taskdock.tickets.write
 ;; for why a draft has its own command rather than a flag.
 (def ^:private ticket-verbs
-  [{:verb "create" :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]..."
+  [{:verb "create" :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
     :write-desc "create a ticket"
     :spec (merge ticket-text-spec
                  {:title (s "ticket title") :project (s "project") :type (s "ticket type")
-                  :label (many "label; repeatable") :related (many "related ticket ref; repeatable")})}
+                  :label (many "label; repeatable")
+                  :related (many "related ticket ref, named in the description; repeatable")
+                  :parent (s "parent ticket (Jira, GitHub, Redmine)")
+                  :link (many "typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable")
+                  :priority (s "priority, e.g. High (Jira)")
+                  :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
+                  :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
    {:verb "note" :args "REF (--text T | --text-file F)"
     :what "a ticket comment" :draft ticket-write/draft-note :write ticket-write/note
     :write-desc "post a ticket comment" :spec ticket-text-spec}
@@ -100,7 +106,15 @@
     :write-desc "change a ticket's status" :spec {:note (s "comment to post after the change")}}
    {:verb "assign" :args "REF USER [--note T]"
     :what "an assignee change" :draft ticket-write/draft-assign :write ticket-write/assign
-    :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}])
+    :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}
+   {:verb "set" :args "REF FIELD VALUE"
+    :what "a field change" :draft ticket-write/draft-set :write ticket-write/set-field
+    :write-desc (str "change a ticket's parent, priority, labels or fix-versions (Jira); labels and "
+                     "fix-versions take +x,-y (start with + or put -- before a first -y)")
+    :spec {}}
+   {:verb "link" :args "REF TYPE:REF"
+    :what "a new ticket link" :draft ticket-write/draft-link :write ticket-write/link
+    :write-desc "link a ticket: blocks:REF, blocked-by:REF or relates:REF (Jira)" :spec {}}])
 
 (def ^:private ticket-commands
   (concat

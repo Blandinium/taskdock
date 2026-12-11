@@ -13,6 +13,7 @@
     taskdock.adapters-test
     taskdock.adf-test
     taskdock.ticket-write-test
+    taskdock.jira-fields-test
     taskdock.redmine-write-test
     taskdock.views-test
     taskdock.mr-test

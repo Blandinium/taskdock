@@ -14,12 +14,61 @@
 
 (def ^:private op-gate
   {:create :ticket-create :note :ticket-note :edit :ticket-update :status :ticket-update
-   :assign :ticket-update})
+   :assign :ticket-update :set :ticket-update :link :ticket-update})
 
 (defn- check-ref! [tcfg ref]
   (when-not (tickets/valid-ref? tcfg ref)
     (u/fail! u/exit-error (str "not a ticket ref: " ref)))
   ref)
+
+(def link-kinds
+  "The link types `--link TYPE:REF` and `ticket link` take. The adapter maps each to its own
+  link type and direction."
+  ["blocks" "blocked-by" "relates"])
+
+(defn- parse-link!
+  "`TYPE:REF` -> {:kind \"blocks\" :ref \"IN-28\"}, or exit 1."
+  [tcfg s]
+  (let [[_ kind ref] (re-matches #"(?s)([^:]+):(.+)" (str/trim (str s)))
+        kind (some-> kind str/trim str/lower-case)]
+    (when-not (some #{kind} link-kinds)
+      (u/fail! u/exit-error (str "a link is TYPE:REF with TYPE one of " (str/join ", " link-kinds)
+                                 "; got: " s)))
+    {:kind kind :ref (check-ref! tcfg (str/trim ref))}))
+
+(def set-fields
+  "The fields `ticket set` changes, by the names it takes (case is ignored)."
+  {"parent" :parent "priority" :priority "labels" :labels
+   "fix-versions" :fix-versions "fixversions" :fix-versions})
+
+(defn- parse-changes
+  "A labels or fixVersions value: a comma list in which `+x` or `x` adds x and `-x` removes it.
+  -> {:add [...] :remove [...]}."
+  [value]
+  (let [entries (remove str/blank? (map str/trim (str/split (str value) #",")))
+        strip #(str/trim (subs % 1))
+        changes (reduce (fn [m e]
+                          (case (first e)
+                            \- (update m :remove conj (strip e))
+                            \+ (update m :add conj (strip e))
+                            (update m :add conj e)))
+                        {:add [] :remove []} entries)]
+    (when (or (empty? entries) (some str/blank? (concat (:add changes) (:remove changes))))
+      (u/fail! u/exit-error (str "give names to add (+x or x) or remove (-x), separated by commas; got: "
+                                 (pr-str value))))
+    changes))
+
+(defn- set-request [ctx tcfg]
+  (let [field-name (cmd/arg! ctx 1 "FIELD")
+        field (get set-fields (str/lower-case field-name))
+        value (cmd/arg! ctx 2 "VALUE")]
+    (when-not field
+      (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions; got: "
+                                 field-name)))
+    (cond-> {:field field}
+      (#{:labels :fix-versions} field) (assoc :changes (parse-changes value))
+      (= :parent field) (assoc :value (check-ref! tcfg (str/trim value)))
+      (= :priority field) (assoc :value (str/trim value)))))
 
 (defn- request [ctx tcfg op]
   (if (= :create op)
@@ -33,11 +82,15 @@
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
       (when (and type (#{:github :gitlab} (:adapter tcfg)))
         (u/fail! u/exit-error "--type is unavailable for this ticket system"))
-      {:op op :title (cmd/opt! ctx :title) :project project :type type
-       :labels (vec (or (:label opts) labels))
-       :text (if (seq related)
-               (str text "\n\nRelated: " (str/join ", " related))
-               text)})
+      (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
+               :labels (vec (or (:label opts) labels))
+               :text (if (seq related)
+                       (str text "\n\nRelated: " (str/join ", " related))
+                       text)}
+        (contains? opts :parent) (assoc :parent (check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
+        (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (:link opts)))
+        (contains? opts :priority) (assoc :priority (str/trim (cmd/opt! ctx :priority)))
+        (contains? opts :assignee) (assoc :assignee (str/trim (cmd/opt! ctx :assignee)))))
     (cond-> {:op op :ref (check-ref! tcfg (cmd/arg! ctx 0 "REF"))}
       (= :note op) (assoc :text (writes/text-input! ctx))
       (= :edit op) (merge (let [{:keys [title text text-file]} (:opts ctx)]
@@ -47,7 +100,18 @@
                               title (assoc :new-title (cmd/opt! ctx :title))
                               (or text text-file) (assoc :text (writes/text-input! ctx)))))
       (= :status op) (assoc :target (cmd/arg! ctx 1 "STATUS"))
-      (= :assign op) (assoc :target (cmd/arg! ctx 1 "USER")))))
+      (= :assign op) (assoc :target (cmd/arg! ctx 1 "USER"))
+      (= :set op) (merge (set-request ctx tcfg))
+      (= :link op) (assoc :links [(parse-link! tcfg (cmd/arg! ctx 1 "TYPE:REF"))]))))
+
+;; The create options that only some adapters support; an adapter lists its own in :create-opts.
+(def ^:private create-opts {:parent "--parent" :links "--link" :priority "--priority"
+                            :assignee "--assignee"})
+
+(defn- check-create-opts! [adapter req]
+  (doseq [[k flag] create-opts]
+    (when (and (contains? req k) (not (contains? (:create-opts adapter #{}) k)))
+      (u/fail! u/exit-error (str flag " is unavailable for this ticket system")))))
 
 (defn- gate-checks [ws adapter it ref required approved]
   (let [env {:tcfg (get-in ws [:config :tickets]) :tickets adapter}
@@ -60,13 +124,17 @@
 
 (defn- audit-change [plan]
   (case (:op plan)
-    :create (select-keys plan [:op :title])
+    :create (cond-> (select-keys plan [:op :title])
+              (:parent plan) (assoc :parent (:parent plan))
+              (seq (:links plan)) (assoc :links (mapv #(select-keys % [:kind :ref]) (:links plan))))
     :note {:op :note :first-line (or (first (str/split-lines (:text plan))) "")}
     :edit (cond-> {:op :edit}
             (contains? plan :after-title) (assoc :before (:before-title plan)
                                                  :after (:after-title plan))
             (contains? plan :after-text)
             (assoc :description-first-line (or (first (str/split-lines (:after-text plan))) "")))
+    :set (select-keys plan [:op :field :before :after])
+    :link {:op :link :links (mapv #(select-keys % [:kind :ref]) (:links plan))}
     (select-keys plan [:op :before :after])))
 
 (defn- apply-plan! [{:keys [ws by approved item adapter]} checks plan]
@@ -90,20 +158,39 @@
 (defn- display [value]
   (if (nil? value) "none" (str value)))
 
+(def ^:private field-label
+  {:parent "Parent" :priority "Priority" :labels "Labels" :fix-versions "Fix versions"})
+
+(defn- link-line [{:keys [kind ref title]}]
+  (str kind " " ref (when title (str " " title))))
+
+(defn- create-details
+  "The draft of a new ticket: each field it sets, then the description."
+  [{:keys [title project type labels parent parent-title priority assignee assignee-display links
+           duplicates text] :as plan}]
+  (str "Create: " title "\nProject: " project
+       "\nType: " (display type)
+       ;; An adapter without labels (Redmine) leaves :labels out of its plan; so does the draft.
+       (when (contains? plan :labels)
+         (str "\nLabels: " (display (not-empty (str/join ", " labels)))))
+       (when parent (str "\nParent: " parent (when parent-title (str " " parent-title))))
+       (when priority (str "\nPriority: " priority))
+       (when (contains? plan :assignee) (str "\nAssignee: " (display (or assignee-display assignee))))
+       (when (seq links) (str "\nLinks:\n" (str/join "\n" (map #(str "- " (link-line %)) links))))
+       (when (seq duplicates)
+         (str "\nOpen tickets with the same title (the write refuses unless --allow-duplicate):\n"
+              (str/join "\n" (map (fn [{:keys [id title status]}]
+                                    (str "- " id " " title (when status (str " (" status ")"))))
+                                  duplicates))))
+       "\nDescription:\n" text))
+
 (defn- draft [plans checks]
   (let [[plan follow-up] plans
-        {:keys [op ref title before after project type labels text noop?]} plan
+        {:keys [op ref title before after text noop? field links]} plan
         target (str ref " — " title)
         details (cond
                   noop? (str target "\nAlready at " (display after) ". Nothing to do.")
-                  (= op :create) (str "Create: " title "\nProject: " project
-                                       "\nType: " (display type)
-                                       ;; An adapter without labels (Redmine) leaves
-                                       ;; :labels out of its plan; so does the draft.
-                                       (when (contains? plan :labels)
-                                         (str "\nLabels: "
-                                              (display (not-empty (str/join ", " labels)))))
-                                       "\nDescription:\n" text)
+                  (= op :create) (create-details plan)
                   (= op :note) (str target "\nComment:\n" text)
                   (= op :edit) (str target
                                     (when (contains? plan :after-title)
@@ -112,6 +199,9 @@
                                       (str "\nCurrent description:\n" (display (not-empty (:before-text plan)))
                                            "\nNew description:\n" (:after-text plan))
                                       "\nDescription: unchanged"))
+                  (= op :set) (str target "\n" (field-label field) ": " (display before)
+                                   " -> " (display after))
+                  (= op :link) (str target "\nLink: " (str/join "\nLink: " (map link-line links)))
                   :else (str target "\n" (if (= op :status) "Status" "Assignee")
                              ": " (display before) " -> " (display after)))]
     {:text (str (when-not noop? "Draft\n") details
@@ -126,17 +216,21 @@
                                            checks)))))
      :data {:draft (not noop?) :no-op (boolean noop?) :changes
             (mapv #(select-keys % [:op :ref :title :text :project :type :labels :before :after
-                                   :before-title :after-title :before-text :after-text])
+                                   :before-title :after-title :before-text :after-text
+                                   :parent :parent-title :priority :assignee :assignee-display
+                                   :links :duplicates :field])
                   plans)
             :gates checks}}))
 
-(defn- result-text [op {:keys [ref url status assignee]}]
+(defn- result-text [op {:keys [ref url status assignee field value links]}]
   (case op
     :create (str ref " " url)
     :note (str "Comment: " url)
     :edit (str ref " edited: " url)
     :status (str ref " status: " (display status))
-    :assign (str ref " assignee: " (display assignee))))
+    :assign (str ref " assignee: " (display assignee))
+    :set (str ref " " (name field) ": " (display value))
+    :link (str ref " links: " (str/join ", " (map link-line links)))))
 
 (defn- apply-ticket! [{:keys [ws item] :as env} checks [plan follow-up]]
   (writes/require-gates! checks)
@@ -185,7 +279,13 @@
         _ (when-not (contains? (:ops adapter #{:create :note :status :assign}) op)
             (u/fail! u/exit-error (str "ticket " (name op)
                                        " is not available for this ticket system")))
+        _ (when (= :create op) (check-create-opts! adapter req))
         plan ((:plan-write adapter) req)
+        ;; Refuse a duplicate before the gates: a granted gate must not create it either.
+        _ (when (and (= :write mode) (seq (:duplicates plan)) (not (:allow-duplicate opts)))
+            (u/fail! u/exit-error (str "an open ticket has the same title: "
+                                       (str/join ", " (map :id (:duplicates plan)))
+                                       "; give --allow-duplicate to create it anyway")))
         follow-up (when (and (not (:noop? plan)) (contains? opts :note))
                     ((:plan-write adapter) {:op :note :ref (:ref req) :text (cmd/opt! ctx :note)}))
         plans (cond-> [plan] follow-up (conj follow-up))
@@ -209,6 +309,19 @@
 
 (defn assign "Change a ticket's assignee (needs --apply)." [ctx]
   (run-write ctx :assign 2 :write))
+
+(defn set-field "Change one field of a ticket: parent, priority, labels or fixVersions (needs --apply)."
+  [ctx]
+  (run-write ctx :set 3 :write))
+
+(defn link "Link a ticket to another ticket (needs --apply)." [ctx]
+  (run-write ctx :link 2 :write))
+
+(defn draft-set "Show the draft of a field change; writes nothing." [ctx]
+  (run-write ctx :set 3 :draft))
+
+(defn draft-link "Show the draft of a new ticket link; writes nothing." [ctx]
+  (run-write ctx :link 2 :draft))
 
 (defn draft-create "Show the draft of a new ticket; writes nothing." [ctx]
   (run-write ctx :create 0 :draft))

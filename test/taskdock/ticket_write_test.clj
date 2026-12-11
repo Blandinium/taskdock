@@ -214,6 +214,12 @@
          (:content (jira/text->adf ""))))
   (is (= (jira/text->adf "a\nb\n\nc") (jira/text->adf "a\r\nb\r\n\r\nc"))))
 
+(defn- jira-write?
+  "true for a request that changes Jira. A search is a POST too, but only reads."
+  [{:keys [method uri]}]
+  (and (#{:post :put :delete} method)
+       (not (#{"/rest/api/3/search/jql" "/rest/api/2/search"} uri))))
+
 (defn- jira-handler [state r]
   (let [{:keys [uri method json]} r]
     (cond
@@ -229,6 +235,10 @@
 
       (and (= method :post) (str/ends-with? uri "/issue"))
       (do (swap! state assoc :issue json) [201 {:key "PROJ-99"}])
+
+      ;; The duplicate check before a create: no open issue has the same summary.
+      (#{"/rest/api/3/search/jql" "/rest/api/2/search"} uri)
+      [200 {:issues [] :total 0 :isLast true}]
 
       (and (= method :post) (str/ends-with? uri "/comment"))
       (do (swap! state assoc :comment (:body json)) [201 {:id "123"}])
@@ -268,7 +278,7 @@
             (testing "draft and approval do not post"
               (is (= 0 (:exit (apply ticket root create))))
               (is (= 1 (:exit (apply ticket root (concat create ["--apply"])))))
-              (is (empty? (filter #(= :post (:method %)) @(:requests srv)))))
+              (is (empty? (filter jira-write? @(:requests srv)))))
             (testing "create uses defaults, appends related refs, and links the item"
               (let [r (apply ticket root (concat create ["--apply" "--approved" "Create it"]))]
                 (is (= 0 (:exit r)) (pr-str r))
@@ -316,7 +326,7 @@
               (is (str/includes? (:err r) message))
               (is (str/includes? (:err r) "Task, Bug"))))
           (is (= 1 (:exit (apply ticket no-project args))))
-          (is (empty? (filter #(= :post (:method %)) @(:requests srv))))
+          (is (empty? (filter jira-write? @(:requests srv))))
           (let [r (apply ticket root (concat args ["--type" "Task" "--apply" "--approved" "Create it"]))]
             (is (= 0 (:exit r)) (pr-str r))
             (is (not (contains? (get-in @state [:issue :fields]) :labels)))))))))

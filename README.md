@@ -308,8 +308,8 @@ Not shown: 9.1 1
 
 ### Write to a ticket
 
-Five commands write to a ticket: `ticket create`, `ticket edit`, `ticket status`,
-`ticket assign` and `ticket note`. Each works in two steps, with two commands that take the
+Seven commands write to a ticket: `ticket create`, `ticket edit`, `ticket status`,
+`ticket assign`, `ticket note`, `ticket set` and `ticket link`. Each works in two steps, with two commands that take the
 same arguments. `ticket draft VERB` reads the live ticket, prints the exact change as a draft,
 and writes nothing. `ticket VERB --apply` writes; without `--apply` it refuses. It writes only
 when every gate the write needs is passed, in one of two ways:
@@ -1233,15 +1233,20 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] --apply [--
 Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--item ID]
+taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--allow-duplicate` | create even when an open ticket in the project has the same title |
+| `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item whose grants the draft checks |
 | `--label` | label; repeatable |
+| `--link` | typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable |
+| `--parent` | parent ticket (Jira, GitHub, Redmine) |
+| `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
-| `--related` | related ticket ref; repeatable |
+| `--related` | related ticket ref, named in the description; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
@@ -1302,6 +1307,30 @@ taskdock ticket draft assign REF USER [--note T] [--item ID]
 | `--item` | item whose grants the draft checks |
 | `--note` | comment to post after the change |
 
+#### `ticket draft set`
+
+Show the draft of a field change; writes nothing.
+
+```text
+taskdock ticket draft set REF FIELD VALUE [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+
+#### `ticket draft link`
+
+Show the draft of a new ticket link; writes nothing.
+
+```text
+taskdock ticket draft link REF TYPE:REF [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+
 ### Ticket writes
 
 #### `ticket create`
@@ -1309,17 +1338,22 @@ taskdock ticket draft assign REF USER [--note T] [--item ID]
 Create a ticket (refuses without --apply).
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--item ID] --apply [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] --apply [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
+| `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item for grants and audit |
 | `--label` | label; repeatable |
+| `--link` | typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable |
+| `--parent` | parent ticket (Jira, GitHub, Redmine) |
+| `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
-| `--related` | related ticket ref; repeatable |
+| `--related` | related ticket ref, named in the description; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
@@ -1387,6 +1421,34 @@ taskdock ticket assign REF USER [--note T] [--item ID] --apply [--approved WORDS
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |
+
+#### `ticket set`
+
+Change a ticket's parent, priority, labels or fix-versions (Jira); labels and fix-versions take +x,-y (start with + or put -- before a first -y) (refuses without --apply).
+
+```text
+taskdock ticket set REF FIELD VALUE [--item ID] --apply [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with ticket draft) |
+| `--approved` | the user's approval in their words |
+| `--item` | item for grants and audit |
+
+#### `ticket link`
+
+Link a ticket: blocks:REF, blocked-by:REF or relates:REF (Jira) (refuses without --apply).
+
+```text
+taskdock ticket link REF TYPE:REF [--item ID] --apply [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with ticket draft) |
+| `--approved` | the user's approval in their words |
+| `--item` | item for grants and audit |
 
 ### Resources and locks
 
@@ -1863,6 +1925,18 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   accountId (Cloud), which match exactly.
 - **Create.** `--project` is the project key. `--type` is the issue type (`Task`, `Bug`), and it
   is required. `--label` sets labels.
+- **Create options.** `--parent REF` puts the new issue under REF; the draft shows
+  `Parent: KEY summary`. Cloud uses the `parent` field in every project type; Data Center uses
+  `parent` for a sub-task and the Epic Link field under an epic (not tested against a live Data
+  Center server). `--priority` takes a Jira priority name, `--assignee` a name, an email, an alias,
+  `me` or `none`. `--link TYPE:REF` (`blocks`, `blocked-by`, `relates`) links the new issue.
+  Before a create, taskdock searches the project for an open issue with the same summary; the
+  draft lists it and the write refuses unless `--allow-duplicate`.
+- **Set.** `ticket set REF FIELD VALUE` changes `parent`, `priority`, `labels` or
+  `fix-versions`. Labels and fix versions take `+x,-y` (a bare name adds); put `--` before a
+  value that starts with `-`. It needs `ticket-update`, and reads the value back.
+- **Link.** `ticket link REF TYPE:REF` adds a typed link and reads it back in its direction. It
+  needs `ticket-update`. A link that is already there is a no-op.
 - **Text.** Data Center gets the text of `create`, `edit` and `note` as it is (wiki markup).
   Cloud takes Atlassian Document Format (ADF). By default each paragraph becomes a plain ADF
   paragraph and each newline a line break, so `**x**` stays literal. With
@@ -1896,7 +1970,7 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
 - **Assign.** taskdock matches the members of the ticket's project, by login or full name.
   Listing all users would need admin rights.
 - **Create.** `--project` is the project identifier (`proj`), `--type` the tracker (`Bug`),
-  required. Redmine has no labels: `--label` exits 1.
+  required. Redmine has no labels: `--label` exits 1. `--parent #N` sets the parent issue.
 - **Edit.** `ticket edit REF` replaces the subject (`--title`), the description (`--text` or
   `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
   conversion. A field that already has that value is not sent; with nothing to change the
@@ -1925,6 +1999,7 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   makes it the only assignee; `none` removes all. A login that cannot be assigned exits 1, with no
   list of candidates.
 - **Create.** `--project` is `owner/repo` (default `:repo`). There is no type: `--type` exits 1.
+  `--parent REF` makes the new issue a sub-issue of REF.
 - **Edit.** `ticket edit REF` replaces the title (`--title`), the body (`--text` or
   `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
   conversion. A field that already has that value is not sent; with nothing to change the
@@ -1952,7 +2027,7 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - **Assign.** USER is a GitLab username. An exact username comes first; else taskdock searches,
   and keeps the users whose username contains USER.
 - **Create.** `--project` is the project path (default `:project`). There is no type: `--type`
-  exits 1.
+  exits 1. The issues REST API has no parent, so `--parent` exits 1.
 - **Edit.** `ticket edit REF` replaces the title (`--title`), the description (`--text` or
   `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
   conversion. A field that already has that value is not sent; with nothing to change the
