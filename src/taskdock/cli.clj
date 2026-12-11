@@ -132,7 +132,15 @@
     :what "reply to a merge request thread" :spec ticket-text-spec}
    {:verb "resolve" :args "REF THREAD [--unresolve]"
     :what "resolve or reopen a merge request thread"
-    :spec {:unresolve (b "reopen the thread")}}])
+    :spec {:unresolve (b "reopen the thread")}}
+   {:verb "review" :args "REF (--comment | --request-changes) (--text T | --text-file F)"
+    :what "submit a merge request review"
+    :spec (merge ticket-text-spec {:comment (b "submit a comment")
+                                  :request-changes (b "request changes")})}
+   {:verb "approve" :args "REF [--unapprove | --keep-threads]"
+    :what "approve and resolve review threads, or withdraw approval (human only)"
+    :spec {:unapprove (b "withdraw your approval")
+           :keep-threads (b "leave unresolved threads open")}}])
 
 (def ^:private mr-write-commands
   (concat

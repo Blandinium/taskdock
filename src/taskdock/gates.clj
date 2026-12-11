@@ -12,7 +12,7 @@
    {:id :push :desc "push to any remote (new branch or existing)"}
    {:id :open-mr :desc "open a merge request or pull request, or change its title, description, labels or reviewers"}
    {:id :merge :desc "merge a merge request or pull request (only once its pipeline is green and its required approvals are in)"}
-   {:id :mr-comment :desc "post a review comment or reply, or resolve a thread"}
+   {:id :mr-comment :desc "post a review comment or reply, request changes, or resolve a thread"}
    {:id :ticket-create :desc "create a ticket"}
    {:id :ticket-note :desc "post a note or comment on a ticket"}
    {:id :ticket-update :desc "change a ticket's status, assignee, links, version or other fields"}
@@ -31,7 +31,7 @@
 
 ;; Actions an agent never takes, even with a grant: only the user does these.
 (def forbidden
-  [{:id :approve-mr :desc "approve a merge request or pull request"}
+  [{:id :approve-mr :desc "approve a merge request or pull request, or withdraw approval"}
    {:id :force-push :desc "force-push, or rewrite history others may have pulled"}
    {:id :break-lock :desc "`taskdock lock release --force`, or delete lock or queue files"}
    {:id :bypass-checks :desc "skip hooks, CI, formatters or tests (`--no-verify`, skip flags) to get past a failure"}
@@ -51,9 +51,12 @@
 (defn effective
   "{:approval [...] :grantable [ids] :forbidden [...]} from the :gates config."
   [gates-cfg]
-  {:approval (normalize (:approval gates-cfg) approval)
-   :grantable (vec (or (:grantable gates-cfg) grantable-default))
-   :forbidden (normalize (:forbidden gates-cfg) forbidden)})
+  (let [blocked (normalize (:forbidden gates-cfg) forbidden)]
+    ;; Workspace overrides cannot grant MR approval to agents.
+    {:approval (normalize (:approval gates-cfg) approval)
+     :grantable (into [] (remove #{:approve-mr}) (or (:grantable gates-cfg) grantable-default))
+     :forbidden (cond-> blocked
+                  (not-any? #(= :approve-mr (:id %)) blocked) (conj (first forbidden)))}))
 
 (defn gate-name
   "A gate id as it is written in item fields and on the command line: :open-mr -> open-mr."

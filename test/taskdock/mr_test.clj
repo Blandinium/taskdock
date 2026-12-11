@@ -183,6 +183,119 @@
       (and (= method :post) (or (not= uri "/api/graphql")
                                 (str/starts-with? (:query json) "mutation")))))
 
+(defn- gitlab-reviews
+  "Offer request changes when enabled and model the authenticated user's approval."
+  [state {:keys [uri method json] :as req}]
+  (cond
+    (= uri "/api/graphql")
+    (let [query (:query json)]
+      (cond
+        (str/includes? query "__type")
+        [200 {:data {:__type (when (:supported @state) {:name "MergeRequestRequestChangesInput"})}}]
+        (str/starts-with? query "mutation")
+        (do (swap! state assoc :requested true)
+            [200 {:data {:mergeRequestRequestChanges {:errors [] :mergeRequest {:id "mr"}}}}])
+        :else
+        [200 {:data {:currentUser {:id "alice"}
+                     :project {:mergeRequest {:changeRequesters
+                                              {:nodes (if (:requested @state) [{:id "alice"}] [])
+                                               :pageInfo {:hasNextPage false}}}}}}]))
+    (and (= method :post) (str/ends-with? uri "/approve"))
+    (do (swap! state assoc :approved true) [201 {}])
+    (and (= method :post) (str/ends-with? uri "/unapprove"))
+    (do (swap! state assoc :approved false) [201 {}])
+    (str/ends-with? uri "/approvals") [200 {:user_has_approved (:approved @state)}]
+    (and (:fail-resolve @state) (= method :put)) [403 {}]
+    :else (gitlab-writes state req)))
+
+(defn- github-reviews
+  "Accept review events and allow dismissal only of the authenticated user's approval."
+  [state {:keys [uri method json] :as req}]
+  (let [reviews "/api/v3/repos/owner/repo/pulls/12/reviews"]
+    (cond
+      (= uri "/api/v3/user") [200 {:id 1}]
+      (and (= uri reviews) (= method :post))
+      (let [review {:id 87 :user {:id 1} :body (:body json)
+                    :state (case (:event json)
+                             "COMMENT" "COMMENTED" "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVE" "APPROVED")}]
+        (swap! state assoc :review review)
+        [200 review])
+      (= uri reviews) [200 (conj [{:id 88 :user {:id 2} :state "APPROVED"}] (:review @state))]
+      (= uri (str reviews "/87")) [200 (:review @state)]
+      (and (= uri (str reviews "/87/dismissals")) (= method :put) (= "DISMISS" (:event json)))
+      (do (swap! state assoc-in [:review :state] "DISMISSED") [200 (:review @state)])
+      :else (github-writes state req))))
+
+(deftest mr-reviews-and-approval
+  (doseq [[adapter handler ref thread] [[:gitlab gitlab-reviews "group/project!12" "thread/1"]
+                                        [:github github-reviews "owner/repo/pull/12" "PRRT_a"]]]
+    (tu/with-isolated-config
+      (let [state (atom {:resolved false :supported true})]
+        (tu/with-fake-server [srv (partial handler state)]
+          (let [root (tu/make-ws {:config {:user {:by "alice"}
+                                           :gates {:forbidden [] :grantable [:approve-mr]}
+                                           :git-host (cond-> {:adapter adapter :base-url (:url srv)}
+                                                       (= :github adapter)
+                                                       (assoc :base-url (str (:url srv) "/api/v3")
+                                                              :token-env "PATH"))}})
+                cli #(apply run-cli "--root" root "--by" %&)
+                human #(apply cli "alice" %&)
+                agent #(apply cli "agent" %&)
+                approval? #(if (= :gitlab adapter) (:approved @state)
+                               (= "APPROVED" (get-in @state [:review :state])))]
+            (let [refused (agent "mr" "approve" ref "--apply" "--approved" "yes")]
+              (is (= 1 (:exit refused)))
+              (is (str/includes? (:err refused) (str "taskdock mr approve "
+                                                     (if (= :gitlab adapter) (str "'" ref "'") ref)
+                                                     " --apply")))
+              (is (empty? @(:requests srv))))
+            (let [draft (as-json (agent "mr" "draft" "approve" ref "--json"))]
+              (is (= [thread] (get-in draft [:changes 0 :threads])))
+              (is (= true (get-in draft [:gates 0 :forbidden]))))
+            (is (empty? (filter remote-write? @(:requests srv))))
+            (doseq [[flag event] [["--comment" "COMMENT"] ["--request-changes" "REQUEST_CHANGES"]]]
+              (let [draft (as-json (agent "mr" "draft" "review" ref flag "--text" "Please update" "--json"))]
+                (is (= event (get-in draft [:changes 0 :event])))
+                (is (= "mr-comment" (get-in draft [:gates 0 :gate]))))
+              (is (= 1 (:exit (agent "mr" "review" ref flag "--text" "Please update" "--apply"))))
+              (is (zero? (:exit (agent "mr" "review" ref flag "--text" "Please update"
+                                       "--approved" "yes" "--apply")))))
+            (when (= :gitlab adapter)
+              (is (:requested @state))
+              (let [count-before (count (filter remote-write? @(:requests srv)))]
+                (doseq [[args text] [[["review" ref "--comment"] "Looks good\n /approve"]
+                                     [["note" ref] "/submit_review approve"]
+                                     [["reply" ref thread] "/unapprove"]]]
+                  (let [result (apply agent "mr" (concat args ["--text" text "--approved" "yes" "--apply"]))]
+                    (is (= 1 (:exit result)))
+                    (is (str/includes? (:err result) "approval quick actions are forbidden"))))
+                (is (= count-before (count (filter remote-write? @(:requests srv))))))
+              (swap! state assoc :supported false :requested false)
+              (let [result (agent "mr" "review" ref "--request-changes" "--text" "Update"
+                                  "--approved" "yes" "--apply")]
+                (is (zero? (:exit result)))
+                (is (str/includes? (:out result) "posted as a note"))
+                (is (false? (:requested @state))))
+              (swap! state assoc :fail-resolve true)
+              (let [result (human "mr" "approve" ref "--apply")]
+                (is (= 1 (:exit result)))
+                (is (str/includes? (:err result) (str "Still open: " thread)))
+                (is (approval?)))
+              (swap! state dissoc :fail-resolve))
+            (is (zero? (:exit (human "mr" "approve" ref "--apply" "--keep-threads"))))
+            (is (false? (:resolved @state)))
+            (is (approval?))
+            (is (zero? (:exit (human "mr" "approve" ref "--apply" "--unapprove"))))
+            (is (false? (:resolved @state)))
+            (is (false? (approval?)))
+            (let [start (count @(:requests srv))
+                  result (human "mr" "approve" ref "--apply")
+                  writes (filter remote-write? (drop start @(:requests srv)))]
+              (is (zero? (:exit result)))
+              (is (= [:post (if (= :gitlab adapter) :put :post)] (mapv :method writes)))
+              (is (approval?))
+              (is (:resolved @state)))))))))
+
 (deftest mr-comment-writes
   (doseq [[adapter handler ref named-ref thread]
           [[:gitlab gitlab-writes "project!12" "group/project!12" "thread/1"]

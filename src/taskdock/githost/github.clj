@@ -114,17 +114,16 @@
      :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :login])
                            :date (:createdAt n) :text (:body n)}) notes)}))
 
-(defn- issue-comments
-  "Read all plain PR comments from the REST issue comments endpoint."
-  [c {:keys [repo num]}]
-  (let [path (str "/repos/" repo "/issues/" num "/comments")]
-    (loop [page 1 acc []]
-      (let [r (http/request! c {:path path :query {:per_page 100 :page page}})
-            acc (into acc (:body r))]
-        ;; Use Link to detect more pages and keep requests on the configured API host.
-        (if (str/includes? (get-in r [:headers "link"] "") "rel=\"next\"")
-          (recur (inc page) acc)
-          acc)))))
+(defn- paged
+  "Read every page of a REST collection on the configured API host."
+  [c path]
+  (loop [page 1 acc []]
+    (let [r (http/request! c {:path path :query {:per_page 100 :page page}})
+          acc (into acc (:body r))]
+      ;; Use Link to detect more pages and keep requests on the configured API host.
+      (if (str/includes? (get-in r [:headers "link"] "") "rel=\"next\"")
+        (recur (inc page) acc)
+        acc))))
 
 (defn- threads
   "Read review threads and append the plain conversation comments."
@@ -138,7 +137,7 @@
             (map (fn [n] {:id (or (:node_id n) (:id n)) :resolved nil :file nil :line nil
                           :notes [{:id (:id n) :author (get-in n [:user :login])
                                    :date (:created_at n) :text (:body n)}]}))
-            (issue-comments c parsed)))))
+            (paged c (str "/repos/" (:repo parsed) "/issues/" (:num parsed) "/comments"))))))
 
 (defn- fetch
   "Resolve a PR ref before making the request and handle an absent PR."
@@ -221,9 +220,30 @@
     {:ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
      :url (:html_url pr)}))
 
+(defn- review-path
+  "The REST reviews collection for this pull request."
+  [{:keys [repo num]}]
+  (str (pull-path repo num) "/reviews"))
+
+(defn- own-approvals
+  "Find the authenticated account's approvals without touching other reviewers."
+  [c parsed]
+  (let [id (:id (http/json! c {:path "/user"}))]
+    (when-not id
+      (u/fail! u/exit-error "GitHub did not identify the authenticated user"))
+    (filterv #(and (= id (get-in % [:user :id])) (= "APPROVED" (:state %)))
+             (paged c (review-path parsed)))))
+
+(defn- submit-review!
+  "Submit a review immediately using GitHub's review event."
+  [c parsed event text]
+  (select-keys (http/json! c {:method :post :path (review-path parsed)
+                            :body (cond-> {:event event} text (assoc :body text))
+                            :omit-error-detail? true}) [:id]))
+
 (defn- apply-write!
   "Use the issues API for a conversation note and GraphQL for review threads."
-  [c {:keys [repo num]} {:keys [op thread text after]}]
+  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove]}]
   (case op
     :note (select-keys (http/json! c {:method :post
                                      :path (str "/repos/" repo "/issues/" num "/comments")
@@ -232,6 +252,23 @@
     :reply (mutation-id! c "addPullRequestReviewThreadReply"
                              "AddPullRequestReviewThreadReplyInput" :comment
                              {:pullRequestReviewThreadId thread :body text})
+    :review (submit-review! c parsed event text)
+    :approve (if unapprove
+               (loop [[review & more] (own-approvals c parsed) dismissed []]
+                 (if review
+                   (let [error (try
+                                 (http/json! c {:method :put
+                                                :path (str (review-path parsed) "/" (:id review) "/dismissals")
+                                                :body {:message "Approval withdrawn" :event "DISMISS"}
+                                                :omit-error-detail? true})
+                                 nil
+                                 (catch Exception e
+                                   (if (seq dismissed) (ex-message e) (throw e))))]
+                     (if error
+                       {:dismissed dismissed :review-error error}
+                       (recur more (conj dismissed (:id review)))))
+                   {:dismissed dismissed}))
+               (submit-review! c parsed "APPROVE" nil))
     :resolve (let [[mutation input] (if after
                                      ["resolveReviewThread" "ResolveReviewThreadInput"]
                                      ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
@@ -263,6 +300,20 @@
                         note (http/json! @c {:path (str "/repos/" repo "/issues/comments/" (http/enc id))
                                              :omit-error-detail? true})]
                     {:id (:id note) :text (:body note)}))
+     :verify-review (fn [{:keys [ref event text unapprove]} {:keys [id]}]
+                      (let [parsed (parse-ref ref)]
+                        (if unapprove
+                          (empty? (own-approvals @c parsed))
+                          (when id
+                            (let [review (http/json! @c {:path (str (review-path parsed) "/" id)
+                                                        :omit-error-detail? true})]
+                              (and (= id (:id review))
+                                   (= (case event "COMMENT" "COMMENTED"
+                                                  "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVED")
+                                      (:state review))
+                                   (or (nil? text)
+                                       (= (str/replace text #"\r\n?" "\n")
+                                          (some-> (:body review) (str/replace #"\r\n?" "\n"))))))))))
      ;; Search results are issue-shaped: no merged_at and no base repo, so the ref is rebuilt
      ;; from repository_url. Open PRs are never merged, so :opened is right.
      :my-open-mrs (fn []

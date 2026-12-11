@@ -57,6 +57,7 @@
            :grantable (str/join ", " (map #(str "`" (name %) "`") (:grantable g)))
            :approval (gate-list (:approval g))
            :forbidden (gate-list (:forbidden g))
+           :approve-command "taskdock mr approve REF --apply"
            :agents (agents/agents-table cfg)
            :done-at (case (:done-at cfg)
                       :mr-open "Code work is done when its merge request is open, not when it merges. Review remarks are new work."

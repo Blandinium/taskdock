@@ -156,11 +156,86 @@
         result (http/json! c (assoc request :omit-error-detail? true))]
     {:id (:id result)}))
 
+(defn- validate-comment
+  "Keep GitLab note text from executing approval through a quick action."
+  [text]
+  ;; Submitting a pending review can also execute quick actions stored in its draft notes.
+  (when (re-find #"(?im)^\h*/(?:approve|unapprove|submit_review)\b" text)
+    (u/fail! u/exit-error "GitLab approval quick actions are forbidden in MR comments; ask the user to run mr approve")))
+
+(defn- graphql
+  "Use the same credentials for GitLab's GraphQL API and suppress server error bodies."
+  [c query variables]
+  (let [token (get-in c [:headers "PRIVATE-TOKEN"])
+        client (cond-> (update c :base str/replace #"/v4$" "")
+                 token (update :headers #(-> %
+                                             (dissoc "PRIVATE-TOKEN")
+                                             (assoc "Authorization" (str "Bearer " token)))))]
+    (http/json! client {:method :post :path "/graphql" :body {:query query :variables variables}
+                        :omit-error-detail? true})))
+
+(defn- request-changes-supported?
+  "Check the live schema since older and Community Edition hosts may omit the mutation."
+  [c]
+  (try
+    (let [result (graphql c "{ __type(name: \"MergeRequestRequestChangesInput\") { name } }" {})]
+      (when-not (and (contains? (:data result) :__type) (empty? (:errors result)))
+        (u/fail! u/exit-error "GitLab could not check support for requesting changes"))
+      (some? (get-in result [:data :__type])))
+    (catch Exception e
+      (if (http/not-found? e) false (throw e)))))
+
+(defn- request-changes!
+  "Record the review status separately from the REST note, which carries the text."
+  [c {:keys [project num]}]
+  (let [response (graphql c "mutation($input: MergeRequestRequestChangesInput!) {
+                               mergeRequestRequestChanges(input: $input) { errors mergeRequest { id } }
+                             }" {:input {:projectPath project :iid (str num)}})
+        {:keys [errors mergeRequest]} (get-in response [:data :mergeRequestRequestChanges])]
+    (cond
+      (and (:id mergeRequest) (empty? errors) (empty? (:errors response))) {}
+      (some #(re-find #"(?i)not (enabled|available|supported)|licen[cs]e" %)
+            (concat errors (keep :message (:errors response))))
+      {:note-only true}
+      :else {:review-error "GitLab rejected the request-changes status"})))
+
+(defn- changes-requested?
+  "Read back the authenticated user's change request, following the connection's pages."
+  [c {:keys [project num]}]
+  (loop [after nil]
+    (let [result (graphql c "query($project: ID!, $iid: String!, $after: String) {
+                              currentUser { id }
+                              project(fullPath: $project) { mergeRequest(iid: $iid) {
+                                changeRequesters(first: 100, after: $after) {
+                                  nodes { id } pageInfo { hasNextPage endCursor }
+                                }
+                              } }
+                            }" {:project project :iid (str num) :after after})
+          id (get-in result [:data :currentUser :id])
+          {:keys [nodes pageInfo]} (get-in result [:data :project :mergeRequest :changeRequesters])]
+      (cond
+        (or (seq (:errors result)) (nil? id) (nil? pageInfo)) false
+        (some #(= id (:id %)) nodes) true
+        (:hasNextPage pageInfo) (recur (:endCursor pageInfo))
+        :else false))))
+
+(defn- review!
+  "Post the text once, retaining its receipt if setting the status fails."
+  [c parsed {:keys [event note-only] :as plan}]
+  (let [receipt (apply-write! c (mr-path parsed) (assoc plan :op :note))]
+    (if (and (= event "REQUEST_CHANGES") (not note-only))
+      (try
+        (merge receipt (request-changes! c parsed))
+        (catch Exception e
+          (assoc receipt :review-error (ex-message e))))
+      (assoc receipt :note-only note-only))))
+
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
   (let [c (delay (tg/client cfg))]
     {:kind :gitlab
+     :validate-comment validate-comment
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
      :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
@@ -172,10 +247,22 @@
      :mr-detail (fn [ref] (fetch cfg ref #(detail @c %)))
      :mr-threads (fn [ref]
                    (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
-     :apply-write (fn [{:keys [op ref] :as plan}]
-                    (if (#{:open :edit} op)
-                      (apply-fields! @c cfg plan)
+     :request-changes-supported? (fn [] (request-changes-supported? @c))
+     :apply-write (fn [{:keys [op ref unapprove] :as plan}]
+                    (case op
+                      (:open :edit) (apply-fields! @c cfg plan)
+                      :review (review! @c (parse-ref cfg ref) plan)
+                      :approve (do (http/json! @c {:method :post :omit-error-detail? true
+                                                  :path (str (mr-path (parse-ref cfg ref))
+                                                             (if unapprove "/unapprove" "/approve"))})
+                                   {})
                       (apply-write! @c (mr-path (parse-ref cfg ref)) plan)))
+     :verify-review (fn [{:keys [op ref event unapprove]} {:keys [note-only review-error]}]
+                      (let [parsed (parse-ref cfg ref)]
+                        (if (= :approve op)
+                          (= (not unapprove)
+                             (:user_has_approved (http/json! @c {:path (str (mr-path parsed) "/approvals")})))
+                          (or note-only review-error (= event "COMMENT") (changes-requested? @c parsed)))))
      :read-note (fn [ref id]
                   (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
                                                             :omit-error-detail? true})]

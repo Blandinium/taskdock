@@ -1030,6 +1030,36 @@ taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
 | `--item` | item whose grants the draft checks |
 | `--unresolve` | reopen the thread |
 
+#### `mr draft review`
+
+Show a draft to submit a merge request review.
+
+```text
+taskdock mr draft review REF (--comment | --request-changes) (--text T | --text-file F) [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--comment` | submit a comment |
+| `--item` | item whose grants the draft checks |
+| `--request-changes` | request changes |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr draft approve`
+
+Show a draft to approve and resolve review threads, or withdraw approval (human only).
+
+```text
+taskdock mr draft approve REF [--unapprove | --keep-threads] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--keep-threads` | leave unresolved threads open |
+| `--unapprove` | withdraw your approval |
+
 ### Merge request writes
 
 #### `mr open`
@@ -1118,6 +1148,40 @@ taskdock mr resolve REF THREAD [--unresolve] --apply [--item ID] [--approved WOR
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--unresolve` | reopen the thread |
+
+#### `mr review`
+
+Submit a merge request review (refuses without --apply).
+
+```text
+taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F) --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--comment` | submit a comment |
+| `--item` | item for grants and audit |
+| `--request-changes` | request changes |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr approve`
+
+Approve and resolve review threads, or withdraw approval (human only) (refuses without --apply).
+
+```text
+taskdock mr approve REF [--unapprove | --keep-threads] --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--item` | item for grants and audit |
+| `--keep-threads` | leave unresolved threads open |
+| `--unapprove` | withdraw your approval |
 
 ### Ticket drafts
 
@@ -1922,6 +1986,29 @@ Applied writes are logged in `writes.log`, then verified against the host. A rea
 exits 4. GitLab writes need a token with `api` scope. On GitHub, a fine-grained token needs
 Pull requests (write) for replies and resolution, and Issues (write) or Pull requests (write)
 for general comments.
+
+#### Reviewing and approving merge requests
+
+`mr review REF --comment` posts a review comment. Use `--request-changes` to request changes
+and supply the review text with `--text` or `--text-file`. Both modes use the `mr-comment`
+gate. GitHub submits a review. GitLab posts the text as a note and sets the review status
+through GraphQL where available. If requesting changes is unavailable, the command reports
+that it posted a note.
+GitLab comments reject approval and review submission quick actions, which can run
+approvals from comment text.
+
+```sh
+taskdock mr draft approve 'group/project!12'
+taskdock mr approve 'group/project!12' --apply
+```
+
+The draft lists unresolved review threads. The apply command requires the human identity
+from `:user :by` via `--by` or `TASKDOCK_BY`. Agents can draft an approval and ask the user
+to run the apply command. Approval happens first, then taskdock resolves the listed threads.
+If resolution fails, the approval stands and the command exits nonzero and reports the
+threads still open. Use `--keep-threads` to leave threads open. Use `--unapprove` to withdraw
+your approval without resolving threads. On GitHub, withdrawal uses the review dismissal API
+and requires permission to dismiss your approving reviews.
 
 ### Versions in `taskdock tickets`
 

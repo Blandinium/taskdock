@@ -198,6 +198,10 @@ says it is allowed.
 
 {{forbidden}}
 
+For merge request approval, print `{{approve-command}}` with the actual ref and ask the user
+to run it themselves. In Claude Code, they can run it with `! {{approve-command}}`.
+The command uses the user's configured `:user :by` identity via `--by` or `TASKDOCK_BY`.
+
 ## Never
 
 - Move, rename or create item files by hand. Editing an item's text is fine.
