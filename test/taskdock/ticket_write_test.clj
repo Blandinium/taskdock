@@ -48,7 +48,9 @@
     (apply td root "ticket" "draft" args)))
 
 (defn- claim [root ref & grants]
-  (let [id (tu/add! root "Example item" "--related" ref)]
+  ;; -q: these tests count requests and serve only the refs they write to, so add makes no
+  ;; existence check here (add-checks-related in views_test covers it).
+  (let [id (tu/add! root "Example item" "--related" ref "-q")]
     (is (zero? (:exit (td root "claim" id))))
     (doseq [[gate note] grants]
       (is (zero? (:exit (td root "grant" id gate "--note" note)))))

@@ -370,13 +370,13 @@
           pf (str (fs/path root "prompt.txt"))]
       (spit pf "Test prompt")
       (let [r (run-cli "add" "--root" root "--title" "-first" "--needs" "A" "--needs" "B"
-                       "--done" "--link" "--done=-1" "--related" "T2" "--related" "T3"
+                       "--done" "--link" "--done=-1" "--related" "PROJ-1" "--related" "server!12"
                        "--prompt-file" pf)]
         (is (zero? (:exit r)) (:err r))
         (when (zero? (:exit r))
           (let [body (slurp (:out r))]
             (doseq [expected ["T1 - -first" "**Needs from the user:**\n  - A\n  - B"
-                              "**Done when:**\n  - --link\n  - -1" "**Related:** T2, T3"]]
+                              "**Done when:**\n  - --link\n  - -1" "**Related:** PROJ-1, server!12"]]
               (is (str/includes? body expected))))
           (testing "several --needs stay on one status line; --json gives them as a list"
             (let [out (:out (run-cli "status" "--root" root "--section" "ready"))]

@@ -1,7 +1,8 @@
 (ns taskdock.views-test
   "refs, tickets, mrs, link checks, MR states in status, the lookup cache and -q, agent spawn:
   through the CLI, against a fake Jira and a fake GitLab on localhost."
-  (:require [cheshire.core :as json]
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
@@ -96,7 +97,7 @@
             (is (zero? (:exit r)))
             (is (str/includes? (:out r) "MERGED"))
             (is (= before (count @(:requests srv))))
-            (is (re-find #"T4.*not cached|not cached" (:out (run-cli "refs" "--root" root (add! root "new" "--related" "PROJ-4") "-q"))))
+            (is (re-find #"T4.*not cached|not cached" (:out (run-cli "refs" "--root" root (add! root "new" "--related" "PROJ-4" "-q") "-q"))))
             (is (= before (count @(:requests srv))))))
         (testing "a fresh cache is used without -q too"
           (let [before (count @(:requests srv))]
@@ -133,6 +134,56 @@
           r (run-cli "link" "--root" root a "--ticket" "PROJ-1")]
       (is (zero? (:exit r)))
       (is (str/includes? (:err r) "could not check PROJ-1")))))
+
+(deftest add-checks-related
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv handler]
+      (let [root (ws-with (:url srv))
+            other (tu/make-ws {:prefix "OPS" :name "ops"})
+            _ (add! other "in another workspace")
+            a (add! root "x")
+            pf (str (fs/path (fs/parent root) "prompt.txt"))
+            _ (spit pf "Prompt")
+            add (fn [& args] (apply run-cli "add" "--root" root "--title" "y" "--prompt-file" pf args))
+            id-of (fn [r] (str/replace (str (fs/file-name (:out r))) #"\.md$" ""))
+            related (fn [r] (:related (json/parse-string (:out (run-cli "show" "--root" root (id-of r) "--json")) true)))]
+        (testing "valid refs and item ids are kept, joined with ', ', without duplicates"
+          (let [r (add "--related" "PROJ-1,server!12" "--related" (str a ", ops1") "--related" "PROJ-1")]
+            (is (zero? (:exit r)) (:err r))
+            (is (= "" (:err r)))
+            (is (= "PROJ-1, server!12, T1, OPS1" (related r)))))
+        (testing "other text is kept with a warning"
+          (let [r (add "--related" "PROJ-1, the login thread")]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:err r) "kept as text: the login thread"))
+            (is (= "PROJ-1, the login thread" (related r)))))
+        (testing "a missing ticket, merge request or item is refused before the id is taken"
+          (doseq [[v msg] [["PROJ-77" "PROJ-77: no such ticket"]
+                           ["server!99" "server!99: no such merge request"]
+                           ["T99" "no such item: T99"]
+                           ["OPS9" "no such item: OPS9"]]]
+            (let [r (add "--related" (str "PROJ-1, " v))]
+              (is (= 1 (:exit r)) v)
+              (is (str/includes? (:err r) msg) (:err r))))
+          (is (str/ends-with? (:out (add)) "T4.md") "the refused adds used no id"))
+        (testing "-q skips the server check, but not the item check"
+          (let [before (count @(:requests srv))
+                r (add "--related" "PROJ-77" "-q")]
+            (is (zero? (:exit r)) (:err r))
+            (is (= "PROJ-77" (related r)))
+            (is (= before (count @(:requests srv))))
+            (is (= 1 (:exit (add "--related" "T99" "-q"))))))))))
+
+(deftest add-keeps-refs-it-cannot-check
+  (tu/with-isolated-config
+    (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
+          root (ws-with (str "http://127.0.0.1:" port))
+          pf (str (fs/path (fs/parent root) "prompt.txt"))
+          _ (spit pf "Prompt")
+          r (run-cli "add" "--root" root "--title" "x" "--prompt-file" pf "--related" "PROJ-1")]
+      (is (zero? (:exit r)) (:err r))
+      (is (str/includes? (:err r) "could not check PROJ-1"))
+      (is (str/includes? (slurp (:out r)) "**Related:** PROJ-1")))))
 
 (deftest spawn-prints-commands
   (tu/with-isolated-config

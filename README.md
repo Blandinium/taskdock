@@ -449,8 +449,12 @@ item reads them. You may edit an item's text by hand, but never move, rename or 
 by hand.
 
 On `add`, repeat `--needs` for each question and `--done` for each check: one value stays on
-the field line, several become indented bullets. Repeat `--related` for each reference: the values
-share one `Related` line, separated by commas.
+the field line, several become indented bullets. Repeat `--related` for each reference, or give
+a comma list: the values share one `Related` line, separated by `, `, without duplicates. `add` checks them
+before it takes an id, so a refused `add` makes no item. A ticket or merge-request ref is checked
+as `link` checks it: with a ticket system or git host configured (and without `-q`), a ref that
+the server says does not exist stops `add`, and a ref that cannot be checked gets a warning and is
+kept. An item id of this or a registered workspace must exist. Other text is kept, with a warning.
 
 ### Tickets and refs
 
@@ -638,7 +642,7 @@ taskdock add --title T [--related R]... [--resources R] [--waits-on IDS] [--bloc
 | `--include` | append blocks/&lt;name>.md to the prompt; repeatable |
 | `--needs` | input to ask the user for first; repeatable |
 | `--prompt-file` | file with the prompt, or - for stdin |
-| `--related` | tickets, MRs, items: context only; repeatable |
+| `--related` | tickets, MRs, item ids, as comma lists; checked as link does; other text is kept with a warning; repeatable |
 | `--resources` | comma list of resource names |
 | `--title` | title, one line |
 | `--waits-on` | ids that must be done or dropped first |

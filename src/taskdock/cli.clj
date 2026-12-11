@@ -189,7 +189,7 @@
   [;; items: lifecycle
    {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
     :desc "new open item with a fresh id" :run cmd/add
-    :spec (merge {:title (s "title, one line") :related (many "tickets, MRs, items: context only; repeatable")
+    :spec (merge {:title (s "title, one line") :related (many "tickets, MRs, item ids, as comma lists; checked as link does; other text is kept with a warning; repeatable")
                   :resources (s "comma list of resource names")
                   :waits-on (many "ids that must be done or dropped first")
                   :blocks (many "make these items wait on the new one")

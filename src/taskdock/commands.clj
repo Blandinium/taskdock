@@ -200,6 +200,47 @@
       1 (first entries)
       (vec entries))))
 
+(defn- check-refs-exist!
+  "With a ticket system or git host configured (and without -q), ask it about each new ref:
+  exit 1 when it says the ref does not exist, so a typo does not end up in `Related`. A ref
+  that cannot be checked (server down, no rights) gets a warning and is kept."
+  [ctx ws ts ms]
+  (when-not (get-in ctx [:opts :q])
+    (let [e (lookups/env ws false)
+          check (fn [kind refs states key-fn]
+                  (doseq [r refs :let [v (get states (key-fn r))]]
+                    (cond
+                      (:missing v) (u/fail! u/exit-error (str r ": no such " kind))
+                      (:error v) (u/warn! (str "warning: could not check " r ": " (:error v))))))]
+      (when (and (:tickets e) (seq ts))
+        (check "ticket" ts (lookups/tickets! e ts) #(lookups/ticket-key e %)))
+      (when (and (:host e) (seq ms))
+        (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))))
+
+(defn- sort-related!
+  "The --related values of `add`, split as comma lists, as {:refs :tickets :mrs}. Each entry is
+  a ticket ref, a merge-request ref, an item id of this or a registered workspace, or other
+  text. Exit 1 on an item id that does not exist. Other text gets a warning and is kept."
+  [ctx ws lk values]
+  (let [ucfg (or (:user-config ctx) {})
+        tcfg (get-in ws [:config :tickets])
+        hcfg (get-in ws [:config :git-host])
+        entry (fn [e]
+                (let [{:keys [id prefix]} (ids/parse-key e)]
+                  (cond
+                    (tickets/valid-ref? tcfg e) {:ref e :ticket e}
+                    (githost/valid-ref? hcfg e) {:ref e :mr e}
+                    (and id (wss/known-prefix? ws ucfg prefix)) {:ref id :item id}
+                    :else {:ref e :text e})))
+        es (mapv entry (mapcat u/split-list values))]
+    (when-let [bad (seq (distinct (remove (comp some? lk) (keep :item es))))]
+      (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
+    (doseq [t (distinct (keep :text es))]
+      (u/warn! (str "warning: not a ticket, merge request or item id, kept as text: " t)))
+    {:refs (vec (distinct (map :ref es)))
+     :tickets (vec (distinct (keep :ticket es)))
+     :mrs (vec (distinct (keep :mr es)))}))
+
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
   use up an id. --blocks makes existing items wait on the new one."
@@ -239,7 +280,9 @@
         def-names (set (map (comp str/lower-case :name) (field-defs ws)))
         extra (concat from-defs (remove #(def-names (str/lower-case (first %))) given))
         prompt (read-prompt opts ws)
-        related (one-line-values! opts :related)
+        ;; --related: refs are checked as `link` checks them, before the id is taken.
+        related (sort-related! ctx ws lk (one-line-values! opts :related))
+        _ (check-refs-exist! ctx ws (:tickets related) (:mrs related))
         needs (one-line-values! opts :needs)
         done (one-line-values! opts :done)
         ;; Only now take the id: every check above has passed.
@@ -247,7 +290,7 @@
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (str/join ", " related)) "-")]
+                                ["Related" (or (not-empty (str/join ", " (:refs related))) "-")]
                                 ["Waits on" (ids/render-list waits)]
                                 ["Resources" (if (seq resources) (str/join ", " resources) "none")]
                                 ["Needs from the user" (add-field-value needs "None known")]
@@ -794,23 +837,6 @@
     (let [all (files/load-all ws)] (cycle-warnings! all (lookup ctx ws all)))
     ;; Like every command that changes an item, print its path; --json keeps the new value.
     {:text (:path it) :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
-
-(defn- check-refs-exist!
-  "With a ticket system or git host configured (and without -q), ask it about each new ref:
-  exit 1 when it says the ref does not exist, so a typo does not end up in `Related`. A ref
-  that cannot be checked (server down, no rights) gets a warning and is kept."
-  [ctx ws ts ms]
-  (when-not (get-in ctx [:opts :q])
-    (let [e (lookups/env ws false)
-          check (fn [kind refs states key-fn]
-                  (doseq [r refs :let [v (get states (key-fn r))]]
-                    (cond
-                      (:missing v) (u/fail! u/exit-error (str r ": no such " kind))
-                      (:error v) (u/warn! (str "warning: could not check " r ": " (:error v))))))]
-      (when (and (:tickets e) (seq ts))
-        (check "ticket" ts (lookups/tickets! e ts) #(lookups/ticket-key e %)))
-      (when (and (:host e) (seq ms))
-        (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))))
 
 (defn add-related!
   "Append already verified refs to an item's Related field in one atomic rewrite."
