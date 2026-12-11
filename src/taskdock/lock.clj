@@ -32,14 +32,17 @@
 (defn- one-line [s] (if (str/blank? (str s)) "-" (str/replace (str/trim (str s)) #"\s*[\r\n]+\s*" " ")))
 
 (defn render-body
-  "The text of a lock file. Written once, at create; never changed afterwards."
-  [{:keys [holder item workspace since why host]}]
+  "The text of a lock file. Written once, at create; never changed afterwards. :take, when
+  given, names one acquisition, so its cleanup can tell its own lock from a later one with the
+  same holder and item (see `release-taken!`)."
+  [{:keys [holder item workspace since why host take]}]
   (str "holder: " holder "\n"
        "item: " (one-line item) "\n"
        "workspace: " (one-line workspace) "\n"
        "since: " (or since (u/stamp-str)) "\n"
        "why: " (one-line why) "\n"
-       "host: " (or host (u/hostname)) "\n"))
+       "host: " (or host (u/hostname)) "\n"
+       (when take (str "take: " (one-line take) "\n"))))
 
 (defn parse-body
   "Lock file text -> {:holder :item :workspace :since :why :host}; `-` becomes nil."
@@ -213,6 +216,19 @@
                 (update acc :not-held conj n)))
             {:released [] :not-held []}
             locks)))
+
+(defn release-taken!
+  "Delete the named locks that acquisition take still holds: those whose body has `take: take`.
+  A lock released meanwhile and taken again, even by the same session for the same item, has
+  another take and stays. Returns the names deleted."
+  [locks-dir names take]
+  ;; Read, then delete: file systems have no compare-and-delete. A lock released and taken
+  ;; again between the two would still be lost, but that window is microseconds, not the
+  ;; whole start as before.
+  (vec (keep (fn [n] (let [l (read-lock locks-dir n)]
+                       (when (and l (= (:take l) take) (fsx/delete! (lock-path locks-dir n)))
+                         n)))
+             (distinct names))))
 
 (defn release-where!
   "Delete every lock whose body matches pred. Returns the names."

@@ -108,6 +108,34 @@
           (is (= @reclaimed (item-text root id)))
           (is (= (if resource-stays-held? ["staging-1"] []) (locks root))))))))
 
+(deftest stale-claim-start-keeps-replacement-lock
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          id (add! root "a" "--resources" "staging-1")
+          alice ["--root" root "--by" "alice"]
+          take! lock/take!
+          paused? (atom false)
+          replacement (atom nil)]
+      (with-redefs [u/stamp-str (constantly "2026-12-11 10:00")
+                    lock/take! (fn [& args]
+                                 (let [r (apply take! args)]
+                                   ;; Pause the first attempt once it holds staging-1, before its
+                                   ;; working phase: the item is released and started again by
+                                   ;; the same session, which takes staging-1 anew.
+                                   (when (compare-and-set! paused? false true)
+                                     (is (zero? (:exit (apply run-cli "release" id alice))))
+                                     (let [r2 (apply run-cli "claim" id "--start" alice)]
+                                       (is (zero? (:exit r2)) (:err r2)))
+                                     (reset! replacement (slurp (str (fs/path root "locks" "staging-1")))))
+                                   r))]
+        (let [r (apply run-cli "claim" id "--start" alice)]
+          (is (= 3 (:exit r)) (:err r))
+          (is (str/includes? (:err r) "is no longer held by this claim"))))
+      (is (fs/exists? (fs/path root "in-progress" (str id ".md"))))
+      (is (= "working" (phase root id)))
+      (is (= ["staging-1"] (locks root)) "the replacement's lock stays")
+      (is (= @replacement (slurp (str (fs/path root "locks" "staging-1"))))))))
+
 (deftest claim-start-error-gives-back-item
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})

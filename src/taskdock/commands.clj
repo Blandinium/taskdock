@@ -326,7 +326,8 @@
     (u/warn! (str "queued behind " (:by e) (when (:item e) (str " for " (:item e)))
                   (when (:workspace e) (str " (" (:workspace e) ")"))))
     (when-let [l (:lock r)]
-      (u/warn! (str/trimr (lock/render-body l))))))
+      ;; The take id means nothing to a reader.
+      (u/warn! (str/trimr (lock/render-body (dissoc l :take)))))))
 
 (defn take-locks!
   "lock/take! for a session, with the fair queue and keep-place: the first queue time of this
@@ -378,8 +379,12 @@
                     ": release them (taskdock lock release NAMES) and start again, so you never hold some while you wait")))
     (if (empty? missing)
       {:ok true :taken [] :item (set-phase! ws id "working" nil claim)}
-      (let [r (take-locks! ws by missing
-                           {:holder by :item id :workspace (:name ws) :why (or why (:title it))}
+      (let [;; Names this acquisition, so the cleanup below never deletes a lock that the
+            ;; same session took again for the same item after this item was released.
+            take-id (str (random-uuid))
+            r (take-locks! ws by missing
+                           {:holder by :item id :workspace (:name ws) :why (or why (:title it))
+                            :take take-id}
                            {:wait wait :timeout-ms timeout-ms :key (wait-key ws id nil)
                             :on-wait (fn [r] (set-phase! ws id "waiting-locks" (str "waits for " (lock/wait-line r)) claim))})]
         (if (:ok r)
@@ -387,7 +392,7 @@
           ;; locks are for nothing: give them back before reporting the conflict.
           (try (assoc r :item (set-phase! ws id "working" nil claim))
                (catch Exception e
-                 (doseq [n (:taken r)] (lock/release! (:locks-dir ws) [n] by false))
+                 (lock/release-taken! (:locks-dir ws) (:taken r) take-id)
                  (throw e)))
           r)))))
 
