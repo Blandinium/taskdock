@@ -92,15 +92,19 @@ claim.
    `ticket` commands (see "Tickets and merge requests"). Then say what is left and whether
    project docs or notes should change.
 
-7. Before you stop, also after an error:
+7. When you have nothing in progress, or after closing, blocking or releasing your items, and
+   also after an error:
 
    ```sh
    taskdock session end
    ```
 
-   It releases your locks and queue places in every workspace, and lists the items you still
-   have in progress. If the user then gives you more work, go on with the same id: the next
-   `claim`, `start`, `grant`, `ask` or `lock take` reopens the session. End it again when done.
+   Waiting for an answer or an approval is not stopping: keep the session. `session end`
+   releases your locks and queue places in every workspace, and lists the items you still
+   have in progress. Repo locks of those items outlive it until the item is closed, blocked or
+   released, so nobody else edits a clone with your uncommitted changes. If the user then gives
+   you more work, go on with the same id: the next `claim`, `start`, `grant`, `ask` or
+   `lock take` reopens the session. End it again when done.
 
 "Pick up the next item" = `claim`. "Next 3 items" = claim, finish and close them one after the
 other. Never claim several at once.

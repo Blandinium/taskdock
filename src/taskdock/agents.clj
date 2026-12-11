@@ -152,7 +152,8 @@
          "`--workspace NAME`.\n"
          "- Your --by: " (by-text k) ". Never use another session's id.\n"
          "- Wait for locks: " (if a (wait-text k a) "see the table in the workspace AGENTS.md") ".\n"
-         "- Before you stop, also after an error: `taskdock session end --by <id>`.\n")))
+         "- When you have nothing in progress, and after an error: `taskdock session end --by <id>`. "
+         "Waiting for an answer or an approval is not stopping.\n")))
 
 ;; ------------------------------------------------------------- spawn
 

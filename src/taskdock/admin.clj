@@ -277,21 +277,27 @@
 
 (defn- problems-locks
   "Problems in a locks folder: stale queue entries (fixable), entries from other hosts (only
-  doctor can see them: taskdock never judges another host's pid), locks of ended sessions."
-  [locks-dir]
-  (concat
-   (map (fn [e] {:level :fixable :fix :queue :path (:path e)
-                 :msg (str "stale queue entry " (:path e) " (" (:by e) ", pid " (:pid e) " is gone)")})
-        (filter queue/stale? (queue/entries locks-dir)))
-   (keep (fn [e] (when (and (:host e) (not= (:host e) (u/hostname)))
-                   {:level :warn :msg (str "queue entry from host " (:host e) ": " (:path e)
-                                           " (" (:by e) "). If that waiter is gone, the user deletes the file.")}))
-         (queue/entries locks-dir))
-   (keep (fn [l] (when (and (:holder l) (session/ended? (:holder l)))
-                   {:level :warn :msg (str "lock " (:name l) " is held by " (:holder l)
-                                           ", whose session has ended. The user may release it: taskdock lock release "
-                                           (:name l) " --force")}))
-         (lock/list-locks locks-dir))))
+  doctor can see them: taskdock never judges another host's pid), locks of ended sessions
+  other than the repo locks `session end` keeps. ws is the first workspace using the folder;
+  ucfg finds the items of the others."
+  [ws ucfg]
+  (let [locks-dir (:locks-dir ws)
+        repo-dirs (config/repo-dirs ws)
+        lk (wss/lookup ws (files/load-all ws) ucfg)]
+    (concat
+     (map (fn [e] {:level :fixable :fix :queue :path (:path e)
+                   :msg (str "stale queue entry " (:path e) " (" (:by e) ", pid " (:pid e) " is gone)")})
+          (filter queue/stale? (queue/entries locks-dir)))
+     (keep (fn [e] (when (and (:host e) (not= (:host e) (u/hostname)))
+                     {:level :warn :msg (str "queue entry from host " (:host e) ": " (:path e)
+                                             " (" (:by e) "). If that waiter is gone, the user deletes the file.")}))
+           (queue/entries locks-dir))
+     (keep (fn [l] (when (and (:holder l) (session/ended? (:holder l))
+                              (not (cmd/kept-repo-lock? repo-dirs lk l)))
+                     {:level :warn :msg (str "lock " (:name l) " is held by " (:holder l)
+                                             ", whose session has ended. The user may release it: taskdock lock release "
+                                             (:name l) " --force")}))
+           (lock/list-locks locks-dir)))))
 
 (defn- problems-registry
   "Problems in the user's registry: missing folders, and workspaces that share a prefix."
@@ -358,7 +364,7 @@
         ps (vec (concat
                  (for [w wss p (problems-ws w ucfg)] [w p])
                  (for [[_ w] (into (array-map) (reverse (map (juxt #(str (:locks-dir %)) identity) wss)))
-                       p (problems-locks (:locks-dir w))]
+                       p (problems-locks w ucfg)]
                    [w p])
                  (map #(vector nil %) (problems-registry))))
         fixed (when (get-in ctx [:opts :fix])

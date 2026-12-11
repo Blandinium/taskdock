@@ -1,11 +1,13 @@
 (ns taskdock.phase2-test
   "start, phases, grants, notify, sessions, several workspaces, move, agent docs: in-process."
   (:require [babashka.fs :as fs]
+            [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.config :as config]
             [taskdock.lock :as lock]
+            [taskdock.repos :as repos]
             [taskdock.session :as session]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]))
@@ -166,6 +168,78 @@
           (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--item" t1 "--root" a "--by" id))))
           (is (= :live (:state (session/read-session id))))
           (is (not (str/includes? (:out (run-cli "lock" "list" "--root" a)) "STALE?"))))))))
+
+(defn- git-repo!
+  "A git checkout named n in dir, or nil when git is not installed."
+  [dir n]
+  (let [d (str (fs/path dir n))]
+    (fs/create-dirs d)
+    (try (when (zero? (:exit (p/shell {:out :string :err :string :continue true} "git" "init" "-q" d)))
+           d)
+         (catch Exception _ nil))))
+
+(deftest repo-locks-at-session-end
+  (tu/with-isolated-config
+    (let [repos (tu/temp-dir)
+          app (git-repo! repos "App")]
+      (if-not app
+        (println "skipping repo-locks-at-session-end: git not found")
+        (let [root (tu/make-ws {:config {:resources {:static ["staging-1"] :git-repos-under [repos]}}})
+              id (:out (run-cli "session" "new" "--agent" "codex" "--root" root))
+              t1 (add! root "edit app" "--resources" "app,staging-1")
+              dirty! #(spit (str (fs/path app "new.txt")) "x")
+              clean! #(fs/delete-if-exists (fs/path app "new.txt"))]
+          (run-cli "claim" "--root" root t1 "--by" id)
+          (is (zero? (:exit (run-cli "start" "--root" root t1 "--by" id))))
+          (run-cli "await-approval" "--root" root t1 "--note" "commit?" "--by" id)
+          (testing "session end keeps the repo lock of an in-progress item, frees the rest"
+            (let [r (run-cli "session" "end" "--by" id "--root" root)]
+              (is (zero? (:exit r)) (:err r))
+              (is (str/includes? (:out r) "released: staging-1"))
+              (is (str/includes? (:out r) (str "kept: app (" t1 ", approval)")))
+              (is (= "" (:err r)) "a clean repo gives no reminder"))
+            (is (= ["app"] (locks root)))
+            (is (= [{:name "app" :item t1 :workspace (:name (config/load-workspace root)) :phase "approval"}]
+                   (:kept (json/parse-string (:out (run-cli "session" "end" "--by" id "--root" root "--json")) true)))
+                "a second end keeps it too, and says so in --json"))
+          (testing "views: the ended session still shows; its kept lock is not stale"
+            (is (not (str/includes? (:out (run-cli "lock" "list" "--root" root)) "STALE?")))
+            (is (not (str/includes? (:out (run-cli "doctor" "--root" root)) "lock app is held by")))
+            (let [line (first (filter #(str/starts-with? % id)
+                                      (str/split-lines (:out (run-cli "session" "list" "--root" root)))))]
+              (is (and line (str/includes? line "locks: app") (str/includes? line "ended")) line)))
+          (testing "a later start by the same session finds the lock already held"
+            (let [r (run-cli "start" "--root" root t1 "--by" id)]
+              (is (zero? (:exit r)) (:err r))
+              (is (str/includes? (:out r) "locked: staging-1"))
+              (is (not (str/includes? (:out r) "app")))))
+          (testing "done frees the kept lock, with a reminder for a dirty repo"
+            (dirty!)
+            (let [r (run-cli "done" "--root" root t1 "--result" "ok" "--by" id)]
+              (is (zero? (:exit r)) (:err r))
+              (is (str/includes? (:out r) "released: app, staging-1"))
+              (is (= (repos/reminder "app") (:err r))))
+            (is (empty? (locks root))))
+          (testing "lock release and session end check repos they free; a clean one gives no reminder"
+            (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (is (= (repos/reminder "app") (:err (run-cli "lock" "release" "app" "--root" root "--by" id))))
+            (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (let [r (run-cli "session" "end" "--by" id "--root" root)]
+              (is (str/includes? (:out r) "released: app") "a lock taken without an item is not kept")
+              (is (= (repos/reminder "app") (:err r))))
+            (clean!)
+            (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (is (= "" (:err (run-cli "lock" "release" "app" "--root" root "--by" id)))))
+          (testing "no reminder and no error when git is not found"
+            (dirty!)
+            (let [t2 (add! root "again" "--resources" "app")]
+              (run-cli "claim" "--root" root t2 "--by" id)
+              (run-cli "start" "--root" root t2 "--by" id)
+              (binding [repos/*git* "taskdock-test-no-such-git"]
+                (let [r (run-cli "done" "--root" root t2 "--result" "ok" "--by" id)]
+                  (is (zero? (:exit r)))
+                  (is (str/includes? (:out r) "released: app"))
+                  (is (= "" (:err r))))))))))))
 
 (deftest several-workspaces
   (tu/with-isolated-config

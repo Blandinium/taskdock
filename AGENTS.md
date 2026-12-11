@@ -42,6 +42,7 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | `deps` | waits, readiness, cycles, filters (pure) |
 | `store.files` | the item store: states, atomic moves, new ids, rewrites |
 | `lock` | locks, all or nothing, waiting (with the fair queue) |
+| `repos` | repo resources: the uncommitted-changes reminder when a repo lock is freed |
 | `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
 | `session` | session files in the user state folder, keep-place queue times |
 | `workspaces` | the registry, ids that pick their workspace, cross-workspace lookups |
@@ -80,7 +81,8 @@ out. New code follows the same style.
   `org.httpkit.server` in tests). No pods at run time; `bb lint` may use the clj-kondo pod.
 - Linux, macOS and Windows: build paths with `babashka.fs`, never with string `/`; expand `~`
   yourself; check process liveness with `ProcessHandle/of`. The only outside tools are the
-  native file watchers named above.
+  native file watchers named above, and `git` for an optional check on repo resources;
+  taskdock works without it.
 - One filesystem: a workspace and its locks folder (and every workspace sharing it) must be on
   one volume; refuse with exit 4 otherwise.
 - Secrets: tokens and auth emails come from files, commands or env vars, never argv. Never print

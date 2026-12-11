@@ -304,13 +304,13 @@
 ;; a lock nobody else ever takes.
 
 (defn- git-repos-under
-  "Names (lower case) of the git checkouts directly in dir. Each is a resource, so adding a
-  checkout needs no config change."
+  "[name path] of each git checkout directly in dir, name in lower case. Each is a resource, so
+  adding a checkout needs no config change."
   [dir]
   (let [d (fsx/expand-home dir)]
     (->> (fsx/list-dirs d)
          (filter #(fs/exists? (fs/path % ".git")))
-         (map #(str/lower-case (str (fs/file-name %)))))))
+         (map (juxt #(str/lower-case (str (fs/file-name %))) str)))))
 
 (defn shared-resources
   "The :resources map in <locks>/resources.edn, or {}. Workspaces that share a locks folder
@@ -325,8 +325,18 @@
         shared (shared-resources (:locks-dir ws))
         specs [own shared]]
     {:names (set (concat (mapcat #(map str/lower-case (:static %)) specs)
-                         (mapcat #(mapcat git-repos-under (:git-repos-under %)) specs)))
+                         (map first (mapcat #(mapcat git-repos-under (:git-repos-under %)) specs))))
      :patterns (vec (keep #(some-> (:pattern %) re-pattern) specs))}))
+
+(defn repo-dirs
+  "{name path} of the repo resources: the checkouts under :git-repos-under, in the workspace
+  config and the shared list. When two folders hold a checkout of the same name, the first wins:
+  they are one resource."
+  [ws]
+  (let [specs [(get-in ws [:config :resources]) (shared-resources (:locks-dir ws))]]
+    (reduce (fn [m [n p]] (if (contains? m n) m (assoc m n p)))
+            {}
+            (mapcat #(mapcat git-repos-under (:git-repos-under %)) specs))))
 
 (defn known-resource?
   "true when name is in the spec, by name or by pattern. Case is ignored."

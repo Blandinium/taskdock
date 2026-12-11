@@ -17,6 +17,7 @@
             [taskdock.lock :as lock]
             [taskdock.lookups :as lookups]
             [taskdock.queue :as queue]
+            [taskdock.repos :as repos]
             [taskdock.report :as report]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
@@ -574,7 +575,7 @@
 
 (defn- finish!
   "The shared part of done, drop, block, unblock and release: check state and holder, move the
-  item, then release every lock taken for it."
+  item, then release every lock taken for it, with a reminder for each repo left dirty."
   [ctx {:keys [from to verb update]}]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
@@ -584,6 +585,7 @@
     (let [it' (files/transition! ws id {:from from :to to :verb verb :update update})
           ;; Locks go after the move: if the move fails, the session still holds its locks.
           released (lock/release-item-locks! (locks-dir ws) (:name ws) id)]
+      (repos/remind! (config/repo-dirs ws) released)
       {:text (released-text (:path it') released)
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
 
@@ -909,16 +911,27 @@
                 (map (comp str/lower-case str/trim) (mapcat u/split-list args)))
         _ (when (and (empty? names) (not (:all opts))) (u/fail! u/exit-error "name a resource, or --all"))
         r (lock/release! (locks-dir ws) names by (:force opts))]
+    (repos/remind! (config/repo-dirs ws) (:released r))
     {:text (str "released: " (if (seq (:released r)) (str/join ", " (:released r)) "-")
                 (when (seq (:not-held r)) (str "\nnot held: " (str/join ", " (:not-held r)))))
      :data r}))
 
+(defn kept-repo-lock?
+  "true for a lock that `session end` keeps: a repo lock (name in repo-dirs, from
+  `config/repo-dirs`) whose item is still in progress, claimed by the lock's holder. lookup:
+  id -> item."
+  [repo-dirs lookup l]
+  (boolean (and (contains? repo-dirs (:name l)) (:item l)
+                (let [it (lookup (:item l))]
+                  (and (= :in-progress (:state it)) (= (:holder l) (:claimed-by it)))))))
+
 (defn- lock-stale?
   "A lock looks stale when its holder's session has ended, or its item, in this workspace, is no
   longer in progress: the session probably stopped without releasing it. Only a hint (`STALE?`):
-  taskdock never breaks a lock."
-  [ws lookup l]
+  taskdock never breaks a lock. A repo lock that `session end` kept is not stale."
+  [ws repo-dirs lookup l]
   (cond
+    (kept-repo-lock? repo-dirs lookup l) false
     (and (:holder l) (session/ended? (:holder l))) true
     (nil? (:item l)) false   ; taken by hand, not for an item: nothing to compare
     ;; Another workspace's item: we cannot see it from here.
@@ -929,10 +942,12 @@
   "Every held lock, with age, the STALE? hint, and under it the sessions that wait for it."
   [ctx]
   (let [ws (ws! ctx)
-        lookup (lookup-fn (files/load-all ws))
+        ;; Across workspaces, so a repo lock kept for another workspace's item is seen as kept.
+        lk (lookup ctx ws (files/load-all ws))
+        repo-dirs (config/repo-dirs ws)
         ;; A read-only view, but it may delete stale queue entries.
         locks (queue/with-waiters (lock/list-locks (locks-dir ws)) (queue/live-entries! (locks-dir ws)))
-        rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws lookup l))) locks)
+        rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws repo-dirs lk l))) locks)
         lines (report/with-notes (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
                                                 (:age %) (or (:holder %) "?") (or (:why %) "-")
                                                 (if (:stale %) "STALE?" ""))
@@ -1005,22 +1020,61 @@
   [ws by]
   (filter #(and (= :in-progress (:state %)) (= by (:claimed-by %))) (files/load-all ws)))
 
+(defn- kept-item
+  "The in-progress item a lock of by stays with at `session end`, or nil when the lock goes.
+  Kept: a repo lock (a resource from :git-repos-under) whose item is still in progress for by,
+  because the clone may hold changes not yet committed. Every other lock is only needed while
+  the agent works, so it goes. items: by's in-progress items in the workspaces of this locks
+  folder, with :ws-name. A lock without a workspace (an older body) matches any of them."
+  [repo-dirs items l]
+  (when (contains? repo-dirs (:name l))
+    (some #(when (and (= (:item l) (:id %))
+                      (or (nil? (:workspace l)) (= (:workspace l) (:ws-name %))))
+             %)
+          items)))
+
 (defn session-end
-  "End this session: in every workspace and locks folder it used, release every lock
-  it holds and delete its queue entries; mark it ended; list the items it still has in progress.
-  Those stay where they are: the agent closes, blocks or releases them, or tells the user."
+  "End this session: in every workspace and locks folder it used, release the locks it holds
+  and delete its queue entries; mark it ended; list the items it still has in progress. Those
+  stay where they are: the agent closes, blocks or releases them, or tells the user.
+  Repo locks of those items are kept (see `kept-item`) until the item is closed, blocked or
+  released, or the lock is released by hand. Every repo lock freed here is checked for
+  uncommitted changes."
   [ctx]
   (let [by (by! ctx)
         wss (session-workspaces ctx by)
-        dirs (distinct (map #(str (:locks-dir %)) wss))
-        released (vec (mapcat (fn [d] (lock/release-where! d #(= (:holder %) by))) dirs))
+        items (vec (mapcat (fn [w] (map #(assoc % :ws-name (:name w)) (in-progress-by w by))) wss))
+        ;; Several workspaces can share one locks folder: per folder, the repos of all of them
+        ;; and their items.
+        per-dir (for [[d ws-group] (group-by #(str (:locks-dir %)) wss)
+                      :let [names (set (map :name ws-group))]]
+                  {:dir d
+                   :repos (apply merge (reverse (map config/repo-dirs ws-group)))
+                   :items (filter #(names (:ws-name %)) items)})
+        results (vec (for [{:keys [dir repos items]} per-dir
+                           :let [kept (vec (keep (fn [l] (when (= (:holder l) by)
+                                                           (when-let [it (kept-item repos items l)]
+                                                             {:name (:name l) :item (:id it)
+                                                              :workspace (:ws-name it) :phase (:phase it)})))
+                                                 (lock/list-locks dir)))
+                                 keep? (set (map :name kept))
+                                 released (lock/release-where! dir #(and (= (:holder %) by)
+                                                                         (not (keep? (:name %)))))]]
+                       (do (repos/remind! repos released)
+                           {:released released :kept kept})))
+        released (vec (mapcat :released results))
+        kept (vec (mapcat :kept results))
         dequeued (vec (mapcat (fn [d] (keep #(when (and (= by (:by %)) (queue/dequeue! %)) (:path %))
                                             (queue/entries d)))
-                              dirs))
-        items (vec (mapcat (fn [w] (map #(assoc % :ws-name (:name w)) (in-progress-by w by))) wss))
+                              (map :dir per-dir)))
         ended (session/end! by)]
     {:text (str/join "\n"
                      (concat [(str "released: " (if (seq released) (str/join ", " released) "-"))]
+                             (when (seq kept)
+                               [(str "kept: " (str/join ", " (map #(str (:name %) " (" (:item %)
+                                                                        (when (:phase %) (str ", " (:phase %)))
+                                                                        ")")
+                                                                  kept)))])
                              (when (seq dequeued) [(str "left the queue: " (count dequeued) " waits")])
                              [(str "still in progress: "
                                    (if (seq items)
@@ -1028,14 +1082,15 @@
                                           ". Close, block or release them, or tell the user.")
                                      "-"))
                               (str "session " by (if ended " ended" " has no session file; nothing to mark"))]))
-     :data {:by by :released released :dequeued (count dequeued)
+     :data {:by by :released released :kept kept :dequeued (count dequeued)
             :in-progress (mapv #(hash-map :id (:id %) :workspace (:ws-name %) :path (:path %)) items)
             :ended (boolean ended)}}))
 
 (defn session-list
   "Live sessions: id, agent, workspaces, items with their phase, age, locks held. A session is
   live until `session end`, or while it holds a lock, a claim or a queue entry, so
-  a --by that never ran `session new` shows up too, with agent `?`. Without --all-workspaces,
+  a --by that never ran `session new` shows up too, with agent `?`, and an ended session that
+  kept repo locks shows up marked `ended`. Without --all-workspaces,
   only sessions that used or hold something in this workspace."
   [ctx]
   (let [all? (get-in ctx [:opts :all-workspaces])
@@ -1070,6 +1125,9 @@
                                                          (if (seq (:items r)) (str/join ", " (:items r)) "-")
                                                          (:age r)
                                                          (if (seq (:locks r)) (str "locks: " (str/join "," (:locks r))) "")
-                                                         (if (pos? (:waiting r)) "waiting" "")])
+                                                         (if (pos? (:waiting r)) "waiting" "")
+                                                         ;; Ended, but still holding something:
+                                                         ;; kept repo locks, or a claim.
+                                                         (if (= "ended" (:state r)) "ended" "")])
                                                 rows) "")))
      :data rows}))

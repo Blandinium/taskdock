@@ -72,6 +72,9 @@ platform. taskdock waits for locks with the watcher and never polls:
 | macOS | `fswatch` | `brew install fswatch` |
 | Windows | PowerShell | nothing: Windows has it |
 
+`git` is optional: when it is there, freeing the lock of a repo resource reminds you of
+uncommitted changes in it.
+
 Then either clone the repo and put its `bin/` folder on your `PATH`:
 
 ```sh
@@ -483,6 +486,12 @@ them, so a session never holds some while it waits for others. `--wait` blocks u
 them all, and waiters are served first come, first served. `done`, `block`, `release` and
 `drop` free the item's locks. Use `lock take` for anything outside an item.
 
+A repo lock (a resource from `:git-repos-under`) must not be freed while the clone holds
+uncommitted changes. So `session end` keeps the repo locks of items still in progress, and
+freeing a repo lock runs `git status` in it: with uncommitted changes it prints
+`app: uncommitted changes; commit or revert them before another session uses it`. That is a
+reminder only; nothing is refused.
+
 ### Phases
 
 An item in progress has a phase that says what its session is doing: `asking` (waiting for
@@ -496,7 +505,10 @@ A session id says who acts: every command that changes something takes `--by`. A
 one from `taskdock session new --agent codex`, or uses its own session id when it has one; you
 use `:user :by` from the config. Sessions are kept in your state folder, not in a workspace, so
 one id works in every workspace. `taskdock session end` releases a session's locks and queue
-places everywhere and lists the items it still has in progress.
+places everywhere and lists the items it still has in progress. It keeps the repo locks of
+those items (`kept: app (T1, approval)`) until the item is closed, blocked or released, or the
+lock is released by hand. An ended session that keeps locks still shows in `session list`,
+marked `ended`.
 
 ### Gates
 
@@ -1046,7 +1058,7 @@ taskdock session list [--all-workspaces]
 
 #### `session end`
 
-Release this session's locks and queue entries.
+Release this session's locks and queue entries; keep repo locks of items in progress.
 
 ```text
 taskdock session end
@@ -1604,7 +1616,7 @@ I use taskdock, a todo queue shared by parallel agent sessions. My workspaces:
 When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace first and follow it. An id picks its workspace (`taskdock show OPS7`); otherwise pass `--workspace NAME`.
 - Your --by: `--by "claude-$CLAUDE_CODE_SESSION_ID"` on every command (the variable is set in each Bash call). Never use another session's id.
 - Wait for locks: `taskdock start ITEM --wait` as a background command; you are told when it exits (Bash `run_in_background`).
-- Before you stop, also after an error: `taskdock session end --by <id>`.
+- When you have nothing in progress, and after an error: `taskdock session end --by <id>`. Waiting for an answer or an approval is not stopping.
 ```
 
 taskdock only prints these lines; it never writes to an agent's own files. Then tell the

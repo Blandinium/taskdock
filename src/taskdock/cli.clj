@@ -184,7 +184,7 @@
     :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode, antigravity or other")}}
    {:cmd ["session" "list"] :group "Sessions" :usage "session list [--all-workspaces]" :desc "live sessions"
     :run cmd/session-list :spec {:all-workspaces (b "every registered workspace")}}
-   {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries"
+   {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries; keep repo locks of items in progress"
     :run cmd/session-end :spec {}}
    ;; workspace and agents
    {:cmd ["init"] :group "Workspace and agents" :usage "init DIR [--prefix P] [--name N] [--force]"
