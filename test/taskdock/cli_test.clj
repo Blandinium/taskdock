@@ -355,3 +355,23 @@
         (let [d (admin/unified-diff "AGENTS.md" "a\r\nb\r\n" "a\nb\n")]
           (is (str/includes? d "--- AGENTS.md (current)"))
           (is (str/includes? d "line endings or trailing newline")))))))
+
+(deftest option-values-and-repetition
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          pf (str (fs/path root "prompt.txt"))]
+      (spit pf "Test prompt")
+      (let [r (run-cli "add" "--root" root "--title" "-first" "--needs" "A" "--needs" "B"
+                       "--done" "--link" "--done=-1" "--related" "T2" "--related" "T3"
+                       "--prompt-file" (str pf))]
+        (is (zero? (:exit r)) (:err r))
+        (when (zero? (:exit r))
+          (let [body (slurp (:out r))]
+            (doseq [expected ["T1 - -first" "**Needs from the user:**\n  - A\n  - B"
+                              "**Done when:**\n  - --link\n  - -1" "**Related:** T2, T3"]]
+              (is (str/includes? body expected))))))
+      (doseq [args [["--root" root "list" "--root" root] ["list" "-w" "x" "--workspace=y"]
+                    ["list" "-h" "--help"] ["list" "-qq"]]]
+        (let [r (apply run-cli args)]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "repeated flag")))))))

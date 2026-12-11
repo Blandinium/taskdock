@@ -178,6 +178,13 @@
       (u/fail! u/exit-error "the item needs a prompt: --prompt-file F (or - for stdin), or --include BLOCK"))
     (str/join "\n\n" (map str/trim parts))))
 
+(defn- add-field-value [values fallback]
+  (let [entries (remove str/blank? (map str/trim values))]
+    (case (count entries)
+      0 fallback
+      1 (first entries)
+      (vec entries))))
+
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
   use up an id. --blocks makes existing items wait on the new one."
@@ -222,11 +229,11 @@
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (str/trim (str (:related opts)))) "-")]
+                                ["Related" (or (not-empty (str/join ", " (remove str/blank? (map str/trim (:related opts))))) "-")]
                                 ["Waits on" (ids/render-list waits)]
                                 ["Resources" (if (seq resources) (str/join ", " resources) "none")]
-                                ["Needs from the user" (or (not-empty (str/trim (str (:needs opts)))) "None known")]
-                                ["Done when" (or (not-empty (str/trim (str (:done opts)))) "-")]]
+                                ["Needs from the user" (add-field-value (:needs opts) "None known")]
+                                ["Done when" (add-field-value (:done opts) "-")]]
                                extra)})
         it (files/create-item! ws id text)]
     ;; --blocks: add the new id to each blocked item's `Waits on`, after the new file exists,

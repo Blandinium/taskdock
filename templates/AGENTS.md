@@ -169,6 +169,11 @@ Before your first edit in a repo under a locked folder (`taskdock resources` lis
 
 ## Adding items
 
+On `add`, repeat `--needs` for each question, `--done` for each check, and `--related` for each reference.
+One question or check stays inline. Multiple questions or checks appear as indented bullets.
+A flag that takes a value accepts the next argument even when it starts with `-`.
+Repeating a single-value flag gives a usage error.
+
 Only when the user asks. Use `taskdock add`. The prompt must stand on its own: the agent that
 runs it shares neither your context nor your memory, and may be a different tool. Name repos,
 branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path.

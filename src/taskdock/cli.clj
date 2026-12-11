@@ -121,13 +121,13 @@
   (vec
    (concat
   [;; items: lifecycle
-   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R] [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T] [--done T] [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
     :desc "new open item with a fresh id" :run cmd/add
-    :spec (merge {:title (s "title, one line") :related (s "tickets, MRs, items: context only")
+    :spec (merge {:title (s "title, one line") :related (many "tickets, MRs, items: context only; repeatable")
                   :resources (s "comma list of resource names")
                   :waits-on (many "ids that must be done or dropped first")
                   :blocks (many "make these items wait on the new one")
-                  :needs (s "input to ask the user for first") :done (s "a check that tells the item is finished")
+                  :needs (many "input to ask the user for first; repeatable") :done (many "a check that tells the item is finished; repeatable")
                   :field (many "extra field NAME=VALUE; repeatable")
                   :prompt-file (s "file with the prompt, or - for stdin")
                   :include (many "append blocks/<name>.md to the prompt; repeatable")})}
@@ -378,7 +378,7 @@
   "The spec entry a flag token names, by name or alias, or nil. `--by=x` names `by`."
   [spec tok]
   (let [n (first (str/split (str/replace tok #"^--?" "") #"=" 2))]
-    (some (fn [[k v]] (when (or (= n (name k)) (and (:alias v) (= n (name (:alias v))))) v)) spec)))
+    (some (fn [[k v]] (when (or (= n (name k)) (and (:alias v) (= n (name (:alias v))))) (assoc v :key k))) spec)))
 
 (defn- takes-value?
   "Whether a flag token eats the next token as its value: a known non-boolean flag without
@@ -405,14 +405,26 @@
       (flag-token? t)
       (cond
         (not (takes-value? spec t)) (recur more (conj flags t) pargs)
-        (seq more) (recur (rest more) (conj flags t (first more)) pargs)
+        (seq more) (recur (rest more) (conj flags (str t "=" (first more))) pargs)
         :else (no-value! t))
       :else (recur more flags (conj pargs t)))))
+
+(defn- flag-tokens [token]
+  ;; babashka.cli expands grouped short switches such as -qh.
+  (if (re-matches #"-[A-Za-z]{2,}" token)
+    (map #(str "-" %) (subs token 1))
+    [token]))
 
 (defn- parse-opts
   "Parse flag tokens with babashka.cli. It reads the spec's `{:h {:alias :help}}` the other way
   round (`--help` comes back as :help, `-h` as :h), so :help is folded into :h here."
   [flags spec]
+  (reduce (fn [seen token]
+            (let [{:keys [key coerce]} (spec-entry spec token)]
+              (when (and (contains? seen key) (not (vector? coerce)))
+                (u/fail! u/exit-error (str "repeated flag: --" (name key))))
+              (if key (conj seen key) seen)))
+          #{} (mapcat flag-tokens flags))
   (let [opts (:opts (bcli/parse-args flags {:spec spec}))]
     (if (contains? opts :help)
       (-> opts (assoc :h (or (:h opts) (:help opts))) (dissoc :help))
@@ -449,7 +461,7 @@
         ;; A global value flag takes the next token whatever it is, so `--by list` makes `list`
         ;; the --by value, not the command: the same rule as after the command.
         (not (takes-value? global-spec t)) (recur more (conj pre t) words)
-        (seq more) (recur (rest more) (conj pre t (first more)) words)
+        (seq more) (recur (rest more) (conj pre (str t "=" (first more))) words)
         :else (no-value! t)))))
 
 (defn- no-command!

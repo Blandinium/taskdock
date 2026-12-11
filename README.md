@@ -439,6 +439,11 @@ workspace from `--root DIR`, `--workspace NAME`, the environment variables `TASK
 
 ### Items
 
+On `add`, repeat `--needs` for each question, `--done` for each check, and `--related` for each reference.
+One question or check stays inline. Multiple questions or checks appear as indented bullets.
+A flag that takes a value accepts the next argument even when it starts with `-`.
+Repeating a single-value flag gives a usage error.
+
 An item is one piece of work for one agent session: a Markdown file with a title, a few fields
 and a prompt. The prompt must stand on its own, since the session that runs it shares neither
 your context nor the memory of the session that wrote it. The fields are `Added`, `Related`,
@@ -611,18 +616,18 @@ Global flags work with every command, before, inside or after it:
 New open item with a fresh id.
 
 ```text
-taskdock add --title T [--related R] [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T] [--done T] [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
+taskdock add --title T [--related R]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
 ```
 
 | Flag | What it does |
 |---|---|
 | `--blocks` | make these items wait on the new one |
-| `--done` | a check that tells the item is finished |
+| `--done` | a check that tells the item is finished; repeatable |
 | `--field` | extra field NAME=VALUE; repeatable |
 | `--include` | append blocks/&lt;name>.md to the prompt; repeatable |
-| `--needs` | input to ask the user for first |
+| `--needs` | input to ask the user for first; repeatable |
 | `--prompt-file` | file with the prompt, or - for stdin |
-| `--related` | tickets, MRs, items: context only |
+| `--related` | tickets, MRs, items: context only; repeatable |
 | `--resources` | comma list of resource names |
 | `--title` | title, one line |
 | `--waits-on` | ids that must be done or dropped first |
