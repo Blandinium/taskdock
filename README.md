@@ -525,7 +525,8 @@ post on a ticket, deploy, and so on. Approval gates need your yes that names the
 forbidden gates (approve a merge request, force-push, break a lock, skip checks, handle
 secrets) are never done by an agent. The lists are written into the workspace `AGENTS.md`;
 `:gates` in the config changes them. taskdock cannot see what an agent does outside it, so it
-enforces gates only on its own ticket writes.
+enforces gates only on its own ticket and merge request writes. `mr approve` runs only as
+`:user :by`: an agent that tries it gets the command line to hand you instead.
 
 ### Grants
 
@@ -544,6 +545,9 @@ Commands that change something outside the workspace show a draft first and act 
   refuses. Agents' permission rules match the start of a command, and a flag at the end cannot
   tell a draft from a write. So a rule can allow `taskdock ticket draft` and ask before any
   other `taskdock ticket` command.
+- Merge request writes work the same way: `taskdock mr draft note ...` shows the draft,
+  `taskdock mr note ... --apply` posts it. A rule can allow `taskdock mr draft`, `mr show` and
+  `mr threads`, and ask before any other `taskdock mr` command.
 - `move` shows its draft without `--apply` and moves with it. It changes only your own machine.
 
 ### Blocks
@@ -1704,7 +1708,8 @@ taskdock talks to two kinds of server, both set in the workspace's `config.edn`:
 - a **ticket system** (`:tickets`): Jira, Redmine, GitHub issues or GitLab issues. `refs`,
   `tickets` and `link` read from it; the `ticket` commands write to it.
 - a **git host** (`:git-host`): GitLab or GitHub. `refs`, `mrs` and the BLOCKED part of
-  `status` read merge request states from it. It is never written to.
+  `status` read merge request states from it; the `mr` commands read and write merge
+  requests.
 
 Both default to `{:adapter :none}`. Each can be set on its own. Run `taskdock config` to see
 the config in effect, and `taskdock doctor` to check it.
@@ -1726,12 +1731,12 @@ messages, and never stores them in its cache or in `writes.log`.
 
 Which rights a token needs:
 
-| System | Read (`refs`, `tickets`, `mrs`, `link`) | Write (`ticket` commands) |
+| System | Read (`refs`, `tickets`, `mrs`, `link`, `mr show`) | Write (`ticket` and `mr` commands) |
 |---|---|---|
 | Jira Cloud | an API token of an account that can browse the projects | the same token; the account needs Create, Add Comments, Transition and Assign Issues in the project |
 | Jira Data Center | a personal access token; it has the rights of its owner | same as Cloud |
 | Redmine | the API key from "My account"; the REST API must be enabled (Administration, Settings, API); the user's role needs View issues | the same key; the role needs Add issues, Add notes and Edit issues, and `assign` must be able to list the project's members |
-| GitHub | fine-grained token: Issues and Pull requests, read; classic: `repo` (or `public_repo`). Public repos work without a token, at a low rate limit | fine-grained: Issues, read and write |
+| GitHub | fine-grained token: Issues and Pull requests, read; classic: `repo` (or `public_repo`). Public repos work without a token, at a low rate limit | fine-grained: Issues and Pull requests, read and write; to delete a branch on merge, also Contents, write. Classic: `repo` or `public_repo` |
 | GitLab | `read_api` | `api` |
 
 When a server answers HTTP 429, or 503 to anything but a POST, with a `Retry-After` header,
@@ -2169,7 +2174,7 @@ which is why the workspace `AGENTS.md` tells agents to lock anything they change
 session could use. Reading needs no lock.
 
 Gates work the same way: taskdock writes them into `AGENTS.md` and checks them on its own
-ticket writes, but it cannot see a commit, a push or a deploy an agent runs outside taskdock.
+ticket and merge request writes, but it cannot see a commit, a push or a deploy an agent runs outside taskdock.
 
 ### Never break another session's lock
 

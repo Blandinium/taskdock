@@ -156,7 +156,31 @@ taskdock ticket note REF --text-file F --item ITEM --apply         # the write, 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
 the whole team); `--item` adds the new ticket to the item's `Related`. If the user also wants a
 taskdock item for it, `add` it on their word. When `assign` matches no one or several people,
-ask the user which one. Never change a merge request without the gates below.
+ask the user which one.
+
+`taskdock mr show REF` shows a merge request's branches, checks, approvals and mergeability;
+`taskdock mr threads REF [--unresolved]` its review threads, with the thread ids that `reply`
+and `resolve` take. Both only read. The `mr` writes work like the ticket writes: `taskdock mr
+draft VERB ...` reads the live merge request and prints the draft and its gate; `taskdock mr
+VERB ... --apply` writes, under the same rules: a grant (`--item ITEM`) covers only merge
+requests the item names (`link` them first); `mr open --item` adds the new one to the item.
+
+```sh
+taskdock mr draft open --repo R --source BRANCH --title T --text-file F --item ITEM   # open-mr
+taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready] --item ITEM # open-mr
+taskdock mr draft note REF --text-file F --item ITEM                  # mr-comment
+taskdock mr draft reply REF THREAD --text-file F --item ITEM          # mr-comment
+taskdock mr draft resolve REF THREAD [--unresolve] --item ITEM        # mr-comment
+taskdock mr draft review REF (--comment | --request-changes) --text-file F --item ITEM  # mr-comment
+taskdock mr draft merge REF [--squash] [--delete-source-branch] --item ITEM            # merge
+taskdock mr note REF --text-file F --item ITEM --apply                # the write, same arguments
+```
+
+Push the branch before `mr open`. `mr merge` refuses unless the merge request is ready, its
+checks pass and its approvals are in. Never run `mr approve`: approving is the user's
+(`approve-mr` is forbidden). Show them `taskdock mr draft approve REF`, then ask them to
+run `{{approve-command}}` themselves, with the actual ref
+(in Claude Code: `! {{approve-command}}`). It runs only as the user's own id.
 
 ## Locks outside an item
 
@@ -198,10 +222,6 @@ says it is allowed.
 
 {{forbidden}}
 
-For merge request approval, print `{{approve-command}}` with the actual ref and ask the user
-to run it themselves. In Claude Code, they can run it with `! {{approve-command}}`.
-The command uses the user's configured `:user :by` identity via `--by` or `TASKDOCK_BY`.
-
 ## Never
 
 - Move, rename or create item files by hand. Editing an item's text is fine.
@@ -227,6 +247,13 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
 taskdock ticket VERB ... (same arguments as the draft) --apply [--approved W]
+taskdock mr show REF    taskdock mr threads REF [--unresolved]
+taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
+taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
+taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
+taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
+taskdock mr draft review REF (--comment | --request-changes) --text-file F
+taskdock mr VERB ... (same arguments as the draft) --apply [--approved W]   (never mr approve)
 taskdock refs ID    taskdock tickets    taskdock mrs
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES

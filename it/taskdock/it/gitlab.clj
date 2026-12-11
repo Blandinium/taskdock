@@ -279,7 +279,9 @@
       (spit tf token)
       (expect! (zero? (:exit (run-cli "init" root))) "could not initialize MR write workspace")
       (spit (str (fs/path root "config.edn"))
-            (pr-str {:git-host {:adapter :gitlab :base-url url :token-file tf
+            ;; :user :by is the run's own --by, so `mr approve` runs as the user would.
+            (pr-str {:user {:by "gitlab-it"}
+                     :git-host {:adapter :gitlab :base-url url :token-file tf
                                 :project-aliases {"server" "grp/server"}}}))
       (when-let [opened
                  (check! "mr open with default target"
@@ -327,7 +329,30 @@
         (check! "mr resolve again is a no-op"
                 #(let [out (run! "resolve" ref thread "--apply")]
                    (expect! (str/includes? out "Nothing to do") out)))
-        (check! "mr unresolve" #(write! "resolve" thread "--unresolve")))
+        (check! "mr unresolve" #(write! "resolve" thread "--unresolve"))
+        (check! "mr review --comment"
+                #(let [draft (run! "draft" "review" ref "--comment" "--text" "Looks fine so far.")]
+                   (expect! (str/includes? draft "mr-comment: not granted") draft)
+                   (write! "review" "--comment" "--text" "Looks fine so far.")))
+        ;; The ref comes back quoted: `!` is history expansion in interactive shells.
+        (check! "mr approve refuses an agent and prints the command"
+                #(let [{:keys [exit err]} (run-cli "mr" "approve" ref "--apply" "--root" root
+                                                   "--by" "claude-it")]
+                   (expect! (and (= 1 exit)
+                                 (str/includes? err (str "taskdock mr approve '" ref "' --apply")))
+                            err)))
+        ;; The root user wrote the MR; GitLab CE lets an author approve unless the project forbids it.
+        (check! "mr approve resolves the open thread, then unapprove"
+                #(let [draft (run! "draft" "approve" ref)]
+                   (expect! (str/includes? draft thread) (str "draft does not list " thread ": " draft))
+                   (expect! (str/includes? (run! "approve" ref "--apply") " approved") "approval did not verify")
+                   ;; GitLab keeps the resolved flag on each resolvable note of a discussion.
+                   (expect! (some (fn [d] (and (= thread (str (:id d)))
+                                        (every? :resolved (filter :resolvable (:notes d)))))
+                                  (http/json! c {:path (str path "/discussions")}))
+                            "the thread is still open after approval")
+                   (expect! (str/includes? (run! "approve" ref "--unapprove" "--apply") "approval withdrawn")
+                            "unapprove did not verify"))))
       (check! "mr merge requires a green pipeline and verifies the merged MR"
               #(let [mr (http/json! c {:path path})
                      refused (run-cli "mr" "draft" "merge" ref "--root" root "--by" "gitlab-it")]

@@ -123,6 +123,24 @@
                      (expect! (not (:missing m)) (str r " not found"))
                      (str r ": " (name (:state m)) (when (:draft m) " (draft)")))
                    (ck/skip (str "no open MR of yours; set TASKDOCK_SMOKE_" (str/upper-case (name a)) "_MR"))))
+        ;; The reads behind `mr show` and `mr threads`. They use GraphQL on GitHub, which needs a
+        ;; token even for public repos, so a missing token fails here rather than being skipped.
+        (check! "mr-detail (mr show)"
+                #(if-let [r (or (env a "MR") (:ref (first @mine)))]
+                   (let [d ((:mr-detail h) r)]
+                     (expect! (not (:error d)) (str (:error d)))
+                     (expect! (not (:missing d)) (str r " not found"))
+                     (expect! (and (:source d) (:target d)) (str "no branches: " (pr-str (select-keys d [:source :target]))))
+                     (str r ": " (:source d) " -> " (:target d)))
+                   (ck/skip "no MR ref")))
+        (check! "mr-threads (mr threads)"
+                #(if-let [r (or (env a "MR") (:ref (first @mine)))]
+                   (let [ts ((:mr-threads h) r)]
+                     (expect! (not (:error ts)) (str (:error ts)))
+                     (expect! (not (:missing ts)) (str r " not found"))
+                     (expect! (every? :id ts) "a thread without an id")
+                     (str (count ts) " threads, " (count (filter (fn [t] (false? (:resolved t))) ts)) " unresolved"))
+                   (ck/skip "no MR ref")))
         (when (= a :github)
           (check! "an owner/repo#N ref that is a pull request"
                   #(if-let [r (some-> (or (env a "MR") (:ref (first @mine)))
