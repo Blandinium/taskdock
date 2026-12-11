@@ -389,6 +389,18 @@
             (is (str/includes? (:err r) "one line each") (:err r))))
         (let [r (run-cli "add" "--root" root "--title" "after" "--prompt-file" pf)]
           (is (str/includes? (:out r) "T2.md") "the refused adds used no id")))
+      (testing "a --needs or --done value of **Prompt:** keeps every field and the prompt"
+        (let [r (run-cli "add" "--root" root "--title" "marker" "--prompt-file" pf
+                         "--needs" "a" "--needs" "**Prompt:**" "--done" "**Prompt:**" "--done" "x")]
+          (is (zero? (:exit r)) (:err r))
+          (when (zero? (:exit r))
+            (let [text (slurp (:out r))
+                  shown (json/parse-string (:out (run-cli "show" "--root" root "T3" "--json")) true)]
+              (is (= text (item/render (item/parse text))) "byte-exact round trip")
+              (is (= ["a" "**Prompt:**"] (:needs-from-user shown)))
+              (is (= ["**Prompt:**" "x"] (:done-when shown)))
+              (is (= "Test prompt" (:prompt shown)))
+              (is (= ["T3" "marker"] ((juxt :id :title) shown)))))))
       (testing "attached short-option values can contain flag letters"
         (let [r (run-cli "list" "-wqq" "--help")]
           (is (zero? (:exit r)) (:err r))

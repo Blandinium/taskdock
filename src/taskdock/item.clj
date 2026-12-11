@@ -71,6 +71,9 @@
   "Index of the `**Prompt:**` line, or nil. Field lines are only looked for above it, so a
   prompt may quote text that looks like a field."
   [doc]
+  ;; Spaces around the marker are allowed, as people write items by hand. A field value can
+  ;; never match: a bullet value `**Prompt:**` is the line `  - **Prompt:**`, which trims to
+  ;; `- **Prompt:**`, and `add` and `set` refuse values with line breaks.
   (first (keep-indexed (fn [i l] (when (= "**Prompt:**" (str/trim l)) i)) (text-lines doc))))
 
 (defn field-entries

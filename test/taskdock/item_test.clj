@@ -126,3 +126,22 @@
           (let [out (item/render (item/remove-field d "Needs from the user"))]
             (is (= (str/replace bullet-item "- **Needs from the user:**\n  - A\n  - B\n" "")
                    (str/replace out "\r\n" "\n")))))))))
+
+(deftest prompt-marker-as-a-value
+  ;; A value of `**Prompt:**`, as a bullet (`add` with two --needs or --done) or on its field
+  ;; line, is not the prompt marker: every field and the real prompt are kept.
+  (let [t (item/new-item-text {:id "T1" :title "t"
+                               :fields [["Added" "2026-12-11"]
+                                        ["Needs from the user" ["a" "**Prompt:**"]]
+                                        ["Done when" ["**Prompt:**" "x"]]
+                                        ["Owner" "**Prompt:**"]]
+                               :prompt "real prompt"})]
+    (doseq [[label t] [["LF" t] ["CRLF" (crlf t)]]]
+      (testing label
+        (let [d (item/parse t)]
+          (is (= t (item/render d)) "byte-exact round trip")
+          (is (= [["Added" "2026-12-11"] ["Needs from the user" "a\n**Prompt:**"]
+                  ["Done when" "**Prompt:**\nx"] ["Owner" "**Prompt:**"]]
+                 (item/fields d)))
+          (is (= ["**Prompt:**" "x"] (item/field-bullets d "Done when")))
+          (is (= "real prompt" (item/prompt d))))))))
