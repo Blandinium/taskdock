@@ -410,13 +410,18 @@
       :else (recur more flags (conj pargs t)))))
 
 (defn- flag-tokens
-  "The flags one token names, for the repeated-flag check: `-qh` is `-q` and `-h`, any other
-  token is itself."
-  [token]
-  ;; babashka.cli expands grouped short switches such as -qh, so the check must too, or
-  ;; `-qq` would pass as one flag.
-  (if (re-matches #"-[A-Za-z]{2,}" token)
-    (map #(str "-" %) (subs token 1))
+  "The flags one token names for the repeated-flag check. In `-qwqq`, `-q` and
+  `-w` are flags and the trailing `qq` is the workspace value."
+  [spec token]
+  (if (and (str/starts-with? token "-") (not (str/starts-with? token "--")))
+    (loop [[letter & more] (subs token 1) flags []]
+      (let [flag (str "-" letter)]
+        (cond
+          ;; Babashka treats the rest as the value at the first valued letter.
+          (and letter (takes-value? spec flag)) (conj flags flag)
+          (or (nil? letter) (= letter \-))
+          (if (re-matches #"-[A-Za-z]{2,}" token) flags [token])
+          :else (recur more (conj flags flag)))))
     [token]))
 
 (defn- parse-opts
@@ -430,7 +435,7 @@
               (when (and (contains? seen key) (not (vector? coerce)))
                 (u/fail! u/exit-error (str "repeated flag: --" (name key))))
               (if key (conj seen key) seen)))
-          #{} (mapcat flag-tokens flags))
+          #{} (mapcat #(flag-tokens spec %) flags))
   (let [opts (:opts (bcli/parse-args flags {:spec spec}))]
     (if (contains? opts :help)
       (-> opts (assoc :h (or (:h opts) (:help opts))) (dissoc :help))

@@ -389,7 +389,15 @@
             (is (str/includes? (:err r) "one line each") (:err r))))
         (let [r (run-cli "add" "--root" root "--title" "after" "--prompt-file" pf)]
           (is (str/includes? (:out r) "T2.md") "the refused adds used no id")))
+      (testing "attached short-option values can contain flag letters"
+        (let [r (run-cli "list" "-wqq" "--help")]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/starts-with? (:out r) "Usage: taskdock list")))
+        (let [r (run-cli "list" "-qwqq")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "unknown workspace \"qq\"") (:err r))))
       (doseq [args [["--root" root "list" "--root" root] ["list" "-w" "x" "--workspace=y"]
+                    ["list" "-wqq" "--workspace=y"] ["list" "-qwqq" "-q"]
                     ["list" "-h" "--help"] ["list" "-qq"]]]
         (let [r (apply run-cli args)]
           (is (= 1 (:exit r)))
