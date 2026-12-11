@@ -525,8 +525,13 @@ post on a ticket, deploy, and so on. Approval gates need your yes that names the
 forbidden gates (approve a merge request, force-push, break a lock, skip checks, handle
 secrets) are never done by an agent. The lists are written into the workspace `AGENTS.md`;
 `:gates` in the config changes them. taskdock cannot see what an agent does outside it, so it
-enforces gates only on its own ticket and merge request writes. `mr approve` runs only as
-`:user :by`: an agent that tries it gets the command line to hand you instead.
+enforces gates only on its own ticket and merge request writes. The `mr approve` identity
+check is advisory. It compares `--by` or `TASKDOCK_BY` with `:user :by` and gives an agent
+running under its own ID the command to hand you. An agent that deliberately supplies the
+configured user ID can pass the check. Deny `taskdock mr approve` in the agent's tool
+permissions. You can still run it yourself, for example with `! taskdock mr approve ...`
+in Claude Code. To enforce this at the Git host, give agents access only to accounts or
+tokens without approval rights.
 
 ### Grants
 

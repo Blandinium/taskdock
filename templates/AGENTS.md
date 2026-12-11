@@ -184,6 +184,12 @@ Replace `REF` with the actual ref, `REVIEWED_SHA` with the head from the draft t
 reviewed, and, if shown, `<your id>` with the user's
 configured `:user :by` from `config.edn`.
 
+The identity check is advisory. It catches an agent running `mr approve` under its own ID.
+An agent that deliberately supplies the configured user ID can pass it. The user's tool
+permission rules should deny `taskdock mr approve` to agents while allowing the user to
+run `! {{approve-command}}` themselves in Claude Code. For host-side enforcement, agents
+should have access only to accounts or tokens without approval rights.
+
 ## Locks outside an item
 
 Lock anything you change that another session could use: a test server, a shared clone, a
