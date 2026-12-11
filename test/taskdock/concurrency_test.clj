@@ -5,7 +5,9 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.fsx :as fsx]
             [taskdock.lock :as lock]
-            [taskdock.test-util :as tu :refer [run-cli add!]]))
+            [taskdock.queue :as queue]
+            [taskdock.test-util :as tu :refer [run-cli add!]]
+            [taskdock.util :as u]))
 
 (defn- env [] {"TASKDOCK_CONFIG_DIR" (tu/temp-dir) "TASKDOCK_STATE_DIR" (tu/temp-dir)})
 
@@ -307,3 +309,31 @@
             (is (= 0 (:exit r)) (:err r))
             (is (< (- (System/currentTimeMillis) t0) limit))
             (is (= "waiter-1" (holder root "staging-1")))))))))
+
+(deftest queue-scan-from-another-pid-namespace-keeps-a-live-waiter
+  ;; TD54: a scan from another sandbox on this host sees the waiter's host but not its process
+  ;; (process-alive? false: that pid is not running there, or is another process). It must
+  ;; leave the entry alone, and the waiter must still get the lock on release.
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["x"]}}})
+          ld (fs/path root "locks")]
+      (run-cli "lock" "take" "x" "--root" root "--by" "h-1")
+      (let [a (tu/spawn (env) "lock" "take" "x" "--wait" "--root" root "--by" "a-1")]
+        (queued! root "a-1")
+        (let [[e] (queue/entries ld)]
+          ;; PID namespaces exist only on Linux; elsewhere the waiter records none.
+          (when (u/linux?)
+            (is (= (u/pid-namespace) (:pid-ns e)) "the waiter records its namespace"))
+          (with-redefs [u/linux? (constantly true)
+                        u/process-alive? (constantly false)
+                        u/pid-namespace (constantly "pid:[1]")]
+            ;; Guard against a vacuous test: from the waiter's own namespace it would be stale.
+            (is (queue/stale? (assoc e :pid-ns "pid:[1]")))
+            (with-redefs [u/pid-namespace (constantly "pid:[2]")]
+              (is (= ["a-1"] (mapv :by (queue/live-entries! ld))))
+              (is (empty? (queue/remove-stale! ld))))))
+        (is (= 1 (count (tu/queue-files ld))) "the entry is still there")
+        (release! root "x" "h-1")
+        (let [ra (deref a 20000 nil)]
+          (is (zero? (:exit ra)) (:err ra))
+          (is (= "a-1" (holder root "x"))))))))

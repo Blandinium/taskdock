@@ -7,8 +7,11 @@
   live entry whose set overlaps its own. Disjoint sets never block each other.
 
   The entry's time is its place. A `--timeout` waiter that runs again passes its first time
-  back in, so it keeps its place. An entry whose process is gone (same host) is stale: it is
-  skipped and deleted. An entry from another host is never judged by pid.
+  back in, so it keeps its place. An entry whose process is gone is stale: it is skipped and
+  deleted. Only a pid from this host and, on Linux, this PID namespace is judged: a container or
+  sandbox has its own pids, so pid 2 there is not pid 2 here. Entries from another host or
+  namespace, and Linux entries from older versions that did not record one, are never judged by
+  pid; doctor reports them for the user to remove.
 
   `taskdock.lock/take!` uses this; nothing here takes locks."
   (:require [babashka.fs :as fs]
@@ -29,9 +32,9 @@
 
 (defn read-entry
   "The entry at p as a map with :path :ms :by and the body (:resources :workspace :item :host
-  :pid :pid-start), or nil when it is gone or not an entry file. The body is written right
-  after the file is created, so an empty file is read again briefly; a body that still does not
-  parse leaves only the name's fields, with :resources nil."
+  :pid :pid-start :pid-ns), or nil when it is gone or not an entry file. The body is written
+  right after the file is created, so an empty file is read again briefly; a body that still
+  does not parse leaves only the name's fields, with :resources nil."
   [p]
   (when-let [nm (parse-name p)]
     (loop [i 0]
@@ -56,11 +59,24 @@
        (sort-by order-key)
        vec))
 
-(defn stale?
-  "true when e was written on this host by a process that is no longer running."
+(defn pid-comparable?
+  "true when e's pid names a process we can look up: written on this host and, on Linux, in
+  this PID namespace. Linux entries without :pid-ns (older versions) are not comparable: they
+  may come from a sandbox, where that pid is another process, and deleting a live waiter's
+  entry ends its wait. Elsewhere there are no PID namespaces, so the host is enough."
   [e]
   (and (= (:host e) (u/hostname))
-       (some? (:pid e))
+       (if (u/linux?)
+         (let [ns (u/pid-namespace)]
+           (and (some? ns) (= ns (:pid-ns e))))
+         true)))
+
+(defn stale?
+  "true when e was written on this host, in this PID namespace, by a process that is no longer
+  running."
+  [e]
+  (and (some? (:pid e))
+       (pid-comparable? e)
        (not (u/process-alive? (:pid e) (:pid-start e)))))
 
 (defn live-entries!
@@ -96,7 +112,8 @@
   already waits for the same thing in another process, exit 1."
   [locks-dir ms by body]
   (let [dir (fsx/ensure-dir! (queue-dir locks-dir))
-        body (merge body {:by by :host (u/hostname) :pid (u/pid) :pid-start (u/process-start (u/pid))})]
+        body (merge body {:by by :host (u/hostname) :pid (u/pid) :pid-start (u/process-start (u/pid))
+                          :pid-ns (u/pid-namespace)})]
     (loop [tries 0]
       (let [p (fs/path dir (str ms "-" by ".edn"))]
         (cond

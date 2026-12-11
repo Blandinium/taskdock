@@ -1,6 +1,7 @@
 (ns taskdock.util
   "Small helpers: errors with exit codes, time, durations, host name."
-  (:require [clojure.string :as str])
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str])
   (:import [java.time LocalDateTime Duration]
            [java.time.format DateTimeFormatter]))
 
@@ -126,6 +127,22 @@
   "The process id of this taskdock process."
   []
   (.pid (java.lang.ProcessHandle/current)))
+
+(defn linux? []
+  (str/starts-with? (str/lower-case (System/getProperty "os.name" "")) "linux"))
+
+(def ^:private own-pid-namespace
+  ;; Read once: a process never changes PID namespace. The link reads like `pid:[4026531836]`.
+  (delay (when (linux?)
+           (try (str (fs/read-link (fs/path "/proc" "self" "ns" "pid")))
+                (catch Exception _ nil)))))
+
+(defn pid-namespace
+  "The Linux PID namespace of this process, like `pid:[4026531836]`, or nil elsewhere or when
+  /proc will not say. Containers and sandboxes on one host can each have their own: the same
+  pid then names different processes, so a pid is only comparable within one namespace."
+  []
+  @own-pid-namespace)
 
 (defn pid-alive?
   "true when a process with id p is running on this machine. Only meaningful for pids recorded

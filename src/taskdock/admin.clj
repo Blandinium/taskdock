@@ -284,10 +284,10 @@
            (group-by :claimed-by (filter #(= :in-progress (:state %)) items))))))
 
 (defn- problems-locks
-  "Problems in a locks folder: stale queue entries (fixable), entries from other hosts (only
-  doctor can see them: taskdock never judges another host's pid), locks of ended sessions
-  other than the repo locks `session end` keeps. ws is the first workspace using the folder;
-  ucfg finds the items of the others."
+  "Problems in a locks folder: stale queue entries (fixable), entries from other hosts or
+  PID namespaces (only doctor can see them: taskdock never judges a pid it cannot compare),
+  locks of ended sessions other than the repo locks `session end` keeps. ws is the first
+  workspace using the folder; ucfg finds the items of the others."
   [ws ucfg]
   (let [locks-dir (:locks-dir ws)
         repo-dirs (config/repo-dirs ws)
@@ -299,6 +299,14 @@
      (keep (fn [e] (when (and (:host e) (not= (:host e) (u/hostname)))
                      {:level :warn :msg (str "queue entry from host " (:host e) ": " (:path e)
                                              " (" (:by e) "). If that waiter is gone, the user deletes the file.")}))
+           (queue/entries locks-dir))
+     ;; Same host, but the pid cannot be judged: another PID namespace (a container or sandbox),
+     ;; or an older taskdock that did not record one. Like another host's entry, only the user
+     ;; can tell whether that waiter still runs.
+     (keep (fn [e] (when (and (:pid e) (= (:host e) (u/hostname)) (not (queue/pid-comparable? e)))
+                     {:level :warn :msg (str "queue entry from another PID namespace (a container or sandbox) or an older taskdock: "
+                                             (:path e) " (" (:by e) ", pid " (:pid e)
+                                             "). If that waiter is gone, the user deletes the file.")}))
            (queue/entries locks-dir))
      (keep (fn [l] (when (and (:holder l) (session/ended? (:holder l))
                               (not (cmd/kept-repo-lock? repo-dirs lk l)))

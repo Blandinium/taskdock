@@ -7,6 +7,7 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.config :as config]
             [taskdock.lock :as lock]
+            [taskdock.queue :as queue]
             [taskdock.repos :as repos]
             [taskdock.session :as session]
             [taskdock.test-util :as tu :refer [run-cli add!]]
@@ -439,8 +440,10 @@
       (run-cli "lock" "take" "staging-1" "--root" root "--by" "h-1")
       (fs/create-dirs q)
       ;; A live waiter (this process) and a stale one (a pid that is not running).
-      (spit (str (fs/path q "1-w-1.edn")) (pr-str {:resources ["staging-1"] :by "w-1" :host (u/hostname) :pid (u/pid)}))
-      (spit (str (fs/path q "2-w-2.edn")) (pr-str {:resources ["staging-1"] :by "w-2" :host (u/hostname) :pid 999999999}))
+      (spit (str (fs/path q "1-w-1.edn")) (pr-str {:resources ["staging-1"] :by "w-1" :host (u/hostname) :pid (u/pid)
+                                                      :pid-ns (u/pid-namespace)}))
+      (spit (str (fs/path q "2-w-2.edn")) (pr-str {:resources ["staging-1"] :by "w-2" :host (u/hostname) :pid 999999999
+                                                      :pid-ns (u/pid-namespace)}))
       (is (str/includes? (:out (run-cli "doctor" "--root" root)) "stale queue entry"))
       (is (re-find #"staging-1\s+held.*1 waiting" (:out (run-cli "resources" "--root" root))))
       (is (= ["1-w-1.edn"] (tu/queue-files (fs/path root "locks"))) "the stale entry is gone")
@@ -466,3 +469,46 @@
       (is (= ["waiting: T5 bob-1"]
              (map #(str/replace % #" \(since.*" "")
                   (:waiters (first (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)))))))))
+
+
+(defn- write-entry!
+  "A queue entry for staging-1 by w-<n> on this host with a pid that is not running here."
+  [q n body]
+  (spit (str (fs/path q (str n "-w-" n ".edn")))
+        (pr-str (merge {:resources ["staging-1"] :by (str "w-" n) :host (u/hostname) :pid 999999999} body))))
+
+(deftest queue-pids-judged-only-in-own-namespace
+  ;; TD54: two sandboxes on one host share a hostname but not their pids. A scan from one must
+  ;; not delete a live waiter of the other because its pid means nothing here.
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          ld (fs/path root "locks")
+          q (fs/path ld ".queue")]
+      (fs/create-dirs q)
+      (testing "Linux: another namespace and old entries without one are kept; ours are judged"
+        (with-redefs [u/linux? (constantly true)
+                      u/pid-namespace (constantly "pid:[4026531836]")]
+          (write-entry! q 1 {:pid-ns "pid:[4026532999]"})
+          (write-entry! q 2 {})
+          (write-entry! q 3 {:pid-ns "pid:[4026531836]"})
+          (is (= ["w-1" "w-2"] (mapv :by (queue/live-entries! ld))))
+          (is (= ["1-w-1.edn" "2-w-2.edn"] (tu/queue-files ld)) "only the dead entry of our namespace is gone")
+          (let [out (:out (run-cli "doctor" "--fix" "--root" root))]
+            (is (not (str/includes? out "stale queue entry")) out)
+            (is (= 2 (count (re-seq #"queue entry from another PID namespace" out))) out))
+          (is (= ["1-w-1.edn" "2-w-2.edn"] (tu/queue-files ld)) "doctor --fix keeps them too")))
+      (testing "Linux without a readable namespace: no pid is judged"
+        (with-redefs [u/linux? (constantly true) u/pid-namespace (constantly nil)]
+          (is (= ["w-1" "w-2"] (mapv :by (queue/live-entries! ld))))))
+      (testing "macOS and Windows: no namespaces, the host is enough"
+        (with-redefs [u/linux? (constantly false) u/pid-namespace (constantly nil)]
+          (is (empty? (queue/live-entries! ld)))
+          (is (empty? (tu/queue-files ld)))))
+      (testing "a live entry of another namespace is not replaced by enqueue!"
+        (with-redefs [u/linux? (constantly true) u/pid-namespace (constantly "pid:[4026531836]")]
+          (spit (str (fs/path q "4-w-9.edn"))
+                (pr-str {:resources ["staging-1"] :by "w-9" :host (u/hostname) :pid 999999999
+                         :pid-ns "pid:[4026532999]"}))
+          (let [r (try (queue/enqueue! ld 4 "w-9" {:resources ["staging-1"]}) (catch Exception ex ex))]
+            (is (instance? Exception r))
+            (is (str/includes? (ex-message r) "already waits"))))))))

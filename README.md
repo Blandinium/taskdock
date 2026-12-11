@@ -1859,8 +1859,9 @@ released: staging-1
 ```
 
 A waiter that dies leaves a queue entry. On the same machine taskdock sees that its process is
-gone and drops the entry the next time anyone reads the queue. An entry from another machine
-is never judged by its process; `doctor` reports it for you to remove.
+gone and drops the entry the next time anyone reads the queue. An entry from another machine,
+or from another PID namespace on this one (a container or sandbox has its own process ids), is
+never judged by its process; `doctor` reports it for you to remove.
 
 ## Limits
 
