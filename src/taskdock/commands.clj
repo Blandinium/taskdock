@@ -291,14 +291,30 @@
   (when-not (= (:claimed claim) (:claimed current))
     (u/fail! u/exit-conflict (str (:id claim) " is no longer held by this claim"))))
 
+;; How long give-back! waits for the item's write lock. Other writers hold it for milliseconds,
+;; so a longer wait means a stopped process (Ctrl-Z, a debugger) holds it.
+(def ^:private give-back-wait-ms 30000)
+
 (defn- give-back!
-  "Undo our own claim: in-progress back to open, without Claimed and Phase."
+  "Undo our own claim: in-progress back to open, without Claimed and Phase. If the item's write
+  lock stays held for give-back-wait-ms, exit 3: the item stays in progress, claimed by this
+  session, and the message says to release it. The error's data then has :kept-claim true."
   [ws claim]
-  (files/transition! ws (:id claim)
-                     {:from #{:in-progress} :to :open :verb "give back"
-                      ;; Rollback has to finish even if the phase write timed out.
-                      :write-wait-ms :until-released :check (partial check-claim! claim)
-                      :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase"))}))
+  (try
+    (files/transition! ws (:id claim)
+                       {:from #{:in-progress} :to :open :verb "give back"
+                        ;; Rollback should finish even if the phase write timed out, so it waits
+                        ;; much longer than that write, but not forever.
+                        :write-wait-ms give-back-wait-ms :check (partial check-claim! claim)
+                        :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase"))})
+    (catch clojure.lang.ExceptionInfo e
+      (if (= :busy (:write-lock (ex-data e)))
+        (u/fail! u/exit-conflict
+                 (str "could not give " (:id claim) " back: another session held its write lock for "
+                      (u/fmt-wait give-back-wait-ms) "; it stays claimed by you: taskdock release "
+                      (:id claim))
+                 {:kept-claim true})
+        (throw e)))))
 
 (defn- set-phase!
   "Write a phase on an in-progress item. A fresh claim waits out stale claim attempts."
@@ -406,7 +422,11 @@
                 (give-back! ws it)
                 (catch Exception cleanup
                   (.addSuppressed e cleanup)
-                  (when-not (= u/exit-conflict (u/exit-code cleanup))
+                  ;; A conflict usually means the claim is no longer ours: nothing to say.
+                  ;; But a give-back that ran out of time leaves the item claimed by us.
+                  (cond
+                    (:kept-claim (ex-data cleanup)) (u/warn! (ex-message cleanup))
+                    (not= u/exit-conflict (u/exit-code cleanup))
                     (u/warn! (str "could not give " (:id it) " back: " (ex-message cleanup))))))
               (throw e)))]
     (when-not (or (:ok r) (:timeout r))
