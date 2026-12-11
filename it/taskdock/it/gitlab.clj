@@ -261,8 +261,8 @@
       (finally (fs/delete-tree tmp)))))
 
 (defn- mr-write-checks!
-  "Exercise the MR write commands against a real diff discussion on the seeded MR."
-  [c url {:keys [m-open]}]
+  "Exercise MR creation, editing and discussion writes on the disposable GitLab project."
+  [c url {:keys [server m-open]}]
   (let [tmp (fs/create-temp-dir)
         root (str (fs/path tmp "ws"))
         tf (str (fs/path tmp "token"))
@@ -279,7 +279,32 @@
       (spit tf token)
       (expect! (zero? (:exit (run-cli "init" root))) "could not initialize MR write workspace")
       (spit (str (fs/path root "config.edn"))
-            (pr-str {:git-host {:adapter :gitlab :base-url url :token-file tf}}))
+            (pr-str {:git-host {:adapter :gitlab :base-url url :token-file tf
+                                :project-aliases {"server" "grp/server"}}}))
+      (when-let [opened
+                 (check! "mr open with default target"
+                         #(let [args ["--repo" "server" "--source" "write-check"
+                                     "--title" "Write check" "--draft"]]
+                            (http/json! c {:method :post :path (str "/projects/" server "/repository/commits")
+                                           :body {:branch "write-check" :start_branch "main"
+                                                  :commit_message "Add write check"
+                                                  :actions [{:action "create" :file_path "write-check.txt"
+                                                             :content "Write check"}]}})
+                            (expect! (str/includes? (apply run! "draft" "open" args) "write-check -> main")
+                                     "draft did not resolve the default branch")
+                            (let [out (apply run! "open" "--apply" "--approved" "disposable project" args)
+                                  opened (re-find #"grp/server!\d+" out)
+                                  duplicate (apply run-cli "mr" "draft" "open" "--root" root
+                                                   "--by" "gitlab-it" args)]
+                              (expect! opened out)
+                              (expect! (and (= 1 (:exit duplicate)) (str/includes? (:err duplicate) opened))
+                                       "duplicate branch pair was not reported")
+                              opened)))]
+        (check! "mr edit title, description and draft status"
+                #(let [args [opened "--title" "Updated write check" "--text" "Updated details" "--ready"]]
+                   (apply run! "edit" "--apply" "--approved" "disposable project" args)
+                   (expect! (str/includes? (apply run! "edit" "--apply" args) "Nothing to do")
+                            "repeated edit did not become a no-op"))))
       (check! "mr note"
               #(let [draft (run! "draft" "note" ref "--text" "A general note")]
                  (expect! (str/includes? draft "mr-comment: not granted") draft)

@@ -37,7 +37,44 @@
       (when-let [authority (url-authority live-url)]
         (= authority (url-authority ref)))))
 
-(defn- plan!
+(defn- same-field?
+  "Compare descriptions as hosts store them, including empty bodies and line endings."
+  [field a b]
+  (if (= :text field)
+    (let [normalize #(str/replace (or % "") #"\r\n?" "\n")]
+      (= (normalize a) (normalize b)))
+    (= a b)))
+
+(defn- field-plan!
+  "Plan creation or keep only the fields that differ from the live MR."
+  [adapter op {:keys [opts] :as ctx}]
+  (let [opening? (= :open op)
+        {:keys [draft ready]} opts
+        _ (when (and draft ready)
+            (u/fail! u/exit-error "give either --draft or --ready"))
+        title (when (or opening? (contains? opts :title)) (cmd/opt! ctx :title))
+        _ (when-let [validate (and title (:validate-title adapter))] (validate title))
+        fields (cond-> {}
+                 title (assoc :title title)
+                 (or (contains? opts :text) (contains? opts :text-file))
+                 (assoc :text (writes/text-input! ctx))
+                 (or opening? draft ready) (assoc :draft (boolean draft)))]
+    (if opening?
+      (let [source (cmd/opt! ctx :source)
+            target (when (contains? opts :target) (cmd/opt! ctx :target))
+            {:keys [repo target existing]} ((:open-target adapter) (cmd/opt! ctx :repo) source target)]
+        (when existing
+          (u/fail! u/exit-error (str "an open merge request already exists for these branches: " existing)))
+        {:op op :repo repo :source source :target target :fields fields})
+      (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
+            current (live! adapter :mr-fields ref)
+            fields (into {} (remove (fn [[k v]] (same-field? k v (get current k)))) fields)]
+        (when-not (same-host? ref (:url current))
+          (u/fail! u/exit-error "the MR URL does not match the configured git host"))
+        {:op op :ref ref :url (:url current) :title (:title current)
+         :current current :fields fields :noop? (empty? fields)}))))
+
+(defn- comment-plan!
   "Read the MR and check thread membership before building the draft or sending a write."
   [adapter op ctx]
   (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
@@ -76,21 +113,32 @@
   [resolved]
   (if resolved "resolved" "unresolved"))
 
+(defn- field-draft
+  "Display the branches on creation and the fields to be written."
+  [{:keys [op repo source target fields]}]
+  (str (when (= :open op) (str "Open in " repo "\nBranches: " source " -> " target))
+       (when (contains? fields :title) (str "\nTitle: " (:title fields)))
+       (when (contains? fields :text) (str "\nDescription:\n" (:text fields)))
+       (when (contains? fields :draft) (str "\nStatus: " (if (:draft fields) "draft" "ready")))))
+
 (defn- draft
   "Show the intended change and gate status, or report a no-op."
   [{:keys [op ref title thread before after text noop?] :as plan} checks]
   (let [{:keys [gate granted forbidden]} (first checks)]
     {:text (if noop?
-             (str ref " " thread " already " (resolution after) ". Nothing to do.")
-             (str "Draft\n" ref " — " title
+             (if (= :edit op)
+               (str ref " already has the requested fields. Nothing to do.")
+               (str ref " " thread " already " (resolution after) ". Nothing to do."))
+             (str "Draft\n" (when ref (str ref " — " title))
                   (when thread (str "\nThread: " thread))
                   (case op
+                    (:open :edit) (field-draft plan)
                     :resolve (str "\nResolution: " (resolution before) " -> " (resolution after))
                     (str "\nComment:\n" text))
                   "\nGates:\n" (name gate) ": "
                   (cond forbidden "forbidden" granted "granted" :else "not granted")))
      :data {:draft (not noop?) :no-op (boolean noop?)
-            :changes [(dissoc plan :url :noop?)] :gates checks}}))
+            :changes [(dissoc plan :url :noop? :current)] :gates checks}}))
 
 (defn- matching-note?
   "Match the server-issued ID and text, allowing the host to normalize line endings."
@@ -101,9 +149,14 @@
          (= (normalize text) (normalize (:text note))))))
 
 (defn- verified?
-  "Read back the exact note by ID, or check the intended state on the original thread."
-  [adapter {:keys [op ref thread text after]} {:keys [id]}]
+  "Read back the requested fields, exact note, or resolution of the original thread."
+  [adapter {:keys [op ref thread text after fields source target]} {:keys [id] result-ref :ref}]
   (case op
+    (:open :edit) (let [actual (live! adapter :mr-fields (or result-ref ref))]
+                    (and (every? (fn [[k v]] (same-field? k v (get actual k))) fields)
+                         (or (= :edit op)
+                             (and (= :opened (:state actual))
+                                  (= source (:source actual)) (= target (:target actual))))))
     :note (when id (matching-note? id text ((:read-note adapter) ref id)))
     :reply (when id
              (let [target (find-thread (live! adapter :mr-threads ref) thread)]
@@ -112,33 +165,48 @@
 
 (defn- apply-plan!
   "Apply, invalidate the old cache and audit the accepted write before verification."
-  [{:keys [ws host] :as env} by it approved checks {:keys [op ref thread after] :as plan}]
+  [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields] :as plan}]
   (writes/require-gates! checks)
-  (let [{:keys [id] :as receipt} ((:apply-write host) plan)
+  (let [{:keys [id url status-error] :as receipt} ((:apply-write host) plan)
+        ref (or (:ref receipt) (:ref plan))
+        changed (cond-> fields status-error (dissoc :draft))
         {:keys [gate basis]} (first checks)]
     (lookups/forget-mr! env ref)
     (try
       (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id it) :ref ref
-                               :change (select-keys plan [:op :thread :before :after])
+                               :change (cond-> (select-keys plan [:op :thread :before :after :repo :source :target])
+                                         (seq changed) (assoc :fields (sort (keys changed))))
                                :gate gate :basis basis
                                :approval (when (= basis :approval) approved)})
       (catch Exception e
         (u/fail! u/exit-error (str "MR write was made, but writes.log could not be updated: "
                                    (ex-message e)))))
+    (when status-error
+      (writes/verify! (partial verified? host) (assoc plan :fields changed) receipt ref)
+      (u/fail! u/exit-error (str ref " fields updated, but draft status change failed: " status-error)))
     (writes/verify! (partial verified? host) plan receipt ref)
-    {:text (case op
-             :note (str ref " comment " id)
-             :reply (str ref " " thread " reply " id)
-             :resolve (str ref " " thread " " (resolution after)))
-     :data (merge (select-keys plan [:op :ref :thread :after]) receipt)}))
+    (let [linked (when (and it (= :open op))
+                   (try (cmd/add-related! ws (:id it) [ref])
+                        (catch Exception e
+                          (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
+                                                     (:id it) " failed: " (ex-message e))))))]
+      {:text (str (case op
+                    :open (str ref " " url)
+                    :edit (str ref " edited: " url)
+                    :note (str ref " comment " id)
+                    :reply (str ref " " thread " reply " id)
+                    :resolve (str ref " " thread " " (resolution after)))
+                  (when linked (str "\n" (:path linked))))
+       :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) receipt)
+               linked (assoc :path (:path linked)))})))
 
 (defn run-write
-  "Plan an MR comment, reply or resolution. Draft mode only reads live data."
+  "Plan an MR write. Draft mode only reads live data."
   [op mode {:keys [opts args] :as ctx}]
   (when (and (= :write mode) (not (:apply opts)))
     (u/fail! u/exit-error (str "mr " (name op) " writes only with --apply. To see a draft: taskdock mr draft "
                                (name op))))
-  (when (> (count args) (if (= op :note) 1 2))
+  (when (> (count args) (case op :open 0 (:edit :note) 1 2))
     (u/fail! u/exit-error (str "too many arguments for mr " (name op))))
   (when (:q opts)
     (u/fail! u/exit-error "MR writes require live merge request data; remove -q"))
@@ -150,9 +218,10 @@
         env {:ws ws :hcfg hcfg :host adapter}
         it (when (contains? opts :item) (writes/claimed-item! ws by (cmd/opt! ctx :item)))
         approved (when (contains? opts :approved) (cmd/opt! ctx :approved))
-        plan (plan! adapter op ctx)
-        required (when-not (:noop? plan) [:mr-comment])
-        checks (writes/gate-checks ws it (named-by-item? env it plan) required approved)]
+        fields? (#{:open :edit} op)
+        plan (if fields? (field-plan! adapter op ctx) (comment-plan! adapter op ctx))
+        required (when-not (:noop? plan) [(if fields? :open-mr :mr-comment)])
+        checks (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved)]
     (if (and (= :write mode) (not (:noop? plan)))
       (apply-plan! env by it approved checks plan)
       (draft plan checks))))

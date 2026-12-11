@@ -116,7 +116,17 @@
       :spec (merge spec ticket-write-spec)})))
 
 (def ^:private mr-verbs
-  [{:verb "note" :args "REF (--text T | --text-file F)"
+  [{:verb "open" :args "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]"
+    :what "open a merge request"
+    :spec (merge ticket-text-spec {:repo (s "project path, GitLab alias or GitHub owner/repo")
+                                  :source (s "pushed source branch")
+                                  :target (s "target branch; defaults to the repository's default")
+                                  :title (s "merge request title") :draft (b "open as a draft")})}
+   {:verb "edit" :args "REF [--title T] [--text T | --text-file F] [--draft | --ready]"
+    :what "edit a merge request"
+    :spec (merge ticket-text-spec {:title (s "new merge request title")
+                                  :draft (b "mark as draft") :ready (b "mark as ready for review")})}
+   {:verb "note" :args "REF (--text T | --text-file F)"
     :what "post a merge request comment" :spec ticket-text-spec}
    {:verb "reply" :args "REF THREAD (--text T | --text-file F)"
     :what "reply to a merge request thread" :spec ticket-text-spec}

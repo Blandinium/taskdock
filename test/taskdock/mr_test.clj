@@ -179,7 +179,7 @@
 (defn- remote-write?
   "Recognize writes without counting GitHub's read-only GraphQL POSTs."
   [{:keys [uri method json]}]
-  (or (= method :put)
+  (or (#{:put :patch} method)
       (and (= method :post) (or (not= uri "/api/graphql")
                                 (str/starts-with? (:query json) "mutation")))))
 
@@ -237,3 +237,122 @@
               (is (= ["grant" "approval" "grant" "grant" "approval"] (map :basis entries)))
               (is (every? #(= "mr-comment" (:gate %)) entries))
               (is (not (str/includes? (slurp (str audit)) "Reply"))))))))))
+
+(defn- field-server
+  "Model project metadata, branch-filtered open MRs, and editable fields on both hosts."
+  [adapter state {:keys [uri method query json]}]
+  (let [gitlab? (= adapter :gitlab)
+        project (if gitlab? "/api/v4/projects/group%2Fproject" "/api/v3/repos/owner/repo")
+        list-path (str project (if gitlab? "/merge_requests" "/pulls"))
+        detail-path (str list-path "/12")]
+    (cond
+      (= [uri method] [project :get])
+      [200 {:id 6 :default_branch "main"}]
+
+      (= [uri method] [list-path :get])
+      (do (is (str/includes? query "state=open"))
+          (is (str/includes? query (if gitlab? "source_branch=export" "head=owner%3Aexport")))
+          (is (str/includes? query (if gitlab? "target_branch=main" "base=main")))
+          [200 (if-let [mr @state] [mr] [])])
+
+      (= [uri method] [list-path :post])
+      (let [mr (if gitlab?
+                 (merge {:iid 12 :source_project_id 6 :target_project_id 6 :state "opened"
+                         :web_url "https://example.com/group/project/-/merge_requests/12"
+                         :draft (str/starts-with? (:title json) "Draft: ")} json)
+                 {:number 12 :node_id "PR_12" :state "open" :title (:title json) :body (:body json)
+                  :html_url "https://example.com/owner/repo/pull/12" :draft (:draft json)
+                  :head {:ref (:head json)} :base {:ref (:base json) :repo {:full_name "owner/repo"}}})]
+        (reset! state mr)
+        [201 mr])
+
+      (= [uri method] [detail-path :get])
+      (if-let [mr @state] [200 mr] [404 {}])
+
+      (= [uri method] [detail-path (if gitlab? :put :patch)])
+      [200 (swap! state merge
+                  (cond-> json (and gitlab? (:title json))
+                    (assoc :draft (str/starts-with? (:title json) "Draft: "))))]
+
+      (= [uri method] ["/api/graphql" :post])
+      (let [mutation (if (str/includes? (:query json) "ConvertPullRequestToDraftInput!")
+                       :convertPullRequestToDraft :markPullRequestReadyForReview)]
+        (is (= {:input {:pullRequestId "PR_12"}} (:variables json)))
+        (if (:reject-draft-change @state)
+          [200 {:errors [{:message "Draft status change rejected"}]}]
+          (do (swap! state assoc :draft (= mutation :convertPullRequestToDraft))
+              [200 {:data {mutation {:pullRequest {:id "PR_12"}}}}])))
+
+      :else [404 {}])))
+
+(deftest mr-open-and-edit
+  (doseq [[adapter repo ref]
+          [[:gitlab "project" "group/project!12"] [:github "owner/repo" "owner/repo/pull/12"]]]
+    (tu/with-isolated-config
+      (let [state (atom nil)]
+        (tu/with-fake-server [srv (partial field-server adapter state)]
+          (let [cfg (case adapter
+                      :gitlab {:base-url (:url srv) :project-aliases {"project" "group/project"}}
+                      :github {:base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                root (tu/make-ws {:config {:git-host (assoc cfg :adapter adapter)
+                                           :gates {:grantable [:open-mr]}}})
+                item (tu/add! root "Update export")
+                audit (fs/path root "writes.log")
+                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                mr #(apply cli "mr" %&)
+                open-args ["--repo" repo "--source" "export" "--title" "Export"
+                           "--text" "Original description" "--draft" "--item" item]
+                writes #(filter remote-write? @(:requests srv))]
+            (is (zero? (:exit (cli "claim" item))))
+            (is (= 1 (:exit (apply mr "open" open-args))))
+            (is (empty? @(:requests srv)))
+            (is (= 1 (:exit (apply mr "open" "--apply" open-args))))
+            (is (zero? (:exit (cli "grant" item "open-mr" "--note" "approved for export"))))
+            (let [draft (as-json (apply mr "draft" "open" "--json" open-args))]
+              (is (= "main" (get-in draft [:changes 0 :target])))
+              (is (= "grant" (get-in draft [:gates 0 :basis]))))
+            (is (empty? (writes)))
+            (is (not (fs/exists? audit)))
+            (let [opened (as-json (apply mr "open" "--apply" "--json" open-args))]
+              (is (= ref (:ref opened)))
+              (is (str/starts-with? (:url opened) "https://example.com/"))
+              (is (str/includes? (slurp (:path opened)) (str "**Related:** " ref))))
+            (let [duplicate (apply mr "draft" "open" open-args)]
+              (is (= 1 (:exit duplicate)))
+              (is (str/includes? (:err duplicate) ref)))
+            (is (= 1 (count (writes))))
+            (let [draft (as-json (mr "draft" "edit" ref "--title" "Export" "--text" "" "--ready" "--json"))]
+              (is (= {:text "" :draft false} (get-in draft [:changes 0 :fields]))))
+            (is (= 1 (:exit (mr "edit" ref "--draft" "--ready" "--apply" "--item" item))))
+            (let [text-file (fs/path root "description.txt")]
+              (spit (str text-file) "New description")
+              (is (zero? (:exit (mr "edit" ref "--title" "Export" "--text-file" text-file
+                                    "--ready" "--apply" "--item" item)))))
+            (is (= (if (= adapter :gitlab) {:title "Export" :description "New description"}
+                       {:body "New description"})
+                   (:json (second (writes)))))
+            (is (false? (:draft @state)))
+            (is (zero? (:exit (mr "edit" ref "--draft" "--apply" "--item" item))))
+            (is (true? (:draft @state)))
+            (let [n (count (writes))]
+              (is (true? (:no-op (as-json (mr "edit" ref "--draft" "--title" "Export"
+                                             "--text" "New description" "--apply" "--json")))))
+              (is (= n (count (writes)))))
+            (let [log (slurp (str audit))
+                  entries (map #(json/parse-string % true) (str/split-lines log))]
+              (is (= ["open" "edit" "edit"] (map #(get-in % [:change :op]) entries)))
+              (is (every? #(= "open-mr" (:gate %)) entries))
+              (is (not (str/includes? log "New description"))))
+            (when (= adapter :github)
+              (swap! state assoc :reject-draft-change true)
+              (let [partial (mr "edit" ref "--title" "Edited title" "--ready" "--apply" "--item" item)]
+                (is (= 1 (:exit partial)))
+                (is (str/includes? (:err partial) "fields updated, but draft status change failed"))
+                (is (= "Edited title" (:title @state)))
+                (is (true? (:draft @state)))
+                (is (= ["title"] (-> (slurp (str audit)) str/split-lines last
+                                     (json/parse-string true) (get-in [:change :fields])))))
+              (swap! state dissoc :reject-draft-change)
+              (let [n (count (writes))]
+                (is (zero? (:exit (mr "edit" ref "--title" "Edited title" "--ready" "--apply" "--item" item))))
+                (is (= [:post] (mapv :method (drop n (writes)))))))))))))

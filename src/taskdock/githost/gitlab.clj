@@ -1,5 +1,5 @@
 (ns taskdock.githost.gitlab
-  "GitLab merge requests: live state, discussions and comment writes.
+  "GitLab merge requests: live state, discussions and writes.
 
   Refs: `project!123` (a short name from `:project-aliases`), `group/sub/project!123`, or a
   full MR URL (`https://gitlab.example.com/group/project/-/merge_requests/123`). A short name
@@ -7,20 +7,25 @@
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
             [taskdock.http :as http]
-            [taskdock.tickets.gitlab :as tg]))
+            [taskdock.tickets.gitlab :as tg]
+            [taskdock.util :as u]))
+
+(defn- project-path
+  "Resolve a GitLab project path or configured short alias."
+  [cfg project]
+  (or (when (re-matches #"[\w.-]+(?:/[\w.-]+)+" project) project)
+      (get (:project-aliases cfg) project)))
 
 (defn parse-ref
   "An MR ref -> {:project \"group/project\" :num 123}, or {:error why}."
   [cfg ref]
-  (let [ref (str/trim (str ref))
-        aliases (:project-aliases cfg)]
+  (let [ref (str/trim (str ref))]
     (or (when-let [[_ p n] (re-matches #"https?://[^/]+/(.+?)/-/merge_requests/(\d+)/?" ref)]
           {:project p :num (parse-long n)})
         (when-let [[_ p n] (re-matches #"([\w.-]+(?:/[\w.-]+)*)!(\d+)" ref)]
-          (cond
-            (str/includes? p "/") {:project p :num (parse-long n)}
-            (get aliases p) {:project (get aliases p) :num (parse-long n)}
-            :else {:error (str "unknown project " p ": add it to :git-host :project-aliases")}))
+          (if-let [project (project-path cfg p)]
+            {:project project :num (parse-long n)}
+            {:error (str "unknown project " p ": add it to :git-host :project-aliases")}))
         {:error (str "not a GitLab merge request ref: " ref)})))
 
 (defn ref-key
@@ -97,6 +102,49 @@
       ;; GitLab also has discussions that accept replies but cannot be resolved.
       {:individual-note individual_note})))
 
+(def ^:private draft-prefix #"(?i)^(?:\[(?:draft|wip)\]|\((?:draft|wip)\)|(?:draft|wip):)\s*")
+
+(defn- mr-fields
+  "Read editable fields, treating GitLab's title prefix as draft state."
+  [mr]
+  (assoc (->mr mr) :title (str/replace-first (:title mr) draft-prefix "")
+         :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)))
+
+(defn- open-target
+  "Resolve the project and check for an existing same-project MR on these branches."
+  [c cfg repo source target]
+  (let [project (or (project-path cfg repo)
+                    (u/fail! u/exit-error "give --repo as a GitLab project path or configured alias"))
+        path (str "/projects/" (http/enc project))
+        info (http/json! c {:path path})
+        target (or target (:default_branch info))]
+    (when (str/blank? target)
+      (u/fail! u/exit-error (str "no default branch for " project "; give --target")))
+    {:repo project :target target
+     :existing (some #(when (= (:id info) (:source_project_id %) (:target_project_id %))
+                        (or (get-in % [:references :full]) (str project "!" (:iid %))))
+                     (tg/paged c (str path "/merge_requests")
+                               {:scope "all" :state "opened" :source_branch source :target_branch target}))}))
+
+(defn- title-body
+  "Encode GitLab draft state only when the title or draft state changes."
+  [fields {:keys [title draft]}]
+  (when (or (contains? fields :title) (contains? fields :draft))
+    {:title (str (when (get fields :draft draft) "Draft: ") (get fields :title title))}))
+
+(defn- apply-fields!
+  "Create or edit an MR using GitLab's title-based draft state."
+  [c cfg {:keys [op repo ref source target fields current]}]
+  (let [opening? (= :open op)
+        path (if opening? (str "/projects/" (http/enc repo) "/merge_requests")
+                 (mr-path (parse-ref cfg ref)))
+        body (merge (when opening? {:source_branch source :target_branch target})
+                    (title-body fields current)
+                    (when (contains? fields :text) {:description (:text fields)}))
+        mr (http/json! c {:method (if opening? :post :put) :path path
+                          :body body :omit-error-detail? true})]
+    {:ref (or ref (get-in mr [:references :full]) (str repo "!" (:iid mr))) :url (:web_url mr)}))
+
 (defn- apply-write!
   "Send a note, reply or resolution to the MR endpoint selected by the plan."
   [c path {:keys [op thread text after]}]
@@ -116,11 +164,18 @@
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
      :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
+     :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
+     :open-target (fn [repo source target] (open-target @c cfg repo source target))
+     :validate-title (fn [title]
+                       (when (re-find draft-prefix title)
+                         (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))
      :mr-detail (fn [ref] (fetch cfg ref #(detail @c %)))
      :mr-threads (fn [ref]
                    (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
-     :apply-write (fn [{:keys [ref] :as plan}]
-                    (apply-write! @c (mr-path (parse-ref cfg ref)) plan))
+     :apply-write (fn [{:keys [op ref] :as plan}]
+                    (if (#{:open :edit} op)
+                      (apply-fields! @c cfg plan)
+                      (apply-write! @c (mr-path (parse-ref cfg ref)) plan)))
      :read-note (fn [ref id]
                   (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
                                                             :omit-error-detail? true})]

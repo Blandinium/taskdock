@@ -1,5 +1,5 @@
 (ns taskdock.githost.github
-  "GitHub pull requests: live state, review threads and comment writes.
+  "GitHub pull requests: live state, review threads and writes.
 
   Refs: `owner/repo/pull/123` or a full PR URL. `owner/repo#123` may be an issue or a PR (they
   share numbers); the views ask the issues API, and a ref that turns out to be a PR is looked up
@@ -148,15 +148,78 @@
       {:ref ref :error error}
       (or (f parsed) {:ref ref :missing true}))))
 
-(defn- thread-mutation!
-  "Apply a thread mutation and return the ID from its payload."
+(defn- mutation-id!
+  "Apply a GraphQL mutation and return the ID from its payload."
   [c mutation input-type selection input]
   (let [query (str "mutation($input:" input-type "!) { " mutation "(input:$input) { "
                    (name selection) " { id } } }")
         id (get-in (graphql! c query {:input input}) [(keyword mutation) selection :id])]
     (when-not id
-      (u/fail! u/exit-error "GitHub did not confirm the thread write"))
+      (u/fail! u/exit-error "GitHub did not confirm the pull request write"))
     {:id id}))
+
+(defn- pull-path
+  "Build the REST path for a repository's pulls or a numbered pull."
+  [repo num]
+  (str "/repos/" repo "/pulls" (when num (str "/" num))))
+
+(defn- rest-pull
+  "Read a PR and map HTTP 404 to an absent PR."
+  [c {:keys [repo num]}]
+  (try (http/json! c {:path (pull-path repo num)})
+       (catch Exception e
+         (when-not (http/not-found? e) (throw e)))))
+
+(defn- open-target
+  "Resolve the default branch and look for an open PR with the same head and base."
+  [c repo source target]
+  (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
+    (u/fail! u/exit-error "give --repo as owner/repo"))
+  (let [target (or target (:default_branch (http/json! c {:path (str "/repos/" repo)})))
+        owner (first (str/split repo #"/"))]
+    (when (str/blank? target)
+      (u/fail! u/exit-error (str "no default branch for " repo "; give --target")))
+    (let [existing (first (http/json! c {:path (pull-path repo nil)
+                                         :query {:state "open" :head (str owner ":" source)
+                                                 :base target :per_page 1}}))]
+      {:repo repo :target target
+       :existing (when existing (str repo "/pull/" (:number existing)))})))
+
+(defn- edit-pull!
+  "Patch changed text fields and switch draft status through GraphQL when requested."
+  [c {:keys [ref fields current]}]
+  (let [{:keys [repo num]} (parse-ref ref)
+        patch (cond-> (select-keys fields [:title])
+                (contains? fields :text) (assoc :body (:text fields)))
+        receipt {:ref ref :url (:url current)}
+        status? (contains? fields :draft)
+        node-id (:node-id current)]
+    (when (and status? (or (str/blank? node-id) (not (get-in c [:headers "Authorization"]))))
+      (u/fail! u/exit-error "GitHub draft changes require a PR node ID and a token"))
+    (when (seq patch)
+      (http/json! c {:method :patch :path (pull-path repo num)
+                     :body patch :omit-error-detail? true}))
+    (if status?
+      (try
+        (let [[mutation input] (if (:draft fields)
+                                 ["convertPullRequestToDraft" "ConvertPullRequestToDraftInput"]
+                                 ["markPullRequestReadyForReview" "MarkPullRequestReadyForReviewInput"])]
+          (mutation-id! c mutation input :pullRequest {:pullRequestId node-id})
+          receipt)
+        (catch Exception e
+          ;; The REST update may have landed even if GitHub rejects the status change.
+          (if (seq patch) (assoc receipt :status-error (ex-message e)) (throw e))))
+      receipt)))
+
+(defn- open-pull!
+  "Create a pull request and return its canonical ref and web URL."
+  [c {:keys [repo source target fields]}]
+  (let [body (cond-> (assoc (select-keys fields [:title :draft]) :head source :base target)
+               (contains? fields :text) (assoc :body (:text fields)))
+        pr (http/json! c {:method :post :path (pull-path repo nil)
+                         :body body :omit-error-detail? true})]
+    {:ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
+     :url (:html_url pr)}))
 
 (defn- apply-write!
   "Use the issues API for a conversation note and GraphQL for review threads."
@@ -166,13 +229,13 @@
                                      :path (str "/repos/" repo "/issues/" num "/comments")
                                      :body {:body text} :omit-error-detail? true})
                        [:id])
-    :reply (thread-mutation! c "addPullRequestReviewThreadReply"
+    :reply (mutation-id! c "addPullRequestReviewThreadReply"
                              "AddPullRequestReviewThreadReplyInput" :comment
                              {:pullRequestReviewThreadId thread :body text})
     :resolve (let [[mutation input] (if after
                                      ["resolveReviewThread" "ResolveReviewThreadInput"]
                                      ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
-               (thread-mutation! c mutation input :thread {:threadId thread}))))
+               (mutation-id! c mutation input :thread {:threadId thread}))))
 
 (defn adapter
   "The GitHub git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -181,17 +244,20 @@
     {:kind :github
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
-     :mr-info (fn [ref]
-                (let [{:keys [repo num error]} (parse-ref ref)]
-                  (if error
-                    {:ref ref :error error}
-                    (try
-                      (->mr (http/json! @c {:path (str "/repos/" repo "/pulls/" num)}))
-                      (catch Exception e
-                        (if (http/not-found? e) {:ref ref :missing true} (throw e)))))))
+     :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
+     :mr-fields (fn [ref]
+                  (fetch ref #(when-let [pr (rest-pull @c %)]
+                                (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
+                                       :source (get-in pr [:head :ref])
+                                       :target (get-in pr [:base :ref])))))
+     :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :mr-threads (fn [ref] (fetch ref #(threads @c %)))
-     :apply-write (fn [{:keys [ref] :as plan}] (apply-write! @c (parse-ref ref) plan))
+     :apply-write (fn [{:keys [op ref] :as plan}]
+                    (case op
+                      :open (open-pull! @c plan)
+                      :edit (edit-pull! @c plan)
+                      (apply-write! @c (parse-ref ref) plan)))
      :read-note (fn [ref id]
                   (let [{:keys [repo]} (parse-ref ref)
                         note (http/json! @c {:path (str "/repos/" repo "/issues/comments/" (http/enc id))

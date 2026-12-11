@@ -8,7 +8,9 @@
   `(:my-open-mrs a)`. `(:mr-detail a) ref` returns the fields shown by `mr show`.
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   A plain note has nil :resolved. Both lookups use the same error and missing maps as
-  :mr-info. `:apply-write` sends a validated write plan and returns a receipt with its ID.
+  :mr-info. `:mr-fields` reads editable fields for planning and verification.
+  `:open-target` resolves a repository and base branch and reports any duplicate.
+  `:apply-write` sends a validated plan and returns a receipt identifying the write.
   `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.
   The adapters live in taskdock.githost.{gitlab,github}."
   (:require [clojure.string :as str]))

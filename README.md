@@ -953,6 +953,42 @@ taskdock mr threads REF [--unresolved]
 
 ### Merge request drafts
 
+#### `mr draft open`
+
+Show a draft to open a merge request.
+
+```text
+taskdock mr draft open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--draft` | open as a draft |
+| `--item` | item whose grants the draft checks |
+| `--repo` | project path, GitLab alias or GitHub owner/repo |
+| `--source` | pushed source branch |
+| `--target` | target branch; defaults to the repository's default |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+| `--title` | merge request title |
+
+#### `mr draft edit`
+
+Show a draft to edit a merge request.
+
+```text
+taskdock mr draft edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--draft` | mark as draft |
+| `--item` | item whose grants the draft checks |
+| `--ready` | mark as ready for review |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+| `--title` | new merge request title |
+
 #### `mr draft note`
 
 Show a draft to post a merge request comment.
@@ -995,6 +1031,46 @@ taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
 | `--unresolve` | reopen the thread |
 
 ### Merge request writes
+
+#### `mr open`
+
+Open a merge request (refuses without --apply).
+
+```text
+taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--draft` | open as a draft |
+| `--item` | item for grants and audit |
+| `--repo` | project path, GitLab alias or GitHub owner/repo |
+| `--source` | pushed source branch |
+| `--target` | target branch; defaults to the repository's default |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+| `--title` | merge request title |
+
+#### `mr edit`
+
+Edit a merge request (refuses without --apply).
+
+```text
+taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--draft` | mark as draft |
+| `--item` | item for grants and audit |
+| `--ready` | mark as ready for review |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+| `--title` | new merge request title |
 
 #### `mr note`
 
@@ -1802,6 +1878,28 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   GitHub reports the required count when it exposes it through the base branch's protection.
 - When the ticket system is GitHub and no GitHub git host is set, pull requests found through
   `owner/repo#12` are read with the ticket token.
+
+#### Opening and editing merge requests
+
+On GitLab and GitHub, `mr open` opens a merge request from a branch already pushed to the
+repository. Use a project path or a configured project alias on GitLab, and `owner/repo` on
+GitHub. If you omit `--target`, taskdock asks the host for the default branch. If the branch
+pair already has an open merge request, the command prints its ref and refuses. On success
+it prints the new ref and URL. With `--item ID`, it also adds the ref to the claimed item.
+
+```sh
+taskdock mr draft open --repo group/project --source export --title "Update export" --draft
+taskdock mr open --repo group/project --source export --title "Update export" --draft --apply --item T12
+taskdock mr draft edit 'group/project!12' --text-file description.md --ready
+```
+
+`mr edit` sends only changed fields. Use `--draft` or `--ready` to change review status
+and `--text ""` to clear the description. If the requested values are already set,
+the command exits 0 without writing. Both commands require `--apply` and the `open-mr` gate
+to write. Pass the user's approval with `--approved WORDS` or use a grant on a claimed item
+with `--item ID` when the workspace makes that gate grantable. For edits, the item must name
+the merge request. GitLab requires an `api` token, and GitHub fine-grained tokens need
+Pull requests (write).
 
 #### Commenting on merge requests
 
