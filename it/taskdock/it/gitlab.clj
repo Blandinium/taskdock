@@ -98,6 +98,8 @@
         m-draft (mr "draft-1" "Draft: Rework cache")
         m-closed (mr "closed-1" "Abandoned idea")
         m-merged (mr "merged-1" "Fix login")]
+    (post (str "/projects/" server "/merge_requests/" m-open "/discussions")
+          {:body "Please review the export change."})
     (put (str "/projects/" server "/merge_requests/" m-closed) {:state_event "close"})
     ;; GitLab checks mergeability in the background: wait until it says it can merge.
     (wait-until! 120 "the MR to be mergeable"
@@ -161,6 +163,17 @@
                (expect! (= :closed (:state p)) (pr-str p))
                (expect! (:error x) (pr-str x))
                (expect! (:missing n) (pr-str n))))
+    (check! "mr-detail and mr-threads"
+            #(let [ref (str "server!" m-open)
+                   detail ((:mr-detail h) ref)
+                   threads ((:mr-threads h) ref)]
+               (expect! (= ["open-1" "main" "root"] ((juxt :source :target :author) detail))
+                        (pr-str detail))
+               (expect! (some (fn [t]
+                                (and (:id t)
+                                     (= "Please review the export change." (get-in t [:notes 0 :text]))))
+                              threads)
+                        (pr-str threads))))
     (check! "my-open-mrs: open and draft"
             #(let [ms ((:my-open-mrs h))]
                (expect! (= #{(str "grp/server!" m-open) (str "grp/server!" m-draft)} (set (map :ref ms))) (pr-str (map :ref ms)))))

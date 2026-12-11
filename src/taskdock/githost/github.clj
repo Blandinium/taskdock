@@ -3,11 +3,15 @@
 
   Refs: `owner/repo/pull/123` or a full PR URL. `owner/repo#123` may be an issue or a PR (they
   share numbers); the views ask the issues API, and a ref that turns out to be a PR is looked up
-  here (see taskdock.lookups)."
+  here (see taskdock.lookups).
+
+  GraphQL supplies review thread IDs and resolution state, which REST review comments do not
+  expose. Plain PR conversation comments come from the REST issue comments endpoint."
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
             [taskdock.http :as http]
-            [taskdock.tickets.github :as tg]))
+            [taskdock.tickets.github :as tg]
+            [taskdock.util :as u]))
 
 (defn parse-ref
   "A PR ref -> {:repo \"owner/repo\" :num 123}, or {:error why}."
@@ -37,6 +41,113 @@
    :draft (boolean (:draft pr))
    :updated (:updated_at pr)})
 
+(defn- graphql!
+  "Run a read-only GraphQL query against GitHub or GitHub Enterprise."
+  [c query variables]
+  (when-not (get-in c [:headers "Authorization"])
+    (u/fail! u/exit-error "GitHub merge request details and threads require a token"))
+  (let [base (str/replace (:base c) #"/api/v3$" "/api")
+        result (http/json! c {:method :post :url (str base "/graphql")
+                              :headers {"Accept" "application/json"}
+                              :body {:query query :variables variables}})
+        errors (:errors result)]
+    (cond
+      (empty? errors) (:data result)
+      (every? #(= "NOT_FOUND" (:type %)) errors) nil
+      ;; GraphQL can return errors in HTTP 200. Keep request text out of diagnostics.
+      :else (u/fail! u/exit-error "GitHub GraphQL query failed (check the token rights and server API version)"))))
+
+(defn- pr-page
+  "Fetch a pull request and the requested fields using cursor variables."
+  [c {:keys [repo num]} selection cursor]
+  (let [[owner project] (str/split repo #"/")
+        query (str "query($owner:String!,$repo:String!,$number:Int!,$after:String) {
+                      repository(owner:$owner,name:$repo) { pullRequest(number:$number) {"
+                   selection "} } }")]
+    (get-in (graphql! c query {:owner owner :repo project :number num :after cursor})
+            [:repository :pullRequest])))
+
+(defn- collect-pages
+  "Collect a GraphQL connection, resuming after each returned end cursor."
+  [initial more]
+  (loop [{:keys [nodes pageInfo]} initial acc []]
+    (let [acc (into acc nodes)]
+      (if (:hasNextPage pageInfo)
+        (recur (more (:endCursor pageInfo)) acc)
+        acc))))
+
+(def ^:private reviews-fields
+  "latestOpinionatedReviews(first:100,after:$after) {
+     nodes { state } pageInfo { hasNextPage endCursor }
+   }")
+
+(defn- detail
+  "Normalize PR detail with the check rollup and latest opinionated review per reviewer."
+  [c {:keys [repo num] :as parsed}]
+  (let [fields (str "title state isDraft headRefName baseRefName author { login }
+                     statusCheckRollup { state } mergeable url body
+                     baseRef { refUpdateRule { requiredApprovingReviewCount } } "
+                    reviews-fields)]
+    (when-let [pr (pr-page c parsed fields nil)]
+      (let [reviews (collect-pages (:latestOpinionatedReviews pr)
+                                   #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))]
+        {:ref (str repo "#" num)
+         :title (:title pr)
+         :state (case (:state pr) "MERGED" :merged "CLOSED" :closed (if (:isDraft pr) :draft :opened))
+         :source (:headRefName pr) :target (:baseRefName pr) :author (get-in pr [:author :login])
+         :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
+         :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
+                     :required (get-in pr [:baseRef :refUpdateRule :requiredApprovingReviewCount])}
+         :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
+         :url (:url pr) :description (:body pr)}))))
+
+(def ^:private comment-fields
+  "nodes { id body createdAt author { login } } pageInfo { hasNextPage endCursor }")
+
+(defn- review-thread
+  "Normalize one review thread, fetching additional comments only when it has more pages."
+  [c {:keys [id isResolved path line originalLine comments]}]
+  (let [query (str "query($id:ID!,$after:String) { node(id:$id) { ... on PullRequestReviewThread {
+                      comments(first:100,after:$after) {" comment-fields "} } } }")
+        notes (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]))]
+    {:id id :resolved isResolved :file path :line (or line originalLine)
+     :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :login])
+                           :date (:createdAt n) :text (:body n)}) notes)}))
+
+(defn- issue-comments
+  "Read all plain PR comments from the REST issue comments endpoint."
+  [c {:keys [repo num]}]
+  (let [path (str "/repos/" repo "/issues/" num "/comments")]
+    (loop [page 1 acc []]
+      (let [r (http/request! c {:path path :query {:per_page 100 :page page}})
+            acc (into acc (:body r))]
+        ;; Use Link to detect more pages and keep requests on the configured API host.
+        (if (str/includes? (get-in r [:headers "link"] "") "rel=\"next\"")
+          (recur (inc page) acc)
+          acc)))))
+
+(defn- threads
+  "Read review threads and append the plain conversation comments."
+  [c parsed]
+  (let [fields (str "reviewThreads(first:50,after:$after) {
+                      nodes { id isResolved path line originalLine comments(first:20) {"
+                    comment-fields "} } pageInfo { hasNextPage endCursor } }")]
+    (when-let [pr (pr-page c parsed fields nil)]
+      (into (mapv #(review-thread c %)
+                  (collect-pages (:reviewThreads pr) #(:reviewThreads (pr-page c parsed fields %))))
+            (map (fn [n] {:id (or (:node_id n) (:id n)) :resolved nil :file nil :line nil
+                          :notes [{:id (:id n) :author (get-in n [:user :login])
+                                   :date (:created_at n) :text (:body n)}]}))
+            (issue-comments c parsed)))))
+
+(defn- fetch
+  "Resolve a PR ref before making the request and handle an absent PR."
+  [ref f]
+  (let [{:keys [error] :as parsed} (parse-ref ref)]
+    (if error
+      {:ref ref :error error}
+      (or (f parsed) {:ref ref :missing true}))))
+
 (defn adapter
   "The GitHub git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
@@ -52,6 +163,8 @@
                       (->mr (http/json! @c {:path (str "/repos/" repo "/pulls/" num)}))
                       (catch Exception e
                         (if (http/not-found? e) {:ref ref :missing true} (throw e)))))))
+     :mr-detail (fn [ref] (fetch ref #(detail @c %)))
+     :mr-threads (fn [ref] (fetch ref #(threads @c %)))
      ;; Search results are issue-shaped: no merged_at and no base repo, so the ref is rebuilt
      ;; from repository_url. Open PRs are never merged, so :opened is right.
      :my-open-mrs (fn []

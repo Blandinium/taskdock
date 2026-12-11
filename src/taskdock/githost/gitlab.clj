@@ -41,6 +41,59 @@
    :draft (boolean (or (:draft mr) (:work_in_progress mr)))
    :updated (:updated_at mr)})
 
+(defn- mr-path
+  "The API path for a parsed merge request reference."
+  [{:keys [project num]}]
+  (str "/projects/" (http/enc project) "/merge_requests/" num))
+
+(defn- fetch
+  "Resolve a ref and map a missing MR to the adapter's lookup result."
+  [cfg ref f]
+  (let [{:keys [error] :as parsed} (parse-ref cfg ref)]
+    (if error
+      {:ref ref :error error}
+      (try (f (mr-path parsed))
+           (catch Exception e
+             (if (http/not-found? e) {:ref ref :missing true} (throw e)))))))
+
+(defn- approvals
+  "Read approval counts when the GitLab edition and token expose them."
+  [c path]
+  (try
+    (let [a (http/json! c {:path (str path "/approvals")})]
+      {:given (some-> (:approved_by a) count) :required (:approvals_required a)})
+    (catch Exception e
+      (when-not (#{403 404} (http/status-of e)) (throw e)))))
+
+(defn- detail
+  "Normalize the detailed MR response and its approvals."
+  [c path]
+  (let [mr (http/json! c {:path path})
+        m (->mr mr)
+        status (:detailed_merge_status mr)]
+    (assoc m
+           :state (if (and (= :opened (:state m)) (:draft m)) :draft (:state m))
+           :source (:source_branch mr) :target (:target_branch mr)
+           :author (get-in mr [:author :username])
+           :checks (get-in mr [:head_pipeline :status])
+           :approvals (approvals c path)
+           :mergeability (cond
+                           (or (:has_conflicts mr) (= "conflict" status)) "conflicts"
+                           status status
+                           (= "can_be_merged" (:merge_status mr)) "mergeable")
+           :description (:description mr))))
+
+(defn- thread
+  "Normalize a discussion, using its diff note to locate the thread."
+  [{:keys [id notes]}]
+  (let [resolvable (filter :resolvable notes)
+        {:keys [new_path old_path new_line old_line]} (some :position notes)]
+    {:id id :resolved (when (seq resolvable) (every? :resolved resolvable))
+     :file (if (and old_line (nil? new_line)) old_path (or new_path old_path))
+     :line (or new_line old_line)
+     :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :username])
+                           :date (:created_at n) :text (:body n)}) notes)}))
+
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
@@ -48,12 +101,8 @@
     {:kind :gitlab
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
-     :mr-info (fn [ref]
-                (let [{:keys [project num error]} (parse-ref cfg ref)]
-                  (if error
-                    {:ref ref :error error}
-                    (try
-                      (->mr (http/json! @c {:path (str "/projects/" (http/enc project) "/merge_requests/" num)}))
-                      (catch Exception e
-                        (if (http/not-found? e) {:ref ref :missing true} (throw e)))))))
+     :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
+     :mr-detail (fn [ref] (fetch cfg ref #(detail @c %)))
+     :mr-threads (fn [ref]
+                   (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
      :my-open-mrs (fn [] (mapv ->mr (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))}))
