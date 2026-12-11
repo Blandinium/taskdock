@@ -137,6 +137,27 @@
   [resolved]
   (if resolved "resolved" "unresolved"))
 
+(defn- merge-plan!
+  "Require a fresh, green, approved and conflict-free head before preparing the write."
+  [adapter {:keys [opts] :as ctx}]
+  (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
+        {:keys [url title state draft checks mergeability] :as detail} (live! adapter :mr-detail ref)
+        {:keys [sha approved? ready? readiness-status]} (:merge (meta detail))]
+    (cond
+      (not (same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
+      (or draft (= :draft state)) (u/fail! u/exit-error "cannot merge a draft merge request")
+      (not= :opened state) (u/fail! u/exit-error "the merge request must be open")
+      (= "conflicts" mergeability) (u/fail! u/exit-error "the merge request has conflicts")
+      (not= "success" checks) (u/fail! u/exit-error
+                                       (str "the pipeline or required checks have not passed: "
+                                            (or checks "unknown")))
+      (not approved?) (u/fail! u/exit-error "required approvals are missing or could not be confirmed")
+      (not ready?) (u/fail! u/exit-error (str "the host has not confirmed merge readiness: "
+                                             (or readiness-status mergeability "unknown")))
+      (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
+    (merge {:op :merge :ref ref :url url :title title :sha sha}
+           ((:merge-options adapter) ref detail opts))))
+
 (defn- field-draft
   "Display the branches on creation and the fields to be written."
   [{:keys [op repo source target fields]}]
@@ -158,6 +179,9 @@
                   (case op
                     (:open :edit) (field-draft plan)
                     :resolve (str "\nResolution: " (resolution before) " -> " (resolution after))
+                    :merge (str "\nMerge method: " (:method plan)
+                                "\nDelete source branch: " (if (:delete-source-branch plan) "yes" "no")
+                                "\nHead: " (:sha plan))
                     :review (str "\nReview: " event
                                  (when note-only " (request changes unavailable; post as a note)")
                                  "\n" text)
@@ -168,7 +192,8 @@
                   "\nGates:\n" (name gate) ": "
                   (cond forbidden "forbidden" granted "granted" :else "not granted")))
      :data {:draft (not noop?) :no-op (boolean noop?)
-            :changes [(dissoc plan :url :noop? :current)] :gates checks}}))
+            :changes [(dissoc plan :url :noop? :current :source-repo :source-branch
+                              :host-deletes-branch?)] :gates checks}}))
 
 (defn- matching-note?
   "Match the server-issued ID and text, allowing the host to normalize line endings."
@@ -193,6 +218,7 @@
                      (and id (matching-note? id text ((:read-note adapter) ref id))))
                  ((:verify-review adapter) plan receipt))
     :approve ((:verify-review adapter) plan receipt)
+    :merge (= :merged (:state (live! adapter :mr-info ref)))
     :reply (when id
              (let [target (find-thread (live! adapter :mr-threads ref) thread)]
                (some #(matching-note? id text %) (:notes target))))
@@ -202,7 +228,7 @@
   "Apply, invalidate the old cache and audit the accepted write before verification."
   [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove] :as plan}]
   (writes/require-gates! checks)
-  (let [{:keys [id url status-error review-error note-only] :as receipt} ((:apply-write host) plan)
+  (let [{:keys [id url status-error review-error branch-error note-only] :as receipt} ((:apply-write host) plan)
         ref (or (:ref receipt) (:ref plan))
         changed (cond-> fields status-error (dissoc :draft))
         {:keys [gate basis]} (first checks)]
@@ -210,9 +236,10 @@
     (try
       (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id it) :ref ref
                                :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
-                                                                        :event :unapprove])
+                                                                        :event :unapprove :sha :method
+                                                                        :squash :delete-source-branch])
                                                       (select-keys receipt [:note-only :dismissed]))
-                                         review-error (assoc :partial true)
+                                         (or review-error branch-error) (assoc :partial true)
                                          (seq changed) (assoc :fields (sort (keys changed))))
                                :gate gate :basis basis
                                :approval (when (= basis :approval) approved)})
@@ -225,6 +252,8 @@
     (when (and review-error (= :approve op))
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
     (writes/verify! (partial verified? host) plan receipt ref)
+    (when branch-error
+      (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
     (when review-error
       (u/fail! u/exit-error (str ref " comment " id " posted, but requesting changes failed: " review-error)))
     (let [linked (when (and it (= :open op))
@@ -240,6 +269,7 @@
                               (str ref " comment " id " posted as a note (request changes unavailable)")
                               (str ref " review " id " " (:event plan)))
                     :approve (str ref (if unapprove " approval withdrawn" " approved"))
+                    :merge (str ref " merged")
                     :reply (str ref " " thread " reply " id)
                     :resolve (str ref " " thread " " (resolution after)))
                   (when linked (str "\n" (:path linked))))
@@ -285,7 +315,7 @@
 (defn run-write
   "Plan an MR write. Draft mode only reads live data."
   [op mode {:keys [opts args] :as ctx}]
-  (when (> (count args) (case op :open 0 (:edit :note :review :approve) 1 2))
+  (when (> (count args) (case op :open 0 (:edit :note :review :approve :merge) 1 2))
     (u/fail! u/exit-error (str "too many arguments for mr " (name op))))
   (let [approval? (= :approve op)
         apply? (= :write mode)
@@ -307,11 +337,15 @@
         fields? (#{:open :edit} op)
         plan (cond
                fields? (field-plan! adapter op ctx)
+               (= :merge op) (merge-plan! adapter ctx)
                (#{:review :approve} op) (review-plan! adapter op ctx)
                :else (comment-plan! adapter op ctx))
         _ (when-let [validate (and (:text plan) (:validate-comment adapter))]
             (validate (:text plan)))
-        required (when-not (:noop? plan) [(cond approval? :approve-mr fields? :open-mr :else :mr-comment)])
+        required (when-not (:noop? plan) [(cond approval? :approve-mr
+                                               fields? :open-mr
+                                               (= :merge op) :merge
+                                               :else :mr-comment)])
         checks (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved)]
     (cond
       (and approval? apply?) (approve-and-resolve! env by it

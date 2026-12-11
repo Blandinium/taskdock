@@ -137,6 +137,10 @@
     :what "submit a merge request review"
     :spec (merge ticket-text-spec {:comment (b "submit a comment")
                                   :request-changes (b "request changes")})}
+   {:verb "merge" :args "REF [--squash] [--delete-source-branch]"
+    :what "merge an open, approved merge request with passing checks and no conflicts"
+    :spec {:squash (b "squash the source commits")
+           :delete-source-branch (b "delete the source branch after merging")}}
    {:verb "approve" :args "REF [--unapprove | --keep-threads]"
     :what "approve and resolve review threads, or withdraw approval (human only)"
     :spec {:unapprove (b "withdraw your approval")

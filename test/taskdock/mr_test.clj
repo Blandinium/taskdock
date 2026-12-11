@@ -183,6 +183,137 @@
       (and (= method :post) (or (not= uri "/api/graphql")
                                 (str/starts-with? (:query json) "mutation")))))
 
+(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
+
+(defn- merge-server
+  "Serve live readiness and accept a merge only when its SHA still matches the head."
+  [adapter state {:keys [uri method json]}]
+  (let [{:keys [closed draft checks approvals conflicts unknown-head moved merged
+                branch-moved unverified pipeline-sha pipeline-ref pipeline-parents]} @state
+        sha (when-not unknown-head merge-head)
+        gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
+        github-path "/api/v3/repos/owner/repo/pulls/12"]
+    (cond
+      (and (= method :put) (#{(str gitlab-path "/merge") (str github-path "/merge")} uri))
+      (if (or moved (not= merge-head (:sha json)))
+        [409 {}]
+        (do (swap! state assoc :merged true)
+            [200 {:merged true :state "merged"}]))
+
+      (= uri gitlab-path)
+      [200 {:title "Merge export" :web_url "https://example.com/group/project/-/merge_requests/12"
+            :state (cond (and merged (not unverified)) "merged" closed "closed" :else "opened")
+            :draft draft :sha sha :has_conflicts conflicts
+            :detailed_merge_status (if approvals "mergeable" "not_approved")
+            :head_pipeline {:status checks :sha (or pipeline-sha merge-head) :ref pipeline-ref}}]
+
+      (= uri (str gitlab-path "/approvals"))
+      [200 {:approvals_required 1 :approved_by [{}] :approvals_left (if approvals 0 1)}]
+
+      (= uri "/api/v4/projects/group%2Fproject")
+      [200 {:merge_method "merge" :squash_option "default_off"
+            :remove_source_branch_after_merge false}]
+
+      (= uri "/api/v4/projects/group%2Fproject/repository/commits/merge-result")
+      [200 {:parent_ids pipeline-parents}]
+
+      (= uri github-path)
+      [200 {:state "closed" :merged_at (when (and merged (not unverified)) date)}]
+
+      (and (= uri "/api/graphql") (str/starts-with? (:query json) "mutation"))
+      (if branch-moved
+        [200 {:errors [{:message "head changed"}]}]
+        [200 {:data {:updateRefs {:clientMutationId nil}}}])
+
+      (and (= :github adapter) (= uri "/api/graphql"))
+      [200 {:data {:repository
+                   {:pullRequest {:title "Merge export" :url "https://example.com/owner/repo/pull/12"
+                                  :state (if closed "CLOSED" "OPEN") :isDraft draft
+                                  :headRefOid sha :headRefName "topic/export"
+                                  :isCrossRepository true :headRepository {:id "fork-repo"}
+                                  :statusCheckRollup {:state (some-> checks str/upper-case)}
+                                  :reviewDecision (if approvals "APPROVED" "REVIEW_REQUIRED")
+                                  :latestOpinionatedReviews {:nodes [{:state "APPROVED"}]}
+                                  :mergeable (if conflicts "CONFLICTING" "MERGEABLE")
+                                  :mergeStateStatus (if conflicts "DIRTY" "CLEAN")}}}}]
+
+      :else [404 {}])))
+
+(deftest mr-merge-checks-and-writes
+  (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
+                                   [:github "owner/repo/pull/12" "/api/v3"]]]
+    (tu/with-isolated-config
+      (let [ready {:checks "success" :approvals true}
+            state (atom ready)]
+        (tu/with-fake-server [srv (partial merge-server adapter state)]
+          (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
+                                                      :base-url (str (:url srv) host-url)}}})
+                cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                apply! #(apply cli "merge" ref "--apply" "--approved" "merge the reviewed head" %&)
+                writes #(filter remote-write? @(:requests srv))
+                audit (fs/path root "writes.log")]
+            (is (str/includes? (:err (cli "merge" ref)) "only with --apply"))
+            (is (empty? @(:requests srv)))
+            (doseq [[condition value reason] [[:closed true "must be open"]
+                                              [:draft true "draft"]
+                                              [:checks "failed" "checks have not passed"]
+                                              [:checks nil "unknown"]
+                                              [:approvals false "required approvals"]
+                                              [:conflicts true "has conflicts"]
+                                              [:unknown-head true "head SHA"]]]
+              (reset! state (assoc ready condition value))
+              (doseq [result [(cli "draft" "merge" ref) (apply!)]]
+                (is (= 1 (:exit result)) (pr-str [adapter condition result]))
+                (is (str/includes? (:err result) reason) (:err result))))
+            (when (= :gitlab adapter)
+              (reset! state (assoc ready :pipeline-sha "previous-head"))
+              (is (str/includes? (:err (apply!)) "pipeline does not match"))
+              (reset! state (assoc ready :pipeline-sha "merge-result"
+                                   :pipeline-ref "refs/merge-requests/12/merge"
+                                   :pipeline-parents ["target-head" merge-head]))
+              (let [draft (cli "draft" "merge" ref)]
+                (is (zero? (:exit draft)) (:err draft))
+                (is (str/includes? (:out draft) merge-head))))
+            (reset! state ready)
+            (let [draft (cli "draft" "merge" ref "--squash" "--delete-source-branch")]
+              (is (zero? (:exit draft)) (:err draft))
+              (is (str/includes? (:out draft) "squash"))
+              (is (str/includes? (:out draft) "Delete source branch: yes"))
+              (is (str/includes? (:out draft) merge-head))
+              (is (str/includes? (:out draft) "merge: not granted")))
+            (is (str/includes? (:err (cli "merge" ref "--apply")) "missing or forbidden gates: merge"))
+            (is (empty? (writes)))
+            (is (not (fs/exists? audit)))
+            (reset! state (assoc ready :moved true))
+            (is (= 1 (:exit (apply!))))
+            (is (= merge-head (get-in (first (writes)) [:json :sha])))
+            (is (not (:merged @state)))
+            (is (not (fs/exists? audit)))
+            (reset! state (assoc ready :unverified true))
+            (is (= 4 (:exit (apply!))))
+            (is (fs/exists? audit))
+            (when (= :github adapter)
+              (reset! state (assoc ready :branch-moved true))
+              (is (str/includes? (:err (apply! "--delete-source-branch"))
+                                 "merged, but source branch deletion failed"))
+              (is (:merged @state)))
+            (reset! state ready)
+            (let [start (count (writes))
+                  result (apply! "--squash" "--delete-source-branch")
+                  [merge-request delete-request] (drop start (writes))]
+              (is (zero? (:exit result)) (:err result))
+              (is (= (str ref " merged") (:out result)))
+              (is (= (if (= :gitlab adapter)
+                       {:sha merge-head :squash true :should_remove_source_branch true}
+                       {:sha merge-head :merge_method "squash"})
+                     (:json merge-request)))
+              (when (= :github adapter)
+                (is (= {:repositoryId "fork-repo"
+                        :refUpdates [{:name "refs/heads/topic/export" :beforeOid merge-head
+                                      :afterOid "0000000000000000000000000000000000000000"}]}
+                       (get-in delete-request [:json :variables :input]))))
+              (is (str/includes? (slurp (str audit)) merge-head)))))))))
+
 (defn- gitlab-reviews
   "Offer request changes when enabled and model the authenticated user's approval."
   [state {:keys [uri method json] :as req}]

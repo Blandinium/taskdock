@@ -328,6 +328,22 @@
                 #(let [out (run! "resolve" ref thread "--apply")]
                    (expect! (str/includes? out "Nothing to do") out)))
         (check! "mr unresolve" #(write! "resolve" thread "--unresolve")))
+      (check! "mr merge requires a green pipeline and verifies the merged MR"
+              #(let [mr (http/json! c {:path path})
+                     refused (run-cli "mr" "draft" "merge" ref "--root" root "--by" "gitlab-it")]
+                 (expect! (and (= 1 (:exit refused))
+                               (str/includes? (:err refused) "pipeline or required checks"))
+                          "merge draft accepted an MR without CI")
+                 ;; An external commit status gives the disposable project CI without a runner.
+                 (http/json! c {:method :post :path (str "/projects/" server "/statuses/" (:sha mr))
+                                :body {:state "success" :name "external-ci" :ref (:source_branch mr)}})
+                 (wait-until! 120 "the MR head pipeline to pass"
+                              (fn [] (let [live (http/json! c {:path path})]
+                                       (and (= "success" (get-in live [:head_pipeline :status]))
+                                            (= "mergeable" (:detailed_merge_status live))))))
+                 (expect! (str/includes? (run! "draft" "merge" ref) (:sha mr))
+                          "merge draft did not pin the head")
+                 (expect! (str/includes? (write! "merge") " merged") "merge did not verify")))
       (finally (fs/delete-tree tmp)))))
 
 (defn -main

@@ -1046,6 +1046,20 @@ taskdock mr draft review REF (--comment | --request-changes) (--text T | --text-
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 
+#### `mr draft merge`
+
+Show a draft to merge an open, approved merge request with passing checks and no conflicts.
+
+```text
+taskdock mr draft merge REF [--squash] [--delete-source-branch] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--delete-source-branch` | delete the source branch after merging |
+| `--item` | item whose grants the draft checks |
+| `--squash` | squash the source commits |
+
 #### `mr draft approve`
 
 Show a draft to approve and resolve review threads, or withdraw approval (human only).
@@ -1166,6 +1180,22 @@ taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F
 | `--request-changes` | request changes |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
+
+#### `mr merge`
+
+Merge an open, approved merge request with passing checks and no conflicts (refuses without --apply).
+
+```text
+taskdock mr merge REF [--squash] [--delete-source-branch] --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--delete-source-branch` | delete the source branch after merging |
+| `--item` | item for grants and audit |
+| `--squash` | squash the source commits |
 
 #### `mr approve`
 
@@ -2009,6 +2039,26 @@ If resolution fails, the approval stands and the command exits nonzero and repor
 threads still open. Use `--keep-threads` to leave threads open. Use `--unapprove` to withdraw
 your approval without resolving threads. On GitHub, withdrawal uses the review dismissal API
 and requires permission to dismiss your approving reviews.
+
+#### Merging merge requests
+
+```sh
+taskdock mr draft merge 'group/project!12' --squash --delete-source-branch
+taskdock mr merge 'group/project!12' --squash --delete-source-branch --apply --approved "Merge after CI passes"
+```
+
+Both commands check live state. The MR must be open, ready for review, conflict-free,
+and have passing CI and all required approvals. The draft shows the method, source branch
+deletion, and exact head SHA. Apply checks again and sends that SHA to the host, so a push
+between planning and merging causes the request to fail. The `merge` gate requires
+per-operation approval by default. A workspace that makes it grantable can use a grant
+on a claimed item that names the MR.
+
+GitLab follows the project's merge method and squash policy. GitHub uses a merge commit
+by default and squash with `--squash`. Host settings can also enable automatic branch
+deletion. When taskdock deletes a GitHub branch explicitly, the token needs Contents
+(write) on the source repository and the branch must still point to the merged head.
+If that deletion fails, taskdock reports the partial result after verifying the merge.
 
 ### Versions in `taskdock tickets`
 

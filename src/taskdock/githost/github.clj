@@ -86,20 +86,40 @@
   [c {:keys [repo num] :as parsed}]
   (let [fields (str "title state isDraft headRefName baseRefName author { login }
                      statusCheckRollup { state } mergeable url body
+                     headRefOid headRepository { id } isCrossRepository
+                     baseRepository { deleteBranchOnMerge }
+                     reviewDecision mergeStateStatus
                      baseRef { refUpdateRule { requiredApprovingReviewCount } } "
                     reviews-fields)]
     (when-let [pr (pr-page c parsed fields nil)]
       (let [reviews (collect-pages (:latestOpinionatedReviews pr)
-                                   #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))]
-        {:ref (str repo "#" num)
-         :title (:title pr)
-         :state (case (:state pr) "MERGED" :merged "CLOSED" :closed (if (:isDraft pr) :draft :opened))
-         :source (:headRefName pr) :target (:baseRefName pr) :author (get-in pr [:author :login])
-         :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
-         :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
-                     :required (get-in pr [:baseRef :refUpdateRule :requiredApprovingReviewCount])}
-         :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
-         :url (:url pr) :description (:body pr)}))))
+                                   #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))
+            required (get-in pr [:baseRef :refUpdateRule :requiredApprovingReviewCount])]
+        (with-meta
+          {:ref (str repo "#" num)
+           :title (:title pr)
+           :state (case (:state pr)
+                    "OPEN" (if (:isDraft pr) :draft :opened)
+                    "CLOSED" :closed
+                    "MERGED" :merged
+                    :unknown)
+           :source (:headRefName pr) :target (:baseRefName pr) :author (get-in pr [:author :login])
+           :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
+           :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
+                       :required required}
+           :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
+           :url (:url pr) :description (:body pr)}
+          {:merge {:sha (:headRefOid pr)
+                   ;; Counts alone cannot establish code-owner or ruleset approval.
+                   :approved? (or (= "APPROVED" (:reviewDecision pr))
+                                  (and (contains? pr :reviewDecision) (nil? (:reviewDecision pr))
+                                       (zero? (or required 0))))
+                   :ready? (and (= "MERGEABLE" (:mergeable pr))
+                                (#{"CLEAN" "HAS_HOOKS"} (:mergeStateStatus pr)))
+                   :readiness-status (:mergeStateStatus pr)
+                   :source-repo (get-in pr [:headRepository :id])
+                   :host-deletes-branch? (and (false? (:isCrossRepository pr))
+                                              (true? (get-in pr [:baseRepository :deleteBranchOnMerge])))}})))))
 
 (def ^:private comment-fields
   "nodes { id body createdAt author { login } } pageInfo { hasNextPage endCursor }")
@@ -241,10 +261,43 @@
                             :body (cond-> {:event event} text (assoc :body text))
                             :omit-error-detail? true}) [:id]))
 
+(defn- merge-options
+  "Account for repository auto-deletion and identify the source even for a fork."
+  [_ detail opts]
+  (let [{:keys [source-repo host-deletes-branch?]} (:merge (meta detail))
+        source-branch (:source detail)
+        delete? (boolean (or (:delete-source-branch opts) host-deletes-branch?))]
+    (when (and delete? (not host-deletes-branch?)
+               (or (str/blank? source-repo) (str/blank? source-branch)))
+      (u/fail! u/exit-error "GitHub did not identify the source branch to delete"))
+    {:method (if (:squash opts) "squash" "merge")
+     :delete-source-branch delete? :host-deletes-branch? host-deletes-branch?
+     :source-repo source-repo :source-branch source-branch}))
+
+(defn- merge!
+  "Merge the planned head, then conditionally delete that same revision of the branch."
+  [c repo num {:keys [sha method delete-source-branch host-deletes-branch? source-repo source-branch]}]
+  (let [result (http/json! c {:method :put :path (str (pull-path repo num) "/merge")
+                              :body {:sha sha :merge_method method} :omit-error-detail? true})]
+    (when-not (true? (:merged result))
+      (u/fail! u/exit-error "GitHub did not accept the merge"))
+    (if (and delete-source-branch (not host-deletes-branch?))
+      (try
+        (let [result (graphql! c "mutation($input: UpdateRefsInput!) {
+                                    updateRefs(input:$input) { clientMutationId }
+                                  }" {:input {:repositoryId source-repo
+                                              :refUpdates [{:name (str "refs/heads/" source-branch)
+                                                            :beforeOid sha
+                                                            :afterOid "0000000000000000000000000000000000000000"}]}})]
+          (if (:updateRefs result) {} {:branch-error "GitHub did not confirm the deletion"}))
+        (catch Exception e {:branch-error (ex-message e)}))
+      {})))
+
 (defn- apply-write!
   "Use the issues API for a conversation note and GraphQL for review threads."
-  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove]}]
+  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove] :as plan}]
   (case op
+    :merge (merge! c repo num plan)
     :note (select-keys (http/json! c {:method :post
                                      :path (str "/repos/" repo "/issues/" num "/comments")
                                      :body {:body text} :omit-error-detail? true})
@@ -289,6 +342,7 @@
                                        :target (get-in pr [:base :ref])))))
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
+     :merge-options merge-options
      :mr-threads (fn [ref] (fetch ref #(threads @c %)))
      :apply-write (fn [{:keys [op ref] :as plan}]
                     (case op
