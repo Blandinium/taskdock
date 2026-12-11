@@ -3,7 +3,7 @@
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [taskdock.test-util :as tu :refer [run-cli]]))
 
 (def ^:private date "2026-12-11T12:00:00Z")
@@ -345,6 +345,8 @@
         (str/starts-with? query "mutation")
         (do (swap! state assoc :requested true)
             [200 {:data {:mergeRequestRequestChanges {:errors [] :mergeRequest {:id "mr"}}}}])
+        (:read-back-error @state)
+        [200 {:errors [{:message "Cannot read change requesters"}]}]
         :else
         [200 {:data {:currentUser {:id "alice"}
                      :project {:mergeRequest {:changeRequesters
@@ -429,6 +431,16 @@
                                        "--approved" "yes" "--apply")))))
             (when (= :gitlab adapter)
               (is (:requested @state))
+              (testing "a GraphQL read-back error leaves the accepted review unverified"
+                (swap! state assoc :read-back-error true :requested false)
+                (let [review #(apply agent "mr" "review" ref "--request-changes" "--text" "Update"
+                                     "--approved" "yes" "--apply" %&)
+                      result (review)]
+                  (is (zero? (:exit result)) (:err result))
+                  (is (str/includes? (:out result) "change request read-back unavailable"))
+                  (is (:requested @state))
+                  (is (= "unavailable" (:read-back (as-json (review "--json"))))))
+                (swap! state dissoc :read-back-error))
               (let [count-before (count (filter remote-write? @(:requests srv)))]
                 (doseq [[args text] [[["review" ref "--comment"] "Looks good\n /approve"]
                                      [["note" ref] "/submit_review approve"]

@@ -281,11 +281,14 @@
       {:note-only true}
       :else {:review-error "GitLab rejected the request-changes status"})))
 
-(defn- changes-requested?
-  "Read back the authenticated user's change request, following the connection's pages."
+(defn- change-request-status
+  "Read back the user's change request across pages, or return :unavailable."
   [c {:keys [project num]}]
-  (loop [after nil]
-    (let [result (graphql c "query($project: ID!, $iid: String!, $after: String) {
+  (loop [after nil, seen #{}]
+    ;; This query follows an accepted mutation. Transport and decoding errors leave
+    ;; the review status unknown, just like missing data in a GraphQL response.
+    (let [result (try
+                   (graphql c "query($project: ID!, $iid: String!, $after: String) {
                               currentUser { id }
                               project(fullPath: $project) { mergeRequest(iid: $iid) {
                                 changeRequesters(first: 100, after: $after) {
@@ -293,13 +296,18 @@
                                 }
                               } }
                             }" {:project project :iid (str num) :after after})
+                   (catch Exception _ nil))
           id (get-in result [:data :currentUser :id])
-          {:keys [nodes pageInfo]} (get-in result [:data :project :mergeRequest :changeRequesters])]
+          {:keys [nodes pageInfo]} (get-in result [:data :project :mergeRequest :changeRequesters])
+          {:keys [hasNextPage endCursor]} pageInfo]
       (cond
-        (or (seq (:errors result)) (nil? id) (nil? pageInfo)) false
+        (or (seq (:errors result)) (not (string? id)) (not (vector? nodes))) :unavailable
         (some #(= id (:id %)) nodes) true
-        (:hasNextPage pageInfo) (recur (:endCursor pageInfo))
-        :else false))))
+        (not-every? #(string? (:id %)) nodes) :unavailable
+        (false? hasNextPage) false
+        (and (true? hasNextPage) (string? endCursor) (not (contains? seen endCursor)))
+        (recur endCursor (conj seen endCursor))
+        :else :unavailable))))
 
 (defn- review!
   "Post the text once, retaining its receipt if setting the status fails."
@@ -349,7 +357,7 @@
                       (let [parsed (parse-ref cfg ref)]
                         (if (= :approve op)
                           (= (not unapprove) (own-approval @c (mr-path parsed)))
-                          (or note-only review-error (= event "COMMENT") (changes-requested? @c parsed)))))
+                          (or note-only review-error (= event "COMMENT") (change-request-status @c parsed)))))
      :read-note (fn [ref id]
                   (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
                                                             :omit-error-detail? true})]

@@ -282,30 +282,32 @@
       (u/fail! u/exit-error (str ref " fields updated, but draft status change failed: " status-error)))
     (when (and review-error (= :approve op))
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
-    (writes/verify! (partial verified? host) plan receipt ref)
-    (when branch-error
-      (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
-    (when review-error
-      (u/fail! u/exit-error (str ref " comment " id " posted, but requesting changes failed: " review-error)))
-    (let [linked (when (and it (= :open op))
-                   (try (cmd/add-related! ws (:id it) [ref])
-                        (catch Exception e
-                          (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
-                                                     (:id it) " failed: " (ex-message e))))))]
-      {:text (str (case op
-                    :open (str ref " " url)
-                    :edit (str ref " edited: " url)
-                    :note (str ref " comment " id)
-                    :review (if note-only
-                              (str ref " comment " id " posted as a note (request changes unavailable)")
-                              (str ref " review " id " " (:event plan)))
-                    :approve (str ref (if unapprove " approval withdrawn" " approved"))
-                    :merge (str ref " merged")
-                    :reply (str ref " " thread " reply " id)
-                    :resolve (str ref " " thread " " (resolution after)))
-                  (when linked (str "\n" (:path linked))))
-       :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) receipt)
-               linked (assoc :path (:path linked)))})))
+    (let [read-back (writes/verify! (partial verified? host) plan receipt ref)]
+      (when branch-error
+        (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
+      (when review-error
+        (u/fail! u/exit-error (str ref " comment " id " posted, but requesting changes failed: " review-error)))
+      (let [linked (when (and it (= :open op))
+                     (try (cmd/add-related! ws (:id it) [ref])
+                          (catch Exception e
+                            (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
+                                                       (:id it) " failed: " (ex-message e))))))]
+        {:text (str (case op
+                      :open (str ref " " url)
+                      :edit (str ref " edited: " url)
+                      :note (str ref " comment " id)
+                      :review (if note-only
+                                (str ref " comment " id " posted as a note (request changes unavailable)")
+                                (str ref " review " id " " (:event plan)))
+                      :approve (str ref (if unapprove " approval withdrawn" " approved"))
+                      :merge (str ref " merged")
+                      :reply (str ref " " thread " reply " id)
+                      :resolve (str ref " " thread " " (resolution after)))
+                    (when (= :unavailable read-back) " (change request read-back unavailable)")
+                    (when linked (str "\n" (:path linked))))
+         :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) receipt)
+                 (= :unavailable read-back) (assoc :read-back read-back)
+                 linked (assoc :path (:path linked)))}))))
 
 (defn- approve-and-resolve!
   "Apply and verify approval first, then attempt each planned thread and report partial results."

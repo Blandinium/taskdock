@@ -82,7 +82,7 @@
                (str "missing or forbidden gates: " (str/join ", " (map (comp name :gate) missing)))))))
 
 (defn verify!
-  "Read back an applied write and report when the server does not show the intended result."
+  "Return the verifier's result, or fail when the read-back contradicts the intended write."
   [verify-write plan receipt ref]
   (or (verify-write plan receipt)
       (u/fail! u/exit-manual (str "read-back did not show the " (name (:op plan))
