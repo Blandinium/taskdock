@@ -2,13 +2,15 @@
   "Git-host adapters: shared parts. The merge-request ref patterns (pure), and `adapter`,
   which builds the adapter a workspace config names.
 
-  An adapter is a map of read-only functions: `(:mr-info a) ref` ->
+  An adapter is a map of functions: `(:mr-info a) ref` ->
   `{:ref :state (:opened :merged :closed) :merged-at :title :url :draft}` (or `{:missing true}`,
   `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
   `(:my-open-mrs a)`. `(:mr-detail a) ref` returns the fields shown by `mr show`.
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   A plain note has nil :resolved. Both lookups use the same error and missing maps as
-  :mr-info. The adapters live in taskdock.githost.{gitlab,github}."
+  :mr-info. `:apply-write` sends a validated write plan and returns a receipt with its ID.
+  `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.
+  The adapters live in taskdock.githost.{gitlab,github}."
   (:require [clojure.string :as str]))
 
 ;; GitLab: a merge request URL or `group/project!12`. GitHub: a pull request URL or

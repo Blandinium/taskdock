@@ -1,5 +1,5 @@
 (ns taskdock.githost.github
-  "GitHub pull requests, read only: the state of one PR, PR refs in text, my open PRs.
+  "GitHub pull requests: live state, review threads and comment writes.
 
   Refs: `owner/repo/pull/123` or a full PR URL. `owner/repo#123` may be an issue or a PR (they
   share numbers); the views ask the issues API, and a ref that turns out to be a PR is looked up
@@ -42,13 +42,13 @@
    :updated (:updated_at pr)})
 
 (defn- graphql!
-  "Run a read-only GraphQL query against GitHub or GitHub Enterprise."
+  "Run GraphQL against GitHub or GitHub Enterprise, keeping variables out of errors."
   [c query variables]
   (when-not (get-in c [:headers "Authorization"])
-    (u/fail! u/exit-error "GitHub merge request details and threads require a token"))
+    (u/fail! u/exit-error "GitHub merge request GraphQL requests require a token"))
   (let [base (str/replace (:base c) #"/api/v3$" "/api")
         result (http/json! c {:method :post :url (str base "/graphql")
-                              :headers {"Accept" "application/json"}
+                              :headers {"Accept" "application/json"} :omit-error-detail? true
                               :body {:query query :variables variables}})
         errors (:errors result)]
     (cond
@@ -148,6 +148,32 @@
       {:ref ref :error error}
       (or (f parsed) {:ref ref :missing true}))))
 
+(defn- thread-mutation!
+  "Apply a thread mutation and return the ID from its payload."
+  [c mutation input-type selection input]
+  (let [query (str "mutation($input:" input-type "!) { " mutation "(input:$input) { "
+                   (name selection) " { id } } }")
+        id (get-in (graphql! c query {:input input}) [(keyword mutation) selection :id])]
+    (when-not id
+      (u/fail! u/exit-error "GitHub did not confirm the thread write"))
+    {:id id}))
+
+(defn- apply-write!
+  "Use the issues API for a conversation note and GraphQL for review threads."
+  [c {:keys [repo num]} {:keys [op thread text after]}]
+  (case op
+    :note (select-keys (http/json! c {:method :post
+                                     :path (str "/repos/" repo "/issues/" num "/comments")
+                                     :body {:body text} :omit-error-detail? true})
+                       [:id])
+    :reply (thread-mutation! c "addPullRequestReviewThreadReply"
+                             "AddPullRequestReviewThreadReplyInput" :comment
+                             {:pullRequestReviewThreadId thread :body text})
+    :resolve (let [[mutation input] (if after
+                                     ["resolveReviewThread" "ResolveReviewThreadInput"]
+                                     ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
+               (thread-mutation! c mutation input :thread {:threadId thread}))))
+
 (defn adapter
   "The GitHub git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
@@ -165,6 +191,12 @@
                         (if (http/not-found? e) {:ref ref :missing true} (throw e)))))))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :mr-threads (fn [ref] (fetch ref #(threads @c %)))
+     :apply-write (fn [{:keys [ref] :as plan}] (apply-write! @c (parse-ref ref) plan))
+     :read-note (fn [ref id]
+                  (let [{:keys [repo]} (parse-ref ref)
+                        note (http/json! @c {:path (str "/repos/" repo "/issues/comments/" (http/enc id))
+                                             :omit-error-detail? true})]
+                    {:id (:id note) :text (:body note)}))
      ;; Search results are issue-shaped: no merged_at and no base repo, so the ref is rebuilt
      ;; from repository_url. Open PRs are never merged, so :opened is right.
      :my-open-mrs (fn []

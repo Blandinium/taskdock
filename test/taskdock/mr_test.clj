@@ -1,6 +1,7 @@
 (ns taskdock.mr-test
   "Merge request detail, discussion and alias checks through the CLI against both hosts."
-  (:require [cheshire.core :as json]
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [taskdock.test-util :as tu :refer [run-cli]]))
@@ -110,4 +111,129 @@
   (is (= (run-cli "mr" "threads" "-h") (run-cli "pr" "threads" "-h")))
   (is (= (run-cli "mr" "-h") (run-cli "pr" "-h")))
   (is (= (run-cli "mr" "unknown") (run-cli "pr" "unknown")))
-  (is (= (run-cli "mrs" "-h") (run-cli "prs" "-h"))))
+  (is (= (run-cli "mrs" "-h") (run-cli "prs" "-h")))
+  (is (= (run-cli "mr" "draft" "reply" "-h") (run-cli "pr" "draft" "reply" "-h"))))
+
+(defn- gitlab-writes
+  "Model the GitLab note and discussion endpoints, including their read-back state."
+  [state {:keys [uri method query json]}]
+  (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)]
+    (case [method suffix]
+      [:get ""] [200 {:references {:full "group/project!12"} :state "opened"
+                       :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
+      [:post "/notes"] (let [note {:id 55 :body (:body json)}]
+                         (swap! state assoc :note note)
+                         [201 note])
+      [:get "/notes/55"] [200 (cond-> (:note @state)
+                               (:mismatch? @state) (assoc :body "Different text"))]
+      [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (:body json)}]
+                                               (swap! state assoc :reply reply)
+                                               [201 reply])
+      [:put "/discussions/thread%2F1"] (let [resolved (get (tu/query-params query) "resolved")]
+                                         (if (#{"true" "false"} resolved)
+                                           (do (swap! state assoc :resolved (= resolved "true"))
+                                               [200 {:id "thread/1"}])
+                                           [400 {}]))
+      [:get "/discussions"]
+      [200 [{:id "thread/1" :individual_note false
+             :notes (cond-> [{:id 1 :body "Update this line" :resolvable true
+                              :resolved (:resolved @state)}]
+                      (:reply @state) (conj (:reply @state)))}
+            {:id "plain" :individual_note true :notes [{:id 2 :body "Thanks"}]}]]
+      [404 {}])))
+
+(defn- github-writes
+  "Model the GitHub comment endpoints and GraphQL mutations and read-back queries."
+  [state {:keys [uri method json]}]
+  (let [{:keys [query variables]} json
+        {:keys [pullRequestReviewThreadId threadId body]} (:input variables)]
+    (case [method uri]
+      [:get "/api/v3/repos/owner/repo/pulls/12"]
+      [200 {:base {:repo {:full_name "owner/repo"}} :state "open" :number 12
+            :title "Update export" :html_url "https://example.com/owner/repo/pull/12"}]
+      [:post "/api/v3/repos/owner/repo/issues/12/comments"]
+      (do (swap! state assoc :note {:id 55 :body (:body json)}) [201 (:note @state)])
+      [:get "/api/v3/repos/owner/repo/issues/comments/55"]
+      [200 (cond-> (:note @state) (:mismatch? @state) (assoc :body "Different text"))]
+      [:get "/api/v3/repos/owner/repo/issues/12/comments"]
+      [200 [{:id 4 :node_id "plain" :body "Thanks"}]]
+      [:post "/api/graphql"]
+      (cond
+        (and (str/includes? query "AddPullRequestReviewThreadReplyInput!") (= "PRRT_a" pullRequestReviewThreadId))
+        (do (swap! state assoc :reply {:id "PRRC_a" :body body})
+            [200 {:data {:addPullRequestReviewThreadReply {:comment {:id "PRRC_a"}}}}])
+        (and (str/includes? query "ResolveReviewThreadInput!") (= "PRRT_a" threadId))
+        (do (swap! state assoc :resolved true)
+            [200 {:data {:resolveReviewThread {:thread {:id "PRRT_a"}}}}])
+        (and (str/includes? query "UnresolveReviewThreadInput!") (= "PRRT_a" threadId))
+        (do (swap! state assoc :resolved false)
+            [200 {:data {:unresolveReviewThread {:thread {:id "PRRT_a"}}}}])
+        (str/includes? query "query(")
+        [200 {:data {:repository {:pullRequest {:reviewThreads
+                                               {:nodes [{:id "PRRT_a" :isResolved (:resolved @state)
+                                                         :comments {:nodes (if-let [reply (:reply @state)]
+                                                                             [reply] [])}}]}}}}}]
+        :else [200 {:errors [{:message "Mutation failed"}]}])
+      [404 {}])))
+
+(defn- remote-write?
+  "Recognize writes without counting GitHub's read-only GraphQL POSTs."
+  [{:keys [uri method json]}]
+  (or (= method :put)
+      (and (= method :post) (or (not= uri "/api/graphql")
+                                (str/starts-with? (:query json) "mutation")))))
+
+(deftest mr-comment-writes
+  (doseq [[adapter handler ref named-ref thread]
+          [[:gitlab gitlab-writes "project!12" "group/project!12" "thread/1"]
+           [:github github-writes "owner/repo#12" "https://example.com/owner/repo/pull/12" "PRRT_a"]]]
+    (tu/with-isolated-config
+      (let [state (atom {:resolved false})]
+        (tu/with-fake-server [srv (partial handler state)]
+          (let [cfg (case adapter
+                      :gitlab {:base-url (:url srv) :project-aliases {"project" "group/project"}}
+                      :github {:base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                root (tu/make-ws {:config {:git-host (assoc cfg :adapter adapter)
+                                           :gates {:grantable [:mr-comment]}}})
+                item (tu/add! root (str "Review " named-ref))
+                other (tu/add! root "Review unrelated changes")
+                audit (fs/path root "writes.log")
+                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                writes #(filter remote-write? @(:requests srv))]
+            (doseq [id [item other]]
+              (is (zero? (:exit (cli "claim" id))))
+              (is (zero? (:exit (cli "grant" id "mr-comment" "--note" "review granted")))))
+            (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note"))))
+            (is (empty? @(:requests srv)))
+            (let [draft (as-json (cli "mr" "draft" "note" ref "--text" "Note" "--item" item "--json"))]
+              (is (= [{:gate "mr-comment" :granted true :basis "grant" :forbidden false}] (:gates draft)))
+              (is (= "Note" (get-in draft [:changes 0 :text]))))
+            (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note" "--item" other "--apply"))))
+            (is (= 1 (:exit (cli "mr" "reply" ref "missing" "--text" "Reply" "--apply" "--approved" "yes"))))
+            (is (= 1 (:exit (cli "mr" "reply" ref "plain" "--text" "Reply" "--apply" "--approved" "yes"))))
+            (is (= 1 (:exit (cli "mr" "resolve" ref "plain" "--apply" "--approved" "yes"))))
+            (is (empty? (writes)))
+            (is (not (fs/exists? audit)))
+            (let [cache (fs/path root "cache" "lookups-mrs.edn")
+                  key (case adapter :gitlab named-ref :github ref)]
+              (fs/create-dirs (fs/parent cache))
+              (spit (str cache) (pr-str {key :stale "other" :keep}))
+              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" "Note" "--item" item "--apply" "--json")))))
+              (is (= {"other" :keep} (read-string (slurp (str cache))))))
+            (let [path (fs/path root "reply.txt")]
+              (spit (str path) "Reply")
+              (is (zero? (:exit (cli "mr" "reply" ref thread "--text-file" path "--apply" "--approved" "yes")))))
+            (is (true? (:after (as-json (cli "mr" "resolve" ref thread "--apply" "--item" item "--json")))))
+            (is (true? (:no-op (as-json (cli "mr" "resolve" ref thread "--apply" "--json")))))
+            (is (false? (:after (as-json (cli "mr" "resolve" ref thread "--unresolve" "--apply" "--item" item "--json")))))
+            (is (= 4 (count (writes))))
+            ;; An accepted write stays in the audit even if verification fails.
+            (swap! state assoc :mismatch? true)
+            (let [failed (cli "mr" "note" ref "--text" "Note" "--apply" "--approved" "yes")]
+              (is (= 4 (:exit failed)))
+              (is (str/includes? (:err failed) "read-back did not show")))
+            (let [entries (map #(json/parse-string % true) (str/split-lines (slurp (str audit))))]
+              (is (= ["note" "reply" "resolve" "resolve" "note"] (map #(get-in % [:change :op]) entries)))
+              (is (= ["grant" "approval" "grant" "grant" "approval"] (map :basis entries)))
+              (is (every? #(= "mr-comment" (:gate %)) entries))
+              (is (not (str/includes? (slurp (str audit)) "Reply"))))))))))

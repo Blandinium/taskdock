@@ -260,6 +260,51 @@
               (json/generate-string @responses {:pretty true})))
       (finally (fs/delete-tree tmp)))))
 
+(defn- mr-write-checks!
+  "Exercise the MR write commands against a real diff discussion on the seeded MR."
+  [c url {:keys [m-open]}]
+  (let [tmp (fs/create-temp-dir)
+        root (str (fs/path tmp "ws"))
+        tf (str (fs/path tmp "token"))
+        ref (str "grp/server!" m-open)
+        path (str "/projects/" (http/enc "grp/server") "/merge_requests/" m-open)
+        run! (fn [command & args]
+               (let [{:keys [exit out err]}
+                     (apply run-cli "mr" command "--root" root "--by" "gitlab-it" args)]
+                 (expect! (zero? exit) err)
+                 out))
+        write! (fn [command & args]
+                 (apply run! command ref "--apply" "--approved" "write to the disposable GitLab project" args))]
+    (try
+      (spit tf token)
+      (expect! (zero? (:exit (run-cli "init" root))) "could not initialize MR write workspace")
+      (spit (str (fs/path root "config.edn"))
+            (pr-str {:git-host {:adapter :gitlab :base-url url :token-file tf}}))
+      (check! "mr note"
+              #(let [draft (run! "draft" "note" ref "--text" "A general note")]
+                 (expect! (str/includes? draft "mr-comment: not granted") draft)
+                 (write! "note" "--text" "A general note")))
+      (when-let [thread
+                 (check! "create diff discussion for MR write checks"
+                         #(let [position (wait-until! 60 "the MR diff refs"
+                                                      (fn [] (let [refs (:diff_refs (http/json! c {:path path}))]
+                                                               (when (and refs (every? refs [:base_sha :head_sha :start_sha]))
+                                                                 refs))))
+                                discussion (http/json! c {:method :post :path (str path "/discussions")
+                                                          :body {:body "Review the new line."
+                                                                 :position (assoc position :position_type "text"
+                                                                                  :old_path "open-1.txt" :new_path "open-1.txt"
+                                                                                  :new_line 1)}})]
+                            (expect! (some? (:id discussion)) "GitLab returned no discussion ID")
+                            (:id discussion)))]
+        (check! "mr reply" #(write! "reply" thread "--text" "Reviewed the new line."))
+        (check! "mr resolve" #(write! "resolve" thread))
+        (check! "mr resolve again is a no-op"
+                #(let [out (run! "resolve" ref thread "--apply")]
+                   (expect! (str/includes? out "Nothing to do") out)))
+        (check! "mr unresolve" #(write! "resolve" thread "--unresolve")))
+      (finally (fs/delete-tree tmp)))))
+
 (defn -main
   "Start, seed, check, record (with --record), remove (unless --keep)."
   [& args]
@@ -278,7 +323,8 @@
           (when dir (fs/delete-tree dir))
           (ck/with-recording [dir (str/replace url #"^https?://" "") [token]]
             (checks! url ids))
-          (write-checks! url dir))
+          (write-checks! url dir)
+          (mr-write-checks! c url ids))
         (catch Exception e
           (println "FAIL  setup:" (ex-message e))
           (swap! ck/results conj :fail))

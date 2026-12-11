@@ -951,6 +951,98 @@ taskdock mr threads REF [--unresolved]
 |---|---|
 | `--unresolved` | show only unresolved review threads |
 
+### Merge request drafts
+
+#### `mr draft note`
+
+Show a draft to post a merge request comment.
+
+```text
+taskdock mr draft note REF (--text T | --text-file F) [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr draft reply`
+
+Show a draft to reply to a merge request thread.
+
+```text
+taskdock mr draft reply REF THREAD (--text T | --text-file F) [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr draft resolve`
+
+Show a draft to resolve or reopen a merge request thread.
+
+```text
+taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--unresolve` | reopen the thread |
+
+### Merge request writes
+
+#### `mr note`
+
+Post a merge request comment (refuses without --apply).
+
+```text
+taskdock mr note REF (--text T | --text-file F) --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--item` | item for grants and audit |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr reply`
+
+Reply to a merge request thread (refuses without --apply).
+
+```text
+taskdock mr reply REF THREAD (--text T | --text-file F) --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--item` | item for grants and audit |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr resolve`
+
+Resolve or reopen a merge request thread (refuses without --apply).
+
+```text
+taskdock mr resolve REF THREAD [--unresolve] --apply [--item ID] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with mr draft) |
+| `--approved` | the user's approval in their words |
+| `--item` | item for grants and audit |
+| `--unresolve` | reopen the thread |
+
 ### Ticket drafts
 
 #### `ticket draft create`
@@ -1710,6 +1802,28 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   GitHub reports the required count when it exposes it through the base branch's protection.
 - When the ticket system is GitHub and no GitHub git host is set, pull requests found through
   `owner/repo#12` are read with the ticket token.
+
+#### Commenting on merge requests
+
+On GitLab and GitHub, `mr note` posts a general comment, `mr reply` replies to a review thread,
+and `mr resolve` marks a thread resolved. Take the thread ID from `mr threads REF`. Use
+`--unresolve` to reopen a thread. If the thread is already in the requested state, the command
+exits 0 without writing.
+
+```sh
+taskdock mr draft note 'group/project!12' --text-file comment.md --item T12
+taskdock mr note 'group/project!12' --text-file comment.md --apply --item T12
+```
+
+Each `mr draft VERB` reads live state and shows the proposed change and its gate. Applying a
+change requires `--apply` and the `mr-comment` gate. Pass the user's approval with
+`--approved WORDS`. If the workspace includes `:mr-comment` in `:gates :grantable`, you can
+pass `--item ID` to use a grant on an item claimed by your session that names the MR.
+Use an explicit pull request ref such as `owner/repo/pull/12` in the item for GitHub.
+Applied writes are logged in `writes.log`, then verified against the host. A read-back mismatch
+exits 4. GitLab writes need a token with `api` scope. On GitHub, a fine-grained token needs
+Pull requests (write) for replies and resolution, and Issues (write) or Pull requests (write)
+for general comments.
 
 ### Versions in `taskdock tickets`
 

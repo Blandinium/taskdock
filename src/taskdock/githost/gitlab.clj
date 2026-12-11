@@ -1,5 +1,5 @@
 (ns taskdock.githost.gitlab
-  "GitLab merge requests, read only: the state of one MR, MR refs in text, my open MRs.
+  "GitLab merge requests: live state, discussions and comment writes.
 
   Refs: `project!123` (a short name from `:project-aliases`), `group/sub/project!123`, or a
   full MR URL (`https://gitlab.example.com/group/project/-/merge_requests/123`). A short name
@@ -85,14 +85,28 @@
 
 (defn- thread
   "Normalize a discussion, using its diff note to locate the thread."
-  [{:keys [id notes]}]
+  [{:keys [id notes individual_note]}]
   (let [resolvable (filter :resolvable notes)
         {:keys [new_path old_path new_line old_line]} (some :position notes)]
-    {:id id :resolved (when (seq resolvable) (every? :resolved resolvable))
-     :file (if (and old_line (nil? new_line)) old_path (or new_path old_path))
-     :line (or new_line old_line)
-     :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :username])
-                           :date (:created_at n) :text (:body n)}) notes)}))
+    (with-meta
+      {:id id :resolved (when (seq resolvable) (every? :resolved resolvable))
+       :file (if (and old_line (nil? new_line)) old_path (or new_path old_path))
+       :line (or new_line old_line)
+       :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :username])
+                             :date (:created_at n) :text (:body n)}) notes)}
+      ;; GitLab also has discussions that accept replies but cannot be resolved.
+      {:individual-note individual_note})))
+
+(defn- apply-write!
+  "Send a note, reply or resolution to the MR endpoint selected by the plan."
+  [c path {:keys [op thread text after]}]
+  (let [discussion (when thread (str path "/discussions/" (http/enc thread)))
+        request (case op
+                  :note {:method :post :path (str path "/notes") :body {:body text}}
+                  :reply {:method :post :path (str discussion "/notes") :body {:body text}}
+                  :resolve {:method :put :path discussion :query {:resolved after}})
+        result (http/json! c (assoc request :omit-error-detail? true))]
+    {:id (:id result)}))
 
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -105,4 +119,10 @@
      :mr-detail (fn [ref] (fetch cfg ref #(detail @c %)))
      :mr-threads (fn [ref]
                    (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
+     :apply-write (fn [{:keys [ref] :as plan}]
+                    (apply-write! @c (mr-path (parse-ref cfg ref)) plan))
+     :read-note (fn [ref id]
+                  (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
+                                                            :omit-error-detail? true})]
+                                    {:id (:id note) :text (:body note)})))
      :my-open-mrs (fn [] (mapv ->mr (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))}))

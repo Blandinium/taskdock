@@ -12,6 +12,7 @@
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.read :as mr-read]
+            [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
             [taskdock.move :as move]
             [taskdock.tickets.write :as ticket-write]
@@ -114,6 +115,31 @@
       :desc (str write-desc " (refuses without --apply)") :run write
       :spec (merge spec ticket-write-spec)})))
 
+(def ^:private mr-verbs
+  [{:verb "note" :args "REF (--text T | --text-file F)"
+    :what "post a merge request comment" :spec ticket-text-spec}
+   {:verb "reply" :args "REF THREAD (--text T | --text-file F)"
+    :what "reply to a merge request thread" :spec ticket-text-spec}
+   {:verb "resolve" :args "REF THREAD [--unresolve]"
+    :what "resolve or reopen a merge request thread"
+    :spec {:unresolve (b "reopen the thread")}}])
+
+(def ^:private mr-write-commands
+  (concat
+   (for [{:keys [verb args what spec]} mr-verbs]
+     {:cmd ["mr" "draft" verb] :group "Merge request drafts"
+      :usage (str "mr draft " verb " " args " [--item ID]")
+      :desc (str "show a draft to " what)
+      :run (partial mr-write/run-write (keyword verb) :draft)
+      :spec (merge spec ticket-draft-spec)})
+   (for [{:keys [verb args what spec]} mr-verbs]
+     {:cmd ["mr" verb] :group "Merge request writes"
+      :usage (str "mr " verb " " args " --apply [--item ID] [--approved WORDS]")
+      :desc (str what " (refuses without --apply)")
+      :run (partial mr-write/run-write (keyword verb) :write)
+      :spec (merge spec ticket-write-spec
+                   {:apply (b "required: do the write (see the draft first with mr draft)")})})))
+
 ;; Every command, in help order. :cmd is the words that name it (one to three), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
 ;; without a workspace (init makes one). :id-arg means its first positional arg is an item id,
@@ -199,6 +225,7 @@
    {:cmd ["mr" "threads"] :group "Merge requests" :usage "mr threads REF [--unresolved]"
     :desc "show a merge request's review threads and notes" :run mr-read/threads
     :spec {:unresolved (b "show only unresolved review threads")}}]
+  mr-write-commands
   ;; ticket drafts, then ticket writes
   ticket-commands
   [;; resources and locks
