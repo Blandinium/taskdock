@@ -379,6 +379,16 @@
               (is (= ["A" "B"] (:needs (first ready))))
               (is (= ["A" "B"] (:needs-from-user shown)))
               (is (= ["--link" "-1"] (:done-when shown)))))))
+      (testing "a value with a line break is refused before the id is taken"
+        ;; The parser ends a field's bullets at the first unindented line, so a second line
+        ;; would hide the rest of that value and every repeated value after it.
+        (doseq [flag ["--needs" "--done" "--related"]]
+          (let [r (run-cli "add" "--root" root "--title" "multi" "--prompt-file" pf
+                           flag "First\nsecond" flag "Third")]
+            (is (= 1 (:exit r)) (str flag " " (:out r)))
+            (is (str/includes? (:err r) "one line each") (:err r))))
+        (let [r (run-cli "add" "--root" root "--title" "after" "--prompt-file" pf)]
+          (is (str/includes? (:out r) "T2.md") "the refused adds used no id")))
       (doseq [args [["--root" root "list" "--root" root] ["list" "-w" "x" "--workspace=y"]
                     ["list" "-h" "--help"] ["list" "-qq"]]]
         (let [r (apply run-cli args)]

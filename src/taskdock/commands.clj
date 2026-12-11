@@ -178,12 +178,23 @@
       (u/fail! u/exit-error "the item needs a prompt: --prompt-file F (or - for stdin), or --include BLOCK"))
     (str/join "\n\n" (map str/trim parts))))
 
+(defn- one-line-values!
+  "The trimmed, non-blank values of a repeatable flag (--needs, --done, --related). Exit 1 when
+  one has a line break: each value becomes one line of the item (a bullet, or part of the
+  Related line), and the item parser ends a field's bullets at the first unindented line, so
+  a second line would drop that value's rest and every value after it."
+  [opts k]
+  (let [values (remove str/blank? (map str/trim (get opts k)))]
+    (when (some #(re-find #"[\r\n]" %) values)
+      (u/fail! u/exit-error (str "--" (name k) " values are one line each; repeat the flag for more")))
+    values))
+
 (defn- add-field-value
-  "The value `add` writes for a repeatable field (--needs, --done): fallback when no value is
-  given, the value itself for one, a vector for several, which item/new-item-text writes as
-  bullets under the field. Blank values are dropped."
-  [values fallback]
-  (let [entries (remove str/blank? (map str/trim values))]
+  "The value `add` writes for a repeatable field (--needs, --done), from one-line-values!:
+  fallback when no value is given, the value itself for one, a vector for several, which
+  item/new-item-text writes as bullets under the field."
+  [entries fallback]
+  (let [entries (vec entries)]
     (case (count entries)
       0 fallback
       1 (first entries)
@@ -228,16 +239,19 @@
         def-names (set (map (comp str/lower-case :name) (field-defs ws)))
         extra (concat from-defs (remove #(def-names (str/lower-case (first %))) given))
         prompt (read-prompt opts ws)
+        related (one-line-values! opts :related)
+        needs (one-line-values! opts :needs)
+        done (one-line-values! opts :done)
         ;; Only now take the id: every check above has passed.
         id (files/new-id! ws)
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (str/join ", " (remove str/blank? (map str/trim (:related opts))))) "-")]
+                                ["Related" (or (not-empty (str/join ", " related)) "-")]
                                 ["Waits on" (ids/render-list waits)]
                                 ["Resources" (if (seq resources) (str/join ", " resources) "none")]
-                                ["Needs from the user" (add-field-value (:needs opts) "None known")]
-                                ["Done when" (add-field-value (:done opts) "-")]]
+                                ["Needs from the user" (add-field-value needs "None known")]
+                                ["Done when" (add-field-value done "-")]]
                                extra)})
         it (files/create-item! ws id text)]
     ;; --blocks: add the new id to each blocked item's `Waits on`, after the new file exists,
