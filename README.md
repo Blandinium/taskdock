@@ -1060,13 +1060,14 @@ taskdock mr draft review REF (--comment | --request-changes) (--text T | --text-
 Show a draft to merge an open, approved merge request with passing checks and no conflicts.
 
 ```text
-taskdock mr draft merge REF [--squash] [--delete-source-branch] [--item ID]
+taskdock mr draft merge REF [--sha SHA] [--squash] [--delete-source-branch] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item whose grants the draft checks |
+| `--sha` | reviewed head SHA from the draft, required to apply a merge |
 | `--squash` | squash the source commits |
 
 #### `mr draft approve`
@@ -1196,7 +1197,7 @@ taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F
 Merge an open, approved merge request with passing checks and no conflicts (refuses without --apply).
 
 ```text
-taskdock mr merge REF [--squash] [--delete-source-branch] --apply [--item ID] [--approved WORDS]
+taskdock mr merge REF --sha SHA [--squash] [--delete-source-branch] --apply [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1205,6 +1206,7 @@ taskdock mr merge REF [--squash] [--delete-source-branch] --apply [--item ID] [-
 | `--approved` | the user's approval in their words |
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item for grants and audit |
+| `--sha` | reviewed head SHA from the draft, required to apply a merge |
 | `--squash` | squash the source commits |
 
 #### `mr approve`
@@ -2057,13 +2059,15 @@ and requires permission to dismiss your approving reviews.
 
 ```sh
 taskdock mr draft merge 'group/project!12' --squash --delete-source-branch
-taskdock mr merge 'group/project!12' --squash --delete-source-branch --apply --approved "Merge after CI passes"
+taskdock mr merge 'group/project!12' --sha REVIEWED_SHA --squash --delete-source-branch --apply --approved "Merge after CI passes"
 ```
 
 Both commands check live state. The MR must be open, ready for review, conflict-free,
 and have passing CI and all required approvals. The draft shows the method, source branch
-deletion, and exact head SHA. Apply checks again and sends that SHA to the host, so a push
-between planning and merging causes the request to fail. The `merge` gate requires
+deletion, and exact head SHA. Pass the SHA from the draft as `--sha` when applying.
+Taskdock refuses if the live head differs and sends the reviewed SHA to the host so the
+host can reject a push that races with the merge. You can also pass `--sha` to the draft to
+check an expected head. The `merge` gate requires
 per-operation approval by default. A workspace that makes it grantable can use a grant
 on a claimed item that names the MR.
 

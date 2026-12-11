@@ -137,9 +137,11 @@
     :what "submit a merge request review"
     :spec (merge ticket-text-spec {:comment (b "submit a comment")
                                   :request-changes (b "request changes")})}
-   {:verb "merge" :args "REF [--squash] [--delete-source-branch]"
+   {:verb "merge" :args "REF [--sha SHA] [--squash] [--delete-source-branch]"
+    :write-args "REF --sha SHA [--squash] [--delete-source-branch]"
     :what "merge an open, approved merge request with passing checks and no conflicts"
-    :spec {:squash (b "squash the source commits")
+    :spec {:sha (s "reviewed head SHA from the draft, required to apply a merge")
+           :squash (b "squash the source commits")
            :delete-source-branch (b "delete the source branch after merging")}}
    {:verb "approve" :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
     :what "approve and resolve review threads, or withdraw approval (human only)"
@@ -155,9 +157,9 @@
       :desc (str "show a draft to " what)
       :run (partial mr-write/run-write (keyword verb) :draft)
       :spec (merge spec ticket-draft-spec)})
-   (for [{:keys [verb args what spec]} mr-verbs]
+   (for [{:keys [verb args write-args what spec]} mr-verbs]
      {:cmd ["mr" verb] :group "Merge request writes"
-      :usage (str "mr " verb " " args " --apply [--item ID] [--approved WORDS]")
+      :usage (str "mr " verb " " (or write-args args) " --apply [--item ID] [--approved WORDS]")
       :desc (str what " (refuses without --apply)")
       :run (partial mr-write/run-write (keyword verb) :write)
       :spec (merge spec ticket-write-spec

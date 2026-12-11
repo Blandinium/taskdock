@@ -207,14 +207,14 @@
 (defn- merge-server
   "Serve live readiness and accept a merge only when its SHA still matches the head."
   [adapter state {:keys [uri method json]}]
-  (let [{:keys [closed draft checks approvals conflicts unknown-head moved merged
+  (let [{:keys [closed draft checks approvals conflicts unknown-head head moved merged
                 branch-moved unverified pipeline-sha pipeline-ref pipeline-parents]} @state
-        sha (when-not unknown-head merge-head)
+        sha (when-not unknown-head (or head merge-head))
         gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
         github-path "/api/v3/repos/owner/repo/pulls/12"]
     (cond
       (and (= method :put) (#{(str gitlab-path "/merge") (str github-path "/merge")} uri))
-      (if (or moved (not= merge-head (:sha json)))
+      (if (or moved (not= sha (:sha json)))
         [409 {}]
         (do (swap! state assoc :merged true)
             [200 {:merged true :state "merged"}]))
@@ -224,7 +224,7 @@
             :state (cond (and merged (not unverified)) "merged" closed "closed" :else "opened")
             :draft draft :sha sha :has_conflicts conflicts
             :detailed_merge_status (if approvals "mergeable" "not_approved")
-            :head_pipeline {:status checks :sha (or pipeline-sha merge-head) :ref pipeline-ref}}]
+            :head_pipeline {:status checks :sha (or pipeline-sha sha) :ref pipeline-ref}}]
 
       (= uri (str gitlab-path "/approvals"))
       [200 {:approvals_required 1 :approved_by [{}] :approvals_left (if approvals 0 1)}]
@@ -268,10 +268,14 @@
           (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
                                                       :base-url (str (:url srv) host-url)}}})
                 cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
-                apply! #(apply cli "merge" ref "--apply" "--approved" "merge the reviewed head" %&)
+                apply! #(apply cli "merge" ref "--apply" "--sha" merge-head
+                               "--approved" "merge the reviewed head" %&)
                 writes #(filter remote-write? @(:requests srv))
                 audit (fs/path root "writes.log")]
             (is (str/includes? (:err (cli "merge" ref)) "only with --apply"))
+            (let [missing (cli "merge" ref "--apply" "--approved" "merge the reviewed head")]
+              (is (= 1 (:exit missing)))
+              (is (str/includes? (:err missing) "give --sha")))
             (is (empty? @(:requests srv)))
             (doseq [[condition value reason] [[:closed true "must be open"]
                                               [:draft true "draft"]
@@ -300,7 +304,14 @@
               (is (str/includes? (:out draft) "Delete source branch: yes"))
               (is (str/includes? (:out draft) merge-head))
               (is (str/includes? (:out draft) "merge: not granted")))
-            (is (str/includes? (:err (cli "merge" ref "--apply")) "missing or forbidden gates: merge"))
+            (is (zero? (:exit (cli "draft" "merge" ref "--sha" merge-head))))
+            (reset! state (assoc ready :head "new-head"))
+            (doseq [result [(cli "draft" "merge" ref "--sha" merge-head) (apply!)]]
+              (is (= 3 (:exit result)) (pr-str [adapter result]))
+              (is (str/includes? (:err result) "head changed")))
+            (reset! state ready)
+            (is (str/includes? (:err (cli "merge" ref "--apply" "--sha" merge-head))
+                               "missing or forbidden gates: merge"))
             (is (empty? (writes)))
             (is (not (fs/exists? audit)))
             (reset! state (assoc ready :moved true))

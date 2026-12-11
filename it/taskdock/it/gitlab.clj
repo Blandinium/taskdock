@@ -374,7 +374,8 @@
                                             (= "mergeable" (:detailed_merge_status live))))))
                  (expect! (str/includes? (run! "draft" "merge" ref) (:sha mr))
                           "merge draft did not pin the head")
-                 (expect! (str/includes? (write! "merge") " merged") "merge did not verify")))
+                 (expect! (str/includes? (write! "merge" "--sha" (:sha mr)) " merged")
+                          "merge did not verify")))
       (finally (fs/delete-tree tmp)))))
 
 (defn -main

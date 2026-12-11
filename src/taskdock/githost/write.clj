@@ -116,10 +116,10 @@
         (live! adapter :mr-threads ref)))
 
 (defn- require-reviewed-head!
-  "Reject approval when the live head differs from the reviewed SHA."
-  [expected sha]
+  "Reject an operation when the live head differs from the reviewed SHA."
+  [expected sha action]
   (when (and expected (not= expected sha))
-    (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving")))
+    (u/fail! u/exit-conflict (str "the merge request head changed; review the new head before " action))))
 
 (defn- approval-plan!
   "Plan approval and resolution independently, using the authenticated reviewer's state."
@@ -127,7 +127,7 @@
   (when-not unapprove
     (when (str/blank? sha)
       (u/fail! u/exit-error "the merge request head SHA is unavailable"))
-    (require-reviewed-head! expected sha))
+    (require-reviewed-head! expected sha "approving"))
   (let [{:keys [approved? approved-head?]} (live! adapter :own-approval ref sha)]
     (if unapprove
       (assoc (dissoc plan :sha) :unapprove true :noop? (not approved?))
@@ -164,8 +164,11 @@
 
 (defn- merge-plan!
   "Require a fresh, green, approved and conflict-free head before preparing the write."
-  [adapter {:keys [opts] :as ctx}]
+  [adapter apply? {:keys [opts] :as ctx}]
   (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
+        expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
+        _ (when (and apply? (nil? expected))
+            (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft merge"))
         {:keys [url title state draft checks mergeability] :as detail} (live! adapter :mr-detail ref)
         {:keys [sha approved? ready? readiness-status]} (:merge (meta detail))]
     (cond
@@ -180,6 +183,7 @@
       (not ready?) (u/fail! u/exit-error (str "the host has not confirmed merge readiness: "
                                              (or readiness-status mergeability "unknown")))
       (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
+    (require-reviewed-head! expected sha "merging")
     (merge {:op :merge :ref ref :url url :title title :sha sha}
            ((:merge-options adapter) ref detail opts))))
 
@@ -315,7 +319,7 @@
   (let [result (if already-approved
                  (do
                    ;; There is no approval write to check the SHA when only resolving threads.
-                   (require-reviewed-head! sha (:sha (meta (live! host :mr-info ref))))
+                   (require-reviewed-head! sha (:sha (meta (live! host :mr-info ref))) "approving")
                    {:text (str ref " already approved") :data {:op :approve :ref ref}})
                  (apply-plan! env by it nil checks plan))]
     (if (seq threads)
@@ -379,7 +383,7 @@
         fields? (#{:open :edit} op)
         plan (cond
                fields? (field-plan! adapter op ctx)
-               (= :merge op) (merge-plan! adapter ctx)
+               (= :merge op) (merge-plan! adapter apply? ctx)
                (#{:review :approve} op) (review-plan! adapter op apply? ctx)
                :else (comment-plan! adapter op ctx))
         ;; Check comment text and a new description alike: GitLab runs quick actions in both.
