@@ -398,7 +398,12 @@
           (is (str/includes? (:err r) "unknown workspace \"qq\"") (:err r))))
       (doseq [args [["--root" root "list" "--root" root] ["list" "-w" "x" "--workspace=y"]
                     ["list" "-wqq" "--workspace=y"] ["list" "-qwqq" "-q"]
-                    ["list" "-h" "--help"] ["list" "-qq"]]]
+                    ["list" "-h" "--help"] ["list" "-qq"] ["list" "-qq1"]]]
         (let [r (apply run-cli args)]
           (is (= 1 (:exit r)))
-          (is (str/includes? (:err r) "repeated flag")))))))
+          (is (str/includes? (:err r) "repeated flag"))))
+      (testing "a digit ends a short cluster; the flags before it still count"
+        (doseq [t ["-qq" "-qq1"]]
+          (let [r (run-cli "list" t)]
+            (is (= 1 (:exit r)) t)
+            (is (str/includes? (:err r) "repeated flag: --q") (:err r))))))))

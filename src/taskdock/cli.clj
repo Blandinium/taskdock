@@ -411,7 +411,8 @@
 
 (defn- flag-tokens
   "The flags one token names for the repeated-flag check. In `-qwqq`, `-q` and
-  `-w` are flags and the trailing `qq` is the workspace value."
+  `-w` are flags and the trailing `qq` is the workspace value. In `-qq1`, both `-q` are
+  flags and `1` is positional data."
   [spec token]
   (if (and (str/starts-with? token "-") (not (str/starts-with? token "--")))
     (loop [[letter & more] (subs token 1) flags []]
@@ -419,6 +420,9 @@
         (cond
           ;; Babashka treats the rest as the value at the first valued letter.
           (and letter (takes-value? spec flag)) (conj flags flag)
+          ;; Babashka reads a digit, and everything after it, as positional data, so the
+          ;; flags before it still count. A token that starts with a digit is a number.
+          (and letter (Character/isDigit ^char letter)) (if (seq flags) flags [token])
           (or (nil? letter) (= letter \-))
           (if (re-matches #"-[A-Za-z]{2,}" token) flags [token])
           :else (recur more (conj flags flag)))))
