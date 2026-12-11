@@ -1,7 +1,10 @@
 (ns taskdock.store.files-test
   (:require [babashka.fs :as fs]
+            [babashka.process :as p]
+            [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.commands :as commands]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.store.files :as files]
@@ -81,3 +84,68 @@
       (let [r (run-cli "claim" "--root" root id "--by" "alice-1")]
         (is (= 4 (:exit r)))
         (is (fs/exists? (fs/path root "open" (str id ".md"))) "touch nothing")))))
+
+;; ------------------------------------------------------------- the item write lock
+
+(defn- hold-write-lock
+  "Start a bb process that holds id's write lock until it is destroyed. Returns once it holds it."
+  [root id]
+  (let [path (str (fs/path root "ids" (str "." id ".write-lock")))
+        script (str "(def f (java.io.RandomAccessFile. " (pr-str path) " \"rw\"))"
+                    "(def l (.lock (.getChannel f)))"
+                    "(println \"locked\") (flush) (Thread/sleep 600000)")
+        proc (p/process ["bb" "-e" script] {:err :inherit})]
+    ;; The first line of output says the OS lock is taken.
+    (.readLine (java.io.BufferedReader. (io/reader (:out proc))))
+    proc))
+
+(defn- thrown [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
+
+(deftest write-lock-wait-is-bounded
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "a")
+          _ (is (zero? (:exit (run-cli "claim" "--root" root id "--by" "alice-1"))))
+          ws (config/load-workspace root)
+          holder (hold-write-lock root id)]
+      (try
+        (let [t0 (u/epoch-ms)
+              e (thrown #(files/rewrite! ws id {:write-wait-ms 300 :update identity}))]
+          (is (= 3 (u/exit-code e)))
+          (is (= :busy (:write-lock (ex-data e))))
+          (is (< (- (u/epoch-ms) t0) 5000) "the wait ends at its limit"))
+        (testing "claim --start's give-back gives up and says the item stays claimed"
+          (with-redefs [commands/give-back-wait-ms 300]
+            (let [it (files/get-item! ws id)
+                  e (thrown #(#'commands/give-back! ws it))]
+              (is (= 3 (u/exit-code e)))
+              (is (:kept-claim (ex-data e)))
+              (is (str/includes? (ex-message e) (str "it stays claimed by you: taskdock release " id))
+                  (ex-message e))
+              (is (= :in-progress (:state (files/get-item! ws id)))))))
+        (finally (p/destroy-tree holder)))
+      (testing "once the holder is gone, give-back works"
+        (is (= :open (:state (#'commands/give-back! ws (files/get-item! ws id)))))))))
+
+(deftest write-lock-errors-exit-3
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "a")]
+      (testing "an exception from the waiting thread, as the future wraps it"
+        (with-redefs [files/acquire-write-lock
+                      (fn [_ _] (throw (java.util.concurrent.ExecutionException.
+                                        (java.io.IOException. "Resource deadlock avoided"))))]
+          (let [r (run-cli "set" "--root" root id "Owner" "alice")]
+            (is (= 3 (:exit r)))
+            (is (= (str "taskdock: " id ": cannot take its write lock: Resource deadlock avoided")
+                   (:err r))))))
+      (testing "an exception from the first try: this process already holds the lock"
+        (let [path (str (fs/path root "ids" (str "." id ".write-lock")))]
+          (with-open [f (java.io.RandomAccessFile. path "rw")]
+            (let [_lock (.lock (.getChannel f))
+                  r (run-cli "set" "--root" root id "Owner" "alice")]
+              (is (= 3 (:exit r)))
+              (is (str/starts-with? (:err r) (str "taskdock: " id ": cannot take its write lock: ")) (:err r))
+              (is (= 1 (count (str/split-lines (:err r)))) "one line, no stack trace"))))
+        (is (zero? (:exit (run-cli "set" "--root" root id "Owner" "alice"))) "free again")))))

@@ -3,6 +3,7 @@
   except that ages use the current time."
   (:require [clojure.string :as str]
             [taskdock.deps :as deps]
+            [taskdock.item :as item]
             [taskdock.store.files :as files]
             [taskdock.util :as u]))
 
@@ -50,6 +51,18 @@
 
 ;; ------------------------------------------------------------- list
 
+(defn- json-field
+  "A field for --json: the vector of its values when it is a bullet list (`add --needs X
+  --needs Y`), else v, its value as before."
+  [it name v]
+  (or (item/field-bullets (:doc it) name) v))
+
+(defn- one-line
+  "A field value for a one-line note: a vector of bullet values, or a value whose bullets
+  item/field-entries joined with \"\\n\", joined with \"; \"."
+  [v]
+  (str/join "; " (if (string? v) (str/split-lines v) v)))
+
 (defn item-row
   "One `list` row: [workspace?] id, state, phase, added, resources, title. The title notes
   unmet waits, so a waiting item is visible without --explain."
@@ -83,8 +96,8 @@
      :unmet-waits (mapv :id unmet)
      :ready (deps/ready? it lookup)
      :resources (:resources it)
-     :needs-from-user (:needs it)
-     :done-when (:done-when it)
+     :needs-from-user (json-field it "Needs from the user" (:needs it))
+     :done-when (json-field it "Done when" (:done-when it))
      :claimed-by (:claimed-by it)
      :claimed (:claimed it)
      :blocked-by (:blocked-by it)
@@ -132,7 +145,8 @@
                                                                   (get locks-by-holder (:by r))))))))
                         (remove needs? in-prog))
      :ready (mapv (fn [it] {:id (:id it) :workspace (:workspace it) :title (:title it)
-                            :needs (:needs it) :resources (:resources it)})
+                            :needs (json-field it "Needs from the user" (:needs it))
+                            :resources (:resources it)})
                   (filter #(deps/ready? % lookup) items))
      :waiting (vec (keep (fn [it]
                            (when (#{:open :blocked} (:state it))
@@ -181,7 +195,7 @@
                              (mapv progress-notes rows))
     :ready (with-notes (mapv (juxt :id :title) rows)
                        (mapv #(cond-> []
-                                (:needs %) (conj (str "needs you: " (:needs %)))
+                                (:needs %) (conj (str "needs you: " (one-line (:needs %))))
                                 (seq (:resources %)) (conj (str "resources: " (str/join ", " (:resources %)))))
                              rows))
     :waiting (with-notes (mapv (juxt :id :title) rows)

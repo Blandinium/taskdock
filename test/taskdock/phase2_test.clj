@@ -80,6 +80,74 @@
       (is (= 1 (:exit (run-cli "claim" "--start" "--wait" "--root" root "--by" "s-2"))) "--wait needs an ID")
       (is (= 2 (:exit (run-cli "claim" "--start" "--root" root "--by" "s-2"))) "nothing ready and free"))))
 
+(deftest stale-claim-start-leaves-new-claim-alone
+  (tu/with-isolated-config
+    (doseq [resource-stays-held? [true false]]
+      (testing (if resource-stays-held? "rollback" "phase write after taking the resource")
+        (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+              id (add! root "a" "--resources" "staging-1")
+              alice ["--root" root "--by" "alice"]
+              holder ["--root" root "--by" "other-1"]
+              take! lock/take!
+              reclaimed (atom nil)]
+          (is (zero? (:exit (apply run-cli "lock" "take" "staging-1" holder))))
+          (with-redefs [u/stamp-str (constantly "2026-12-11 10:00")
+                        lock/take! (fn [& args]
+                                     ;; The original claim is on disk, but its resource result
+                                     ;; has yet to be determined.
+                                     (is (zero? (:exit (apply run-cli "release" id alice))))
+                                     (is (zero? (:exit (apply run-cli "claim" id alice))))
+                                     (reset! reclaimed (item-text root id))
+                                     (when-not resource-stays-held?
+                                       (is (zero? (:exit (apply run-cli "lock" "release" "staging-1" holder)))))
+                                     (apply take! args))]
+            (let [r (apply run-cli "claim" id "--start" alice)]
+              (is (= 3 (:exit r)) (:err r))
+              (is (str/includes? (:err r) "is no longer held by this claim"))))
+          (is (fs/exists? (fs/path root "in-progress" (str id ".md"))))
+          (is (= @reclaimed (item-text root id)))
+          (is (= (if resource-stays-held? ["staging-1"] []) (locks root))))))))
+
+(deftest stale-claim-start-keeps-replacement-lock
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          id (add! root "a" "--resources" "staging-1")
+          alice ["--root" root "--by" "alice"]
+          take! lock/take!
+          paused? (atom false)
+          replacement (atom nil)]
+      (with-redefs [u/stamp-str (constantly "2026-12-11 10:00")
+                    lock/take! (fn [& args]
+                                 (let [r (apply take! args)]
+                                   ;; Pause the first attempt once it holds staging-1, before its
+                                   ;; working phase: the item is released and started again by
+                                   ;; the same session, which takes staging-1 anew.
+                                   (when (compare-and-set! paused? false true)
+                                     (is (zero? (:exit (apply run-cli "release" id alice))))
+                                     (let [r2 (apply run-cli "claim" id "--start" alice)]
+                                       (is (zero? (:exit r2)) (:err r2)))
+                                     (reset! replacement (slurp (str (fs/path root "locks" "staging-1")))))
+                                   r))]
+        (let [r (apply run-cli "claim" id "--start" alice)]
+          (is (= 3 (:exit r)) (:err r))
+          (is (str/includes? (:err r) "is no longer held by this claim"))))
+      (is (fs/exists? (fs/path root "in-progress" (str id ".md"))))
+      (is (= "working" (phase root id)))
+      (is (= ["staging-1"] (locks root)) "the replacement's lock stays")
+      (is (= @replacement (slurp (str (fs/path root "locks" "staging-1"))))))))
+
+(deftest claim-start-error-gives-back-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+          id (add! root "a" "--resources" "staging-1,staging-2")]
+      (run-cli "lock" "take" "staging-1" "--root" root "--by" "s-1")
+      (let [r (run-cli "claim" id "--start" "--wait" "--root" root "--by" "s-1")]
+        (is (= 1 (:exit r)))
+        (is (str/includes? (:err r) "you hold staging-1 but not staging-2"))
+        (is (fs/exists? (fs/path root "open" (str id ".md"))))
+        (is (not (str/includes? (item-text root id) "Claimed:")))
+        (is (= ["staging-1"] (locks root)))))))
+
 (deftest ask-notify-grant
   (tu/with-isolated-config
     (let [out (str (fs/path (tu/temp-dir) "notes.txt"))

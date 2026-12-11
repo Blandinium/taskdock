@@ -90,8 +90,8 @@
      :needs (when-not (u/no-value? (f "Needs from the user")) (f "Needs from the user"))
      :done-when (f "Done when")
      :related (f "Related")
-     ;; `Claimed:` and `Phase:` are `value, stamp[: note]`; the part before the first comma is
-     ;; the session (or phase name), the whole line is kept for display.
+     ;; The part before the first comma is the session or phase name. Keep the full
+     ;; Claimed value for comparing claim identities, including the UUID on new claims.
      :claimed-by (when-not (u/no-value? claimed) (str/trim (first (str/split claimed #","))))
      :claimed claimed
      :phase (when-not (u/no-value? phase) (str/trim (first (str/split phase #","))))
@@ -194,9 +194,24 @@
 ;; are process-wide. The monitor is normally uncontended: the CLI runs one command per process.
 (def ^:private write-monitor (Object.))
 
+(defn- acquire-write-lock
+  "Try immediately, then wait in the OS up to wait-ms (nil: do not wait). Returns the lock, or
+  nil when the wait ran out. A timed-out wait is interrupted."
+  [channel wait-ms]
+  (or (.tryLock channel)
+      (when wait-ms
+        ;; FileChannel.lock has no time limit, so it runs in a future that the deref bounds.
+        ;; An exception in that thread comes back wrapped in an ExecutionException.
+        (let [pending (future (.lock channel))]
+          (try
+            (deref pending wait-ms nil)
+            (finally (future-cancel pending)))))))
+
 (defn- with-item-write
-  "Run f with exclusive write access to this item, or exit 3 if another process is writing."
-  [ws id f]
+  "Run f with exclusive write access to this item. Exit 3 if the lock is still held after
+  wait-ms (ms, or nil to not wait); the error's data then has :write-lock :busy. Exit 3 also
+  when taking the lock fails, with the reason on one line."
+  [ws id wait-ms f]
   (locking write-monitor
     (let [dir (fsx/ensure-dir! (ids-dir ws))
           path (fs/path dir (str "." id ".write-lock"))]
@@ -204,9 +219,22 @@
       ;; drops the lock on process exit; it never needs manual cleanup after a crash.
       (with-open [file (RandomAccessFile. (str path) "rw")]
         ;; Closing the file also closes its channel and releases the lock.
-        (when-not (.tryLock (.getChannel file))
-          (u/fail! u/exit-conflict (str id " is being changed by another session; try again")))
-        (f)))))
+        (let [lock (try
+                     (acquire-write-lock (.getChannel file) wait-ms)
+                     ;; Anything here (EDEADLK, an interrupt, an overlapping lock) is a Java
+                     ;; exception without an exit code, which the CLI would print as a stack
+                     ;; trace. The item is untouched, so it is a conflict to try again.
+                     (catch Exception e
+                       (let [cause (if (instance? java.util.concurrent.ExecutionException e)
+                                     (or (ex-cause e) e)
+                                     e)]
+                         (u/fail! u/exit-conflict
+                                  (str id ": cannot take its write lock: "
+                                       (or (ex-message cause) (.getSimpleName (class cause))))))))]
+          (when-not lock
+            (u/fail! u/exit-conflict (str id " is being changed by another session; try again")
+                     {:write-lock :busy}))
+          (f))))))
 
 (defn- rewrite-path!
   "Read path, apply f to its doc, write it back atomically. Exit 3 if the file is gone.
@@ -244,13 +272,14 @@
   "Move an item to another state with one atomic rename, then rewrite it with update.
    Returns the item as it is after the change. The write lock covers both the move and
    its metadata update, so an edit sees the source before the move or the new state."
-  [ws id {:keys [from to verb update]}]
-  (with-item-write ws id
+  [ws id {:keys [from to verb update write-wait-ms check]}]
+  (with-item-write ws id write-wait-ms
     (fn []
       (let [it (get-item! ws id)
             src (fs/path (:path it))
             dst (target-path ws to id)]
         (check-state! it from verb)
+        (when check (check it))
         (case (fsx/move! src dst)
           :gone (u/fail! u/exit-conflict (str id " was moved by another session (it was " (state-names (:state it)) ")"))
           ;; Two copies of one id: a person has to decide which is right.
@@ -262,11 +291,12 @@
 (defn rewrite!
   "Change an item's text without moving it, in any of the allowed states (nil: any state).
    \"In place\" means same folder; the write itself is still temp file plus rename."
-  [ws id {:keys [states verb update]}]
-  (with-item-write ws id
+  [ws id {:keys [states verb update write-wait-ms check]}]
+  (with-item-write ws id write-wait-ms
     (fn []
       (let [it (get-item! ws id)]
         (when states (check-state! it states verb))
+        (when check (check it))
         (let [doc (rewrite-path! (:path it) update)]
           (doc->item ws {:path (:path it) :state (:state it) :file-id id} doc))))))
 

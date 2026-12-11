@@ -355,3 +355,67 @@
         (let [d (admin/unified-diff "AGENTS.md" "a\r\nb\r\n" "a\nb\n")]
           (is (str/includes? d "--- AGENTS.md (current)"))
           (is (str/includes? d "line endings or trailing newline")))))))
+
+(deftest option-values-and-repetition
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          pf (str (fs/path root "prompt.txt"))]
+      (spit pf "Test prompt")
+      (let [r (run-cli "add" "--root" root "--title" "-first" "--needs" "A" "--needs" "B"
+                       "--done" "--link" "--done=-1" "--related" "T2" "--related" "T3"
+                       "--prompt-file" pf)]
+        (is (zero? (:exit r)) (:err r))
+        (when (zero? (:exit r))
+          (let [body (slurp (:out r))]
+            (doseq [expected ["T1 - -first" "**Needs from the user:**\n  - A\n  - B"
+                              "**Done when:**\n  - --link\n  - -1" "**Related:** T2, T3"]]
+              (is (str/includes? body expected))))
+          (testing "several --needs stay on one status line; --json gives them as a list"
+            (let [out (:out (run-cli "status" "--root" root "--section" "ready"))]
+              (is (str/includes? out "needs you: A; B") out)
+              (is (not-any? #(= "B" (str/trim %)) (str/split-lines out)) out))
+            (let [ready (:ready (json/parse-string (:out (run-cli "status" "--root" root "--json")) true))
+                  shown (json/parse-string (:out (run-cli "show" "--root" root "T1" "--json")) true)]
+              (is (= ["A" "B"] (:needs (first ready))))
+              (is (= ["A" "B"] (:needs-from-user shown)))
+              (is (= ["--link" "-1"] (:done-when shown)))))))
+      (testing "a value with a line break is refused before the id is taken"
+        ;; The parser ends a field's bullets at the first unindented line, so a second line
+        ;; would hide the rest of that value and every repeated value after it.
+        (doseq [flag ["--needs" "--done" "--related"]]
+          (let [r (run-cli "add" "--root" root "--title" "multi" "--prompt-file" pf
+                           flag "First\nsecond" flag "Third")]
+            (is (= 1 (:exit r)) (str flag " " (:out r)))
+            (is (str/includes? (:err r) "one line each") (:err r))))
+        (let [r (run-cli "add" "--root" root "--title" "after" "--prompt-file" pf)]
+          (is (str/includes? (:out r) "T2.md") "the refused adds used no id")))
+      (testing "a --needs or --done value of **Prompt:** keeps every field and the prompt"
+        (let [r (run-cli "add" "--root" root "--title" "marker" "--prompt-file" pf
+                         "--needs" "a" "--needs" "**Prompt:**" "--done" "**Prompt:**" "--done" "x")]
+          (is (zero? (:exit r)) (:err r))
+          (when (zero? (:exit r))
+            (let [text (slurp (:out r))
+                  shown (json/parse-string (:out (run-cli "show" "--root" root "T3" "--json")) true)]
+              (is (= text (item/render (item/parse text))) "byte-exact round trip")
+              (is (= ["a" "**Prompt:**"] (:needs-from-user shown)))
+              (is (= ["**Prompt:**" "x"] (:done-when shown)))
+              (is (= "Test prompt" (:prompt shown)))
+              (is (= ["T3" "marker"] ((juxt :id :title) shown)))))))
+      (testing "attached short-option values can contain flag letters"
+        (let [r (run-cli "list" "-wqq" "--help")]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/starts-with? (:out r) "Usage: taskdock list")))
+        (let [r (run-cli "list" "-qwqq")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "unknown workspace \"qq\"") (:err r))))
+      (doseq [args [["--root" root "list" "--root" root] ["list" "-w" "x" "--workspace=y"]
+                    ["list" "-wqq" "--workspace=y"] ["list" "-qwqq" "-q"]
+                    ["list" "-h" "--help"] ["list" "-qq"] ["list" "-qq1"]]]
+        (let [r (apply run-cli args)]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "repeated flag"))))
+      (testing "a digit ends a short cluster; the flags before it still count"
+        (doseq [t ["-qq" "-qq1"]]
+          (let [r (run-cli "list" t)]
+            (is (= 1 (:exit r)) t)
+            (is (str/includes? (:err r) "repeated flag: --q") (:err r))))))))

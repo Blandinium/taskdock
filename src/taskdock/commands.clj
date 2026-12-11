@@ -178,6 +178,28 @@
       (u/fail! u/exit-error "the item needs a prompt: --prompt-file F (or - for stdin), or --include BLOCK"))
     (str/join "\n\n" (map str/trim parts))))
 
+(defn- one-line-values!
+  "The trimmed, non-blank values of a repeatable flag (--needs, --done, --related). Exit 1 when
+  one has a line break: each value becomes one line of the item (a bullet, or part of the
+  Related line), and the item parser ends a field's bullets at the first unindented line, so
+  a second line would drop that value's rest and every value after it."
+  [opts k]
+  (let [values (remove str/blank? (map str/trim (get opts k)))]
+    (when (some #(re-find #"[\r\n]" %) values)
+      (u/fail! u/exit-error (str "--" (name k) " values are one line each; repeat the flag for more")))
+    values))
+
+(defn- add-field-value
+  "The value `add` writes for a repeatable field (--needs, --done), from one-line-values!:
+  fallback when no value is given, the value itself for one, a vector for several, which
+  item/new-item-text writes as bullets under the field."
+  [entries fallback]
+  (let [entries (vec entries)]
+    (case (count entries)
+      0 fallback
+      1 (first entries)
+      (vec entries))))
+
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
   use up an id. --blocks makes existing items wait on the new one."
@@ -217,16 +239,19 @@
         def-names (set (map (comp str/lower-case :name) (field-defs ws)))
         extra (concat from-defs (remove #(def-names (str/lower-case (first %))) given))
         prompt (read-prompt opts ws)
+        related (one-line-values! opts :related)
+        needs (one-line-values! opts :needs)
+        done (one-line-values! opts :done)
         ;; Only now take the id: every check above has passed.
         id (files/new-id! ws)
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (str/trim (str (:related opts)))) "-")]
+                                ["Related" (or (not-empty (str/join ", " related)) "-")]
                                 ["Waits on" (ids/render-list waits)]
                                 ["Resources" (if (seq resources) (str/join ", " resources) "none")]
-                                ["Needs from the user" (or (not-empty (str/trim (str (:needs opts)))) "None known")]
-                                ["Done when" (or (not-empty (str/trim (str (:done opts)))) "-")]]
+                                ["Needs from the user" (add-field-value needs "None known")]
+                                ["Done when" (add-field-value done "-")]]
                                extra)})
         it (files/create-item! ws id text)]
     ;; --blocks: add the new id to each blocked item's `Waits on`, after the new file exists,
@@ -250,26 +275,55 @@
 
 
 (defn- claim-update
-  "The rewrite after a claim: `Claimed: by, stamp`. No phase: the item shows under NEEDS YOU
+  "The rewrite after a claim: `Claimed: by, stamp, uuid`. No phase: the item shows under NEEDS YOU
   only once the agent runs `ask`."
   [by]
-  (fn [doc] (item/set-field doc "Claimed" (str by ", " (u/stamp-str)))))
+  (fn [doc]
+    ;; The same session can release and reclaim the item within the same minute.
+    (item/set-field doc "Claimed" (str by ", " (u/stamp-str) ", " (random-uuid)))))
 
 (defn- claim-one! [ws id by]
   (files/transition! ws id {:from #{:open} :to :in-progress :verb "claim" :update (claim-update by)}))
 
+(defn- check-claim!
+  "Exit 3 if the original claim no longer owns the item."
+  [claim current]
+  (when-not (= (:claimed claim) (:claimed current))
+    (u/fail! u/exit-conflict (str (:id claim) " is no longer held by this claim"))))
+
+;; How long give-back! waits for the item's write lock. Other writers hold it for milliseconds,
+;; so a longer wait means a stopped process (Ctrl-Z, a debugger) holds it.
+(def ^:private give-back-wait-ms 30000)
+
 (defn- give-back!
-  "Undo our own claim (claim --start found a resource held): in-progress back to open, without
-  Claimed and Phase. Only we hold the claim, so no one else can move it meanwhile."
-  [ws id]
-  (files/transition! ws id {:from #{:in-progress} :to :open :verb "give back"
-                            :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase"))}))
+  "Undo our own claim: in-progress back to open, without Claimed and Phase. If the item's write
+  lock stays held for give-back-wait-ms, exit 3: the item stays in progress, claimed by this
+  session, and the message says to release it. The error's data then has :kept-claim true."
+  [ws claim]
+  (try
+    (files/transition! ws (:id claim)
+                       {:from #{:in-progress} :to :open :verb "give back"
+                        ;; Rollback should finish even if the phase write timed out, so it waits
+                        ;; much longer than that write, but not forever.
+                        :write-wait-ms give-back-wait-ms :check (partial check-claim! claim)
+                        :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase"))})
+    (catch clojure.lang.ExceptionInfo e
+      (if (= :busy (:write-lock (ex-data e)))
+        (u/fail! u/exit-conflict
+                 (str "could not give " (:id claim) " back: another session held its write lock for "
+                      (u/fmt-wait give-back-wait-ms) "; it stays claimed by you: taskdock release "
+                      (:id claim))
+                 {:kept-claim true})
+        (throw e)))))
 
 (defn- set-phase!
-  "Write `Phase: phase, stamp[: note]` on an in-progress item. Exit 3 if it left in-progress."
-  [ws id phase note]
-  (files/rewrite! ws id {:states #{:in-progress} :verb (str "set phase " phase)
-                         :update #(item/set-field % "Phase" (files/phase-value phase note) {:after "Claimed"})}))
+  "Write a phase on an in-progress item. A fresh claim waits out stale claim attempts."
+  ([ws id phase note] (set-phase! ws id phase note nil))
+  ([ws id phase note claim]
+   (files/rewrite! ws id {:states #{:in-progress} :verb (str "set phase " phase)
+                          :write-wait-ms (when claim 5000)
+                          :check (when claim (partial check-claim! claim))
+                          :update #(item/set-field % "Phase" (files/phase-value phase note) {:after "Claimed"})})))
 
 (defn fair? [ws] (= :fifo (get-in ws [:config :fairness])))
 
@@ -288,7 +342,8 @@
     (u/warn! (str "queued behind " (:by e) (when (:item e) (str " for " (:item e)))
                   (when (:workspace e) (str " (" (:workspace e) ")"))))
     (when-let [l (:lock r)]
-      (u/warn! (str/trimr (lock/render-body l))))))
+      ;; The take id means nothing to a reader.
+      (u/warn! (str/trimr (lock/render-body (dissoc l :take)))))))
 
 (defn take-locks!
   "lock/take! for a session, with the fair queue and keep-place: the first queue time of this
@@ -329,7 +384,7 @@
   - Holding some but not all: with --wait that would hold some while waiting for others, the
     one thing that can deadlock; refuse (exit 1). Without --wait, take the rest.
   - While waiting: phase waiting-locks, the note names what it waits for."
-  [ws it by {:keys [wait timeout-ms why]}]
+  [ws it by {:keys [wait timeout-ms why claim]}]
   (let [id (:id it)
         names (config/check-resources! ws (:resources it))
         held (mine ws by)
@@ -339,19 +394,44 @@
                (str "you hold " (str/join ", " (filter held names)) " but not " (str/join ", " missing)
                     ": release them (taskdock lock release NAMES) and start again, so you never hold some while you wait")))
     (if (empty? missing)
-      {:ok true :taken [] :item (set-phase! ws id "working" nil)}
-      (let [r (take-locks! ws by missing
-                           {:holder by :item id :workspace (:name ws) :why (or why (:title it))}
+      {:ok true :taken [] :item (set-phase! ws id "working" nil claim)}
+      (let [;; Names this acquisition, so the cleanup below never deletes a lock that the
+            ;; same session took again for the same item after this item was released.
+            take-id (str (random-uuid))
+            r (take-locks! ws by missing
+                           {:holder by :item id :workspace (:name ws) :why (or why (:title it))
+                            :take take-id}
                            {:wait wait :timeout-ms timeout-ms :key (wait-key ws id nil)
-                            :on-wait (fn [r] (set-phase! ws id "waiting-locks" (str "waits for " (lock/wait-line r))))})]
+                            :on-wait (fn [r] (set-phase! ws id "waiting-locks" (str "waits for " (lock/wait-line r)) claim))})]
         (if (:ok r)
           ;; The item may have been released or blocked by the user while we waited. Then the
           ;; locks are for nothing: give them back before reporting the conflict.
-          (try (assoc r :item (set-phase! ws id "working" nil))
-               (catch clojure.lang.ExceptionInfo e
-                 (doseq [n (:taken r)] (lock/release! (:locks-dir ws) [n] by false))
+          (try (assoc r :item (set-phase! ws id "working" nil claim))
+               (catch Exception e
+                 (lock/release-taken! (:locks-dir ws) (:taken r) take-id)
                  (throw e)))
           r)))))
+
+(defn- start-claim!
+  "Start a fresh claim, undoing it on errors or unavailable resources. A timeout keeps it."
+  [ws it by opts]
+  (let [r (try
+            (start-item! ws it by (assoc opts :claim it))
+            (catch Exception e
+              (try
+                (give-back! ws it)
+                (catch Exception cleanup
+                  (.addSuppressed e cleanup)
+                  ;; A conflict usually means the claim is no longer ours: nothing to say.
+                  ;; But a give-back that ran out of time leaves the item claimed by us.
+                  (cond
+                    (:kept-claim (ex-data cleanup)) (u/warn! (ex-message cleanup))
+                    (not= u/exit-conflict (u/exit-code cleanup))
+                    (u/warn! (str "could not give " (:id it) " back: " (ex-message cleanup))))))
+              (throw e)))]
+    (when-not (or (:ok r) (:timeout r))
+      (give-back! ws it))
+    r))
 
 (defn- locked-text [it r]
   (str (:path (:item r) (:path it))
@@ -407,13 +487,13 @@
                           (u/warn! (str id " waits on " (report/waits-text unmet))))
                         (assoc-in r [:data :waits] unmet))
                     r))
-                (let [r (start-item! ws it by wo)]
+                (let [r (start-claim! ws it by wo)]
                   (cond
                     (:ok r) (ok it r)
                     ;; A --timeout waiter keeps its claim (and its place in the queue): the next
                     ;; round is `start`, since the item is now claimed.
                     (:timeout r) (not-locked id r (str "\nthe claim stays: run taskdock start " id " --wait --timeout ..."))
-                    :else (do (give-back! ws id) (not-locked id r (str "\ngave " id " back")))))))))
+                    :else (not-locked id r (str "\ngave " id " back"))))))))
         (let [fl (filters ws opts)
               cands (filter #(and (deps/ready? % lk) (not (deps/skip-reason % fl (versions-cfg ws)))) items)]
           ;; Another session may claim a candidate between our read and our rename; that is
@@ -425,11 +505,10 @@
                                            (if (= u/exit-conflict (u/exit-code e)) nil (throw e))))]
                         (if-not start?
                           (ok it nil)
-                          (let [r (start-item! ws it by (dissoc wo :wait :timeout-ms))]
+                          (let [r (start-claim! ws it by (dissoc wo :wait :timeout-ms))]
                             (if (:ok r)
                               (ok it r)
-                              (do (give-back! ws (:id it))
-                                  (u/warn! (str "skip " (:id it) ": " (lock/wait-line r)))
+                              (do (u/warn! (str "skip " (:id it) ": " (lock/wait-line r)))
                                   nil))))))
                     cands)
               (u/fail! u/exit-unavailable (if start? "nothing ready to claim and start" "nothing ready to claim"))))))))

@@ -32,6 +32,17 @@
     (is (= ["x" "y"] (lock/release-item-locks! d "w" "T1")) "only this workspace's item locks")
     (is (fs/exists? (fs/path d "z")))))
 
+(deftest release-taken-only-deletes-its-own-take
+  (let [d (tu/temp-dir)
+        m {:holder "a-1" :item "T1" :workspace "w"}]
+    (lock/try-take! d ["x" "y"] (lock/render-body (assoc m :take "t-1")))
+    (is (= "t-1" (:take (lock/read-lock d "x"))))
+    ;; y is released and taken again by the same holder for the same item.
+    (lock/release! d ["y"] "a-1" false)
+    (lock/try-take! d ["y"] (lock/render-body (assoc m :take "t-2")))
+    (is (= ["x"] (lock/release-taken! d ["x" "y" "z"] "t-1")))
+    (is (= ["y"] (lock/lock-names d)))))
+
 (deftest since-is-the-take-time
   ;; A waiter starts at 10:00 and gets the lock at 10:05: its lock file must say 10:05.
   ;; The clock is the root value of u/*now*, so the waiter's thread sees it change.

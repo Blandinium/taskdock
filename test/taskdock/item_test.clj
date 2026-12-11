@@ -73,3 +73,75 @@
       (is (str/starts-with? out (str/trimr t)))
       (is (str/ends-with? out "\r\n\r\n**Answers:** (d)\r\n\r\ny\r\nz\r\n"))
       (is (not (re-find #"[^\r]\n" out)) "every line ends in CRLF"))))
+
+;; An item as `add --needs A --needs B --done X --done Y` writes it, plus a bullet list after
+;; Related that a person wrote by hand.
+(def ^:private bullet-item
+  (str "### T9 - Bullets\n"
+       "\n"
+       "- **Added:** 2026-12-11\n"
+       "- **Related:**\n"
+       "  - not a field value\n"
+       "- **Needs from the user:**\n"
+       "  - A\n"
+       "  - B\n"
+       "- **Done when:**\n"
+       "  - X\n"
+       "  - Y\n"
+       "\n"
+       "**Prompt:**\n"
+       "\n"
+       "> Do it.\n"))
+
+(defn- crlf [s] (str/replace s "\n" "\r\n"))
+
+(deftest bullet-fields
+  (doseq [[label t] [["LF" bullet-item] ["CRLF" (crlf bullet-item)]]]
+    (testing label
+      (let [d (item/parse t)
+            needs (first (filter #(= "Needs from the user" (:name %)) (item/field-entries d)))]
+        (is (= t (item/render d)) "byte-exact round trip")
+        (testing "field-entries reads the bullets as one value"
+          (is (= {:idx 5 :end 8 :value "A\nB" :bullets ["A" "B"]}
+                 (select-keys needs [:idx :end :value :bullets])))
+          (is (= "X\nY" (item/field d "Done when")))
+          (is (= ["X" "Y"] (item/field-bullets d "done when"))))
+        (testing "only Needs from the user and Done when own bullets"
+          (is (= "" (item/field d "Related")))
+          (is (nil? (item/field-bullets d "Related")))
+          (is (= (str/replace t "- **Related:**" "- **Related:** T2")
+                 (item/render (item/set-field d "Related" "T2")))
+              "set-field replaces the Related line and keeps the bullet below it")
+          (is (str/includes? (item/render (item/remove-field d "Related")) "  - not a field value")))
+        (testing "set-field replaces the bullets with one line"
+          (let [out (item/render (item/set-field d "Needs from the user" "C"))]
+            (is (= (str/replace bullet-item "- **Needs from the user:**\n  - A\n  - B\n"
+                                "- **Needs from the user:** C\n")
+                   (str/replace out "\r\n" "\n")))
+            (is (= (str/includes? t "\r") (str/includes? out "\r\n- **Done when:**")))))
+        (testing "a field added after a bullet field goes after its bullets"
+          (let [lines (:lines (item/set-field d "Claimed" "alice" {:after "Done when"}))]
+            (is (= ["  - Y" "- **Claimed:** alice" ""] (map #(str/replace % "\r" "") (subvec lines 10 13))))))
+        (testing "remove-field takes the bullets with it"
+          (let [out (item/render (item/remove-field d "Needs from the user"))]
+            (is (= (str/replace bullet-item "- **Needs from the user:**\n  - A\n  - B\n" "")
+                   (str/replace out "\r\n" "\n")))))))))
+
+(deftest prompt-marker-as-a-value
+  ;; A value of `**Prompt:**`, as a bullet (`add` with two --needs or --done) or on its field
+  ;; line, is not the prompt marker: every field and the real prompt are kept.
+  (let [t (item/new-item-text {:id "T1" :title "t"
+                               :fields [["Added" "2026-12-11"]
+                                        ["Needs from the user" ["a" "**Prompt:**"]]
+                                        ["Done when" ["**Prompt:**" "x"]]
+                                        ["Owner" "**Prompt:**"]]
+                               :prompt "real prompt"})]
+    (doseq [[label t] [["LF" t] ["CRLF" (crlf t)]]]
+      (testing label
+        (let [d (item/parse t)]
+          (is (= t (item/render d)) "byte-exact round trip")
+          (is (= [["Added" "2026-12-11"] ["Needs from the user" "a\n**Prompt:**"]
+                  ["Done when" "**Prompt:**\nx"] ["Owner" "**Prompt:**"]]
+                 (item/fields d)))
+          (is (= ["**Prompt:**" "x"] (item/field-bullets d "Done when")))
+          (is (= "real prompt" (item/prompt d))))))))

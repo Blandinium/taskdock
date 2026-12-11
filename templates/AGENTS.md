@@ -174,8 +174,9 @@ runs it shares neither your context nor your memory, and may be a different tool
 branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path.
 Write what you saw about the state of things as a fact with its source ("`git status` in
 ~/src/app showed 2 changed files"), so the next agent can check it.
-`add` prints the new item's path; its file name is the id (`.../open/{{prefix}}12.md` is
-`{{prefix}}12`), so a next `add --waits-on` can use it.
+Repeat `--needs` for each question and `--done` for each check. `add` prints the new item's
+path; its file name is the id (`.../open/{{prefix}}12.md` is `{{prefix}}12`), so a next
+`add --waits-on` can use it.
 {{fields}}
 
 ## Code work
@@ -214,7 +215,7 @@ taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
 taskdock done ID --result T       taskdock drop ID --result T
 taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
-taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--field N=V]
+taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr REF
 taskdock move ID --to WORKSPACE [--apply]
