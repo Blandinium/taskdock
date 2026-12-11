@@ -154,10 +154,18 @@
         ;; cache/ holds ticket and MR lookups (taskdock.lookups): never worth committing.
         (write! [".gitignore"] "cache/\n")
         (config/check-filesystem! ws)
-        (let [reg (when-let [n (:name opts)] (register! n root))]
+        (let [reg (when-let [n (:name opts)] (register! n root))
+              ;; Agents only learn that taskdock exists from their global instructions, which
+              ;; taskdock never writes: say so last, naming the agents the config lists.
+              ks (keys (get-in ws [:config :agents]))
+              eg (some #(get-in agents/facts [% :global]) ks)]
           {:text (str "workspace " root
                       (when (seq @written) (str "\nwrote: " (str/join ", " @written)))
-                      (when reg (str "\nregistered as " (:name opts) " in " reg)))
+                      (when reg (str "\nregistered as " (:name opts) " in " reg))
+                      "\nnext: add the lines from `taskdock agent docs AGENT` ("
+                      (str/join ", " (map name ks)) ") to that agent's global instructions"
+                      (when eg (str " (e.g. " eg ")"))
+                      ", or agents will not know taskdock exists")
            :data {:root (str root) :written @written :registered (:name opts)}})))))
 
 ;; ------------------------------------------------------------- config

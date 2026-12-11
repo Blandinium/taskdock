@@ -257,6 +257,13 @@
       (run-cli "doctor" "--root" root "--fix")
       (is (not (str/includes? (:out (run-cli "doctor" "--root" root)) "missing marker"))))))
 
+(deftest init-points-to-agent-docs
+  (let [r (run-cli "init" (str (fs/path (tu/temp-dir) "ws")))
+        last-line (last (str/split-lines (:out r)))]
+    (is (zero? (:exit r)) (:err r))
+    (is (str/starts-with? last-line "next: add the lines from `taskdock agent docs AGENT` (claude, "))
+    (is (str/includes? last-line "(e.g. ~/.claude/CLAUDE.md)"))))
+
 (deftest refresh-and-doctor-agents-md
   (tu/with-isolated-config
     (let [root (tu/make-ws)

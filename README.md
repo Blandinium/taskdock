@@ -103,6 +103,7 @@ $ taskdock init ~/todo --prefix T --name demo
 workspace ~/todo
 wrote: config.edn, AGENTS.md, CLAUDE.md, .github/copilot-instructions.md, blocks/example.md, .gitignore
 registered as demo in ~/.config/taskdock/config.edn
+next: add the lines from `taskdock agent docs AGENT` (claude, codex, copilot, opencode, antigravity) to that agent's global instructions (e.g. ~/.claude/CLAUDE.md), or agents will not know taskdock exists
 ```
 
 Open `~/todo/config.edn`. Every key is optional and commented. Check `:user` (your name, and the

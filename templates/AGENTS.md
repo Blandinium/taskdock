@@ -40,6 +40,9 @@ claim.
    A `Blocked by:` line that ends in `(unblocked DATE)` is history: the item is no longer
    blocked, so do not act on it.
 
+   What a prompt says about the state of things (uncommitted files, who owns a folder, what a
+   server runs) was true on the item's `Added` date. Check it before you act on it.
+
    An item with nothing to ask can be claimed and locked in one call:
    `taskdock claim --start` (it skips items whose resources are held).
 
@@ -161,11 +164,16 @@ Lock anything you change that another session could use: a test server, a shared
 device, a shared account. Reading needs no lock. Locks are a convention: they only work if every
 session takes them.
 
+Before your first edit in a repo under a locked folder (`taskdock resources` lists them),
+`lock take` it. Pushing counts as using it.
+
 ## Adding items
 
 Only when the user asks. Use `taskdock add`. The prompt must stand on its own: the agent that
 runs it shares neither your context nor your memory, and may be a different tool. Name repos,
 branches, merge requests, tickets, hosts and local paths. Name other items by id, never by path.
+Write what you saw about the state of things as a fact with its source ("`git status` in
+~/src/app showed 2 changed files"), so the next agent can check it.
 `add` prints the new item's path; its file name is the id (`.../open/{{prefix}}12.md` is
 `{{prefix}}12`), so a next `add --waits-on` can use it.
 {{fields}}
