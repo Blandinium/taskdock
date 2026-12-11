@@ -131,12 +131,15 @@
   (is (= (run-cli "mrs" "-h") (run-cli "prs" "-h")))
   (is (= (run-cli "mr" "draft" "reply" "-h") (run-cli "pr" "draft" "reply" "-h"))))
 
+(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
+
 (defn- gitlab-writes
   "Model the GitLab note and discussion endpoints, including their read-back state."
   [state {:keys [uri method query json]}]
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)]
     (case [method suffix]
       [:get ""] [200 {:references {:full "group/project!12"} :state "opened"
+                       :sha (get @state :head merge-head)
                        :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
       [:post "/notes"] (let [note {:id 55 :body (:body json)}]
                          (swap! state assoc :note note)
@@ -167,6 +170,7 @@
     (case [method uri]
       [:get "/api/v3/repos/owner/repo/pulls/12"]
       [200 {:base {:repo {:full_name "owner/repo"}} :state "open" :number 12
+            :head {:sha (get @state :head merge-head)}
             :title "Update export" :html_url "https://example.com/owner/repo/pull/12"}]
       [:post "/api/v3/repos/owner/repo/issues/12/comments"]
       (do (swap! state assoc :note {:id 55 :body (:body json)}) [201 (:note @state)])
@@ -199,8 +203,6 @@
   (or (#{:put :patch} method)
       (and (= method :post) (or (not= uri "/api/graphql")
                                 (str/starts-with? (:query json) "mutation")))))
-
-(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
 
 (defn- merge-server
   "Serve live readiness and accept a merge only when its SHA still matches the head."
@@ -349,7 +351,9 @@
                                               {:nodes (if (:requested @state) [{:id "alice"}] [])
                                                :pageInfo {:hasNextPage false}}}}}}]))
     (and (= method :post) (str/ends-with? uri "/approve"))
-    (do (swap! state assoc :approved true) [201 {}])
+    (if (and (not (:move-on-approve @state)) (= merge-head (:sha json)))
+      (do (swap! state assoc :approved true) [201 {}])
+      [409 {}])
     (and (= method :post) (str/ends-with? uri "/unapprove"))
     (do (swap! state assoc :approved false) [201 {}])
     (str/ends-with? uri "/approvals") [200 {:user_has_approved (:approved @state)}]
@@ -363,7 +367,7 @@
     (cond
       (= uri "/api/v3/user") [200 {:id 1}]
       (and (= uri reviews) (= method :post))
-      (let [review {:id 87 :user {:id 1} :body (:body json)
+      (let [review {:id 87 :user {:id 1} :body (:body json) :commit_id (:commit_id json)
                     :state (case (:event json)
                              "COMMENT" "COMMENTED" "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVE" "APPROVED")}]
         (swap! state assoc :review review)
@@ -388,6 +392,7 @@
                                                               :token-env "PATH"))}})
                 cli #(apply run-cli "--root" root "--by" %&)
                 human #(apply cli "alice" %&)
+                approve #(apply human "mr" "approve" ref "--apply" "--sha" merge-head %&)
                 agent #(apply cli "agent" %&)
                 approval? #(if (= :gitlab adapter) (:approved @state)
                                (= "APPROVED" (get-in @state [:review :state])))]
@@ -398,9 +403,23 @@
                                                      " --apply --by alice")))
               (is (empty? @(:requests srv))))
             (let [draft (as-json (agent "mr" "draft" "approve" ref "--json"))]
+              (is (= merge-head (get-in draft [:changes 0 :sha])))
               (is (= [thread] (get-in draft [:changes 0 :threads])))
               (is (= true (get-in draft [:gates 0 :forbidden]))))
             (is (empty? (filter remote-write? @(:requests srv))))
+            (is (str/includes? (:out (agent "mr" "draft" "approve" ref)) (str "Head: " merge-head)))
+            (is (str/includes? (:err (human "mr" "approve" ref "--apply")) "give --sha"))
+            (swap! state assoc :head (apply str (repeat 40 "a")))
+            (is (= 3 (:exit (approve))))
+            (is (empty? (filter remote-write? @(:requests srv))))
+            (is (not (approval?)))
+            (swap! state dissoc :head)
+            (when (= :gitlab adapter)
+              (swap! state assoc :move-on-approve true)
+              (is (= 1 (:exit (approve))))
+              (is (not (approval?)))
+              (is (false? (:resolved @state)))
+              (swap! state dissoc :move-on-approve))
             (doseq [[flag event] [["--comment" "COMMENT"] ["--request-changes" "REQUEST_CHANGES"]]]
               (let [draft (as-json (agent "mr" "draft" "review" ref flag "--text" "Please update" "--json"))]
                 (is (= event (get-in draft [:changes 0 :event])))
@@ -426,22 +445,23 @@
                 (is (str/includes? (:out result) "posted as a note"))
                 (is (false? (:requested @state))))
               (swap! state assoc :fail-resolve true)
-              (let [result (human "mr" "approve" ref "--apply")]
+              (let [result (approve)]
                 (is (= 1 (:exit result)))
                 (is (str/includes? (:err result) (str "Still open: " thread)))
                 (is (approval?)))
               (swap! state dissoc :fail-resolve))
-            (is (zero? (:exit (human "mr" "approve" ref "--apply" "--keep-threads"))))
+            (is (zero? (:exit (approve "--keep-threads"))))
             (is (false? (:resolved @state)))
             (is (approval?))
             (is (zero? (:exit (human "mr" "approve" ref "--apply" "--unapprove"))))
             (is (false? (:resolved @state)))
             (is (false? (approval?)))
             (let [start (count @(:requests srv))
-                  result (human "mr" "approve" ref "--apply")
+                  result (approve)
                   writes (filter remote-write? (drop start @(:requests srv)))]
               (is (zero? (:exit result)))
               (is (= [:post (if (= :gitlab adapter) :put :post)] (mapv :method writes)))
+              (is (= merge-head (get-in (first writes) [:json (if (= :gitlab adapter) :sha :commit_id)])))
               (is (approval?))
               (is (:resolved @state)))))))))
 

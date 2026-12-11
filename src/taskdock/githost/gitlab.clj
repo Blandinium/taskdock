@@ -38,13 +38,15 @@
   "One GitLab merge request as the map `:mr-info` returns (see
   taskdock.githost.core)."
   [mr]
-  {:ref (or (get-in mr [:references :full]) (str "!" (:iid mr)))
-   :state (case (:state mr) "merged" :merged "closed" :closed :opened)
-   :merged-at (:merged_at mr)
-   :title (:title mr)
-   :url (:web_url mr)
-   :draft (boolean (or (:draft mr) (:work_in_progress mr)))
-   :updated (:updated_at mr)})
+  (with-meta
+    {:ref (or (get-in mr [:references :full]) (str "!" (:iid mr)))
+     :state (case (:state mr) "merged" :merged "closed" :closed :opened)
+     :merged-at (:merged_at mr)
+     :title (:title mr)
+     :url (:web_url mr)
+     :draft (boolean (or (:draft mr) (:work_in_progress mr)))
+     :updated (:updated_at mr)}
+    {:sha (:sha mr)}))
 
 (defn- mr-path
   "The API path for a parsed merge request reference."
@@ -321,14 +323,15 @@
      :mr-threads (fn [ref]
                    (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
      :request-changes-supported? (fn [] (request-changes-supported? @c))
-     :apply-write (fn [{:keys [op ref unapprove] :as plan}]
+     :apply-write (fn [{:keys [op ref unapprove sha] :as plan}]
                     (case op
                       (:open :edit) (apply-fields! @c cfg plan)
                       :merge (merge! @c (mr-path (parse-ref cfg ref)) plan)
                       :review (review! @c (parse-ref cfg ref) plan)
-                      :approve (do (http/json! @c {:method :post :omit-error-detail? true
-                                                  :path (str (mr-path (parse-ref cfg ref))
-                                                             (if unapprove "/unapprove" "/approve"))})
+                      :approve (do (http/json! @c (cond-> {:method :post :omit-error-detail? true
+                                                          :path (str (mr-path (parse-ref cfg ref))
+                                                                     (if unapprove "/unapprove" "/approve"))}
+                                                   (not unapprove) (assoc :body {:sha sha})))
                                    {})
                       (apply-write! @c (mr-path (parse-ref cfg ref)) plan)))
      :verify-review (fn [{:keys [op ref event unapprove]} {:keys [note-only review-error]}]

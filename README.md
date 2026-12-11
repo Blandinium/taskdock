@@ -1069,13 +1069,14 @@ taskdock mr draft merge REF [--squash] [--delete-source-branch] [--item ID]
 Show a draft to approve and resolve review threads, or withdraw approval (human only).
 
 ```text
-taskdock mr draft approve REF [--unapprove | --keep-threads] [--item ID]
+taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--item` | item whose grants the draft checks |
 | `--keep-threads` | leave unresolved threads open |
+| `--sha` | reviewed head SHA from the draft, required to apply an approval |
 | `--unapprove` | withdraw your approval |
 
 ### Merge request writes
@@ -1206,7 +1207,7 @@ taskdock mr merge REF [--squash] [--delete-source-branch] --apply [--item ID] [-
 Approve and resolve review threads, or withdraw approval (human only) (refuses without --apply).
 
 ```text
-taskdock mr approve REF [--unapprove | --keep-threads] --apply [--item ID] [--approved WORDS]
+taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] --apply [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1215,6 +1216,7 @@ taskdock mr approve REF [--unapprove | --keep-threads] --apply [--item ID] [--ap
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--keep-threads` | leave unresolved threads open |
+| `--sha` | reviewed head SHA from the draft, required to apply an approval |
 | `--unapprove` | withdraw your approval |
 
 ### Ticket drafts
@@ -2034,11 +2036,12 @@ GitLab would run it as a quick action (`/merge`, `/approve`, `/close`), outside 
 
 ```sh
 taskdock mr draft approve 'group/project!12'
-taskdock mr approve 'group/project!12' --apply
+taskdock mr approve 'group/project!12' --sha REVIEWED_SHA --apply
 ```
 
-The draft lists unresolved review threads. The apply command requires the human identity
-from `:user :by` via `--by` or `TASKDOCK_BY`. Agents can draft an approval and ask the user
+The draft shows the head SHA and lists unresolved review threads. Pass the SHA you reviewed
+as `--sha`. If the head changed, review the new head before approving. The apply command
+requires the human identity from `:user :by` via `--by` or `TASKDOCK_BY`. Agents can draft an approval and ask the user
 to run the apply command. Approval happens first, then taskdock resolves the listed threads.
 If resolution fails, the approval stands and the command exits nonzero and reports the
 threads still open. Use `--keep-threads` to leave threads open. Use `--unapprove` to withdraw

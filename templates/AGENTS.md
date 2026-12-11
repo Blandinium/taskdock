@@ -180,7 +180,8 @@ Push the branch before `mr open`. `mr merge` refuses unless the merge request is
 checks pass and its approvals are in. Never run `mr approve`: approving is the user's
 (`approve-mr` is forbidden). Show them `taskdock mr draft approve REF`, then ask them to
 run `{{approve-command}}` themselves (in Claude Code, `! {{approve-command}}`).
-Replace `REF` with the actual ref and, if shown, `<your id>` with the user's
+Replace `REF` with the actual ref, `REVIEWED_SHA` with the head from the draft the user
+reviewed, and, if shown, `<your id>` with the user's
 configured `:user :by` from `config.edn`.
 
 ## Locks outside an item

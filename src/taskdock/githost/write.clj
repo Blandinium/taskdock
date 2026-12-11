@@ -80,7 +80,7 @@
   (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
         thread (when (#{:reply :resolve} op) (cmd/arg! ctx 1 "THREAD"))
         text (when (#{:note :reply} op) (writes/text-input! ctx))
-        {:keys [url title]} (live! adapter :mr-info ref)
+        {:keys [url title] :as mr} (live! adapter :mr-info ref)
         _ (when-not (same-host? ref url)
             (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         ;; A GitHub mutation takes a global thread ID, so verify membership on the selected PR.
@@ -95,6 +95,7 @@
     (when (and (= :resolve op) (nil? (:resolved target)))
       (u/fail! u/exit-error "the selected thread cannot be resolved"))
     (cond-> {:op op :ref ref :title title :url url}
+      (= :approve op) (assoc :sha (:sha (meta mr)))
       thread (assoc :thread thread)
       (some? text) (assoc :text text)
       (= :resolve op) (assoc :before (:resolved target) :after desired
@@ -116,21 +117,32 @@
 
 (defn- review-plan!
   "Select the review event, host fallback, or threads to resolve after approval."
-  [adapter op {:keys [opts] :as ctx}]
-  (let [{:keys [comment request-changes unapprove keep-threads]} opts]
+  [adapter op apply? {:keys [opts] :as ctx}]
+  (let [{:keys [comment request-changes unapprove keep-threads]} opts
+        expected (when (contains? opts :sha) (cmd/opt! ctx :sha))]
     (when (and (= :review op) (= (boolean comment) (boolean request-changes)))
       (u/fail! u/exit-error "give exactly one of --comment and --request-changes"))
     (when (and unapprove keep-threads)
       (u/fail! u/exit-error "give either --unapprove or --keep-threads"))
-    (let [{:keys [ref] :as plan} (comment-plan! adapter op ctx)]
+    (when (and unapprove expected)
+      (u/fail! u/exit-error "--sha is only for approving"))
+    (when (and (= :approve op) apply? (not unapprove) (nil? expected))
+      (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft approve"))
+    (let [{:keys [ref sha] :as plan} (comment-plan! adapter op ctx)]
       (case op
         :review (let [text (writes/text-input! ctx)
                       supported? (:request-changes-supported? adapter)]
                   (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
                          :note-only (boolean (and request-changes supported? (not (supported?))))))
-        :approve (cond-> (assoc plan :unapprove (boolean unapprove))
-                   (not (or unapprove keep-threads))
-                   (assoc :threads (open-thread-ids adapter ref)))))))
+        :approve (if unapprove
+                   (-> plan (dissoc :sha) (assoc :unapprove true))
+                   (do
+                     (when (str/blank? sha)
+                       (u/fail! u/exit-error "the merge request head SHA is unavailable"))
+                     (when (and expected (not= expected sha))
+                       (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
+                     (cond-> (assoc plan :unapprove false)
+                       (not keep-threads) (assoc :threads (open-thread-ids adapter ref)))))))))
 
 (defn- resolution
   "Render the boolean resolution state."
@@ -186,6 +198,7 @@
                                  (when note-only " (request changes unavailable; post as a note)")
                                  "\n" text)
                     :approve (str (if unapprove "\nWithdraw approval" "\nApprove")
+                                  (when-not unapprove (str "\nHead: " (:sha plan)))
                                   (when (some? threads)
                                     (str "\nResolve threads: " (if (seq threads) (str/join ", " threads) "none"))))
                     (str "\nComment:\n" text))
@@ -310,6 +323,8 @@
                  (if user-by
                    (str "Ask the user to run this themselves: taskdock mr approve "
                         (u/shell-quote ref) " --apply --by " (u/shell-quote user-by)
+                        (when-not (get-in ctx [:opts :unapprove])
+                          (str " --sha " (u/shell-quote (or (get-in ctx [:opts :sha]) "REVIEWED_SHA"))))
                         (when (get-in ctx [:opts :unapprove]) " --unapprove")
                         (when (get-in ctx [:opts :keep-threads]) " --keep-threads"))
                    ":user :by is not set in config.edn. Ask the user to set it before approving."))))))
@@ -340,7 +355,7 @@
         plan (cond
                fields? (field-plan! adapter op ctx)
                (= :merge op) (merge-plan! adapter ctx)
-               (#{:review :approve} op) (review-plan! adapter op ctx)
+               (#{:review :approve} op) (review-plan! adapter op apply? ctx)
                :else (comment-plan! adapter op ctx))
         ;; Check comment text and a new description alike: GitLab runs quick actions in both.
         _ (when-let [validate (:validate-text adapter)]

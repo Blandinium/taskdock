@@ -33,13 +33,15 @@
   "One GitHub pull request (from the pulls API) as the map `:mr-info`
   returns (see taskdock.githost.core)."
   [pr]
-  {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
-   :state (cond (:merged_at pr) :merged (= "closed" (:state pr)) :closed :else :opened)
-   :merged-at (:merged_at pr)
-   :title (:title pr)
-   :url (:html_url pr)
-   :draft (boolean (:draft pr))
-   :updated (:updated_at pr)})
+  (with-meta
+    {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
+     :state (cond (:merged_at pr) :merged (= "closed" (:state pr)) :closed :else :opened)
+     :merged-at (:merged_at pr)
+     :title (:title pr)
+     :url (:html_url pr)
+     :draft (boolean (:draft pr))
+     :updated (:updated_at pr)}
+    {:sha (get-in pr [:head :sha])}))
 
 (defn- graphql!
   "Run GraphQL against GitHub or GitHub Enterprise, keeping variables out of errors."
@@ -258,9 +260,11 @@
 
 (defn- submit-review!
   "Submit a review immediately using GitHub's review event."
-  [c parsed event text]
+  [c parsed event text sha]
   (select-keys (http/json! c {:method :post :path (review-path parsed)
-                            :body (cond-> {:event event} text (assoc :body text))
+                            :body (cond-> {:event event}
+                                    text (assoc :body text)
+                                    sha (assoc :commit_id sha))
                             :omit-error-detail? true}) [:id]))
 
 (defn- merge-options
@@ -297,7 +301,7 @@
 
 (defn- apply-write!
   "Use the issues API for a conversation note and GraphQL for review threads."
-  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove] :as plan}]
+  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove sha] :as plan}]
   (case op
     :merge (merge! c repo num plan)
     :note (select-keys (http/json! c {:method :post
@@ -307,7 +311,7 @@
     :reply (mutation-id! c "addPullRequestReviewThreadReply"
                              "AddPullRequestReviewThreadReplyInput" :comment
                              {:pullRequestReviewThreadId thread :body text})
-    :review (submit-review! c parsed event text)
+    :review (submit-review! c parsed event text nil)
     :approve (if unapprove
                (loop [[review & more] (own-approvals c parsed) dismissed []]
                  (if review
@@ -323,7 +327,12 @@
                        {:dismissed dismissed :review-error error}
                        (recur more (conj dismissed (:id review)))))
                    {:dismissed dismissed}))
-               (submit-review! c parsed "APPROVE" nil))
+               (do
+                 ;; GitHub can accept reviews on older commits. Check the head again
+                 ;; after planning, and keep the request pinned if a push races the check.
+                 (when-not (= sha (get-in (rest-pull c parsed) [:head :sha]))
+                   (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
+                 (submit-review! c parsed "APPROVE" nil sha)))
     :resolve (let [[mutation input] (if after
                                      ["resolveReviewThread" "ResolveReviewThreadInput"]
                                      ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
@@ -356,7 +365,7 @@
                         note (http/json! @c {:path (str "/repos/" repo "/issues/comments/" (http/enc id))
                                              :omit-error-detail? true})]
                     {:id (:id note) :text (:body note)}))
-     :verify-review (fn [{:keys [ref event text unapprove]} {:keys [id]}]
+     :verify-review (fn [{:keys [ref event text unapprove sha]} {:keys [id]}]
                       (let [parsed (parse-ref ref)]
                         (if unapprove
                           (empty? (own-approvals @c parsed))
@@ -364,6 +373,7 @@
                             (let [review (http/json! @c {:path (str (review-path parsed) "/" id)
                                                         :omit-error-detail? true})]
                               (and (= id (:id review))
+                                   (or (nil? sha) (= sha (:commit_id review)))
                                    (= (case event "COMMENT" "COMMENTED"
                                                   "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVED")
                                       (:state review))

@@ -58,7 +58,8 @@
            :approval (gate-list (:approval g))
            :forbidden (gate-list (:forbidden g))
            :approve-command (str "taskdock mr approve REF --apply --by "
-                                 (or (some-> (get-in cfg [:user :by]) u/shell-quote) "<your id>"))
+                                 (or (some-> (get-in cfg [:user :by]) u/shell-quote) "<your id>")
+                                 " --sha REVIEWED_SHA")
            :agents (agents/agents-table cfg)
            :done-at (case (:done-at cfg)
                       :mr-open "Code work is done when its merge request is open, not when it merges. Review remarks are new work."
