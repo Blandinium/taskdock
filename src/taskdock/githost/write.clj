@@ -10,8 +10,8 @@
 
 (defn- live!
   "Read fresh adapter data and report a missing or invalid MR."
-  [adapter operation ref]
-  (let [result ((operation adapter) ref)]
+  [adapter operation ref & args]
+  (let [result (apply (operation adapter) ref args)]
     (cond
       (:error result) (u/fail! u/exit-error (:error result))
       (:missing result) (u/fail! u/exit-error (str "merge request not found: " ref))
@@ -115,6 +115,27 @@
   (into [] (comp (filter #(false? (:resolved %))) (map (comp str :id)))
         (live! adapter :mr-threads ref)))
 
+(defn- require-reviewed-head!
+  "Reject approval when the live head differs from the reviewed SHA."
+  [expected sha]
+  (when (and expected (not= expected sha))
+    (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving")))
+
+(defn- approval-plan!
+  "Plan approval and resolution independently, using the authenticated reviewer's state."
+  [adapter {:keys [ref sha] :as plan} {:keys [unapprove keep-threads]} expected]
+  (when-not unapprove
+    (when (str/blank? sha)
+      (u/fail! u/exit-error "the merge request head SHA is unavailable"))
+    (require-reviewed-head! expected sha))
+  (let [{:keys [approved? approved-head?]} (live! adapter :own-approval ref sha)]
+    (if unapprove
+      (assoc (dissoc plan :sha) :unapprove true :noop? (not approved?))
+      (let [threads (when-not keep-threads (open-thread-ids adapter ref))]
+        (cond-> (assoc plan :unapprove false :already-approved approved-head?
+                      :noop? (and approved-head? (empty? threads)))
+          (some? threads) (assoc :threads threads))))))
+
 (defn- review-plan!
   "Select the review event, host fallback, or threads to resolve after approval."
   [adapter op apply? {:keys [opts] :as ctx}]
@@ -128,21 +149,13 @@
       (u/fail! u/exit-error "--sha is only for approving"))
     (when (and (= :approve op) apply? (not unapprove) (nil? expected))
       (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft approve"))
-    (let [{:keys [ref sha] :as plan} (comment-plan! adapter op ctx)]
+    (let [plan (comment-plan! adapter op ctx)]
       (case op
         :review (let [text (writes/text-input! ctx)
                       supported? (:request-changes-supported? adapter)]
                   (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
                          :note-only (boolean (and request-changes supported? (not (supported?))))))
-        :approve (if unapprove
-                   (-> plan (dissoc :sha) (assoc :unapprove true))
-                   (do
-                     (when (str/blank? sha)
-                       (u/fail! u/exit-error "the merge request head SHA is unavailable"))
-                     (when (and expected (not= expected sha))
-                       (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
-                     (cond-> (assoc plan :unapprove false)
-                       (not keep-threads) (assoc :threads (open-thread-ids adapter ref)))))))))
+        :approve (approval-plan! adapter plan opts expected)))))
 
 (defn- resolution
   "Render the boolean resolution state."
@@ -180,11 +193,14 @@
 
 (defn- draft
   "Show the intended change and gate status, or report a no-op."
-  [{:keys [op ref title thread before after text noop? event note-only unapprove threads] :as plan} checks]
+  [{:keys [op ref title thread before after text noop? event note-only unapprove threads already-approved] :as plan} checks]
   (let [{:keys [gate granted forbidden]} (first checks)]
     {:text (if noop?
-             (if (= :edit op)
-               (str ref " already has the requested fields. Nothing to do.")
+             (case op
+               :edit (str ref " already has the requested fields. Nothing to do.")
+               :approve (if unapprove
+                          (str ref ": nothing to withdraw")
+                          (str ref " already approved.\nHead: " (:sha plan)))
                (str ref " " thread " already " (resolution after) ". Nothing to do."))
              (str "Draft\n" (when ref (str ref " — " title))
                   (when thread (str "\nThread: " thread))
@@ -197,7 +213,9 @@
                     :review (str "\nReview: " event
                                  (when note-only " (request changes unavailable; post as a note)")
                                  "\n" text)
-                    :approve (str (if unapprove "\nWithdraw approval" "\nApprove")
+                    :approve (str (cond unapprove "\nWithdraw approval"
+                                        already-approved "\nAlready approved"
+                                        :else "\nApprove")
                                   (when-not unapprove (str "\nHead: " (:sha plan)))
                                   (when (some? threads)
                                     (str "\nResolve threads: " (if (seq threads) (str/join ", " threads) "none"))))
@@ -291,8 +309,13 @@
 
 (defn- approve-and-resolve!
   "Apply and verify approval first, then attempt each planned thread and report partial results."
-  [{:keys [host] :as env} by it checks {:keys [ref threads] :as plan}]
-  (let [result (apply-plan! env by it nil checks plan)]
+  [{:keys [host] :as env} by it checks {:keys [ref threads sha already-approved] :as plan}]
+  (let [result (if already-approved
+                 (do
+                   ;; There is no approval write to check the SHA when only resolving threads.
+                   (require-reviewed-head! sha (:sha (meta (live! host :mr-info ref))))
+                   {:text (str ref " already approved") :data {:op :approve :ref ref}})
+                 (apply-plan! env by it nil checks plan))]
     (if (seq threads)
       (let [failed (filterv (fn [id]
                               (try
@@ -367,7 +390,7 @@
                                                :else :mr-comment)])
         checks (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved)]
     (cond
-      (and approval? apply?) (approve-and-resolve! env by it
+      (and approval? apply? (not (:noop? plan))) (approve-and-resolve! env by it
                                                    [{:gate :approve-mr :basis :human :granted true}] plan)
       (and apply? (not (:noop? plan))) (apply-plan! env by it approved checks plan)
       :else (draft plan checks))))

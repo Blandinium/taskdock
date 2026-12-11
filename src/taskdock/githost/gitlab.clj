@@ -71,6 +71,14 @@
     (catch Exception e
       (when-not (#{403 404} (http/status-of e)) (throw e)))))
 
+(defn- own-approval
+  "Read the authenticated user's approval independently of the MR's approval rules."
+  [c path]
+  (let [approved (:user_has_approved (http/json! c {:path (str path "/approvals")}))]
+    (when-not (boolean? approved)
+      (u/fail! u/exit-error "GitLab did not report the authenticated user's approval"))
+    approved))
+
 (defn- detail
   "Normalize the detailed MR response and its approvals."
   [c path]
@@ -319,6 +327,9 @@
                        (when (re-find draft-prefix title)
                          (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))
      :mr-detail (fn [ref] (fetch cfg ref #(detail @c %)))
+     :own-approval (fn [ref _sha]
+                     (fetch cfg ref #(let [approved (own-approval @c %)]
+                                       {:approved? approved :approved-head? approved})))
      :merge-options (fn [ref detail opts] (merge-options @c cfg ref detail opts))
      :mr-threads (fn [ref]
                    (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
@@ -337,8 +348,7 @@
      :verify-review (fn [{:keys [op ref event unapprove]} {:keys [note-only review-error]}]
                       (let [parsed (parse-ref cfg ref)]
                         (if (= :approve op)
-                          (= (not unapprove)
-                             (:user_has_approved (http/json! @c {:path (str (mr-path parsed) "/approvals")})))
+                          (= (not unapprove) (own-approval @c (mr-path parsed)))
                           (or note-only review-error (= event "COMMENT") (changes-requested? @c parsed)))))
      :read-note (fn [ref id]
                   (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))

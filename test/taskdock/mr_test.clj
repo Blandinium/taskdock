@@ -351,12 +351,12 @@
                                               {:nodes (if (:requested @state) [{:id "alice"}] [])
                                                :pageInfo {:hasNextPage false}}}}}}]))
     (and (= method :post) (str/ends-with? uri "/approve"))
-    (if (and (not (:move-on-approve @state)) (= merge-head (:sha json)))
+    (if (and (not (:approved @state)) (not (:move-on-approve @state)) (= merge-head (:sha json)))
       (do (swap! state assoc :approved true) [201 {}])
       [409 {}])
     (and (= method :post) (str/ends-with? uri "/unapprove"))
     (do (swap! state assoc :approved false) [201 {}])
-    (str/ends-with? uri "/approvals") [200 {:user_has_approved (:approved @state)}]
+    (str/ends-with? uri "/approvals") [200 {:user_has_approved (boolean (:approved @state))}]
     (and (:fail-resolve @state) (= method :put)) [403 {}]
     :else (gitlab-writes state req)))
 
@@ -453,9 +453,27 @@
             (is (zero? (:exit (approve "--keep-threads"))))
             (is (false? (:resolved @state)))
             (is (approval?))
+            (let [start (count @(:requests srv))
+                  result (approve)
+                  writes (filter remote-write? (drop start @(:requests srv)))]
+              (is (zero? (:exit result)) (:err result))
+              (is (= (str ref " already approved; resolved " thread) (:out result)))
+              (is (= [(if (= :gitlab adapter) :put :post)] (mapv :method writes)))
+              (is (:resolved @state)))
+            (swap! state assoc :resolved false)
+            (when (= :github adapter)
+              (swap! state assoc-in [:review :commit_id] (apply str (repeat 40 "a")))
+              (is (zero? (:exit (approve "--keep-threads"))))
+              (is (= merge-head (get-in @state [:review :commit_id]))))
             (is (zero? (:exit (human "mr" "approve" ref "--apply" "--unapprove"))))
             (is (false? (:resolved @state)))
             (is (false? (approval?)))
+            (let [start (count @(:requests srv))]
+              (doseq [args [["draft" "approve" ref "--unapprove"] ["approve" ref "--unapprove" "--apply"]]]
+                (let [result (apply human "mr" args)]
+                  (is (zero? (:exit result)) (:err result))
+                  (is (= (str ref ": nothing to withdraw") (:out result)))))
+              (is (empty? (filter remote-write? (drop start @(:requests srv))))))
             (let [start (count @(:requests srv))
                   result (approve)
                   writes (filter remote-write? (drop start @(:requests srv)))]

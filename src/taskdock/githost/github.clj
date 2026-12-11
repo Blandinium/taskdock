@@ -353,6 +353,11 @@
                                        :target (get-in pr [:base :ref])))))
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
+     :own-approval (fn [ref sha]
+                     (fetch ref #(let [reviews (own-approvals @c %)]
+                                   {:approved? (boolean (seq reviews))
+                                    :approved-head? (boolean (some (fn [review] (= sha (:commit_id review)))
+                                                                   reviews))})))
      :merge-options merge-options
      :mr-threads (fn [ref] (fetch ref #(threads @c %)))
      :apply-write (fn [{:keys [op ref] :as plan}]
