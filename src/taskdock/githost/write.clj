@@ -181,7 +181,9 @@
                                             (or checks "unknown")))
       (not approved?) (u/fail! u/exit-error "required approvals are missing or could not be confirmed")
       (not ready?) (u/fail! u/exit-error (str "the host has not confirmed merge readiness: "
-                                             (or readiness-status mergeability "unknown")))
+                                             (or readiness-status mergeability "unknown")
+                                             (when (= "UNKNOWN" readiness-status)
+                                               ". Retry shortly.")))
       (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
     (require-reviewed-head! expected sha "merging")
     (merge {:op :merge :ref ref :url url :title title :sha sha}

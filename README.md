@@ -2055,6 +2055,10 @@ threads still open. Use `--keep-threads` to leave threads open. Use `--unapprove
 your approval without resolving threads. On GitHub, withdrawal uses the review dismissal API
 and requires permission to dismiss your approving reviews.
 
+GitLab reports whether you’ve approved the MR, but omits the commit you approved.
+If the project keeps approvals after a push, `mr draft approve` can show “already approved”
+beside the current head SHA even when you approved an earlier commit.
+
 #### Merging merge requests
 
 ```sh

@@ -208,7 +208,8 @@
   "Serve live readiness and accept a merge only when its SHA still matches the head."
   [adapter state {:keys [uri method json]}]
   (let [{:keys [closed draft checks approvals conflicts unknown-head head moved merged
-                branch-moved unverified pipeline-sha pipeline-ref pipeline-parents]} @state
+                branch-moved unverified pipeline-sha pipeline-ref pipeline-parents
+                mergeable merge-status]} @state
         sha (when-not unknown-head (or head merge-head))
         gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
         github-path "/api/v3/repos/owner/repo/pulls/12"]
@@ -253,8 +254,8 @@
                                   :statusCheckRollup {:state (some-> checks str/upper-case)}
                                   :reviewDecision (if approvals "APPROVED" "REVIEW_REQUIRED")
                                   :latestOpinionatedReviews {:nodes [{:state "APPROVED"}]}
-                                  :mergeable (if conflicts "CONFLICTING" "MERGEABLE")
-                                  :mergeStateStatus (if conflicts "DIRTY" "CLEAN")}}}}]
+                                  :mergeable (if conflicts "CONFLICTING" (or mergeable "MERGEABLE"))
+                                  :mergeStateStatus (if conflicts "DIRTY" (or merge-status "CLEAN"))}}}}]
 
       :else [404 {}])))
 
@@ -288,6 +289,12 @@
               (doseq [result [(cli "draft" "merge" ref) (apply!)]]
                 (is (= 1 (:exit result)) (pr-str [adapter condition result]))
                 (is (str/includes? (:err result) reason) (:err result))))
+            (when (= :github adapter)
+              (doseq [field [:mergeable :merge-status]]
+                (reset! state (assoc ready field "UNKNOWN"))
+                (doseq [result [(cli "draft" "merge" ref) (apply!)]]
+                  (is (= 1 (:exit result)))
+                  (is (str/includes? (:err result) "UNKNOWN. Retry shortly.")))))
             (when (= :gitlab adapter)
               (reset! state (assoc ready :pipeline-sha "previous-head"))
               (is (str/includes? (:err (apply!)) "pipeline does not match"))

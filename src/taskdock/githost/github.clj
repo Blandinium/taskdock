@@ -118,7 +118,9 @@
                                        (zero? (or required 0))))
                    :ready? (and (= "MERGEABLE" (:mergeable pr))
                                 (#{"CLEAN" "HAS_HOOKS"} (:mergeStateStatus pr)))
-                   :readiness-status (:mergeStateStatus pr)
+                   :readiness-status (if (= "UNKNOWN" (:mergeable pr))
+                                       "UNKNOWN"
+                                       (:mergeStateStatus pr))
                    :source-repo (get-in pr [:headRepository :id])
                    :host-deletes-branch? (and (false? (:isCrossRepository pr))
                                               (true? (get-in pr [:baseRepository :deleteBranchOnMerge])))}})))))
