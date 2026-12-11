@@ -179,8 +179,9 @@ taskdock mr note REF --text-file F --item ITEM --apply                # the writ
 Push the branch before `mr open`. `mr merge` refuses unless the merge request is ready, its
 checks pass and its approvals are in. Never run `mr approve`: approving is the user's
 (`approve-mr` is forbidden). Show them `taskdock mr draft approve REF`, then ask them to
-run `{{approve-command}}` themselves, with the actual ref
-(in Claude Code: `! {{approve-command}}`). It runs only as the user's own id.
+run `{{approve-command}}` themselves (in Claude Code, `! {{approve-command}}`).
+Replace `REF` with the actual ref and, if shown, `<your id>` with the user's
+configured `:user :by` from `config.edn`.
 
 ## Locks outside an item
 

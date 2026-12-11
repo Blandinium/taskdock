@@ -303,14 +303,16 @@
 (defn- require-human!
   "Give agents the shell command to pass along, without contacting the host."
   [ws by ctx]
-  (when-not (and by (= by (get-in ws [:config :user :by])))
-    (let [ref (cmd/arg! ctx 0 "REF")
-          quoted (if (re-matches #"[A-Za-z0-9_./:@%+-]+" ref)
-                   ref (str "'" (str/replace ref "'" "'\\''") "'"))]
-      (u/fail! u/exit-error
-               (str "Ask the user to run this themselves: taskdock mr approve " quoted " --apply"
-                    (when (get-in ctx [:opts :unapprove]) " --unapprove")
-                    (when (get-in ctx [:opts :keep-threads]) " --keep-threads"))))))
+  (let [user-by (get-in ws [:config :user :by])]
+    (when-not (and by (= by user-by))
+      (let [ref (cmd/arg! ctx 0 "REF")]
+        (u/fail! u/exit-error
+                 (if user-by
+                   (str "Ask the user to run this themselves: taskdock mr approve "
+                        (u/shell-quote ref) " --apply --by " (u/shell-quote user-by)
+                        (when (get-in ctx [:opts :unapprove]) " --unapprove")
+                        (when (get-in ctx [:opts :keep-threads]) " --keep-threads"))
+                   ":user :by is not set in config.edn. Ask the user to set it before approving."))))))
 
 (defn run-write
   "Plan an MR write. Draft mode only reads live data."

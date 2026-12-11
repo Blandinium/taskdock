@@ -8,6 +8,23 @@
 
 (def ^:private date "2026-12-11T12:00:00Z")
 
+(deftest approval-handoff
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:user {:by "alice"}}})
+          args ["--root" root "mr" "approve" "group/project!12" "--apply"
+                "--unapprove" "--keep-threads"]
+          result (tu/result (apply tu/spawn (assoc (tu/env) "TASKDOCK_BY" "") args))]
+      (is (= 1 (:exit result)))
+      (is (= (str "taskdock: Ask the user to run this themselves: "
+                  "taskdock mr approve 'group/project!12' --apply --by alice"
+                  " --unapprove --keep-threads")
+             (:err result))))
+    (let [root (tu/make-ws {:config {:user {}}})
+          result (run-cli "--root" root "--by" "agent" "mr" "approve" "group/project!12" "--apply")]
+      (is (= 1 (:exit result)))
+      (is (= "taskdock: :user :by is not set in config.edn. Ask the user to set it before approving."
+             (:err result))))))
+
 (defn- gitlab
   "GitLab detail, approvals and two pages of discussions."
   [{:keys [uri query]}]
@@ -378,7 +395,7 @@
               (is (= 1 (:exit refused)))
               (is (str/includes? (:err refused) (str "taskdock mr approve "
                                                      (if (= :gitlab adapter) (str "'" ref "'") ref)
-                                                     " --apply")))
+                                                     " --apply --by alice")))
               (is (empty? @(:requests srv))))
             (let [draft (as-json (agent "mr" "draft" "approve" ref "--json"))]
               (is (= [thread] (get-in draft [:changes 0 :threads])))

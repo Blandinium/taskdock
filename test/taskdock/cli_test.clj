@@ -284,7 +284,8 @@
       (testing "out of date from config change: doctor warns, --fix leaves it alone, refresh diffs then applies"
         (let [cfile (str (fs/path root "config.edn"))
               before (slurp agents-path)]
-          (spit cfile (pr-str (assoc (read-string (slurp cfile)) :done-at :mr-merged)))
+          (spit cfile (pr-str (assoc (read-string (slurp cfile))
+                                   :done-at :mr-merged :user {:by "alice"})))
           (let [doc (run-cli "doctor" "--root" root)]
             (is (zero? (:exit doc)) "warning only, not error")
             (is (str/includes? (:out doc) "warn: AGENTS.md differs"))
@@ -299,6 +300,7 @@
             (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
             (is (str/includes? (:out ref) "-Code work is done when its merge request is open"))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
+            (is (str/includes? (:out ref) "taskdock mr approve REF --apply --by alice"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
             (is (= before (slurp agents-path)) "refresh without --apply writes nothing"))
           (let [app (run-cli "refresh" "--root" root "--apply")]
@@ -307,6 +309,12 @@
             (is (str/includes? (slurp agents-path) "when its merge request is merged.")))
           (is (zero? (:exit (run-cli "refresh" "--root" root))))
           (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
+
+      (testing "refresh shows a placeholder when the user has no configured id"
+        (let [root (tu/make-ws {:config {:user {}}})
+              ref (run-cli "refresh" "--root" root)]
+          (is (zero? (:exit ref)))
+          (is (str/includes? (:out ref) "taskdock mr approve REF --apply --by <your id>"))))
 
       (testing "hand-edited files and missing file"
         (let [orig-agents (slurp agents-path)

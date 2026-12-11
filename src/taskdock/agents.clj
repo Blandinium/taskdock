@@ -172,9 +172,6 @@
   [a prompt]
   (vec (concat (:cmd a) (if-let [f (:prompt-flag a)] [f prompt] [prompt]))))
 
-(defn- shell-quote [s]
-  (if (re-matches #"[A-Za-z0-9_./=:@%+-]+" s) s (str "'" (str/replace s "'" "'\\''") "'")))
-
 (defn- launcher
   "How to start the windows: :tmux (Linux, macOS), :wt (Windows Terminal) or :print.
   TASKDOCK_SPAWN overrides it (tests use `print`)."
@@ -228,5 +225,5 @@
       ;; No tmux and no wt: print the command for each session, to run by hand.
       (concat ["Start each session yourself (no tmux or Windows Terminal in use):"]
               (for [w names]
-                (str "# " w "\n" (str/join " " (map (fn [[k v]] (str k "=" (shell-quote v))) ws-env))
-                     " " (str/join " " (map shell-quote argv))))))))
+                (str "# " w "\n" (str/join " " (map (fn [[k v]] (str k "=" (u/shell-quote v))) ws-env))
+                     " " (str/join " " (map u/shell-quote argv))))))))
