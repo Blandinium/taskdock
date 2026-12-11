@@ -80,6 +80,34 @@
       (is (= 1 (:exit (run-cli "claim" "--start" "--wait" "--root" root "--by" "s-2"))) "--wait needs an ID")
       (is (= 2 (:exit (run-cli "claim" "--start" "--root" root "--by" "s-2"))) "nothing ready and free"))))
 
+(deftest stale-claim-start-leaves-new-claim-alone
+  (tu/with-isolated-config
+    (doseq [resource-stays-held? [true false]]
+      (testing (if resource-stays-held? "rollback" "phase write after taking the resource")
+        (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+              id (add! root "a" "--resources" "staging-1")
+              alice ["--root" root "--by" "alice"]
+              holder ["--root" root "--by" "other-1"]
+              take! lock/take!
+              reclaimed (atom nil)]
+          (is (zero? (:exit (apply run-cli "lock" "take" "staging-1" holder))))
+          (with-redefs [u/stamp-str (constantly "2026-12-11 10:00")
+                        lock/take! (fn [& args]
+                                     ;; The original claim is on disk, but its resource result
+                                     ;; has yet to be determined.
+                                     (is (zero? (:exit (apply run-cli "release" id alice))))
+                                     (is (zero? (:exit (apply run-cli "claim" id alice))))
+                                     (reset! reclaimed (item-text root id))
+                                     (when-not resource-stays-held?
+                                       (is (zero? (:exit (apply run-cli "lock" "release" "staging-1" holder)))))
+                                     (apply take! args))]
+            (let [r (apply run-cli "claim" id "--start" alice)]
+              (is (= 3 (:exit r)) (:err r))
+              (is (str/includes? (:err r) "is no longer held by this claim"))))
+          (is (fs/exists? (fs/path root "in-progress" (str id ".md"))))
+          (is (= @reclaimed (item-text root id)))
+          (is (= (if resource-stays-held? ["staging-1"] []) (locks root))))))))
+
 (deftest claim-start-error-gives-back-item
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})

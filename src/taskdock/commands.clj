@@ -275,10 +275,12 @@
 
 
 (defn- claim-update
-  "The rewrite after a claim: `Claimed: by, stamp`. No phase: the item shows under NEEDS YOU
+  "The rewrite after a claim: `Claimed: by, stamp, uuid`. No phase: the item shows under NEEDS YOU
   only once the agent runs `ask`."
   [by]
-  (fn [doc] (item/set-field doc "Claimed" (str by ", " (u/stamp-str)))))
+  (fn [doc]
+    ;; The same session can release and reclaim the item within the same minute.
+    (item/set-field doc "Claimed" (str by ", " (u/stamp-str) ", " (random-uuid)))))
 
 (defn- claim-one! [ws id by]
   (files/transition! ws id {:from #{:open} :to :in-progress :verb "claim" :update (claim-update by)}))

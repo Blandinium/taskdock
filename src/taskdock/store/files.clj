@@ -90,8 +90,8 @@
      :needs (when-not (u/no-value? (f "Needs from the user")) (f "Needs from the user"))
      :done-when (f "Done when")
      :related (f "Related")
-     ;; `Claimed:` and `Phase:` are `value, stamp[: note]`; the part before the first comma is
-     ;; the session (or phase name), the whole line is kept for display.
+     ;; The part before the first comma is the session or phase name. Keep the full
+     ;; Claimed value for comparing claim identities, including the UUID on new claims.
      :claimed-by (when-not (u/no-value? claimed) (str/trim (first (str/split claimed #","))))
      :claimed claimed
      :phase (when-not (u/no-value? phase) (str/trim (first (str/split phase #","))))
