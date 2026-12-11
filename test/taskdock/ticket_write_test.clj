@@ -39,8 +39,13 @@
 (defn- td [root & args]
   (apply tu/run-cli (concat args ["--root" root "--by" "alice-1"])))
 
-(defn- ticket [root & args]
-  (apply td root "ticket" args))
+(defn- ticket
+  "Run `ticket OP ARGS --apply` as given, and `ticket draft OP ARGS` when args have no --apply:
+  the same arguments make a draft or a write."
+  [root & args]
+  (if (some #{"--apply"} args)
+    (apply td root "ticket" args)
+    (apply td root "ticket" "draft" args)))
 
 (defn- claim [root ref & grants]
   (let [id (tu/add! root "Example item" "--related" ref)]
@@ -62,11 +67,26 @@
     (let [root (tu/make-ws {:config cfg})
           events (atom [])]
       (with-redefs [tickets/adapter (constantly (stub events {}))]
-        (doseq [op ["create" "note" "status" "assign"]]
-          (let [{:keys [exit out]} (ticket root op "-h")]
+        (doseq [op ["create" "note" "edit" "status" "assign"]]
+          (let [{:keys [exit out]} (td root "ticket" op "-h")]
             (is (= 0 exit))
             (is (str/includes? out (str "Usage: taskdock ticket " op)))
-            (is (str/includes? out "--approved"))))
+            (is (str/includes? out "--approved")))
+          (let [{:keys [exit out]} (td root "ticket" "draft" op "-h")]
+            (is (= 0 exit))
+            (is (str/includes? out (str "Usage: taskdock ticket draft " op)))
+            (is (not (str/includes? out "--apply")))
+            (is (not (str/includes? out "--approved")))))
+        (testing "a write without --apply refuses, plans nothing and writes nothing"
+          (let [{:keys [exit err]} (td root "ticket" "note" "#42" "--text" "hello")]
+            (is (= 1 exit))
+            (is (str/includes? err "taskdock ticket draft note")))
+          (is (empty? @events)))
+        (testing "a draft takes no --apply or --approved"
+          (doseq [flag ["--apply" "--approved=yes"]]
+            (let [{:keys [exit err]} (td root "ticket" "draft" "note" "#42" "--text" "hello" flag)]
+              (is (= 1 exit))
+              (is (str/includes? err "unknown flag")))))
         (let [result (binding [*in* (java.io.StringReader. "First line\nSecond line\n")]
                        (ticket root "note" "#42" "--text-file" "-" "--json"))
               draft (json/parse-string (:out result) true)]

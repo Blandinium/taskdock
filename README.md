@@ -308,9 +308,10 @@ Not shown: 9.1 1
 ### Write to a ticket
 
 Five commands write to a ticket: `ticket create`, `ticket edit`, `ticket status`,
-`ticket assign` and `ticket note`. Each works in two steps. Without `--apply` it reads the live ticket and prints
-the exact change as a draft, and writes nothing. With `--apply` it writes, but only when every
-gate the write needs is passed, in one of two ways:
+`ticket assign` and `ticket note`. Each works in two steps, with two commands that take the
+same arguments. `ticket draft VERB` reads the live ticket, prints the exact change as a draft,
+and writes nothing. `ticket VERB --apply` writes; without `--apply` it refuses. It writes only
+when every gate the write needs is passed, in one of two ways:
 
 - `--item ID` names the item the session works on, the item names the ticket, and you granted
   the gate for that item (see [Grants](#grants)); or
@@ -328,7 +329,7 @@ It finds a second bug on the way and drafts a ticket for it. `--related` ends th
 with a `Related:` line, and `--item` adds the new ticket to T1's `Related` once it exists:
 
 ```sh
-$ taskdock ticket create --title "Export drops the last row on empty files" \
+$ taskdock ticket draft create --title "Export drops the last row on empty files" \
     --text "Seen while fixing T1. Exporting an empty file drops the header row." \
     --related PROJ-123 --item T1 --by claude-20261210-1608-a744
 Draft
@@ -360,7 +361,7 @@ The status change is covered by the grant. In Jira a status changes through a wo
 transition; taskdock finds the one that reaches the status you name:
 
 ```sh
-$ taskdock ticket status PROJ-123 "In Review" --item T1 --by claude-20261210-1608-a744
+$ taskdock ticket draft status PROJ-123 "In Review" --item T1 --by claude-20261210-1608-a744
 Draft
 PROJ-123 — Login times out after 30 s
 Status: In Progress -> In Review
@@ -374,7 +375,7 @@ PROJ-123 status: In Review
 the change, so it needs `ticket-note` too:
 
 ```sh
-$ taskdock ticket assign PROJ-123 bob --note "Ready for review: the fix is in server!2701." \
+$ taskdock ticket draft assign PROJ-123 bob --note "Ready for review: the fix is in server!2701." \
     --item T1 --by claude-20261210-1608-a744
 Draft
 PROJ-123 — Login times out after 30 s
@@ -391,7 +392,7 @@ Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=200#comm
 ```
 
 ```sh
-$ taskdock ticket note PROJ-123 --text "Fixed: the session timeout now comes from config." \
+$ taskdock ticket draft note PROJ-123 --text "Fixed: the session timeout now comes from config." \
     --item T1 --by claude-20261210-1608-a744
 Draft
 PROJ-123 — Login times out after 30 s
@@ -529,7 +530,14 @@ so it can finish without stopping. Only grantable gates can be granted: by defau
 ### Drafts
 
 Commands that change something outside the workspace show a draft first and act only with
-`--apply`: the `ticket` commands and `move`. A draft writes nothing and exits 0.
+`--apply`. A draft writes nothing and exits 0.
+
+- A ticket write has its own draft command: `taskdock ticket draft note ...` shows the draft,
+  `taskdock ticket note ... --apply` posts it, and `taskdock ticket note` without `--apply`
+  refuses. Agents' permission rules match the start of a command, and a flag at the end cannot
+  tell a draft from a write. So a rule can allow `taskdock ticket draft` and ask before any
+  other `taskdock ticket` command.
+- `move` shows its draft without `--apply` and moves with it. It changes only your own machine.
 
 ### Blocks
 
@@ -898,19 +906,95 @@ Your open merge requests, with the items that mention them.
 taskdock mrs
 ```
 
-### Ticket writes
+### Ticket drafts
 
-#### `ticket create`
+#### `ticket draft create`
 
-Draft or create a ticket.
+Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--item ID] [--apply] [--approved WORDS]
+taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | do it (else show a draft) |
+| `--item` | item whose grants the draft checks |
+| `--label` | label; repeatable |
+| `--project` | project |
+| `--related` | related ticket ref; repeatable |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+| `--title` | ticket title |
+| `--type` | ticket type |
+
+#### `ticket draft note`
+
+Show the draft of a ticket comment; writes nothing.
+
+```text
+taskdock ticket draft note REF (--text T | --text-file F) [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `ticket draft edit`
+
+Show the draft of a title or description change; writes nothing.
+
+```text
+taskdock ticket draft edit REF [--title T] [--text T | --text-file F] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | the new description, in full |
+| `--text-file` | file with the new description, or - for stdin |
+| `--title` | new ticket title |
+
+#### `ticket draft status`
+
+Show the draft of a status change; writes nothing.
+
+```text
+taskdock ticket draft status REF STATUS [--note T] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--note` | comment to post after the change |
+
+#### `ticket draft assign`
+
+Show the draft of an assignee change; writes nothing.
+
+```text
+taskdock ticket draft assign REF USER [--note T] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--note` | comment to post after the change |
+
+### Ticket writes
+
+#### `ticket create`
+
+Create a ticket (refuses without --apply).
+
+```text
+taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--item ID] --apply [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--label` | label; repeatable |
@@ -923,15 +1007,15 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 
 #### `ticket note`
 
-Draft or post a ticket comment.
+Post a ticket comment (refuses without --apply).
 
 ```text
-taskdock ticket note REF (--text T | --text-file F) [--item ID] [--apply] [--approved WORDS]
+taskdock ticket note REF (--text T | --text-file F) [--item ID] --apply [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | do it (else show a draft) |
+| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--text` | full text |
@@ -939,15 +1023,15 @@ taskdock ticket note REF (--text T | --text-file F) [--item ID] [--apply] [--app
 
 #### `ticket edit`
 
-Draft or replace a ticket's title or description.
+Replace a ticket's title or description (refuses without --apply).
 
 ```text
-taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--apply] [--approved WORDS]
+taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] --apply [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | do it (else show a draft) |
+| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--text` | the new description, in full |
@@ -956,30 +1040,30 @@ taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--a
 
 #### `ticket status`
 
-Draft or change a ticket's status.
+Change a ticket's status (refuses without --apply).
 
 ```text
-taskdock ticket status REF STATUS [--note T] [--item ID] [--apply] [--approved WORDS]
+taskdock ticket status REF STATUS [--note T] [--item ID] --apply [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | do it (else show a draft) |
+| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |
 
 #### `ticket assign`
 
-Draft or change a ticket's assignee.
+Change a ticket's assignee (refuses without --apply).
 
 ```text
-taskdock ticket assign REF USER [--note T] [--item ID] [--apply] [--approved WORDS]
+taskdock ticket assign REF USER [--note T] [--item ID] --apply [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | do it (else show a draft) |
+| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |

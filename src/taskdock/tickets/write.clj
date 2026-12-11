@@ -1,5 +1,10 @@
 (ns taskdock.tickets.write
-  "Ticket write commands: plan and show drafts, check gates, then apply, audit and verify."
+  "Ticket write commands: plan and show drafts, check gates, then apply, audit and verify.
+
+  Each write has two commands that share one plan: `ticket draft <verb>` only shows the draft,
+  `ticket <verb> --apply` writes. They are separate commands, not one command with a flag, because
+  permission rules (Claude Code's, among others) match the start of a command: a rule can allow
+  `taskdock ticket draft` and ask before `taskdock ticket`."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.string :as str]
@@ -217,7 +222,13 @@
                   (when linked (str "\n" (:path linked))))
        :data (cond-> result comment (assoc :comment comment) linked (assoc :path (:path linked)))})))
 
-(defn- run-write [ctx op argc]
+(defn- run-write
+  "Plan op from the command line, then show its draft (mode :draft) or apply it (mode :write)."
+  [ctx op argc mode]
+  ;; Refuse before anything is read or planned: without --apply the write command does nothing.
+  (when (and (= :write mode) (not (:apply (:opts ctx))))
+    (u/fail! u/exit-error (str "ticket " (name op) " writes only with --apply. To see a draft: taskdock ticket draft "
+                               (name op))))
   (let [by (cmd/by! ctx)
         ws (cmd/ws! ctx)
         {:keys [opts args]} ctx
@@ -242,21 +253,36 @@
         plans (cond-> [plan] follow-up (conj follow-up))
         required (when-not (:noop? plan) (mapv (comp op-gate :op) plans))
         checks (gate-checks ws adapter it (:ref req) required approved)]
-    (if (and (:apply opts) (not (:noop? plan)))
+    (if (and (= :write mode) (not (:noop? plan)))
       (apply-ticket! {:ws ws :by by :item it :approved approved :adapter adapter} checks plans)
       (draft plans checks))))
 
-(defn create "Draft or create a ticket, optionally linking it to the current item." [ctx]
-  (run-write ctx :create 0))
+(defn create "Create a ticket (needs --apply), optionally linking it to the current item." [ctx]
+  (run-write ctx :create 0 :write))
 
-(defn note "Draft or post a ticket comment." [ctx]
-  (run-write ctx :note 1))
+(defn note "Post a ticket comment (needs --apply)." [ctx]
+  (run-write ctx :note 1 :write))
 
-(defn edit "Draft or change a ticket's title or description." [ctx]
-  (run-write ctx :edit 1))
+(defn edit "Change a ticket's title or description (needs --apply)." [ctx]
+  (run-write ctx :edit 1 :write))
 
-(defn status "Draft or change a ticket's status." [ctx]
-  (run-write ctx :status 2))
+(defn status "Change a ticket's status (needs --apply)." [ctx]
+  (run-write ctx :status 2 :write))
 
-(defn assign "Draft or change a ticket's assignee." [ctx]
-  (run-write ctx :assign 2))
+(defn assign "Change a ticket's assignee (needs --apply)." [ctx]
+  (run-write ctx :assign 2 :write))
+
+(defn draft-create "Show the draft of a new ticket; writes nothing." [ctx]
+  (run-write ctx :create 0 :draft))
+
+(defn draft-note "Show the draft of a ticket comment; writes nothing." [ctx]
+  (run-write ctx :note 1 :draft))
+
+(defn draft-edit "Show the draft of a title or description change; writes nothing." [ctx]
+  (run-write ctx :edit 1 :draft))
+
+(defn draft-status "Show the draft of a status change; writes nothing." [ctx]
+  (run-write ctx :status 2 :draft))
+
+(defn draft-assign "Show the draft of an assignee change; writes nothing." [ctx]
+  (run-write ctx :assign 2 :draft))

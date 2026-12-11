@@ -61,8 +61,10 @@
 
       :else [404 {:error "not found"}])))
 
-(defn- run-ticket [root op args & options]
-  (apply tu/run-cli (concat ["ticket" op "--by" "redmine-test" "--root" root] args options)))
+(defn- run-ticket
+  "Run `ticket WORDS... ARGS... OPTIONS...`; words is [\"draft\" op] for a draft, [op] for a write."
+  [root words args & options]
+  (apply tu/run-cli (concat ["ticket"] words ["--by" "redmine-test" "--root" root] args options)))
 
 (deftest redmine-writes
   (tu/with-isolated-config
@@ -74,8 +76,8 @@
                                                  :create {:project "proj" :type "Bug"}
                                                  :statuses {"wip" "In Progress"}
                                                  :users {"reviewer" "bob"}}}})
-              draft (fn [op & args] (run-ticket root op args))
-              apply! (fn [op & args] (apply run-ticket root op args approval))
+              draft (fn [op & args] (run-ticket root ["draft" op] args))
+              apply! (fn [op & args] (apply run-ticket root [op] args approval))
               write-count #(count (filter (comp #{:post :put} :method) @(:requests srv)))]
           (testing "create validates the project's trackers and keeps the description verbatim"
             (let [args ["--title" "Example issue" "--text" text]]

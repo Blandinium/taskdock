@@ -129,17 +129,19 @@ does not know. `taskdock tickets` and `taskdock mrs` are overviews for the user.
 only read.
 
 An item may name several tickets, and a ticket several items, so each `ticket` command names
-one ticket. Without `--apply` it writes nothing and prints a draft: show it to the user. Add
-`--apply` only when every gate the draft lists is granted for the item (`--item ITEM`; the grant
-covers only tickets the item names) or with the user's yes for this write, in their words:
-`--approved "..."`.
+one ticket. Each write has two commands with the same arguments. First `taskdock ticket draft
+VERB ...` prints the draft and writes nothing: show it to the user. Then `taskdock ticket VERB
+... --apply` writes; without `--apply` it refuses. Run it only when every gate the draft lists
+is granted for the item (`--item ITEM`; the grant covers only tickets the item names) or with
+the user's yes for this write, in their words: `--approved "..."`.
 
 ```sh
-taskdock ticket create --title T --text-file F --item ITEM   # unrelated bug, or work split off
-taskdock ticket assign REF USER --note "..." --item ITEM     # hand the rest on, or ask for review
-taskdock ticket status REF STATUS --item ITEM                # finished: then post the Result
-taskdock ticket note REF --text-file F --item ITEM
-taskdock ticket edit REF --text-file F --item ITEM           # the description is out of date
+taskdock ticket draft create --title T --text-file F --item ITEM   # unrelated bug, or work split off
+taskdock ticket draft assign REF USER --note "..." --item ITEM     # hand the rest on, or ask for review
+taskdock ticket draft status REF STATUS --item ITEM                # finished: then post the Result
+taskdock ticket draft note REF --text-file F --item ITEM
+taskdock ticket draft edit REF --text-file F --item ITEM           # the description is out of date
+taskdock ticket note REF --text-file F --item ITEM --apply         # the write, same arguments
 ```
 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
@@ -202,10 +204,10 @@ taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--field
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr REF
 taskdock move ID --to WORKSPACE [--apply]
-taskdock ticket create --title T (--text T | --text-file F) [--item ID] [--apply] [--approved W]
-taskdock ticket note REF (--text T | --text-file F)    taskdock ticket status REF STATUS [--note T]
-taskdock ticket edit REF [--title T] [--text-file F]    taskdock ticket assign REF USER [--note T]
-                                             (each: [--item ID] [--apply] [--approved W])
+taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
+taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
+taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
+taskdock ticket VERB ... (same arguments as the draft) --apply [--approved W]
 taskdock refs ID    taskdock tickets    taskdock mrs
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES

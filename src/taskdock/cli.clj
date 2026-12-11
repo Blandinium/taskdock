@@ -44,9 +44,12 @@
 
 (def apply-spec {:apply (b "do it (else show a draft)")})
 
+(def ticket-draft-spec {:item (s "item whose grants the draft checks")})
+
 (def ticket-write-spec
-  (merge apply-spec {:item (s "item for grants and audit")
-                     :approved (s "the user's approval in their words")}))
+  {:apply (b "required: do the write (see the draft first with ticket draft)")
+   :item (s "item for grants and audit")
+   :approved (s "the user's approval in their words")})
 
 (def ticket-text-spec {:text (s "full text") :text-file (s "file with the full text, or - for stdin")})
 
@@ -70,11 +73,53 @@
         lines (agents/spawn ws (keyword (cmd/arg! ctx 0 "AGENT")) n fargs ws-env)]
     {:text (str/join "\n" lines) :data {:agent (cmd/arg! ctx 0 "AGENT") :n n :lines (vec lines)}}))
 
-;; Every command, in help order. :cmd is the words that name it (one or two), :group its help
+;; The five ticket writes. Each verb makes two commands: `ticket draft VERB` shows the draft
+;; and never writes; `ticket VERB --apply` writes. Both take the same arguments, so they share
+;; :args, :spec and the plan; only the write adds --apply and --approved. See taskdock.tickets.write
+;; for why a draft has its own command rather than a flag.
+(def ^:private ticket-verbs
+  [{:verb "create" :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]..."
+    :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
+    :write-desc "create a ticket"
+    :spec (merge ticket-text-spec
+                 {:title (s "ticket title") :project (s "project") :type (s "ticket type")
+                  :label (many "label; repeatable") :related (many "related ticket ref; repeatable")})}
+   {:verb "note" :args "REF (--text T | --text-file F)"
+    :what "a ticket comment" :draft ticket-write/draft-note :write ticket-write/note
+    :write-desc "post a ticket comment" :spec ticket-text-spec}
+   {:verb "edit" :args "REF [--title T] [--text T | --text-file F]"
+    :what "a title or description change" :draft ticket-write/draft-edit :write ticket-write/edit
+    :write-desc "replace a ticket's title or description"
+    :spec (merge ticket-text-spec
+                 {:title (s "new ticket title") :text (s "the new description, in full")
+                  :text-file (s "file with the new description, or - for stdin")})}
+   {:verb "status" :args "REF STATUS [--note T]"
+    :what "a status change" :draft ticket-write/draft-status :write ticket-write/status
+    :write-desc "change a ticket's status" :spec {:note (s "comment to post after the change")}}
+   {:verb "assign" :args "REF USER [--note T]"
+    :what "an assignee change" :draft ticket-write/draft-assign :write ticket-write/assign
+    :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}])
+
+(def ^:private ticket-commands
+  (concat
+   (for [{:keys [verb args what draft spec]} ticket-verbs]
+     {:cmd ["ticket" "draft" verb] :group "Ticket drafts"
+      :usage (str "ticket draft " verb " " args " [--item ID]")
+      :desc (str "show the draft of " what "; writes nothing") :run draft
+      :spec (merge spec ticket-draft-spec)})
+   (for [{:keys [verb args write write-desc spec]} ticket-verbs]
+     {:cmd ["ticket" verb] :group "Ticket writes"
+      :usage (str "ticket " verb " " args " [--item ID] --apply [--approved WORDS]")
+      :desc (str write-desc " (refuses without --apply)") :run write
+      :spec (merge spec ticket-write-spec)})))
+
+;; Every command, in help order. :cmd is the words that name it (one to three), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
 ;; without a workspace (init makes one). :id-arg means its first positional arg is an item id,
 ;; which may pick the workspace (an id with another registered workspace's prefix).
 (def commands
+  (vec
+   (concat
   [;; items: lifecycle
    {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R] [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T] [--done T] [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
     :desc "new open item with a fresh id" :run cmd/add
@@ -144,33 +189,10 @@
    {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
    {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0] [--query Q]" :desc "tickets by version, with the items that cover them"
     :run views/tickets :spec {:versions (s "versions to show, comma list of whole version names as the ticket system has them") :query (s "a native query, instead of :tickets :query")}}
-   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}
-   ;; ticket writes
-   {:cmd ["ticket" "create"] :group "Ticket writes"
-    :usage "ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--item ID] [--apply] [--approved WORDS]"
-    :desc "draft or create a ticket" :run ticket-write/create
-    :spec (merge ticket-write-spec ticket-text-spec
-                 {:title (s "ticket title") :project (s "project") :type (s "ticket type")
-                  :label (many "label; repeatable") :related (many "related ticket ref; repeatable")})}
-   {:cmd ["ticket" "note"] :group "Ticket writes"
-    :usage "ticket note REF (--text T | --text-file F) [--item ID] [--apply] [--approved WORDS]"
-    :desc "draft or post a ticket comment" :run ticket-write/note
-    :spec (merge ticket-write-spec ticket-text-spec)}
-   {:cmd ["ticket" "edit"] :group "Ticket writes"
-    :usage "ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--apply] [--approved WORDS]"
-    :desc "draft or replace a ticket's title or description" :run ticket-write/edit
-    :spec (merge ticket-write-spec ticket-text-spec
-                 {:title (s "new ticket title") :text (s "the new description, in full")
-                  :text-file (s "file with the new description, or - for stdin")})}
-   {:cmd ["ticket" "status"] :group "Ticket writes"
-    :usage "ticket status REF STATUS [--note T] [--item ID] [--apply] [--approved WORDS]"
-    :desc "draft or change a ticket's status" :run ticket-write/status
-    :spec (assoc ticket-write-spec :note (s "comment to post after the change"))}
-   {:cmd ["ticket" "assign"] :group "Ticket writes"
-    :usage "ticket assign REF USER [--note T] [--item ID] [--apply] [--approved WORDS]"
-    :desc "draft or change a ticket's assignee" :run ticket-write/assign
-    :spec (assoc ticket-write-spec :note (s "comment to post after the change"))}
-   ;; resources and locks
+   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}]
+  ;; ticket drafts, then ticket writes
+  ticket-commands
+  [;; resources and locks
    {:cmd ["lock" "take"] :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
     :desc "lock by hand, all or nothing" :run cmd/lock-take
     :spec (merge wait-spec {:item (s "the item the lock is for") :why (s "why")})}
@@ -202,7 +224,7 @@
     :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
    {:cmd ["agent" "spawn"] :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
     :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
-    :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])
+    :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])))
 
 ;; Every exit code with its meaning. `taskdock -h` and the README command reference both print
 ;; this list.
@@ -245,7 +267,7 @@
        "Usage: taskdock <command> [flags]   (taskdock <command> -h for its flags)\n"
        (str/join "" (for [cs (partition-by :group commands)]
                       (str "\n" (:group (first cs)) ":\n"
-                           (str/join "" (map #(format "  %-18s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
+                           (str/join "" (map #(format "  %-20s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
        "\nGlobal flags (before, inside or after the command):\n" (str/join "\n" (flag-lines global-spec)) "\n\n" exit-codes-text "\n"))
 
 (defn command-help
@@ -255,12 +277,19 @@
        (when (seq (:spec c)) (str "\nFlags:\n" (str/join "\n" (flag-lines (:spec c))) "\n"))
        "\nGlobal flags:\n" (str/join "\n" (flag-lines global-spec)) "\n"))
 
+(defn- group-commands
+  "The commands whose name starts with the words ws and is longer: those of a group."
+  [ws]
+  (filter #(and (> (count (:cmd %)) (count ws)) (= ws (subvec (:cmd %) 0 (count ws)))) commands))
+
 (defn group-help
-  "`taskdock <group> -h` (lock, session, agent): the group's commands, one line each."
-  [g]
-  (let [cs (filter #(= g (first (:cmd %))) commands)]
+  "`taskdock <group> -h` (lock, session, agent, ticket, ticket draft): the group's commands, one
+  line each."
+  [ws]
+  (let [cs (group-commands ws)
+        g (str/join " " ws)]
     (str "Usage: taskdock " g " <command> [flags]   (taskdock " g " <command> -h for its flags)\n\n"
-         (str/join "" (map #(format "  %-18s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
+         (str/join "" (map #(format "  %-20s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
 
 ;; ------------------------------------------------------------- README command reference
 ;; The README's command reference is generated from the command table, so it says what `-h`
@@ -386,15 +415,18 @@
       (-> opts (assoc :h (or (:h opts) (:help opts))) (dissoc :help))
       opts)))
 
-(defn- group-word?
-  "Whether w is the first word of a two-word command (lock, session, agent)."
-  [w]
-  (some #(and (= 2 (count (:cmd %))) (= w (first (:cmd %)))) commands))
+(defn- group?
+  "Whether the words ws start a longer command name: `lock`, `ticket`, `ticket draft`."
+  [ws]
+  (boolean (seq (group-commands (vec ws)))))
+
+;; The most words a command name has (`ticket draft note`).
+(def ^:private max-command-words (apply max (map (comp count :cmd) commands)))
 
 (defn split-command
   "Find the command in argv when global flags may come before it, between its words (`lock
   --by a take`) or after it. Reads tokens from the start: global flags (with their values) are
-  set aside, other words are collected, up to two, the most a command name has. It stops early
+  set aside, other words are collected, up to max-command-words. It stops early
   at `--` or at a flag that is not global: only global flags may come before the command.
 
   Returns {:cmd c :args a} where a is what the command parses (the global flags set aside, then
@@ -403,7 +435,7 @@
   the global flags set aside."
   [args]
   (loop [[t & more :as ts] args pre [] words []]
-    (if (or (empty? ts) (= 2 (count words)) (= t "--")
+    (if (or (empty? ts) (= max-command-words (count words)) (= t "--")
             (and (flag-token? t) (not (spec-entry global-spec t))))
       (if-let [c (find-command words)]
         ;; Words past the command name are its first positional args, ahead of the rest of argv.
@@ -419,27 +451,30 @@
 
 (defn- no-command!
   "Exit for argv that names no command. Only the words read for a command are shown, never
-  flags: a group word with the word after it, else the first word."
+  flags: the longest group the words start with and the word after it, else the first word."
   [{:keys [words stop]}]
   (cond
     ;; Only global flags may come before the command (`taskdock --wait start` is refused): say
     ;; which flag, unless a word that is no command came first.
-    (and stop (flag-token? stop) (not= stop "--") (or (empty? words) (and (= 1 (count words)) (group-word? (first words)))))
+    (and stop (flag-token? stop) (not= stop "--") (or (empty? words) (group? words)))
     (u/fail! u/exit-error (str "unknown flag before the command: " (first (str/split stop #"=" 2)) ". Run taskdock -h"))
 
     (empty? words)
     (u/fail! u/exit-error "no command given. Run taskdock -h")
 
-    ;; A group word alone (`taskdock session`): name its commands instead of a bare "unknown".
-    (and (= 1 (count words)) (group-word? (first words)))
-    (u/fail! u/exit-error (str (first words) " needs a command: "
-                               (str/join ", " (keep #(when (= (first words) (first (:cmd %))) (second (:cmd %))) commands))
-                               ". Run taskdock " (first words) " -h"))
+    ;; A group alone (`taskdock session`, `taskdock ticket draft`): name its next words instead
+    ;; of a bare "unknown".
+    (group? words)
+    (let [g (str/join " " words)]
+      (u/fail! u/exit-error (str g " needs a command: "
+                                 (str/join ", " (distinct (map #(nth (:cmd %) (count words))
+                                                                 (group-commands words))))
+                                 ". Run taskdock " g " -h")))
 
     :else
-    (let [g (when (group-word? (first words)) (first words))]
-      (u/fail! u/exit-error (str "unknown command: " (str/join " " (if g words (take 1 words)))
-                                 ". Run taskdock " (when g (str g " ")) "-h")))))
+    (let [g (some #(when (group? %) %) (map #(subvec words 0 %) (range (dec (count words)) 0 -1)))]
+      (u/fail! u/exit-error (str "unknown command: " (str/join " " (take (inc (count g)) words))
+                                 ". Run taskdock " (when g (str (str/join " " g) " ")) "-h")))))
 
 (defn fs-error-message
   "A plain-language line for a java.nio.file error (an IOException whose message is `FILE` or
@@ -478,10 +513,11 @@
                               (= "help" (first (:words found)))
                               (and (empty? (:words found))
                                    (:h (parse-opts (:pre found) global-spec)))))
-          ;; `taskdock session -h`: a group word alone with -h lists the group's commands.
-          group (when (and (nil? c) (= 1 (count (:words found))) (group-word? (first (:words found)))
+          ;; `taskdock session -h`, `taskdock ticket draft -h`: a group alone with -h lists
+          ;; the group's commands.
+          group (when (and (nil? c) (seq (:words found)) (group? (:words found))
                            (:h (parse-opts (:pre found) global-spec)))
-                  (first (:words found)))]
+                  (:words found))]
       (cond
         main-help? (do (print (main-help)) (flush) u/exit-ok)
 
