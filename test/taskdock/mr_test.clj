@@ -396,10 +396,11 @@
               (let [count-before (count (filter remote-write? @(:requests srv)))]
                 (doseq [[args text] [[["review" ref "--comment"] "Looks good\n /approve"]
                                      [["note" ref] "/submit_review approve"]
-                                     [["reply" ref thread] "/unapprove"]]]
+                                     [["reply" ref thread] "/unapprove"]
+                                     [["note" ref] "Ready to go.\n/merge"]]]
                   (let [result (apply agent "mr" (concat args ["--text" text "--approved" "yes" "--apply"]))]
                     (is (= 1 (:exit result)))
-                    (is (str/includes? (:err result) "approval quick actions are forbidden"))))
+                    (is (str/includes? (:err result) "quick action"))))
                 (is (= count-before (count (filter remote-write? @(:requests srv))))))
               (swap! state assoc :supported false :requested false)
               (let [result (agent "mr" "review" ref "--request-changes" "--text" "Update"
@@ -565,6 +566,12 @@
               (is (= 1 (:exit duplicate)))
               (is (str/includes? (:err duplicate) ref)))
             (is (= 1 (count (writes))))
+            (when (= adapter :gitlab)
+              ;; GitLab runs quick actions in MR descriptions too, outside the open-mr gate.
+              (let [result (mr "edit" ref "--text" "Done.\n/approve" "--apply" "--item" item)]
+                (is (= 1 (:exit result)))
+                (is (str/includes? (:err result) "quick action")))
+              (is (= 1 (count (writes)))))
             (let [draft (as-json (mr "draft" "edit" ref "--title" "Export" "--text" "" "--ready" "--json"))]
               (is (= {:text "" :draft false} (get-in draft [:changes 0 :fields]))))
             (is (= 1 (:exit (mr "edit" ref "--draft" "--ready" "--apply" "--item" item))))

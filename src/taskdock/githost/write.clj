@@ -340,8 +340,10 @@
                (= :merge op) (merge-plan! adapter ctx)
                (#{:review :approve} op) (review-plan! adapter op ctx)
                :else (comment-plan! adapter op ctx))
-        _ (when-let [validate (and (:text plan) (:validate-comment adapter))]
-            (validate (:text plan)))
+        ;; Check comment text and a new description alike: GitLab runs quick actions in both.
+        _ (when-let [validate (:validate-text adapter)]
+            (doseq [text [(:text plan) (get-in plan [:fields :text])] :when text]
+              (validate text)))
         required (when-not (:noop? plan) [(cond approval? :approve-mr
                                                fields? :open-mr
                                                (= :merge op) :merge

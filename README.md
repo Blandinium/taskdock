@@ -2029,8 +2029,8 @@ and supply the review text with `--text` or `--text-file`. Both modes use the `m
 gate. GitHub submits a review. GitLab posts the text as a note and sets the review status
 through GraphQL where available. If requesting changes is unavailable, the command reports
 that it posted a note.
-GitLab comments reject approval and review submission quick actions, which can run
-approvals from comment text.
+On GitLab, comment text and MR descriptions may not hold a line that starts with `/word`:
+GitLab would run it as a quick action (`/merge`, `/approve`, `/close`), outside the gates.
 
 ```sh
 taskdock mr draft approve 'group/project!12'

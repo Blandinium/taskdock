@@ -224,12 +224,16 @@
         result (http/json! c (assoc request :omit-error-detail? true))]
     {:id (:id result)}))
 
-(defn- validate-comment
-  "Keep GitLab note text from executing approval through a quick action."
+(defn- validate-text
+  "Refuse GitLab comment or description text with a line that GitLab would run as a quick action."
   [text]
-  ;; Submitting a pending review can also execute quick actions stored in its draft notes.
-  (when (re-find #"(?im)^\h*/(?:approve|unapprove|submit_review)\b" text)
-    (u/fail! u/exit-error "GitLab approval quick actions are forbidden in MR comments; ask the user to run mr approve")))
+  ;; GitLab runs a line that starts with a slash command in notes and MR descriptions: /merge,
+  ;; /approve, /close, /ready and the rest would bypass the merge, approve-mr and open-mr gates.
+  ;; Submitting a pending review can also run quick actions stored in its draft notes. Any
+  ;; /word line is refused, since the set of commands grows with each GitLab release.
+  (when (re-find #"(?m)^\h*/[A-Za-z_]+(?=\h|$)" text)
+    (u/fail! u/exit-error (str "GitLab would run a line starting with /command as a quick action; "
+                                "reword it. To approve, ask the user to run mr approve"))))
 
 (defn- graphql
   "Use the same credentials for GitLab's GraphQL API and suppress server error bodies."
@@ -303,7 +307,7 @@
   [cfg]
   (let [c (delay (tg/client cfg))]
     {:kind :gitlab
-     :validate-comment validate-comment
+     :validate-text validate-text
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
      :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
