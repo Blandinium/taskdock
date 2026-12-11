@@ -192,6 +192,24 @@
         quoted (str/split (quote-prompt prompt) #"\n" -1)]
     (assoc doc :lines (into before-prompt (concat (map #(mk-line doc %) (cons "" quoted)) [""])))))
 
+(defn append-block
+  "Append a block at the end of the doc: a blank line, the heading line (such as
+  `**Answers:** (2026-12-11 10:00)`), a blank line and the text, then a final line end.
+  Trailing blank lines are dropped first so blocks are always one blank line apart; every other
+  line is kept byte for byte. New lines use the doc's own line ends."
+  [doc heading text]
+  (let [lines (loop [ls (:lines doc)]
+                (if (and (seq ls) (str/blank? (peek ls))) (recur (pop ls)) ls))
+        ;; The last kept line may lack a line end (no final newline): give it one, in the doc's
+        ;; style, because new lines follow it.
+        lines (if-let [l (peek lines)]
+                (conj (pop lines) (if (str/ends-with? l "\r") l (mk-line doc l)))
+                lines)
+        body (str/split-lines (str/replace (str/trim (str text)) "\r\n" "\n"))]
+    (assoc doc :lines (-> lines
+                          (into (map #(mk-line doc %) (concat (when (seq lines) [""]) [heading ""] body)))
+                          (conj "")))))
+
 (defn new-item-text
   "Text of a new item. fields: ordered [[name value] ...] after the header."
   [{:keys [id title fields prompt]}]

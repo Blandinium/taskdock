@@ -569,6 +569,33 @@
                                                          {:after "Claimed"})))})]
     {:text (:path it') :data {:id (:id it) :path (:path it') :granted (mapv gates/gate-name gs)}}))
 
+(defn answer
+  "Record the user's answers on the item: append `**Answers:** (YYYY-MM-DD HH:MM)` and the text
+  at the end of the file. Each call adds its own block, so later answers never overwrite earlier
+  ones and the next session that takes the item reads them all."
+  [ctx]
+  (let [ws (ws! ctx)
+        by (session! ctx)
+        {:keys [text text-file]} (:opts ctx)
+        _ (when (= (some? text) (some? text-file))
+            (u/fail! u/exit-error "give exactly one of --text and --text-file"))
+        ;; Check state and holder before reading stdin, so a refused call does not block on it.
+        it (in-progress-of! ctx ws by "record answers for")
+        text (str/trim (str (if text-file
+                              (if (= "-" text-file)
+                                (slurp *in*)
+                                (let [p (fs/expand-home text-file)]
+                                  (if (fs/exists? p)
+                                    (slurp (str p) :encoding "UTF-8")
+                                    (u/fail! u/exit-error (str "no file " text-file)))))
+                              text)))
+        _ (when (str/blank? text) (u/fail! u/exit-error "the answers are empty"))
+        heading (str "**Answers:** (" (u/stamp-str) ")")
+        ;; :states rechecks under the item's write lock: the item may be released meanwhile.
+        it' (files/rewrite! ws (:id it) {:states #{:in-progress} :verb "record answers for"
+                                         :update #(item/append-block % heading text)})]
+    {:text (:path it') :data {:id (:id it) :path (:path it')}}))
+
 ;; The item's new path, plus the locks that were released with it.
 (defn- released-text [path released]
   (str path (when (seq released) (str "\nreleased: " (str/join ", " released)))))

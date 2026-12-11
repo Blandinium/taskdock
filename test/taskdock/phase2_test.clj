@@ -118,6 +118,35 @@
         (is (zero? (:exit (apply run-cli "release" "--root" root a s1))))
         (is (not (str/includes? (item-text root a) "Granted:")) "a grant ends with the claim")))))
 
+(deftest answer
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          a (add! root "Fix login")
+          s1 ["--by" "s-1"]
+          f (str (fs/path (tu/temp-dir) "answers.md"))
+          stamp #"\*\*Answers:\*\* \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)"]
+      (is (= 3 (:exit (apply run-cli "answer" "--root" root a "--text" "yes" s1))) "not in progress")
+      (run-cli "claim" "--root" root a "--by" "s-1")
+      (let [before (item-text root a)]
+        (is (= 3 (:exit (run-cli "answer" "--root" root a "--text" "yes" "--by" "s-2"))) "another session")
+        (is (= 1 (:exit (apply run-cli "answer" "--root" root a "--text" "  \n" s1))) "empty text")
+        (is (= 1 (:exit (apply run-cli "answer" "--root" root a s1))) "no text")
+        (is (= 1 (:exit (apply run-cli "answer" "--root" root a "--text" "x" "--text-file" f s1))) "both")
+        (is (= before (item-text root a)) "a refused call changes nothing")
+        (let [r (apply run-cli "answer" "--root" root a "--text" "Retry 3 times." s1)]
+          (is (zero? (:exit r)) (:err r))
+          (is (= (:out (run-cli "path" "--root" root a)) (:out r)) "prints the item's path"))
+        (let [t (item-text root a)]
+          (is (str/starts-with? t before) "the item is kept byte for byte")
+          (is (re-find (re-pattern (str stamp "\n\nRetry 3 times\\.\n$")) (subs t (count before))))))
+      (testing "a second block from a file, not merged with the first"
+        (spit f "Branch: main\n\nServer: staging-1\n")
+        (is (zero? (:exit (apply run-cli "answer" "--root" root a "--text-file" f s1))))
+        (let [t (item-text root a)]
+          (is (= 2 (count (re-seq stamp t))))
+          (is (re-find (re-pattern (str "Retry 3 times\\.\n\n" stamp "\n\nBranch: main\n\nServer: staging-1\n$")) t)
+              t))))))
+
 (deftest sessions
   (tu/with-isolated-config
     (let [cfg {:resources {:static ["staging-1" "staging-2" "staging-3"]}}

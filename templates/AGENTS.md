@@ -58,9 +58,15 @@ claim.
    taskdock grant ITEM none --note "<what the user said>"    # nothing granted
    ```
 
-   Then write the user's answers to your questions into the item file (`taskdock path ITEM`),
-   under the prompt, as `**Answers:**` with the date. Editing an item's text is allowed. If your
-   session stops, the next agent that takes the item reads them there.
+   Then record the user's answers to your questions on the item. Write them to a file (or pass
+   `-` and pipe them in) and run:
+
+   ```sh
+   taskdock answer ITEM --text-file F
+   ```
+
+   It adds a dated `**Answers:**` block at the end of the item. If your session stops, the next
+   agent that takes the item reads them there. Editing an item's text by hand is still allowed.
 
 3. When answered, start the item. This first waits for its dependencies to finish (done or
    dropped, including in other workspaces), then queues for its resources, first come
@@ -197,7 +203,7 @@ says it is allowed.
 taskdock claim [ID] [--start] [--skip IDS] [--skip-version V] [--where N=V]
 taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
-taskdock grant ID GATES|none --note T
+taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
 taskdock done ID --result T       taskdock drop ID --result T
 taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
 taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--field N=V]

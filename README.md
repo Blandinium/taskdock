@@ -442,8 +442,10 @@ An item is one piece of work for one agent session: a Markdown file with a title
 and a prompt. The prompt must stand on its own, since the session that runs it shares neither
 your context nor the memory of the session that wrote it. The fields are `Added`, `Related`,
 `Waits on`, `Resources`, `Needs from the user` and `Done when`; taskdock adds lines such as
-`Claimed`, `Phase` and `Result` as the item moves. You may edit an item's text by hand, but
-never move, rename or create item files by hand.
+`Claimed`, `Phase` and `Result` as the item moves. `taskdock answer` adds your answers to an
+agent's questions at the end, as a dated `**Answers:**` block, so the next session that takes the
+item reads them. You may edit an item's text by hand, but never move, rename or create item files
+by hand.
 
 ### Tickets and refs
 
@@ -742,6 +744,19 @@ taskdock grant ID GATES|none [--note T]
 | Flag | What it does |
 |---|---|
 | `--note` | the user's words |
+
+#### `answer`
+
+Append the user's answers to the item, dated.
+
+```text
+taskdock answer ID (--text T | --text-file F)
+```
+
+| Flag | What it does |
+|---|---|
+| `--text` | the answers |
+| `--text-file` | file with the answers, or - for stdin |
 
 #### `move`
 
