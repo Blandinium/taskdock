@@ -118,10 +118,11 @@
 
 (defn request!
   "Send one request through client c. opts: :method (:get), :path (appended to base) or :url,
-  :query (map), :body (encoded as JSON), :headers. Returns {:status :headers :body} with the body
+  :query (map), :body (encoded as JSON), :headers, :omit-error-detail? (for endpoints that
+  might echo submitted text). Returns {:status :headers :body} with the body
   parsed as JSON (keyword keys) when it is JSON. A 429, or a 503 for a non-POST request, with
   Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw with :http/status."
-  [c {:keys [method path url query body headers] :or {method :get}}]
+  [c {:keys [method path url query body headers omit-error-detail?] :or {method :get}}]
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
       (let [resp (try
@@ -167,7 +168,9 @@
                                    403 " (the token lacks rights)"
                                    404 " (not found)"
                                    "")
-                                 (let [d (error-detail (:body resp))] (when-not (str/blank? d) (str ": " d)))))
+                                 (when-not omit-error-detail?
+                                   (let [d (error-detail (:body resp))]
+                                     (when-not (str/blank? d) (str ": " d))))))
                    {:http/status status}))))))
 
 (defn json!

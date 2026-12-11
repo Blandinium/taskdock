@@ -5,33 +5,16 @@
   `ticket <verb> --apply` writes. They are separate commands, not one command with a flag, because
   permission rules (Claude Code's, among others) match the start of a command: a rule can allow
   `taskdock ticket draft` and ask before `taskdock ticket`."
-  (:require [babashka.fs :as fs]
-            [cheshire.core :as json]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
-            [taskdock.gates :as gates]
-            [taskdock.item :as item]
             [taskdock.lookups :as lookups]
-            [taskdock.store.files :as files]
             [taskdock.tickets.core :as tickets]
-            [taskdock.util :as u])
-  (:import [java.nio ByteBuffer]
-           [java.nio.channels FileChannel]
-           [java.nio.charset StandardCharsets]
-           [java.nio.file StandardOpenOption]))
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (def ^:private op-gate
   {:create :ticket-create :note :ticket-note :edit :ticket-update :status :ticket-update
    :assign :ticket-update})
-
-(defn- text-input! [{:keys [opts] :as ctx}]
-  (let [{:keys [text text-file]} opts]
-    (when (= (some? text) (some? text-file))
-      (u/fail! u/exit-error "give exactly one of --text and --text-file"))
-    (if text-file
-      (let [path (cmd/opt! ctx :text-file)]
-        (if (= "-" path) (slurp *in*) (slurp path :encoding "UTF-8")))
-      text)))
 
 (defn- check-ref! [tcfg ref]
   (when-not (tickets/valid-ref? tcfg ref)
@@ -45,7 +28,7 @@
           project (or (:project opts) project (:repo tcfg) (:project tcfg))
           type (or (:type opts) type)
           related (mapv #(check-ref! tcfg %) (:related opts))
-          text (text-input! ctx)]
+          text (writes/text-input! ctx)]
       (when (str/blank? project)
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
       (when (and type (#{:github :gitlab} (:adapter tcfg)))
@@ -56,64 +39,24 @@
                (str text "\n\nRelated: " (str/join ", " related))
                text)})
     (cond-> {:op op :ref (check-ref! tcfg (cmd/arg! ctx 0 "REF"))}
-      (= :note op) (assoc :text (text-input! ctx))
+      (= :note op) (assoc :text (writes/text-input! ctx))
       (= :edit op) (merge (let [{:keys [title text text-file]} (:opts ctx)]
                             (when-not (or title text text-file)
                               (u/fail! u/exit-error "give --title, --text or --text-file"))
                             (cond-> {}
                               title (assoc :new-title (cmd/opt! ctx :title))
-                              (or text text-file) (assoc :text (text-input! ctx)))))
+                              (or text text-file) (assoc :text (writes/text-input! ctx)))))
       (= :status op) (assoc :target (cmd/arg! ctx 1 "STATUS"))
       (= :assign op) (assoc :target (cmd/arg! ctx 1 "USER")))))
 
-(defn- claimed-item! [ws by id]
-  (let [it (files/get-item! ws (cmd/canon! ws id))]
-    (when-not (and (= :in-progress (:state it)) (= by (:claimed-by it)))
-      (u/fail! u/exit-error (str (:id it) " must be in progress and claimed by " by)))
-    it))
-
-(defn- item-grants [it]
-  ;; Each entry starts with gate names, followed by its dated note. Words in the note
-  ;; are approval context, so they do not count as additional gates.
-  (let [entry #"\G\s*(?:;\s*)?([\w:, -]+) \(\d{4}-\d{2}-\d{2}(?:: .*?)?\)(?=;|$)"]
-    (into #{} (mapcat (comp gates/parse-gates second))
-          (re-seq entry (or (item/field (:doc it) "Granted") "")))))
-
 (defn- gate-checks [ws adapter it ref required approved]
-  (let [{:keys [grantable forbidden]} (gates/effective (get-in ws [:config :gates]))
-        env {:tcfg (get-in ws [:config :tickets]) :tickets adapter}
+  (let [env {:tcfg (get-in ws [:config :tickets]) :tickets adapter}
         named? (or (nil? ref)
                    (and it
                         (some #{(lookups/ticket-key env ref)}
                               (map #(lookups/ticket-key env %)
-                                   (lookups/ticket-refs env (lookups/item-text it))))))
-        grants (when (and it named?) (item-grants it))
-        forbidden (set (map :id forbidden))]
-    (mapv (fn [gate]
-            (let [basis (cond
-                          (forbidden gate) nil
-                          (and (some #{gate} grantable) (contains? grants gate)) :grant
-                          approved :approval)]
-              {:gate gate :granted (boolean basis) :basis basis
-               :forbidden (contains? forbidden gate)}))
-          required)))
-
-(def ^:private audit-lock (Object.))
-
-(defn- append-audit! [ws entry]
-  (let [path (fs/path (:root ws) "writes.log")
-        bytes (.getBytes (str (json/generate-string entry) "\n") StandardCharsets/UTF_8)
-        buffer (ByteBuffer/wrap bytes)]
-    ;; The OS lock serializes CLI processes even when writing a long line takes multiple writes.
-    ;; The JVM lock also prevents overlapping lock attempts in the in-process CLI.
-    (locking audit-lock
-      (with-open [channel (FileChannel/open path (into-array StandardOpenOption
-                                                             [StandardOpenOption/CREATE
-                                                              StandardOpenOption/WRITE]))
-                  _lock (.lock channel)]
-        (.position channel (.size channel))
-        (while (.hasRemaining buffer)
-          (.write channel buffer))))))
+                                   (lookups/ticket-refs env (lookups/item-text it))))))]
+    (writes/gate-checks ws it named? required approved)))
 
 (defn- audit-change [plan]
   (case (:op plan)
@@ -136,15 +79,13 @@
     (lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} ref)
     ;; Log the accepted write before read-back, which can fail or expose a workflow mismatch.
     (try
-      (append-audit! ws {:time (str (u/now)) :by by :item (:id item) :ref ref
-                        :change (audit-change plan) :gate gate :basis basis
-                        :approval (when (= basis :approval) approved)})
+      (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id item) :ref ref
+                               :change (audit-change plan) :gate gate :basis basis
+                               :approval (when (= basis :approval) approved)})
       (catch Exception e
         (u/fail! u/exit-error (str "ticket write was made, but writes.log could not be updated: "
                                    (ex-message e)))))
-    (or ((:verify-write adapter) plan receipt)
-        (u/fail! u/exit-manual (str "read-back did not show the " (name (:op plan))
-                                    " write for " ref)))))
+    (writes/verify! (:verify-write adapter) plan receipt ref)))
 
 (defn- display [value]
   (if (nil? value) "none" (str value)))
@@ -198,29 +139,26 @@
     :assign (str ref " assignee: " (display assignee))))
 
 (defn- apply-ticket! [{:keys [ws item] :as env} checks [plan follow-up]]
-  (let [missing (remove :granted checks)]
-    (when (seq missing)
-      (u/fail! u/exit-error
-               (str "missing or forbidden gates: " (str/join ", " (map (comp name :gate) missing)))))
-    (let [op (:op plan)
-          result (apply-plan! env checks plan)
-          linked (when (and item (= :create op))
-                   (try
-                     (cmd/add-related! ws (:id item) [(:ref result)])
-                     (catch Exception e
-                       (u/fail! u/exit-error (str "created " (:ref result) ", but linking it to "
-                                                  (:id item) " failed: " (ex-message e))))))
-          comment (when follow-up
-                    (try
-                      (apply-plan! env checks follow-up)
-                      (catch Exception e
-                        (u/fail! u/exit-error (str (result-text op result)
-                                                   " (change was made), but the comment failed: "
-                                                   (ex-message e))))))]
-      {:text (str (result-text op result)
-                  (when comment (str "\n" (result-text :note comment)))
-                  (when linked (str "\n" (:path linked))))
-       :data (cond-> result comment (assoc :comment comment) linked (assoc :path (:path linked)))})))
+  (writes/require-gates! checks)
+  (let [op (:op plan)
+        result (apply-plan! env checks plan)
+        linked (when (and item (= :create op))
+                 (try
+                   (cmd/add-related! ws (:id item) [(:ref result)])
+                   (catch Exception e
+                     (u/fail! u/exit-error (str "created " (:ref result) ", but linking it to "
+                                                (:id item) " failed: " (ex-message e))))))
+        comment (when follow-up
+                  (try
+                    (apply-plan! env checks follow-up)
+                    (catch Exception e
+                      (u/fail! u/exit-error (str (result-text op result)
+                                                 " (change was made), but the comment failed: "
+                                                 (ex-message e))))))]
+    {:text (str (result-text op result)
+                (when comment (str "\n" (result-text :note comment)))
+                (when linked (str "\n" (:path linked))))
+     :data (cond-> result comment (assoc :comment comment) linked (assoc :path (:path linked)))}))
 
 (defn- run-write
   "Plan op from the command line, then show its draft (mode :draft) or apply it (mode :write)."
@@ -238,7 +176,7 @@
             (u/fail! u/exit-error "ticket writes require live ticket data; remove -q"))
         tcfg (get-in ws [:config :tickets])
         req (request ctx tcfg op)
-        it (when (contains? opts :item) (claimed-item! ws by (cmd/opt! ctx :item)))
+        it (when (contains? opts :item) (writes/claimed-item! ws by (cmd/opt! ctx :item)))
         approved (when (contains? opts :approved) (cmd/opt! ctx :approved))
         adapter (tickets/adapter tcfg)
         _ (when-not (every? #(fn? (get adapter %)) [:plan-write :apply-write :verify-write])

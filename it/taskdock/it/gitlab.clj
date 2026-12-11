@@ -98,6 +98,8 @@
         m-draft (mr "draft-1" "Draft: Rework cache")
         m-closed (mr "closed-1" "Abandoned idea")
         m-merged (mr "merged-1" "Fix login")]
+    (post (str "/projects/" server "/merge_requests/" m-open "/discussions")
+          {:body "Please review the export change."})
     (put (str "/projects/" server "/merge_requests/" m-closed) {:state_event "close"})
     ;; GitLab checks mergeability in the background: wait until it says it can merge.
     (wait-until! 120 "the MR to be mergeable"
@@ -161,6 +163,17 @@
                (expect! (= :closed (:state p)) (pr-str p))
                (expect! (:error x) (pr-str x))
                (expect! (:missing n) (pr-str n))))
+    (check! "mr-detail and mr-threads"
+            #(let [ref (str "server!" m-open)
+                   detail ((:mr-detail h) ref)
+                   threads ((:mr-threads h) ref)]
+               (expect! (= ["open-1" "main" "root"] ((juxt :source :target :author) detail))
+                        (pr-str detail))
+               (expect! (some (fn [t]
+                                (and (:id t)
+                                     (= "Please review the export change." (get-in t [:notes 0 :text]))))
+                              threads)
+                        (pr-str threads))))
     (check! "my-open-mrs: open and draft"
             #(let [ms ((:my-open-mrs h))]
                (expect! (= #{(str "grp/server!" m-open) (str "grp/server!" m-draft)} (set (map :ref ms))) (pr-str (map :ref ms)))))
@@ -247,6 +260,124 @@
               (json/generate-string @responses {:pretty true})))
       (finally (fs/delete-tree tmp)))))
 
+(defn- mr-write-checks!
+  "Exercise MR creation, editing and discussion writes on the disposable GitLab project."
+  [c url {:keys [server m-open]}]
+  (let [tmp (fs/create-temp-dir)
+        root (str (fs/path tmp "ws"))
+        tf (str (fs/path tmp "token"))
+        ref (str "grp/server!" m-open)
+        path (str "/projects/" (http/enc "grp/server") "/merge_requests/" m-open)
+        run! (fn [command & args]
+               (let [{:keys [exit out err]}
+                     (apply run-cli "mr" command "--root" root "--by" "gitlab-it" args)]
+                 (expect! (zero? exit) err)
+                 out))
+        write! (fn [command & args]
+                 (apply run! command ref "--apply" "--approved" "write to the disposable GitLab project" args))]
+    (try
+      (spit tf token)
+      (expect! (zero? (:exit (run-cli "init" root))) "could not initialize MR write workspace")
+      (spit (str (fs/path root "config.edn"))
+            ;; :user :by is the run's own --by, so `mr approve` runs as the user would.
+            (pr-str {:user {:by "gitlab-it"}
+                     :git-host {:adapter :gitlab :base-url url :token-file tf
+                                :project-aliases {"server" "grp/server"}}}))
+      (when-let [opened
+                 (check! "mr open with default target"
+                         #(let [args ["--repo" "server" "--source" "write-check"
+                                     "--title" "Write check" "--draft"]]
+                            (http/json! c {:method :post :path (str "/projects/" server "/repository/commits")
+                                           :body {:branch "write-check" :start_branch "main"
+                                                  :commit_message "Add write check"
+                                                  :actions [{:action "create" :file_path "write-check.txt"
+                                                             :content "Write check"}]}})
+                            (expect! (str/includes? (apply run! "draft" "open" args) "write-check -> main")
+                                     "draft did not resolve the default branch")
+                            (let [out (apply run! "open" "--apply" "--approved" "disposable project" args)
+                                  opened (re-find #"grp/server!\d+" out)
+                                  duplicate (apply run-cli "mr" "draft" "open" "--root" root
+                                                   "--by" "gitlab-it" args)]
+                              (expect! opened out)
+                              (expect! (and (= 1 (:exit duplicate)) (str/includes? (:err duplicate) opened))
+                                       "duplicate branch pair was not reported")
+                              opened)))]
+        (check! "mr edit title, description and draft status"
+                #(let [args [opened "--title" "Updated write check" "--text" "Updated details" "--ready"]]
+                   (apply run! "edit" "--apply" "--approved" "disposable project" args)
+                   (expect! (str/includes? (apply run! "edit" "--apply" args) "Nothing to do")
+                            "repeated edit did not become a no-op"))))
+      (check! "mr note"
+              #(let [draft (run! "draft" "note" ref "--text" "A general note")]
+                 (expect! (str/includes? draft "mr-comment: not granted") draft)
+                 (write! "note" "--text" "A general note")))
+      (when-let [thread
+                 (check! "create diff discussion for MR write checks"
+                         #(let [position (wait-until! 60 "the MR diff refs"
+                                                      (fn [] (let [refs (:diff_refs (http/json! c {:path path}))]
+                                                               (when (and refs (every? refs [:base_sha :head_sha :start_sha]))
+                                                                 refs))))
+                                discussion (http/json! c {:method :post :path (str path "/discussions")
+                                                          :body {:body "Review the new line."
+                                                                 :position (assoc position :position_type "text"
+                                                                                  :old_path "open-1.txt" :new_path "open-1.txt"
+                                                                                  :new_line 1)}})]
+                            (expect! (some? (:id discussion)) "GitLab returned no discussion ID")
+                            (:id discussion)))]
+        (check! "mr reply" #(write! "reply" thread "--text" "Reviewed the new line."))
+        (check! "mr resolve" #(write! "resolve" thread))
+        (check! "mr resolve again is a no-op"
+                #(let [out (run! "resolve" ref thread "--apply")]
+                   (expect! (str/includes? out "Nothing to do") out)))
+        (check! "mr unresolve" #(write! "resolve" thread "--unresolve"))
+        (check! "mr review --comment"
+                #(let [draft (run! "draft" "review" ref "--comment" "--text" "Looks fine so far.")]
+                   (expect! (str/includes? draft "mr-comment: not granted") draft)
+                   (write! "review" "--comment" "--text" "Looks fine so far.")))
+        ;; The ref comes back quoted: `!` is history expansion in interactive shells.
+        (check! "mr approve refuses an agent and prints the command"
+                #(let [{:keys [exit err]} (run-cli "mr" "approve" ref "--apply" "--root" root
+                                                   "--by" "claude-it")]
+                   (expect! (and (= 1 exit)
+                                 (str/includes? err (str "taskdock mr approve '" ref "' --apply")))
+                            err)))
+        ;; The root user wrote the MR; GitLab CE lets an author approve unless the project forbids it.
+        (check! "mr approve again resolves the open thread, then unapprove"
+                #(let [draft (run! "draft" "approve" ref)
+                       sha (:sha (http/json! c {:path path}))]
+                   (expect! (str/includes? draft thread) (str "draft does not list " thread ": " draft))
+                   (expect! (str/includes? (run! "approve" ref "--apply" "--sha" sha "--keep-threads") " approved")
+                            "approval did not verify")
+                   (expect! (str/includes? (run! "approve" ref "--apply" "--sha" sha) "already approved; resolved")
+                            "repeat approval did not resolve the thread")
+                   ;; GitLab keeps the resolved flag on each resolvable note of a discussion.
+                   (expect! (some (fn [d] (and (= thread (str (:id d)))
+                                        (every? :resolved (filter :resolvable (:notes d)))))
+                                  (http/json! c {:path (str path "/discussions")}))
+                            "the thread is still open after approval")
+                   (expect! (str/includes? (run! "approve" ref "--unapprove" "--apply") "approval withdrawn")
+                            "unapprove did not verify")
+                   (expect! (str/includes? (run! "approve" ref "--unapprove" "--apply") "nothing to withdraw")
+                            "repeat unapprove did not report a no-op"))))
+      (check! "mr merge requires a green pipeline and verifies the merged MR"
+              #(let [mr (http/json! c {:path path})
+                     refused (run-cli "mr" "draft" "merge" ref "--root" root "--by" "gitlab-it")]
+                 (expect! (and (= 1 (:exit refused))
+                               (str/includes? (:err refused) "pipeline or required checks"))
+                          "merge draft accepted an MR without CI")
+                 ;; An external commit status gives the disposable project CI without a runner.
+                 (http/json! c {:method :post :path (str "/projects/" server "/statuses/" (:sha mr))
+                                :body {:state "success" :name "external-ci" :ref (:source_branch mr)}})
+                 (wait-until! 120 "the MR head pipeline to pass"
+                              (fn [] (let [live (http/json! c {:path path})]
+                                       (and (= "success" (get-in live [:head_pipeline :status]))
+                                            (= "mergeable" (:detailed_merge_status live))))))
+                 (expect! (str/includes? (run! "draft" "merge" ref) (:sha mr))
+                          "merge draft did not pin the head")
+                 (expect! (str/includes? (write! "merge" "--sha" (:sha mr)) " merged")
+                          "merge did not verify")))
+      (finally (fs/delete-tree tmp)))))
+
 (defn -main
   "Start, seed, check, record (with --record), remove (unless --keep)."
   [& args]
@@ -265,7 +396,8 @@
           (when dir (fs/delete-tree dir))
           (ck/with-recording [dir (str/replace url #"^https?://" "") [token]]
             (checks! url ids))
-          (write-checks! url dir))
+          (write-checks! url dir)
+          (mr-write-checks! c url ids))
         (catch Exception e
           (println "FAIL  setup:" (ex-message e))
           (swap! ck/results conj :fail))

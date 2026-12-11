@@ -145,6 +145,12 @@
   (update-cache! env :tickets #(dissoc % (ticket-key env ref)))
   (update-cache! env :queries #(select-keys % ["my-open-mrs"])))
 
+(defn forget-mr!
+  "Drop the MR's cached state and the cached list that might include it."
+  [env ref]
+  (update-cache! env :mrs #(dissoc % (mr-key env ref)))
+  (update-cache! env :queries #(dissoc % "my-open-mrs")))
+
 (defn tickets!
   "Live state of ticket refs: {canonical-key ticket}. A ticket is the adapter's map, or
   {:missing true}, {:error msg}, {:uncached true}. Without a ticket adapter every ref gets

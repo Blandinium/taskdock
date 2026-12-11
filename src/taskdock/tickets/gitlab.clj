@@ -152,6 +152,15 @@
   [s]
   (str/replace (str s) #"\r\n?" "\n"))
 
+(defn validate-text
+  "Refuse GitLab note or description text containing a quick-action line."
+  [text]
+  ;; Quick actions can change issues or MRs outside the gates for those operations.
+  ;; Refuse any /word line because the set of commands grows with GitLab releases.
+  (when (re-find #"(?m)^\h*/[A-Za-z_]+(?=\h|$)" text)
+    (u/fail! u/exit-error (str "GitLab would run a line starting with /command as a quick action; "
+                               "reword it"))))
+
 (defn- edit-plan
   "Plan a new title (new-title) and/or a new description (text), sent as it is. A field that is
   not given, or already has that value, is not sent; with neither to send the plan is a no-op.
@@ -167,7 +176,9 @@
       title? (assoc :after-title new-title)
       text? (assoc :after-text text))))
 
-(defn- plan-write [cfg c {:keys [op ref project type target] :as req}]
+(defn- plan-write [cfg c {:keys [op ref project type target text] :as req}]
+  (when (some? text)
+    (validate-text text))
   (if (= :create op)
     (do
       (when type (u/fail! u/exit-error "--type is unavailable for GitLab"))

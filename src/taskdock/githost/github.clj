@@ -1,13 +1,17 @@
 (ns taskdock.githost.github
-  "GitHub pull requests, read only: the state of one PR, PR refs in text, my open PRs.
+  "GitHub pull requests: live state, review threads and writes.
 
   Refs: `owner/repo/pull/123` or a full PR URL. `owner/repo#123` may be an issue or a PR (they
   share numbers); the views ask the issues API, and a ref that turns out to be a PR is looked up
-  here (see taskdock.lookups)."
+  here (see taskdock.lookups).
+
+  GraphQL supplies review thread IDs and resolution state, which REST review comments do not
+  expose. Plain PR conversation comments come from the REST issue comments endpoint."
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
             [taskdock.http :as http]
-            [taskdock.tickets.github :as tg]))
+            [taskdock.tickets.github :as tg]
+            [taskdock.util :as u]))
 
 (defn parse-ref
   "A PR ref -> {:repo \"owner/repo\" :num 123}, or {:error why}."
@@ -29,13 +33,317 @@
   "One GitHub pull request (from the pulls API) as the map `:mr-info`
   returns (see taskdock.githost.core)."
   [pr]
-  {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
-   :state (cond (:merged_at pr) :merged (= "closed" (:state pr)) :closed :else :opened)
-   :merged-at (:merged_at pr)
-   :title (:title pr)
-   :url (:html_url pr)
-   :draft (boolean (:draft pr))
-   :updated (:updated_at pr)})
+  (with-meta
+    {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
+     :state (cond (:merged_at pr) :merged (= "closed" (:state pr)) :closed :else :opened)
+     :merged-at (:merged_at pr)
+     :title (:title pr)
+     :url (:html_url pr)
+     :draft (boolean (:draft pr))
+     :updated (:updated_at pr)}
+    {:sha (get-in pr [:head :sha])}))
+
+(defn- graphql!
+  "Run GraphQL against GitHub or GitHub Enterprise, keeping variables out of errors."
+  [c query variables]
+  (when-not (get-in c [:headers "Authorization"])
+    (u/fail! u/exit-error "GitHub merge request GraphQL requests require a token"))
+  (let [base (str/replace (:base c) #"/api/v3$" "/api")
+        result (http/json! c {:method :post :url (str base "/graphql")
+                              :headers {"Accept" "application/json"} :omit-error-detail? true
+                              :body {:query query :variables variables}})
+        errors (:errors result)]
+    (cond
+      (empty? errors) (:data result)
+      (every? #(= "NOT_FOUND" (:type %)) errors) nil
+      ;; GraphQL can return errors in HTTP 200. Keep request text out of diagnostics.
+      :else (u/fail! u/exit-error "GitHub GraphQL query failed (check the token rights and server API version)"))))
+
+(defn- pr-page
+  "Fetch a pull request and the requested fields using cursor variables."
+  [c {:keys [repo num]} selection cursor]
+  (let [[owner project] (str/split repo #"/")
+        query (str "query($owner:String!,$repo:String!,$number:Int!,$after:String) {
+                      repository(owner:$owner,name:$repo) { pullRequest(number:$number) {"
+                   selection "} } }")]
+    (get-in (graphql! c query {:owner owner :repo project :number num :after cursor})
+            [:repository :pullRequest])))
+
+(defn- collect-pages
+  "Collect a GraphQL connection, resuming after each returned end cursor."
+  [initial more]
+  (loop [{:keys [nodes pageInfo]} initial acc []]
+    (let [acc (into acc nodes)]
+      (if (:hasNextPage pageInfo)
+        (recur (more (:endCursor pageInfo)) acc)
+        acc))))
+
+(def ^:private reviews-fields
+  "latestOpinionatedReviews(first:100,after:$after) {
+     nodes { state } pageInfo { hasNextPage endCursor }
+   }")
+
+(defn- detail
+  "Normalize PR detail with the check rollup and latest opinionated review per reviewer."
+  [c {:keys [repo num] :as parsed}]
+  (let [fields (str "title state isDraft headRefName baseRefName author { login }
+                     statusCheckRollup { state } mergeable url body
+                     headRefOid headRepository { id } isCrossRepository
+                     baseRepository { deleteBranchOnMerge }
+                     reviewDecision mergeStateStatus
+                     baseRef { refUpdateRule { requiredApprovingReviewCount } } "
+                    reviews-fields)]
+    (when-let [pr (pr-page c parsed fields nil)]
+      (let [reviews (collect-pages (:latestOpinionatedReviews pr)
+                                   #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))
+            required (get-in pr [:baseRef :refUpdateRule :requiredApprovingReviewCount])]
+        (with-meta
+          {:ref (str repo "#" num)
+           :title (:title pr)
+           :state (case (:state pr)
+                    "OPEN" (if (:isDraft pr) :draft :opened)
+                    "CLOSED" :closed
+                    "MERGED" :merged
+                    :unknown)
+           :source (:headRefName pr) :target (:baseRefName pr) :author (get-in pr [:author :login])
+           :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
+           :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
+                       :required required}
+           :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
+           :url (:url pr) :description (:body pr)}
+          {:merge {:sha (:headRefOid pr)
+                   ;; Counts alone cannot establish code-owner or ruleset approval.
+                   :approved? (or (= "APPROVED" (:reviewDecision pr))
+                                  (and (contains? pr :reviewDecision) (nil? (:reviewDecision pr))
+                                       (zero? (or required 0))))
+                   :ready? (and (= "MERGEABLE" (:mergeable pr))
+                                (#{"CLEAN" "HAS_HOOKS"} (:mergeStateStatus pr)))
+                   :readiness-status (if (= "UNKNOWN" (:mergeable pr))
+                                       "UNKNOWN"
+                                       (:mergeStateStatus pr))
+                   :source-repo (get-in pr [:headRepository :id])
+                   :host-deletes-branch? (and (false? (:isCrossRepository pr))
+                                              (true? (get-in pr [:baseRepository :deleteBranchOnMerge])))}})))))
+
+(def ^:private comment-fields
+  "nodes { id body createdAt author { login } } pageInfo { hasNextPage endCursor }")
+
+(defn- review-thread
+  "Normalize one review thread, fetching additional comments only when it has more pages."
+  [c {:keys [id isResolved path line originalLine comments]}]
+  (let [query (str "query($id:ID!,$after:String) { node(id:$id) { ... on PullRequestReviewThread {
+                      comments(first:100,after:$after) {" comment-fields "} } } }")
+        notes (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]))]
+    {:id id :resolved isResolved :file path :line (or line originalLine)
+     :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :login])
+                           :date (:createdAt n) :text (:body n)}) notes)}))
+
+(defn- paged
+  "Read every page of a REST collection on the configured API host."
+  [c path]
+  (loop [page 1 acc []]
+    (let [r (http/request! c {:path path :query {:per_page 100 :page page}})
+          acc (into acc (:body r))]
+      ;; Use Link to detect more pages and keep requests on the configured API host.
+      (if (str/includes? (get-in r [:headers "link"] "") "rel=\"next\"")
+        (recur (inc page) acc)
+        acc))))
+
+(defn- threads
+  "Read review threads and append the plain conversation comments."
+  [c parsed]
+  (let [fields (str "reviewThreads(first:50,after:$after) {
+                      nodes { id isResolved path line originalLine comments(first:20) {"
+                    comment-fields "} } pageInfo { hasNextPage endCursor } }")]
+    (when-let [pr (pr-page c parsed fields nil)]
+      (into (mapv #(review-thread c %)
+                  (collect-pages (:reviewThreads pr) #(:reviewThreads (pr-page c parsed fields %))))
+            (map (fn [n] {:id (or (:node_id n) (:id n)) :resolved nil :file nil :line nil
+                          :notes [{:id (:id n) :author (get-in n [:user :login])
+                                   :date (:created_at n) :text (:body n)}]}))
+            (paged c (str "/repos/" (:repo parsed) "/issues/" (:num parsed) "/comments"))))))
+
+(defn- fetch
+  "Resolve a PR ref before making the request and handle an absent PR."
+  [ref f]
+  (let [{:keys [error] :as parsed} (parse-ref ref)]
+    (if error
+      {:ref ref :error error}
+      (or (f parsed) {:ref ref :missing true}))))
+
+(defn- mutation-id!
+  "Apply a GraphQL mutation and return the ID from its payload."
+  [c mutation input-type selection input]
+  (let [query (str "mutation($input:" input-type "!) { " mutation "(input:$input) { "
+                   (name selection) " { id } } }")
+        id (get-in (graphql! c query {:input input}) [(keyword mutation) selection :id])]
+    (when-not id
+      (u/fail! u/exit-error "GitHub did not confirm the pull request write"))
+    {:id id}))
+
+(defn- pull-path
+  "Build the REST path for a repository's pulls or a numbered pull."
+  [repo num]
+  (str "/repos/" repo "/pulls" (when num (str "/" num))))
+
+(defn- rest-pull
+  "Read a PR and map HTTP 404 to an absent PR."
+  [c {:keys [repo num]}]
+  (try (http/json! c {:path (pull-path repo num)})
+       (catch Exception e
+         (when-not (http/not-found? e) (throw e)))))
+
+(defn- open-target
+  "Resolve the default branch and look for an open PR with the same head and base."
+  [c repo source target]
+  (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
+    (u/fail! u/exit-error "give --repo as owner/repo"))
+  (when (str/includes? source ":")
+    (u/fail! u/exit-error "GitHub mr open does not support owner:branch sources; use a branch in --repo"))
+  (let [target (or target (:default_branch (http/json! c {:path (str "/repos/" repo)})))
+        owner (first (str/split repo #"/"))]
+    (when (str/blank? target)
+      (u/fail! u/exit-error (str "no default branch for " repo "; give --target")))
+    (let [existing (first (http/json! c {:path (pull-path repo nil)
+                                         :query {:state "open" :head (str owner ":" source)
+                                                 :base target :per_page 1}}))]
+      {:repo repo :target target
+       :existing (when existing (str repo "/pull/" (:number existing)))})))
+
+(defn- edit-pull!
+  "Patch changed text fields and switch draft status through GraphQL when requested."
+  [c {:keys [ref fields current]}]
+  (let [{:keys [repo num]} (parse-ref ref)
+        patch (cond-> (select-keys fields [:title])
+                (contains? fields :text) (assoc :body (:text fields)))
+        receipt {:ref ref :url (:url current)}
+        status? (contains? fields :draft)
+        node-id (:node-id current)]
+    (when (and status? (or (str/blank? node-id) (not (get-in c [:headers "Authorization"]))))
+      (u/fail! u/exit-error "GitHub draft changes require a PR node ID and a token"))
+    (when (seq patch)
+      (http/json! c {:method :patch :path (pull-path repo num)
+                     :body patch :omit-error-detail? true}))
+    (if status?
+      (try
+        (let [[mutation input] (if (:draft fields)
+                                 ["convertPullRequestToDraft" "ConvertPullRequestToDraftInput"]
+                                 ["markPullRequestReadyForReview" "MarkPullRequestReadyForReviewInput"])]
+          (mutation-id! c mutation input :pullRequest {:pullRequestId node-id})
+          receipt)
+        (catch Exception e
+          ;; The REST update may have landed even if GitHub rejects the status change.
+          (if (seq patch) (assoc receipt :status-error (ex-message e)) (throw e))))
+      receipt)))
+
+(defn- open-pull!
+  "Create a pull request and return its canonical ref and web URL."
+  [c {:keys [repo source target fields]}]
+  (let [body (cond-> (assoc (select-keys fields [:title :draft]) :head source :base target)
+               (contains? fields :text) (assoc :body (:text fields)))
+        pr (http/json! c {:method :post :path (pull-path repo nil)
+                         :body body :omit-error-detail? true})]
+    {:ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
+     :url (:html_url pr)}))
+
+(defn- review-path
+  "The REST reviews collection for this pull request."
+  [{:keys [repo num]}]
+  (str (pull-path repo num) "/reviews"))
+
+(defn- own-reviews
+  "Find the authenticated account's reviews."
+  [c parsed]
+  (let [id (:id (http/json! c {:path "/user"}))]
+    (when-not id
+      (u/fail! u/exit-error "GitHub did not identify the authenticated user"))
+    (filterv #(= id (get-in % [:user :id]))
+             (paged c (review-path parsed)))))
+
+(defn- own-approvals
+  "Find all approvals the authenticated account can withdraw."
+  [c parsed]
+  (filterv #(= "APPROVED" (:state %)) (own-reviews c parsed)))
+
+(defn- submit-review!
+  "Submit a review immediately using GitHub's review event."
+  [c parsed event text sha]
+  (select-keys (http/json! c {:method :post :path (review-path parsed)
+                            :body (cond-> {:event event}
+                                    text (assoc :body text)
+                                    sha (assoc :commit_id sha))
+                            :omit-error-detail? true}) [:id]))
+
+(defn- merge-options
+  "Account for repository auto-deletion and identify the source even for a fork."
+  [_ detail opts]
+  (let [{:keys [source-repo host-deletes-branch?]} (:merge (meta detail))
+        source-branch (:source detail)
+        delete? (boolean (or (:delete-source-branch opts) host-deletes-branch?))]
+    (when (and delete? (not host-deletes-branch?)
+               (or (str/blank? source-repo) (str/blank? source-branch)))
+      (u/fail! u/exit-error "GitHub did not identify the source branch to delete"))
+    {:method (if (:squash opts) "squash" "merge")
+     :delete-source-branch delete? :host-deletes-branch? host-deletes-branch?
+     :source-repo source-repo :source-branch source-branch}))
+
+(defn- merge!
+  "Merge the planned head, then conditionally delete that same revision of the branch."
+  [c repo num {:keys [sha method delete-source-branch host-deletes-branch? source-repo source-branch]}]
+  (let [result (http/json! c {:method :put :path (str (pull-path repo num) "/merge")
+                              :body {:sha sha :merge_method method} :omit-error-detail? true})]
+    (when-not (true? (:merged result))
+      (u/fail! u/exit-error "GitHub did not accept the merge"))
+    (if (and delete-source-branch (not host-deletes-branch?))
+      (try
+        (let [result (graphql! c "mutation($input: UpdateRefsInput!) {
+                                    updateRefs(input:$input) { clientMutationId }
+                                  }" {:input {:repositoryId source-repo
+                                              :refUpdates [{:name (str "refs/heads/" source-branch)
+                                                            :beforeOid sha
+                                                            :afterOid "0000000000000000000000000000000000000000"}]}})]
+          (if (:updateRefs result) {} {:branch-error "GitHub did not confirm the deletion"}))
+        (catch Exception e {:branch-error (ex-message e)}))
+      {})))
+
+(defn- apply-write!
+  "Use the issues API for a conversation note and GraphQL for review threads."
+  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove sha] :as plan}]
+  (case op
+    :merge (merge! c repo num plan)
+    :note (select-keys (http/json! c {:method :post
+                                     :path (str "/repos/" repo "/issues/" num "/comments")
+                                     :body {:body text} :omit-error-detail? true})
+                       [:id])
+    :reply (mutation-id! c "addPullRequestReviewThreadReply"
+                             "AddPullRequestReviewThreadReplyInput" :comment
+                             {:pullRequestReviewThreadId thread :body text})
+    :review (submit-review! c parsed event text nil)
+    :approve (if unapprove
+               (loop [[review & more] (own-approvals c parsed) dismissed []]
+                 (if review
+                   (let [error (try
+                                 (http/json! c {:method :put
+                                                :path (str (review-path parsed) "/" (:id review) "/dismissals")
+                                                :body {:message "Approval withdrawn" :event "DISMISS"}
+                                                :omit-error-detail? true})
+                                 nil
+                                 (catch Exception e
+                                   (if (seq dismissed) (ex-message e) (throw e))))]
+                     (if error
+                       {:dismissed dismissed :review-error error}
+                       (recur more (conj dismissed (:id review)))))
+                   {:dismissed dismissed}))
+               (do
+                 ;; GitHub can accept reviews on older commits. Check the head again
+                 ;; after planning, and keep the request pinned if a push races the check.
+                 (when-not (= sha (get-in (rest-pull c parsed) [:head :sha]))
+                   (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
+                 (submit-review! c parsed "APPROVE" nil sha)))
+    :resolve (let [[mutation input] (if after
+                                     ["resolveReviewThread" "ResolveReviewThreadInput"]
+                                     ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
+               (mutation-id! c mutation input :thread {:threadId thread}))))
 
 (defn adapter
   "The GitHub git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -44,14 +352,52 @@
     {:kind :github
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
-     :mr-info (fn [ref]
-                (let [{:keys [repo num error]} (parse-ref ref)]
-                  (if error
-                    {:ref ref :error error}
-                    (try
-                      (->mr (http/json! @c {:path (str "/repos/" repo "/pulls/" num)}))
-                      (catch Exception e
-                        (if (http/not-found? e) {:ref ref :missing true} (throw e)))))))
+     :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
+     :mr-fields (fn [ref]
+                  (fetch ref #(when-let [pr (rest-pull @c %)]
+                                (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
+                                       :source (get-in pr [:head :ref])
+                                       :target (get-in pr [:base :ref])))))
+     :open-target (fn [repo source target] (open-target @c repo source target))
+     :mr-detail (fn [ref] (fetch ref #(detail @c %)))
+     :own-approval (fn [ref sha]
+                     (fetch ref #(let [reviews (own-reviews @c %)
+                                       latest (->> reviews
+                                                   (filter (comp #{"APPROVED" "CHANGES_REQUESTED"} :state))
+                                                   (sort-by :submitted_at)
+                                                   last)]
+                                   ;; Withdrawal still dismisses approvals superseded by later reviews.
+                                   {:approved? (boolean (some (fn [review] (= "APPROVED" (:state review)))
+                                                              reviews))
+                                    :approved-head? (and (= "APPROVED" (:state latest))
+                                                         (= sha (:commit_id latest)))})))
+     :merge-options merge-options
+     :mr-threads (fn [ref] (fetch ref #(threads @c %)))
+     :apply-write (fn [{:keys [op ref] :as plan}]
+                    (case op
+                      :open (open-pull! @c plan)
+                      :edit (edit-pull! @c plan)
+                      (apply-write! @c (parse-ref ref) plan)))
+     :read-note (fn [ref id]
+                  (let [{:keys [repo]} (parse-ref ref)
+                        note (http/json! @c {:path (str "/repos/" repo "/issues/comments/" (http/enc id))
+                                             :omit-error-detail? true})]
+                    {:id (:id note) :text (:body note)}))
+     :verify-review (fn [{:keys [ref event text unapprove sha]} {:keys [id]}]
+                      (let [parsed (parse-ref ref)]
+                        (if unapprove
+                          (empty? (own-approvals @c parsed))
+                          (when id
+                            (let [review (http/json! @c {:path (str (review-path parsed) "/" id)
+                                                        :omit-error-detail? true})]
+                              (and (= id (:id review))
+                                   (or (nil? sha) (= sha (:commit_id review)))
+                                   (= (case event "COMMENT" "COMMENTED"
+                                                  "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVED")
+                                      (:state review))
+                                   (or (nil? text)
+                                       (= (str/replace text #"\r\n?" "\n")
+                                          (some-> (:body review) (str/replace #"\r\n?" "\n"))))))))))
      ;; Search results are issue-shaped: no merged_at and no base repo, so the ref is rebuilt
      ;; from repository_url. Open PRs are never merged, so :opened is right.
      :my-open-mrs (fn []

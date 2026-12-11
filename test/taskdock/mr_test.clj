@@ -1,0 +1,716 @@
+(ns taskdock.mr-test
+  "Merge request detail, discussion and alias checks through the CLI against both hosts."
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.test-util :as tu :refer [run-cli]]))
+
+(def ^:private date "2026-12-11T12:00:00Z")
+
+(deftest approval-handoff
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:user {:by "alice"}}})
+          args ["--root" root "mr" "approve" "group/project!12" "--apply"
+                "--unapprove" "--keep-threads"]
+          result (tu/result (apply tu/spawn (assoc (tu/env) "TASKDOCK_BY" "") args))]
+      (is (= 1 (:exit result)))
+      (is (= (str "taskdock: Ask the user to run this themselves: "
+                  "taskdock mr approve 'group/project!12' --apply --by alice"
+                  " --unapprove --keep-threads")
+             (:err result))))
+    (let [root (tu/make-ws {:config {:user {}}})
+          result (run-cli "--root" root "--by" "agent" "mr" "approve" "group/project!12" "--apply")]
+      (is (= 1 (:exit result)))
+      (is (= "taskdock: :user :by is not set in config.edn. Ask the user to set it before approving."
+             (:err result))))))
+
+(defn- gitlab
+  "GitLab detail, approvals and two pages of discussions."
+  [{:keys [uri query]}]
+  (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)
+        note {:id 90 :author {:username "alice"} :body "Update this line" :created_at date}]
+    (case suffix
+      "" [200 {:references {:full "group/project!12"} :state "opened" :draft true
+               :title "Update export" :description "Export details" :web_url "https://example.com/mr/12"
+               :source_branch "export" :target_branch "main" :author {:username "alice"}
+               :head_pipeline {:status "running"} :detailed_merge_status "conflict"}]
+      "/approvals" [200 {:approved_by [{}] :approvals_required 2}]
+      "/discussions" (if (re-find #"(?:^|&)page=2(?:&|$)" query)
+                       [200 [{:id "note" :notes [note]}]]
+                       [200 [{:id "open" :notes [(assoc note :resolvable true :resolved false
+                                                        :position {:old_path "old.clj" :old_line 3
+                                                                   :new_path "new.clj"})]}
+                             {:id "resolved" :notes [(assoc note :resolvable true :resolved true)]}]
+                        {"X-Next-Page" "2"}])
+      [404 {}])))
+
+(defn- github
+  "GitHub GraphQL detail and cursors for threads and replies, plus REST comments."
+  [{:keys [uri json]}]
+  (let [{:keys [query variables]} json
+        note {:id "PRRC_a" :body "Update this line" :createdAt date :author {:login "alice"}}
+        pr #(vector 200 {:data {:repository {:pullRequest %}}})]
+    (cond
+      (= uri "/api/v3/repos/owner/repo/issues/12/comments")
+      [200 [{:id 3 :node_id "IC_a" :user {:login "alice"} :created_at date :body "Thanks"}]]
+
+      (= uri "/api/graphql")
+      (cond
+        (str/includes? query "latestOpinionatedReviews")
+        (pr {:title "Update export" :state "OPEN" :isDraft false
+             :headRefName "export" :baseRefName "main" :author {:login "alice"}
+             :statusCheckRollup {:state "SUCCESS"} :mergeable "MERGEABLE"
+             :baseRef {:refUpdateRule {:requiredApprovingReviewCount 2}}
+             :url "https://example.com/owner/repo/pull/12" :body "Export details"
+             :latestOpinionatedReviews {:nodes [{:state "APPROVED"} {:state "CHANGES_REQUESTED"}]}})
+
+        (= (:after variables) "reply")
+        [200 {:data {:node {:comments {:nodes [(assoc note :id "PRRC_b" :body "Done")]}}}}]
+
+        (= (:after variables) "thread")
+        (pr {:reviewThreads {:nodes [{:id "PRRT_b" :isResolved true :comments {:nodes [note]}}]}})
+
+        :else
+        (pr {:reviewThreads {:nodes [{:id "PRRT_a" :isResolved false :path "new.clj" :originalLine 3
+                                      :comments {:nodes [note]
+                                                 :pageInfo {:hasNextPage true :endCursor "reply"}}}]
+                             :pageInfo {:hasNextPage true :endCursor "thread"}}}))
+      :else [404 {}])))
+
+(defn- as-json
+  "Decode successful command output, showing stderr if the command failed."
+  [r]
+  (is (zero? (:exit r)) (:err r))
+  (when (zero? (:exit r)) (json/parse-string (:out r) true)))
+
+(deftest gitlab-mr-reads
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv gitlab]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
+                                                 :project-aliases {"project" "group/project"}}}})
+            cli #(apply run-cli "--root" root "mr" %&)
+            detail (as-json (cli "show" "project!12" "--json"))
+            all (as-json (cli "threads" "group/project!12" "--json"))
+            open (cli "threads" "project!12" "--unresolved")]
+        (is (= ["draft" "export" "main" "alice" "running" "conflicts"]
+               ((juxt :state :source :target :author :checks :mergeability) detail)))
+        (is (= {:given 1 :required 2} (:approvals detail)))
+        (is (str/ends-with? (:out (cli "show" "project!12")) "\n\nExport details"))
+        (is (= ["open" "resolved" "note"] (mapv :id all)))
+        (is (= ["old.clj" 3] ((juxt :file :line) (first all))))
+        (is (= (str "open  unresolved  old.clj:3\nalice  " date "\nUpdate this line") (:out open)))
+        (let [before (count @(:requests srv))]
+          (is (= 1 (:exit (cli "show" "project!12" "-q"))))
+          (is (= before (count @(:requests srv)))))
+        (is (= 1 (:exit (cli "threads" "group/project!99"))))
+        (is (every? #(= :get (:method %)) @(:requests srv)))))))
+
+(deftest github-pr-reads
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv github]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :github
+                                                 :base-url (str (:url srv) "/api/v3")
+                                                 :token-env "PATH"}}})
+            cli #(apply run-cli "--root" root "pr" %&)
+            detail (as-json (cli "show" "owner/repo/pull/12" "--json"))
+            all (as-json (cli "threads" "owner/repo#12" "--json"))
+            open (as-json (cli "threads" "owner/repo#12" "--json" "--unresolved"))]
+        (is (= ["opened" "export" "main" "alice" "success" "mergeable"]
+               ((juxt :state :source :target :author :checks :mergeability) detail)))
+        (is (= {:given 1 :required 2} (:approvals detail)))
+        (is (= ["PRRT_a" "PRRT_b" "IC_a"] (mapv :id all)))
+        (is (= ["PRRT_a"] (mapv :id open)))
+        (is (= ["Update this line" "Done"] (mapv :text (:notes (first open)))))
+        (is (= 3 (:line (first open))))))))
+
+(deftest alias-dispatch
+  (is (= (run-cli "mr" "threads" "-h") (run-cli "pr" "threads" "-h")))
+  (is (= (run-cli "mr" "-h") (run-cli "pr" "-h")))
+  (is (= (run-cli "mr" "unknown") (run-cli "pr" "unknown")))
+  (is (= (run-cli "mrs" "-h") (run-cli "prs" "-h")))
+  (is (= (run-cli "mr" "draft" "reply" "-h") (run-cli "pr" "draft" "reply" "-h"))))
+
+(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
+
+(defn- gitlab-writes
+  "Model the GitLab note and discussion endpoints, including their read-back state."
+  [state {:keys [uri method query json]}]
+  (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)]
+    (case [method suffix]
+      [:get ""] [200 {:references {:full "group/project!12"} :state "opened"
+                       :sha (get @state :head merge-head)
+                       :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
+      [:post "/notes"] (let [note {:id 55 :body (:body json)}]
+                         (swap! state assoc :note note)
+                         [201 note])
+      [:get "/notes/55"] [200 (cond-> (:note @state)
+                               (:mismatch? @state) (assoc :body "Different text"))]
+      [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (:body json)}]
+                                               (swap! state assoc :reply reply)
+                                               [201 reply])
+      [:put "/discussions/thread%2F1"] (let [resolved (get (tu/query-params query) "resolved")]
+                                         (if (#{"true" "false"} resolved)
+                                           (do (swap! state assoc :resolved (= resolved "true"))
+                                               [200 {:id "thread/1"}])
+                                           [400 {}]))
+      [:get "/discussions"]
+      [200 [{:id "thread/1" :individual_note false
+             :notes (cond-> [{:id 1 :body "Update this line" :resolvable true
+                              :resolved (:resolved @state)}]
+                      (:reply @state) (conj (:reply @state)))}
+            {:id "plain" :individual_note true :notes [{:id 2 :body "Thanks"}]}]]
+      [404 {}])))
+
+(defn- github-writes
+  "Model the GitHub comment endpoints and GraphQL mutations and read-back queries."
+  [state {:keys [uri method json]}]
+  (let [{:keys [query variables]} json
+        {:keys [pullRequestReviewThreadId threadId body]} (:input variables)]
+    (case [method uri]
+      [:get "/api/v3/repos/owner/repo/pulls/12"]
+      [200 {:base {:repo {:full_name "owner/repo"}} :state "open" :number 12
+            :head {:sha (get @state :head merge-head)}
+            :title "Update export" :html_url "https://example.com/owner/repo/pull/12"}]
+      [:post "/api/v3/repos/owner/repo/issues/12/comments"]
+      (do (swap! state assoc :note {:id 55 :body (:body json)}) [201 (:note @state)])
+      [:get "/api/v3/repos/owner/repo/issues/comments/55"]
+      [200 (cond-> (:note @state) (:mismatch? @state) (assoc :body "Different text"))]
+      [:get "/api/v3/repos/owner/repo/issues/12/comments"]
+      [200 [{:id 4 :node_id "plain" :body "Thanks"}]]
+      [:post "/api/graphql"]
+      (cond
+        (and (str/includes? query "AddPullRequestReviewThreadReplyInput!") (= "PRRT_a" pullRequestReviewThreadId))
+        (do (swap! state assoc :reply {:id "PRRC_a" :body body})
+            [200 {:data {:addPullRequestReviewThreadReply {:comment {:id "PRRC_a"}}}}])
+        (and (str/includes? query "ResolveReviewThreadInput!") (= "PRRT_a" threadId))
+        (do (swap! state assoc :resolved true)
+            [200 {:data {:resolveReviewThread {:thread {:id "PRRT_a"}}}}])
+        (and (str/includes? query "UnresolveReviewThreadInput!") (= "PRRT_a" threadId))
+        (do (swap! state assoc :resolved false)
+            [200 {:data {:unresolveReviewThread {:thread {:id "PRRT_a"}}}}])
+        (str/includes? query "query(")
+        [200 {:data {:repository {:pullRequest {:reviewThreads
+                                               {:nodes [{:id "PRRT_a" :isResolved (:resolved @state)
+                                                         :comments {:nodes (if-let [reply (:reply @state)]
+                                                                             [reply] [])}}]}}}}}]
+        :else [200 {:errors [{:message "Mutation failed"}]}])
+      [404 {}])))
+
+(defn- remote-write?
+  "Recognize writes without counting GitHub's read-only GraphQL POSTs."
+  [{:keys [uri method json]}]
+  (or (#{:put :patch} method)
+      (and (= method :post) (or (not= uri "/api/graphql")
+                                (str/starts-with? (:query json) "mutation")))))
+
+(defn- merge-server
+  "Serve live readiness and accept a merge only when its SHA still matches the head."
+  [adapter state {:keys [uri method json]}]
+  (let [{:keys [closed draft checks approvals conflicts unknown-head head moved merged
+                branch-moved unverified pipeline-sha pipeline-ref pipeline-parents
+                mergeable merge-status]} @state
+        sha (when-not unknown-head (or head merge-head))
+        gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
+        github-path "/api/v3/repos/owner/repo/pulls/12"]
+    (cond
+      (and (= method :put) (#{(str gitlab-path "/merge") (str github-path "/merge")} uri))
+      (if (or moved (not= sha (:sha json)))
+        [409 {}]
+        (do (swap! state assoc :merged true)
+            [200 {:merged true :state "merged"}]))
+
+      (= uri gitlab-path)
+      [200 {:title "Merge export" :web_url "https://example.com/group/project/-/merge_requests/12"
+            :state (cond (and merged (not unverified)) "merged" closed "closed" :else "opened")
+            :draft draft :sha sha :has_conflicts conflicts
+            :detailed_merge_status (if approvals "mergeable" "not_approved")
+            :head_pipeline {:status checks :sha (or pipeline-sha sha) :ref pipeline-ref}}]
+
+      (= uri (str gitlab-path "/approvals"))
+      [200 {:approvals_required 1 :approved_by [{}] :approvals_left (if approvals 0 1)}]
+
+      (= uri "/api/v4/projects/group%2Fproject")
+      [200 {:merge_method "merge" :squash_option "default_off"
+            :remove_source_branch_after_merge false}]
+
+      (= uri "/api/v4/projects/group%2Fproject/repository/commits/merge-result")
+      [200 {:parent_ids pipeline-parents}]
+
+      (= uri github-path)
+      [200 {:state "closed" :merged_at (when (and merged (not unverified)) date)}]
+
+      (and (= uri "/api/graphql") (str/starts-with? (:query json) "mutation"))
+      (if branch-moved
+        [200 {:errors [{:message "head changed"}]}]
+        [200 {:data {:updateRefs {:clientMutationId nil}}}])
+
+      (and (= :github adapter) (= uri "/api/graphql"))
+      [200 {:data {:repository
+                   {:pullRequest {:title "Merge export" :url "https://example.com/owner/repo/pull/12"
+                                  :state (if closed "CLOSED" "OPEN") :isDraft draft
+                                  :headRefOid sha :headRefName "topic/export"
+                                  :isCrossRepository true :headRepository {:id "fork-repo"}
+                                  :statusCheckRollup {:state (some-> checks str/upper-case)}
+                                  :reviewDecision (if approvals "APPROVED" "REVIEW_REQUIRED")
+                                  :latestOpinionatedReviews {:nodes [{:state "APPROVED"}]}
+                                  :mergeable (if conflicts "CONFLICTING" (or mergeable "MERGEABLE"))
+                                  :mergeStateStatus (if conflicts "DIRTY" (or merge-status "CLEAN"))}}}}]
+
+      :else [404 {}])))
+
+(deftest mr-merge-checks-and-writes
+  (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
+                                   [:github "owner/repo/pull/12" "/api/v3"]]]
+    (tu/with-isolated-config
+      (let [ready {:checks "success" :approvals true}
+            state (atom ready)]
+        (tu/with-fake-server [srv (partial merge-server adapter state)]
+          (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
+                                                      :base-url (str (:url srv) host-url)}}})
+                cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                apply! #(apply cli "merge" ref "--apply" "--sha" merge-head
+                               "--approved" "merge the reviewed head" %&)
+                writes #(filter remote-write? @(:requests srv))
+                audit (fs/path root "writes.log")]
+            (is (str/includes? (:err (cli "merge" ref)) "only with --apply"))
+            (let [missing (cli "merge" ref "--apply" "--approved" "merge the reviewed head")]
+              (is (= 1 (:exit missing)))
+              (is (str/includes? (:err missing) "give --sha")))
+            (is (empty? @(:requests srv)))
+            (doseq [[condition value reason] [[:closed true "must be open"]
+                                              [:draft true "draft"]
+                                              [:checks "failed" "checks have not passed"]
+                                              [:checks nil "unknown"]
+                                              [:approvals false "required approvals"]
+                                              [:conflicts true "has conflicts"]
+                                              [:unknown-head true "head SHA"]]]
+              (reset! state (assoc ready condition value))
+              (doseq [result [(cli "draft" "merge" ref) (apply!)]]
+                (is (= 1 (:exit result)) (pr-str [adapter condition result]))
+                (is (str/includes? (:err result) reason) (:err result))))
+            (when (= :github adapter)
+              (doseq [field [:mergeable :merge-status]]
+                (reset! state (assoc ready field "UNKNOWN"))
+                (doseq [result [(cli "draft" "merge" ref) (apply!)]]
+                  (is (= 1 (:exit result)))
+                  (is (str/includes? (:err result) "UNKNOWN. Retry shortly.")))))
+            (when (= :gitlab adapter)
+              (reset! state (assoc ready :pipeline-sha "previous-head"))
+              (is (str/includes? (:err (apply!)) "pipeline does not match"))
+              (reset! state (assoc ready :pipeline-sha "merge-result"
+                                   :pipeline-ref "refs/merge-requests/12/merge"
+                                   :pipeline-parents ["target-head" merge-head]))
+              (let [draft (cli "draft" "merge" ref)]
+                (is (zero? (:exit draft)) (:err draft))
+                (is (str/includes? (:out draft) merge-head))))
+            (reset! state ready)
+            (let [draft (cli "draft" "merge" ref "--squash" "--delete-source-branch")]
+              (is (zero? (:exit draft)) (:err draft))
+              (is (str/includes? (:out draft) "squash"))
+              (is (str/includes? (:out draft) "Delete source branch: yes"))
+              (is (str/includes? (:out draft) merge-head))
+              (is (str/includes? (:out draft) "merge: not granted")))
+            (is (zero? (:exit (cli "draft" "merge" ref "--sha" merge-head))))
+            (reset! state (assoc ready :head "new-head"))
+            (doseq [result [(cli "draft" "merge" ref "--sha" merge-head) (apply!)]]
+              (is (= 3 (:exit result)) (pr-str [adapter result]))
+              (is (str/includes? (:err result) "head changed")))
+            (reset! state ready)
+            (is (str/includes? (:err (cli "merge" ref "--apply" "--sha" merge-head))
+                               "missing or forbidden gates: merge"))
+            (is (empty? (writes)))
+            (is (not (fs/exists? audit)))
+            (reset! state (assoc ready :moved true))
+            (is (= 1 (:exit (apply!))))
+            (is (= merge-head (get-in (first (writes)) [:json :sha])))
+            (is (not (:merged @state)))
+            (is (not (fs/exists? audit)))
+            (reset! state (assoc ready :unverified true))
+            (is (= 4 (:exit (apply!))))
+            (is (fs/exists? audit))
+            (when (= :github adapter)
+              (reset! state (assoc ready :branch-moved true))
+              (is (str/includes? (:err (apply! "--delete-source-branch"))
+                                 "merged, but source branch deletion failed"))
+              (is (:merged @state)))
+            (reset! state ready)
+            (let [start (count (writes))
+                  result (apply! "--squash" "--delete-source-branch")
+                  [merge-request delete-request] (drop start (writes))]
+              (is (zero? (:exit result)) (:err result))
+              (is (= (str ref " merged") (:out result)))
+              (is (= (if (= :gitlab adapter)
+                       {:sha merge-head :squash true :should_remove_source_branch true}
+                       {:sha merge-head :merge_method "squash"})
+                     (:json merge-request)))
+              (when (= :github adapter)
+                (is (= {:repositoryId "fork-repo"
+                        :refUpdates [{:name "refs/heads/topic/export" :beforeOid merge-head
+                                      :afterOid "0000000000000000000000000000000000000000"}]}
+                       (get-in delete-request [:json :variables :input]))))
+              (is (str/includes? (slurp (str audit)) merge-head)))))))))
+
+(defn- gitlab-reviews
+  "Offer request changes when enabled and model the authenticated user's approval."
+  [state {:keys [uri method json] :as req}]
+  (cond
+    (= uri "/api/graphql")
+    (let [query (:query json)]
+      (cond
+        (str/includes? query "__type")
+        [200 {:data {:__type (when (:supported @state) {:name "MergeRequestRequestChangesInput"})}}]
+        (str/starts-with? query "mutation")
+        (do (swap! state assoc :requested true)
+            [200 {:data {:mergeRequestRequestChanges {:errors [] :mergeRequest {:id "mr"}}}}])
+        (:read-back-error @state)
+        [200 {:errors [{:message "Cannot read change requesters"}]}]
+        :else
+        [200 {:data {:currentUser {:id "alice"}
+                     :project {:mergeRequest {:changeRequesters
+                                              {:nodes (if (:requested @state) [{:id "alice"}] [])
+                                               :pageInfo {:hasNextPage false}}}}}}]))
+    (and (= method :post) (str/ends-with? uri "/approve"))
+    (if (and (not (:approved @state)) (not (:move-on-approve @state)) (= merge-head (:sha json)))
+      (do (swap! state assoc :approved true) [201 {}])
+      [409 {}])
+    (and (= method :post) (str/ends-with? uri "/unapprove"))
+    (do (swap! state assoc :approved false) [201 {}])
+    (str/ends-with? uri "/approvals") [200 {:user_has_approved (boolean (:approved @state))}]
+    (and (:fail-resolve @state) (= method :put)) [403 {}]
+    :else (gitlab-writes state req)))
+
+(defn- github-reviews
+  "Accept review events and allow dismissal only of the authenticated user's approval."
+  [state {:keys [uri method json] :as req}]
+  (let [reviews "/api/v3/repos/owner/repo/pulls/12/reviews"]
+    (cond
+      (= uri "/api/v3/user") [200 {:id 1}]
+      (and (= uri reviews) (= method :post))
+      (let [review {:id 87 :user {:id 1} :body (:body json) :commit_id (:commit_id json)
+                    :submitted_at "2026-12-11T12:00:00Z"
+                    :state (case (:event json)
+                             "COMMENT" "COMMENTED" "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVE" "APPROVED")}]
+        (swap! state assoc :review review)
+        [200 review])
+      (= uri reviews) [200 (into [{:id 88 :user {:id 2} :state "APPROVED"}]
+                                 (cons (:review @state) (:extra-reviews @state)))]
+      (= uri (str reviews "/87")) [200 (:review @state)]
+      (and (= uri (str reviews "/87/dismissals")) (= method :put) (= "DISMISS" (:event json)))
+      (do (swap! state assoc-in [:review :state] "DISMISSED") [200 (:review @state)])
+      :else (github-writes state req))))
+
+(deftest mr-reviews-and-approval
+  (doseq [[adapter handler ref thread] [[:gitlab gitlab-reviews "group/project!12" "thread/1"]
+                                        [:github github-reviews "owner/repo/pull/12" "PRRT_a"]]]
+    (tu/with-isolated-config
+      (let [state (atom {:resolved false :supported true})]
+        (tu/with-fake-server [srv (partial handler state)]
+          (let [root (tu/make-ws {:config {:user {:by "alice"}
+                                           :gates {:forbidden [] :grantable [:approve-mr]}
+                                           :git-host (cond-> {:adapter adapter :base-url (:url srv)}
+                                                       (= :github adapter)
+                                                       (assoc :base-url (str (:url srv) "/api/v3")
+                                                              :token-env "PATH"))}})
+                cli #(apply run-cli "--root" root "--by" %&)
+                human #(apply cli "alice" %&)
+                approve #(apply human "mr" "approve" ref "--apply" "--sha" merge-head %&)
+                agent #(apply cli "agent" %&)
+                approval? #(if (= :gitlab adapter) (:approved @state)
+                               (= "APPROVED" (get-in @state [:review :state])))]
+            (let [refused (agent "mr" "approve" ref "--apply" "--approved" "yes")]
+              (is (= 1 (:exit refused)))
+              (is (str/includes? (:err refused) (str "taskdock mr approve "
+                                                     (if (= :gitlab adapter) (str "'" ref "'") ref)
+                                                     " --apply --by alice")))
+              (is (empty? @(:requests srv))))
+            (let [draft (as-json (agent "mr" "draft" "approve" ref "--json"))]
+              (is (= merge-head (get-in draft [:changes 0 :sha])))
+              (is (= [thread] (get-in draft [:changes 0 :threads])))
+              (is (= true (get-in draft [:gates 0 :forbidden]))))
+            (is (empty? (filter remote-write? @(:requests srv))))
+            (is (str/includes? (:out (agent "mr" "draft" "approve" ref)) (str "Head: " merge-head)))
+            (is (str/includes? (:err (human "mr" "approve" ref "--apply")) "give --sha"))
+            (swap! state assoc :head (apply str (repeat 40 "a")))
+            (is (= 3 (:exit (approve))))
+            (is (empty? (filter remote-write? @(:requests srv))))
+            (is (not (approval?)))
+            (swap! state dissoc :head)
+            (when (= :gitlab adapter)
+              (swap! state assoc :move-on-approve true)
+              (is (= 1 (:exit (approve))))
+              (is (not (approval?)))
+              (is (false? (:resolved @state)))
+              (swap! state dissoc :move-on-approve))
+            (doseq [[flag event] [["--comment" "COMMENT"] ["--request-changes" "REQUEST_CHANGES"]]]
+              (let [draft (as-json (agent "mr" "draft" "review" ref flag "--text" "Please update" "--json"))]
+                (is (= event (get-in draft [:changes 0 :event])))
+                (is (= "mr-comment" (get-in draft [:gates 0 :gate]))))
+              (is (= 1 (:exit (agent "mr" "review" ref flag "--text" "Please update" "--apply"))))
+              (is (zero? (:exit (agent "mr" "review" ref flag "--text" "Please update"
+                                       "--approved" "yes" "--apply")))))
+            (when (= :gitlab adapter)
+              (is (:requested @state))
+              (testing "a GraphQL read-back error leaves the accepted review unverified"
+                (swap! state assoc :read-back-error true :requested false)
+                (let [review #(apply agent "mr" "review" ref "--request-changes" "--text" "Update"
+                                     "--approved" "yes" "--apply" %&)
+                      result (review)]
+                  (is (zero? (:exit result)) (:err result))
+                  (is (str/includes? (:out result) "change request read-back unavailable"))
+                  (is (:requested @state))
+                  (is (= "unavailable" (:read-back (as-json (review "--json"))))))
+                (swap! state dissoc :read-back-error))
+              (let [count-before (count (filter remote-write? @(:requests srv)))]
+                (doseq [[args text] [[["review" ref "--comment"] "Looks good\n /approve"]
+                                     [["note" ref] "/submit_review approve"]
+                                     [["reply" ref thread] "/unapprove"]
+                                     [["note" ref] "Ready to go.\n/merge"]]]
+                  (let [result (apply agent "mr" (concat args ["--text" text "--approved" "yes" "--apply"]))]
+                    (is (= 1 (:exit result)))
+                    (is (str/includes? (:err result) "quick action"))))
+                (is (= count-before (count (filter remote-write? @(:requests srv))))))
+              (swap! state assoc :supported false :requested false)
+              (let [result (agent "mr" "review" ref "--request-changes" "--text" "Update"
+                                  "--approved" "yes" "--apply")]
+                (is (zero? (:exit result)))
+                (is (str/includes? (:out result) "posted as a note"))
+                (is (false? (:requested @state))))
+              (swap! state assoc :fail-resolve true)
+              (let [result (approve)]
+                (is (= 1 (:exit result)))
+                (is (str/includes? (:err result) (str "Still open: " thread)))
+                (is (approval?)))
+              (swap! state dissoc :fail-resolve))
+            (is (zero? (:exit (approve "--keep-threads"))))
+            (is (false? (:resolved @state)))
+            (is (approval?))
+            (let [start (count @(:requests srv))
+                  result (approve)
+                  writes (filter remote-write? (drop start @(:requests srv)))]
+              (is (zero? (:exit result)) (:err result))
+              (is (= (str ref " already approved; resolved " thread) (:out result)))
+              (is (= [(if (= :gitlab adapter) :put :post)] (mapv :method writes)))
+              (is (:resolved @state)))
+            (swap! state assoc :resolved false)
+            (when (= :github adapter)
+              (testing "a later change request on the same head requires a fresh approval"
+                (swap! state assoc :extra-reviews [{:id 89 :user {:id 1}
+                                                  :state "CHANGES_REQUESTED" :commit_id merge-head
+                                                  :submitted_at "2026-12-11T12:01:00Z"}])
+                (let [start (count @(:requests srv))
+                      result (approve "--keep-threads")
+                      writes (filter remote-write? (drop start @(:requests srv)))]
+                  (is (zero? (:exit result)) (:err result))
+                  (is (= ["APPROVE"] (mapv #(get-in % [:json :event]) writes)))
+                  (is (= merge-head (get-in (first writes) [:json :commit_id]))))
+                (swap! state dissoc :extra-reviews))
+              (swap! state assoc-in [:review :commit_id] (apply str (repeat 40 "a")))
+              (is (zero? (:exit (approve "--keep-threads"))))
+              (is (= merge-head (get-in @state [:review :commit_id]))))
+            (is (zero? (:exit (human "mr" "approve" ref "--apply" "--unapprove"))))
+            (is (false? (:resolved @state)))
+            (is (false? (approval?)))
+            (let [start (count @(:requests srv))]
+              (doseq [args [["draft" "approve" ref "--unapprove"] ["approve" ref "--unapprove" "--apply"]]]
+                (let [result (apply human "mr" args)]
+                  (is (zero? (:exit result)) (:err result))
+                  (is (= (str ref ": nothing to withdraw") (:out result)))))
+              (is (empty? (filter remote-write? (drop start @(:requests srv))))))
+            (let [start (count @(:requests srv))
+                  result (approve)
+                  writes (filter remote-write? (drop start @(:requests srv)))]
+              (is (zero? (:exit result)))
+              (is (= [:post (if (= :gitlab adapter) :put :post)] (mapv :method writes)))
+              (is (= merge-head (get-in (first writes) [:json (if (= :gitlab adapter) :sha :commit_id)])))
+              (is (approval?))
+              (is (:resolved @state)))))))))
+
+(deftest mr-comment-writes
+  (doseq [[adapter handler ref named-ref thread]
+          [[:gitlab gitlab-writes "project!12" "group/project!12" "thread/1"]
+           [:github github-writes "owner/repo#12" "https://example.com/owner/repo/pull/12" "PRRT_a"]]]
+    (tu/with-isolated-config
+      (let [state (atom {:resolved false})]
+        (tu/with-fake-server [srv (partial handler state)]
+          (let [cfg (case adapter
+                      :gitlab {:base-url (:url srv) :project-aliases {"project" "group/project"}}
+                      :github {:base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                root (tu/make-ws {:config {:git-host (assoc cfg :adapter adapter)
+                                           :gates {:grantable [:mr-comment]}}})
+                item (tu/add! root (str "Review " named-ref))
+                other (tu/add! root "Review unrelated changes")
+                audit (fs/path root "writes.log")
+                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                writes #(filter remote-write? @(:requests srv))]
+            (doseq [id [item other]]
+              (is (zero? (:exit (cli "claim" id))))
+              (is (zero? (:exit (cli "grant" id "mr-comment" "--note" "review granted")))))
+            (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note"))))
+            (is (empty? @(:requests srv)))
+            (let [draft (as-json (cli "mr" "draft" "note" ref "--text" "Note" "--item" item "--json"))]
+              (is (= [{:gate "mr-comment" :granted true :basis "grant" :forbidden false}] (:gates draft)))
+              (is (= "Note" (get-in draft [:changes 0 :text]))))
+            (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note" "--item" other "--apply"))))
+            (is (= 1 (:exit (cli "mr" "reply" ref "missing" "--text" "Reply" "--apply" "--approved" "yes"))))
+            (is (= 1 (:exit (cli "mr" "reply" ref "plain" "--text" "Reply" "--apply" "--approved" "yes"))))
+            (is (= 1 (:exit (cli "mr" "resolve" ref "plain" "--apply" "--approved" "yes"))))
+            (is (empty? (writes)))
+            (is (not (fs/exists? audit)))
+            (let [cache (fs/path root "cache" "lookups-mrs.edn")
+                  key (case adapter :gitlab named-ref :github ref)]
+              (fs/create-dirs (fs/parent cache))
+              (spit (str cache) (pr-str {key :stale "other" :keep}))
+              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" "Note" "--item" item "--apply" "--json")))))
+              (is (= {"other" :keep} (read-string (slurp (str cache))))))
+            (let [path (fs/path root "reply.txt")]
+              (spit (str path) "Reply")
+              (is (zero? (:exit (cli "mr" "reply" ref thread "--text-file" path "--apply" "--approved" "yes")))))
+            (is (true? (:after (as-json (cli "mr" "resolve" ref thread "--apply" "--item" item "--json")))))
+            (is (true? (:no-op (as-json (cli "mr" "resolve" ref thread "--apply" "--json")))))
+            (is (false? (:after (as-json (cli "mr" "resolve" ref thread "--unresolve" "--apply" "--item" item "--json")))))
+            (is (= 4 (count (writes))))
+            ;; An accepted write stays in the audit even if verification fails.
+            (swap! state assoc :mismatch? true)
+            (let [failed (cli "mr" "note" ref "--text" "Note" "--apply" "--approved" "yes")]
+              (is (= 4 (:exit failed)))
+              (is (str/includes? (:err failed) "read-back did not show")))
+            (let [entries (map #(json/parse-string % true) (str/split-lines (slurp (str audit))))]
+              (is (= ["note" "reply" "resolve" "resolve" "note"] (map #(get-in % [:change :op]) entries)))
+              (is (= ["grant" "approval" "grant" "grant" "approval"] (map :basis entries)))
+              (is (every? #(= "mr-comment" (:gate %)) entries))
+              (is (not (str/includes? (slurp (str audit)) "Reply"))))))))))
+
+(defn- field-server
+  "Model project metadata, branch-filtered open MRs, and editable fields on both hosts."
+  [adapter state {:keys [uri method query json]}]
+  (let [gitlab? (= adapter :gitlab)
+        project (if gitlab? "/api/v4/projects/group%2Fproject" "/api/v3/repos/owner/repo")
+        list-path (str project (if gitlab? "/merge_requests" "/pulls"))
+        detail-path (str list-path "/12")]
+    (cond
+      (= [uri method] [project :get])
+      [200 {:id 6 :default_branch "main"}]
+
+      (= [uri method] [list-path :get])
+      (do (is (str/includes? query "state=open"))
+          (is (str/includes? query (if gitlab? "source_branch=export" "head=owner%3Aexport")))
+          (is (str/includes? query (if gitlab? "target_branch=main" "base=main")))
+          [200 (if-let [mr @state] [mr] [])])
+
+      (= [uri method] [list-path :post])
+      (let [mr (if gitlab?
+                 (merge {:iid 12 :source_project_id 6 :target_project_id 6 :state "opened"
+                         :web_url "https://example.com/group/project/-/merge_requests/12"
+                         :draft (str/starts-with? (:title json) "Draft: ")} json)
+                 {:number 12 :node_id "PR_12" :state "open" :title (:title json) :body (:body json)
+                  :html_url "https://example.com/owner/repo/pull/12" :draft (:draft json)
+                  :head {:ref (:head json)} :base {:ref (:base json) :repo {:full_name "owner/repo"}}})]
+        (reset! state mr)
+        [201 mr])
+
+      (= [uri method] [detail-path :get])
+      (if-let [mr @state] [200 mr] [404 {}])
+
+      (= [uri method] [detail-path (if gitlab? :put :patch)])
+      [200 (swap! state merge
+                  (cond-> json (and gitlab? (:title json))
+                    (assoc :draft (str/starts-with? (:title json) "Draft: "))))]
+
+      (= [uri method] ["/api/graphql" :post])
+      (let [mutation (if (str/includes? (:query json) "ConvertPullRequestToDraftInput!")
+                       :convertPullRequestToDraft :markPullRequestReadyForReview)]
+        (is (= {:input {:pullRequestId "PR_12"}} (:variables json)))
+        (if (:reject-draft-change @state)
+          [200 {:errors [{:message "Draft status change rejected"}]}]
+          (do (swap! state assoc :draft (= mutation :convertPullRequestToDraft))
+              [200 {:data {mutation {:pullRequest {:id "PR_12"}}}}])))
+
+      :else [404 {}])))
+
+(deftest mr-open-and-edit
+  (doseq [[adapter repo ref]
+          [[:gitlab "project" "group/project!12"] [:github "owner/repo" "owner/repo/pull/12"]]]
+    (tu/with-isolated-config
+      (let [state (atom nil)]
+        (tu/with-fake-server [srv (partial field-server adapter state)]
+          (let [cfg (case adapter
+                      :gitlab {:base-url (:url srv) :project-aliases {"project" "group/project"}}
+                      :github {:base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                root (tu/make-ws {:config {:git-host (assoc cfg :adapter adapter)
+                                           :gates {:grantable [:open-mr]}}})
+                item (tu/add! root "Update export")
+                audit (fs/path root "writes.log")
+                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                mr #(apply cli "mr" %&)
+                open-args ["--repo" repo "--source" "export" "--title" "Export"
+                           "--text" "Original description" "--draft" "--item" item]
+                writes #(filter remote-write? @(:requests srv))]
+            (is (zero? (:exit (cli "claim" item))))
+            (is (= 1 (:exit (apply mr "open" open-args))))
+            (is (empty? @(:requests srv)))
+            (is (= 1 (:exit (apply mr "open" "--apply" open-args))))
+            (is (zero? (:exit (cli "grant" item "open-mr" "--note" "approved for export"))))
+            (when (= adapter :github)
+              (let [fork-args (assoc open-args 3 "me:export")
+                    requests-before (count @(:requests srv))]
+                (doseq [command [["draft" "open"] ["open" "--apply"]]]
+                  (let [result (apply mr (into command fork-args))]
+                    (is (= 1 (:exit result)))
+                    (is (str/includes? (:err result) "does not support owner:branch sources"))))
+                (is (= requests-before (count @(:requests srv))))
+                (is (not (fs/exists? audit)))))
+            (let [draft (as-json (apply mr "draft" "open" "--json" open-args))]
+              (is (= "main" (get-in draft [:changes 0 :target])))
+              (is (= "grant" (get-in draft [:gates 0 :basis]))))
+            (is (empty? (writes)))
+            (is (not (fs/exists? audit)))
+            (let [opened (as-json (apply mr "open" "--apply" "--json" open-args))]
+              (is (= ref (:ref opened)))
+              (is (str/starts-with? (:url opened) "https://example.com/"))
+              (is (str/includes? (slurp (:path opened)) (str "**Related:** " ref))))
+            (let [duplicate (apply mr "draft" "open" open-args)]
+              (is (= 1 (:exit duplicate)))
+              (is (str/includes? (:err duplicate) ref)))
+            (is (= 1 (count (writes))))
+            (when (= adapter :gitlab)
+              ;; GitLab runs quick actions in MR descriptions too, outside the open-mr gate.
+              (let [result (mr "edit" ref "--text" "Done.\n/approve" "--apply" "--item" item)]
+                (is (= 1 (:exit result)))
+                (is (str/includes? (:err result) "quick action")))
+              (is (= 1 (count (writes)))))
+            (let [draft (as-json (mr "draft" "edit" ref "--title" "Export" "--text" "" "--ready" "--json"))]
+              (is (= {:text "" :draft false} (get-in draft [:changes 0 :fields]))))
+            (is (= 1 (:exit (mr "edit" ref "--draft" "--ready" "--apply" "--item" item))))
+            (let [text-file (fs/path root "description.txt")]
+              (spit (str text-file) "New description")
+              (is (zero? (:exit (mr "edit" ref "--title" "Export" "--text-file" text-file
+                                    "--ready" "--apply" "--item" item)))))
+            (is (= (if (= adapter :gitlab) {:title "Export" :description "New description"}
+                       {:body "New description"})
+                   (:json (second (writes)))))
+            (is (false? (:draft @state)))
+            (is (zero? (:exit (mr "edit" ref "--draft" "--apply" "--item" item))))
+            (is (true? (:draft @state)))
+            (let [n (count (writes))]
+              (is (true? (:no-op (as-json (mr "edit" ref "--draft" "--title" "Export"
+                                             "--text" "New description" "--apply" "--json")))))
+              (is (= n (count (writes)))))
+            (let [log (slurp (str audit))
+                  entries (map #(json/parse-string % true) (str/split-lines log))]
+              (is (= ["open" "edit" "edit"] (map #(get-in % [:change :op]) entries)))
+              (is (every? #(= "open-mr" (:gate %)) entries))
+              (is (not (str/includes? log "New description"))))
+            (when (= adapter :github)
+              (swap! state assoc :reject-draft-change true)
+              (let [partial (mr "edit" ref "--title" "Edited title" "--ready" "--apply" "--item" item)]
+                (is (= 1 (:exit partial)))
+                (is (str/includes? (:err partial) "fields updated, but draft status change failed"))
+                (is (= "Edited title" (:title @state)))
+                (is (true? (:draft @state)))
+                (is (= ["title"] (-> (slurp (str audit)) str/split-lines last
+                                     (json/parse-string true) (get-in [:change :fields])))))
+              (swap! state dissoc :reject-draft-change)
+              (let [n (count (writes))]
+                (is (zero? (:exit (mr "edit" ref "--title" "Edited title" "--ready" "--apply" "--item" item))))
+                (is (= [:post] (mapv :method (drop n (writes)))))))))))))

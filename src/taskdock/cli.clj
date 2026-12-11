@@ -11,6 +11,8 @@
             [taskdock.agents :as agents]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.githost.read :as mr-read]
+            [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
             [taskdock.move :as move]
             [taskdock.tickets.write :as ticket-write]
@@ -113,6 +115,56 @@
       :desc (str write-desc " (refuses without --apply)") :run write
       :spec (merge spec ticket-write-spec)})))
 
+(def ^:private mr-verbs
+  [{:verb "open" :args "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]"
+    :what "open a merge request"
+    :spec (merge ticket-text-spec {:repo (s "project path, GitLab alias or GitHub owner/repo")
+                                  :source (s "pushed source branch")
+                                  :target (s "target branch; defaults to the repository's default")
+                                  :title (s "merge request title") :draft (b "open as a draft")})}
+   {:verb "edit" :args "REF [--title T] [--text T | --text-file F] [--draft | --ready]"
+    :what "edit a merge request"
+    :spec (merge ticket-text-spec {:title (s "new merge request title")
+                                  :draft (b "mark as draft") :ready (b "mark as ready for review")})}
+   {:verb "note" :args "REF (--text T | --text-file F)"
+    :what "post a merge request comment" :spec ticket-text-spec}
+   {:verb "reply" :args "REF THREAD (--text T | --text-file F)"
+    :what "reply to a merge request thread" :spec ticket-text-spec}
+   {:verb "resolve" :args "REF THREAD [--unresolve]"
+    :what "resolve or reopen a merge request thread"
+    :spec {:unresolve (b "reopen the thread")}}
+   {:verb "review" :args "REF (--comment | --request-changes) (--text T | --text-file F)"
+    :what "submit a merge request review"
+    :spec (merge ticket-text-spec {:comment (b "submit a comment")
+                                  :request-changes (b "request changes")})}
+   {:verb "merge" :args "REF [--sha SHA] [--squash] [--delete-source-branch]"
+    :write-args "REF --sha SHA [--squash] [--delete-source-branch]"
+    :what "merge an open, approved merge request with passing checks and no conflicts"
+    :spec {:sha (s "reviewed head SHA from the draft, required to apply a merge")
+           :squash (b "squash the source commits")
+           :delete-source-branch (b "delete the source branch after merging")}}
+   {:verb "approve" :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
+    :what "approve and resolve review threads, or withdraw approval (human only)"
+    :spec {:unapprove (b "withdraw your approval")
+           :sha (s "reviewed head SHA from the draft, required to apply an approval")
+           :keep-threads (b "leave unresolved threads open")}}])
+
+(def ^:private mr-write-commands
+  (concat
+   (for [{:keys [verb args what spec]} mr-verbs]
+     {:cmd ["mr" "draft" verb] :group "Merge request drafts"
+      :usage (str "mr draft " verb " " args " [--item ID]")
+      :desc (str "show a draft to " what)
+      :run (partial mr-write/run-write (keyword verb) :draft)
+      :spec (merge spec ticket-draft-spec)})
+   (for [{:keys [verb args write-args what spec]} mr-verbs]
+     {:cmd ["mr" verb] :group "Merge request writes"
+      :usage (str "mr " verb " " (or write-args args) " --apply [--item ID] [--approved WORDS]")
+      :desc (str what " (refuses without --apply)")
+      :run (partial mr-write/run-write (keyword verb) :write)
+      :spec (merge spec ticket-write-spec
+                   {:apply (b "required: do the write (see the draft first with mr draft)")})})))
+
 ;; Every command, in help order. :cmd is the words that name it (one to three), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
 ;; without a workspace (init makes one). :id-arg means its first positional arg is an item id,
@@ -192,7 +244,13 @@
    {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
    {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0] [--query Q]" :desc "tickets by version, with the items that cover them"
     :run views/tickets :spec {:versions (s "versions to show, comma list of whole version names as the ticket system has them") :query (s "a native query, instead of :tickets :query")}}
-   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}]
+   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}
+   {:cmd ["mr" "show"] :group "Merge requests" :usage "mr show REF"
+    :desc "show a merge request with its checks, approvals and mergeability" :run mr-read/show :spec {}}
+   {:cmd ["mr" "threads"] :group "Merge requests" :usage "mr threads REF [--unresolved]"
+    :desc "show a merge request's review threads and notes" :run mr-read/threads
+    :spec {:unresolved (b "show only unresolved review threads")}}]
+  mr-write-commands
   ;; ticket drafts, then ticket writes
   ticket-commands
   [;; resources and locks
@@ -263,11 +321,15 @@
   (for [[k {:keys [alias desc]}] (sort-by key spec)]
     (format "  %-22s %s" (flag-name k alias) desc)))
 
+(def ^:private command-aliases {"pr" "mr" "prs" "mrs"})
+(def ^:private alias-help "Aliases: pr for mr, prs for mrs.")
+
 (defn main-help
   "`taskdock -h`: every command by group, the global flags and the exit codes."
   []
   (str "taskdock: a todo queue for parallel coding agents\n\n"
        "Usage: taskdock <command> [flags]   (taskdock <command> -h for its flags)\n"
+       alias-help "\n"
        (str/join "" (for [cs (partition-by :group commands)]
                       (str "\n" (:group (first cs)) ":\n"
                            (str/join "" (map #(format "  %-20s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
@@ -325,7 +387,8 @@
   "The README command reference, in Markdown: global flags, exit codes, then each group of
   `taskdock -h` with each command's description, usage line and flags."
   []
-  (str "Global flags work with every command, before, inside or after it:\n\n"
+  (str alias-help "\n\n"
+       "Global flags work with every command, before, inside or after it:\n\n"
        (flag-table global-spec)
        "\n| Exit code | Meaning |\n|---|---|\n"
        (str/join "" (for [[c t] exit-codes] (str "| " c " | " (md-cell t) " |\n")))
@@ -472,7 +535,7 @@
         {:cmd c :args (vec (concat pre (drop (count (:cmd c)) words) ts))}
         {:words words :stop t :pre pre})
       (cond
-        (not (flag-token? t)) (recur more pre (conj words t))
+        (not (flag-token? t)) (recur more pre (conj words (if (empty? words) (get command-aliases t t) t)))
         ;; A global value flag takes the next token whatever it is, so `--by list` makes `list`
         ;; the --by value, not the command: the same rule as after the command.
         (not (takes-value? global-spec t)) (recur more (conj pre t) words)

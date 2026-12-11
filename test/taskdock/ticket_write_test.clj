@@ -770,6 +770,18 @@
               write-count #(count (filter (comp #{:post :put} :method) @(:requests srv)))]
           (is (= 1 (:exit (apply ticket root (concat create ["--type" "Task"])))))
           (is (empty? @(:requests srv)))
+          (testing "quick actions are rejected in drafts and before any remote write"
+            (let [text "Example text\n  /close"
+                  requests [["create" "--title" "Example" "--text" text]
+                            ["note" ref "--text" text]
+                            ["edit" ref "--text" text]
+                            ["status" ref "closed" "--note" text]]]
+              (doseq [args requests
+                      flags [[] ["--apply" "--approved" "Test write"]]]
+                (let [{:keys [exit err]} (apply ticket root (concat args flags))]
+                  (is (= 1 exit))
+                  (is (str/includes? err "quick action"))))
+              (is (zero? (write-count)))))
           (is (str/includes? (apply run! create) ref))
           (is (= ["taskdock"] (:labels @state)))
           (is (= "Example description" (:description @state)))

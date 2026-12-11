@@ -12,6 +12,13 @@
 (def exit-conflict 3)    ; someone else got there first: claimed, moved, holds the lock
 (def exit-manual 4)      ; state is inconsistent and a person has to fix it
 
+(defn shell-quote
+  "Quote a single argument for a Bourne-style shell."
+  [s]
+  (if (re-matches #"[A-Za-z0-9_./=:@%+-]+" s)
+    s
+    (str "'" (str/replace s "'" "'\\''") "'")))
+
 (defn fail!
   "Throw an error that the CLI turns into a message on stderr and an exit code.
   Commands never call System/exit themselves: `taskdock.cli/run` catches this and maps it."

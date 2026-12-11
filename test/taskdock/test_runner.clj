@@ -15,6 +15,7 @@
     taskdock.ticket-write-test
     taskdock.redmine-write-test
     taskdock.views-test
+    taskdock.mr-test
     taskdock.smoke-test
     taskdock.concurrency-test])
 
