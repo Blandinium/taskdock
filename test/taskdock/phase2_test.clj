@@ -80,6 +80,18 @@
       (is (= 1 (:exit (run-cli "claim" "--start" "--wait" "--root" root "--by" "s-2"))) "--wait needs an ID")
       (is (= 2 (:exit (run-cli "claim" "--start" "--root" root "--by" "s-2"))) "nothing ready and free"))))
 
+(deftest claim-start-error-gives-back-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+          id (add! root "a" "--resources" "staging-1,staging-2")]
+      (run-cli "lock" "take" "staging-1" "--root" root "--by" "s-1")
+      (let [r (run-cli "claim" id "--start" "--wait" "--root" root "--by" "s-1")]
+        (is (= 1 (:exit r)))
+        (is (str/includes? (:err r) "you hold staging-1 but not staging-2"))
+        (is (fs/exists? (fs/path root "open" (str id ".md"))))
+        (is (not (str/includes? (item-text root id) "Claimed:")))
+        (is (= ["staging-1"] (locks root)))))))
+
 (deftest ask-notify-grant
   (tu/with-isolated-config
     (let [out (str (fs/path (tu/temp-dir) "notes.txt"))
