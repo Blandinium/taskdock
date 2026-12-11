@@ -570,6 +570,15 @@
             (is (empty? @(:requests srv)))
             (is (= 1 (:exit (apply mr "open" "--apply" open-args))))
             (is (zero? (:exit (cli "grant" item "open-mr" "--note" "approved for export"))))
+            (when (= adapter :github)
+              (let [fork-args (assoc open-args 3 "me:export")
+                    requests-before (count @(:requests srv))]
+                (doseq [command [["draft" "open"] ["open" "--apply"]]]
+                  (let [result (apply mr (into command fork-args))]
+                    (is (= 1 (:exit result)))
+                    (is (str/includes? (:err result) "does not support owner:branch sources"))))
+                (is (= requests-before (count @(:requests srv))))
+                (is (not (fs/exists? audit)))))
             (let [draft (as-json (apply mr "draft" "open" "--json" open-args))]
               (is (= "main" (get-in draft [:changes 0 :target])))
               (is (= "grant" (get-in draft [:gates 0 :basis]))))

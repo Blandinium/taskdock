@@ -194,6 +194,8 @@
   [c repo source target]
   (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
     (u/fail! u/exit-error "give --repo as owner/repo"))
+  (when (str/includes? source ":")
+    (u/fail! u/exit-error "GitHub mr open does not support owner:branch sources; use a branch in --repo"))
   (let [target (or target (:default_branch (http/json! c {:path (str "/repos/" repo)})))
         owner (first (str/split repo #"/"))]
     (when (str/blank? target)
