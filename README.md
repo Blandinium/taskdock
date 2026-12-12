@@ -589,8 +589,12 @@ You can keep several workspaces, for example one per project and a personal one.
 registers each in your user config. Each has its own prefix, so an id names its workspace:
 `taskdock show OPS7` works from anywhere. Workspaces that point `:locks-dir` at one folder
 share their locks, so a test server is one resource for all of them. `Waits on` may name items
-in other workspaces. `status`, `list`, `next`, `session list` and `doctor` take
-`--all-workspaces`, and `move` moves an open or blocked item to another workspace.
+in other workspaces. `status`, `list`, `next`, `tickets`, `mrs`, `lock list`, `resources`,
+`session list` and `doctor` take `--all-workspaces`, and `move` moves an open or blocked item
+to another workspace. `lock list` and `resources` show one block per locks folder, so the locks
+of a shared folder show once. `tickets` shows one block per ticket system and query, and `mrs`
+one per git host: each block lists the items of every workspace that uses it. Workspaces
+without a ticket system or git host are left out of those two views.
 
 To share locks, set `:locks-dir` to the same folder in each workspace's `config.edn`, and list
 the shared resources once, in `resources.edn` in that folder:
@@ -955,11 +959,12 @@ taskdock refs ID
 Tickets by version, with the items that cover them.
 
 ```text
-taskdock tickets [--versions 8.1,9.0]... [--query Q]
+taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--all-workspaces` | every registered workspace that has a ticket system: one block per ticket system and query |
 | `--query` | a native query, instead of :tickets :query |
 | `--versions` | versions to show: whole version names as the ticket system has them, comma list; repeatable |
 
@@ -968,8 +973,12 @@ taskdock tickets [--versions 8.1,9.0]... [--query Q]
 Your open merge requests, with the items that mention them.
 
 ```text
-taskdock mrs
+taskdock mrs [--all-workspaces]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--all-workspaces` | every registered workspace that has a git host: one block per git host |
 
 ### Merge requests
 
@@ -1503,16 +1512,24 @@ taskdock lock release NAMES... [--all] [--force]
 Each held lock.
 
 ```text
-taskdock lock list
+taskdock lock list [--all-workspaces]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--all-workspaces` | every registered workspace: one block per locks folder, so a shared folder shows once |
 
 #### `resources`
 
 Every known resource: free or held.
 
 ```text
-taskdock resources
+taskdock resources [--all-workspaces]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--all-workspaces` | every registered workspace: one block per locks folder, so a shared folder shows once |
 
 ### Sessions
 

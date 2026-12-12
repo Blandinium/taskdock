@@ -108,6 +108,36 @@
             (run-cli "refs" "--root" root a)
             (is (= before (count @(:requests srv))))))))))
 
+(deftest tickets-and-mrs-over-workspaces
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv handler]
+      (let [cfg (fn [url] {:tickets {:adapter :jira :base-url url :email "alice@example.com" :token-env "PATH"
+                                     :query "project = PROJ ORDER BY Rank"}
+                           :git-host {:adapter :gitlab :base-url url :token-env "PATH"
+                                      :project-aliases {"server" "grp/server"}}})
+            me (tu/make-ws {:name "me" :config (cfg (:url srv))})
+            infra (tu/make-ws {:prefix "OPS" :name "infra" :config (cfg (:url srv))})
+            _bare (tu/make-ws {:prefix "B" :name "bare"})
+            _ (add! me "Fix login" "--ticket" "PROJ-1")
+            _ (add! infra "Login infra" "--ticket" "PROJ-1" "--mr" "server!13")
+            _ (add! infra "Old work" "--ticket" "PROJ-2")]
+        (testing "tickets: one block for both, the items of both workspaces"
+          (let [r (run-cli "tickets" "--all-workspaces" "--root" me)
+                out (:out r)]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? out (str "== me, infra (jira " (:url srv) ")")) out)
+            (is (= 1 (count (re-seq #"== " out))) "workspaces without a ticket system are left out")
+            (is (re-find #"\| PROJ-1 \| In Progress \| [^|]+ \| T1, OPS1 \|" out) out)
+            (is (re-find #"\| OPS2 \| PROJ-2 \| Old work \|" out) out))
+          (let [d (json/parse-string (:out (run-cli "tickets" "--all-workspaces" "--root" me "--json")) true)]
+            (is (= [["me" "infra"]] (map :workspaces d)))))
+        (testing "without the flag: this workspace's items only"
+          (is (re-find #"\| PROJ-1 \| In Progress \| [^|]+ \| T1 \|" (:out (run-cli "tickets" "--root" me)))))
+        (testing "mrs: one block per git host"
+          (let [out (:out (run-cli "mrs" "--all-workspaces" "--root" me))]
+            (is (str/includes? out (str "== me, infra (gitlab " (:url srv) ")")) out)
+            (is (re-find #"grp/server!13\s+draft\s+OPS1\s+Speed up" out) out)))))))
+
 (deftest tickets-offline-without-cache-exits-2
   (tu/with-isolated-config
     (tu/with-fake-server [srv handler]

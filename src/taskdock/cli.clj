@@ -271,9 +271,11 @@
     :desc "the next N ready items, without claiming" :run cmd/next-items
     :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
    {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
-   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q]" :desc "tickets by version, with the items that cover them"
-    :run views/tickets :spec {:versions (many "versions to show: whole version names as the ticket system has them, comma list; repeatable") :query (s "a native query, instead of :tickets :query")}}
-   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}
+   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by version, with the items that cover them"
+    :run views/tickets :spec {:versions (many "versions to show: whole version names as the ticket system has them, comma list; repeatable") :query (s "a native query, instead of :tickets :query")
+                              :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket system and query")}}
+   {:cmd ["mrs"] :group "Views" :usage "mrs [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
+    :spec {:all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
    {:cmd ["mr" "show"] :group "Merge requests" :usage "mr show REF"
     :desc "show a merge request with its checks, approvals and mergeability" :run mr-read/show :spec {}}
    {:cmd ["mr" "threads"] :group "Merge requests" :usage "mr threads REF [--unresolved]"
@@ -289,8 +291,10 @@
    {:cmd ["lock" "release"] :group "Resources and locks" :usage "lock release NAMES... [--all] [--force]"
     :desc "release locks; --all = every lock this --by holds" :run cmd/lock-release
     :spec {:all (b "every lock this --by holds") :force (b "the user only: break a lock a dead session left")}}
-   {:cmd ["lock" "list"] :group "Resources and locks" :usage "lock list" :desc "each held lock" :run cmd/lock-list :spec {}}
-   {:cmd ["resources"] :group "Resources and locks" :usage "resources" :desc "every known resource: free or held" :run cmd/resources :spec {}}
+   {:cmd ["lock" "list"] :group "Resources and locks" :usage "lock list [--all-workspaces]" :desc "each held lock" :run cmd/lock-list
+    :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
+   {:cmd ["resources"] :group "Resources and locks" :usage "resources [--all-workspaces]" :desc "every known resource: free or held" :run cmd/resources
+    :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
    ;; sessions
    {:cmd ["session" "new"] :group "Sessions" :usage "session new --agent A" :desc "print a fresh session id"
     :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode, antigravity or other")}}

@@ -950,18 +950,29 @@
 
 ;; ------------------------------------------------------------- views
 
-(defn- scope
-  "The workspaces a view covers: with --all-workspaces every registered one, else this one.
-  Each comes with its items and its cross-workspace lookup."
+(defn view-workspaces
+  "The workspaces a view covers: with --all-workspaces every registered one, else this one."
   [ctx]
   (let [wss (if (get-in ctx [:opts :all-workspaces])
               (wss/scope (:ws ctx) (:user-config ctx) true)
               [(ws! ctx)])]
     ;; No registry and no workspace here: the usual "no workspace" error.
     (when (empty? wss) (ws! ctx))
-    (vec (for [w wss]
-           (let [items (files/load-all w)]
-             {:ws w :items items :lookup (lookup ctx w items)})))))
+    wss))
+
+(defn- scope
+  "The workspaces a view covers (`view-workspaces`), each with its items and its
+  cross-workspace lookup."
+  [ctx]
+  (vec (for [w (view-workspaces ctx)]
+         (let [items (files/load-all w)]
+           {:ws w :items items :lookup (lookup ctx w items)}))))
+
+(defn group-header
+  "`== a, b (where)`: the header of one block of a multi-workspace view, for the workspaces
+  that share one source (a locks folder, a ticket system, a git host)."
+  [names where]
+  (str "== " (str/join ", " names) " (" where ")"))
 
 (defn list-items
   "Items in the live states (or --state, or --all), minus those the filters skip. With
@@ -1101,50 +1112,87 @@
     (and (:workspace l) (not= (:workspace l) (:name ws))) false
     :else (not= :in-progress (:state (lookup (:item l))))))
 
-(defn lock-list
-  "Every held lock, with age, the STALE? hint, and under it the sessions that wait for it."
+(defn- lock-groups
+  "The view's workspaces (each as `scope` gives it), grouped by locks folder in first-seen
+  order: workspaces that share a folder share its locks, so the folder is read once."
   [ctx]
-  (let [ws (ws! ctx)
-        ;; Across workspaces, so a repo lock kept for another workspace's item is seen as kept.
-        lk (lookup ctx ws (files/load-all ws))
-        repo-dirs (config/repo-dirs ws)
-        ;; A read-only view, but it may delete stale queue entries.
-        locks (queue/with-waiters (lock/list-locks (locks-dir ws)) (queue/live-entries! (locks-dir ws)))
-        rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws repo-dirs lk l))) locks)
-        lines (report/with-notes (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
-                                                (:age %) (or (:holder %) "?") (or (:why %) "-")
-                                                (if (:stale %) "STALE?" ""))
-                                       rows)
-                                 (mapv :waiters rows))]
-    ;; with-notes indents by two; this table never did, so trim that back off.
-    {:text (str/join "\n" (map #(subs % 2) lines))
-     :data rows}))
+  (u/group-in-order #(str (locks-dir (:ws %))) (scope ctx)))
 
-(defn resources
-  "Every known resource: free or held, and how many waiters queue for it."
+(defn- lock-rows
+  "The held locks of one group's folder, with age and the STALE? hint. A lock is judged in the
+  workspace that took it when that workspace is in the group, else in the group's first."
+  [group]
+  (let [dir (locks-dir (:ws (first group)))
+        by-name (into {} (map (juxt (comp :name :ws) identity) group))
+        ;; A read-only view, but it may delete stale queue entries.
+        locks (queue/with-waiters (lock/list-locks dir) (queue/live-entries! dir))]
+    (mapv (fn [l]
+            (let [{w :ws lk :lookup} (get by-name (:workspace l) (first group))]
+              (assoc l :age (u/age-since (:since l)) :stale (lock-stale? w (config/repo-dirs w) lk l))))
+          locks)))
+
+(defn- group-blocks
+  "One view's result over lock groups: without --all-workspaces the single group's lines; with
+  it, a header per group (`group-header`, its workspaces and folder) over its lines. Each row of
+  :data gets :locks-dir with --all-workspaces."
+  [ctx groups rows-of lines-of]
+  (let [all? (get-in ctx [:opts :all-workspaces])
+        per (mapv (fn [g] [g (rows-of g)]) groups)]
+    (if-not all?
+      (let [rows (second (first per))]
+        {:text (str/join "\n" (lines-of rows)) :data rows})
+      {:text (str/join "\n\n" (for [[g rows] per]
+                                  (str/join "\n" (cons (group-header (map (comp :name :ws) g) (str (locks-dir (:ws (first g)))))
+                                                        (lines-of rows)))))
+       :data (vec (for [[g rows] per r rows] (assoc r :locks-dir (str (locks-dir (:ws (first g)))))))})))
+
+(defn lock-list
+  "Every held lock, with age, the STALE? hint, and under it the sessions that wait for it.
+  --all-workspaces: one block per locks folder, so a shared folder's locks show once."
   [ctx]
-  (let [ws (ws! ctx)
-        spec (config/resource-spec ws)
-        locks (into {} (map (juxt :name identity) (lock/list-locks (locks-dir ws))))
+  (group-blocks ctx (lock-groups ctx) lock-rows
+                (fn [rows]
+                  ;; with-notes indents by two; this table never did, so trim that back off.
+                  (map #(subs % 2)
+                       (report/with-notes (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
+                                                         (:age %) (or (:holder %) "?") (or (:why %) "-")
+                                                         (if (:stale %) "STALE?" ""))
+                                                rows)
+                                          (mapv :waiters rows))))))
+
+(defn- resource-rows
+  "Every resource the group's workspaces know (their own lists and the folder's shared one):
+  free or held, and how many waiters queue for it."
+  [group]
+  (let [dir (locks-dir (:ws (first group)))
+        specs (mapv (comp config/resource-spec :ws) group)
+        locks (into {} (map (juxt :name identity) (lock/list-locks dir)))
         ;; A read-only view, but it may delete stale queue entries, so the count is
         ;; of waiters that still run.
-        waiting (queue/waiter-counts (queue/live-entries! (locks-dir ws)))
+        waiting (queue/waiter-counts (queue/live-entries! dir))
         ;; Pattern-matched resources have no fixed list; show those that are held right now.
-        names (sort (distinct (concat (:names spec) (filter #(config/known-resource? spec %) (keys locks)))))
-        rows (mapv (fn [n]
-                     (let [l (locks n)]
-                       {:name n :free (nil? l) :holder (:holder l) :item (:item l)
-                        :workspace (:workspace l) :age (when l (u/age-since (:since l))) :why (:why l)
-                        :waiters (get waiting n 0)}))
-                   names)]
-    {:text (str/join "\n" (report/table (mapv (fn [r]
-                                                (into (if (:free r)
-                                                        [(:name r) "free"]
-                                                        [(:name r) "held" (str (:holder r) (when (:item r) (str " for " (:item r))))
-                                                         (:age r) (or (:why r) "")])
-                                                      (when (pos? (:waiters r)) [(str (:waiters r) " waiting")])))
-                                              rows) ""))
-     :data rows}))
+        names (sort (distinct (concat (mapcat :names specs)
+                                      (filter (fn [n] (some #(config/known-resource? % n) specs)) (keys locks)))))]
+    (mapv (fn [n]
+            (let [l (locks n)]
+              {:name n :free (nil? l) :holder (:holder l) :item (:item l)
+               :workspace (:workspace l) :age (when l (u/age-since (:since l))) :why (:why l)
+               :waiters (get waiting n 0)}))
+          names)))
+
+(defn resources
+  "Every known resource: free or held, and how many waiters queue for it. --all-workspaces: one
+  block per locks folder, with the resources of every workspace that uses it."
+  [ctx]
+  (group-blocks ctx (lock-groups ctx) resource-rows
+                (fn [rows]
+                  (report/table (mapv (fn [r]
+                                        (into (if (:free r)
+                                                [(:name r) "free"]
+                                                [(:name r) "held" (str (:holder r) (when (:item r) (str " for " (:item r))))
+                                                 (:age r) (or (:why r) "")])
+                                              (when (pos? (:waiters r)) [(str (:waiters r) " waiting")])))
+                                      rows) ""))))
 
 ;; ------------------------------------------------------------- sessions
 

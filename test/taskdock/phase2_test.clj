@@ -372,6 +372,33 @@
           (spit f (str/replace (slurp f) "Waits on:** T2" "Waits on:** ZZ9")))
         (is (str/includes? (:out (run-cli "doctor" "--root" me)) "waits on ZZ9, in an unknown workspace"))))))
 
+(deftest lock-views-over-workspaces
+  (tu/with-isolated-config
+    (let [shared (str (fs/path (tu/temp-dir) "locks"))
+          me (tu/make-ws {:name "me" :config {:locks-dir shared :resources {:static ["staging-1"]}}})
+          _infra (tu/make-ws {:prefix "OPS" :name "infra" :config {:locks-dir shared :resources {:static ["vpn"]}}})
+          solo (tu/make-ws {:prefix "S" :name "solo" :config {:resources {:static ["printer"]}}})]
+      (run-cli "lock" "take" "staging-1" "--root" me "--by" "s-1" "--why" "deploy")
+      (run-cli "lock" "take" "printer" "--root" solo "--by" "s-2")
+      (testing "without the flag: this workspace's folder only"
+        (is (not (str/includes? (:out (run-cli "lock" "list" "--root" solo)) "staging-1")))
+        (is (not (str/includes? (:out (run-cli "resources" "--root" me)) "printer"))))
+      (testing "lock list: one block per locks folder, a shared lock once"
+        (let [out (:out (run-cli "lock" "list" "--all-workspaces" "--root" me))]
+          (is (str/includes? out (str "== me, infra (" shared ")")) out)
+          (is (str/includes? out "== solo (") out)
+          (is (= 1 (count (re-seq #"(?m)^staging-1\s" out))) out)
+          (is (re-find #"(?m)^printer\s" out) out))
+        (let [d (json/parse-string (:out (run-cli "lock" "list" "--all-workspaces" "--root" me "--json")) true)]
+          (is (= ["staging-1" "printer"] (map :name d)))
+          (is (= shared (:locks-dir (first d))))))
+      (testing "resources: the resources of every workspace that shares the folder"
+        (let [out (:out (run-cli "resources" "--all-workspaces" "--root" me))]
+          (is (= 1 (count (re-seq #"(?m)^staging-1\s+held" out))) out)
+          (is (re-find #"(?m)^vpn\s+free" out) out)
+          (is (re-find #"(?m)^printer\s+held" out) out)
+          (is (< (str/index-of out "vpn") (str/index-of out "== solo")) out))))))
+
 (deftest move-between-workspaces
   (tu/with-isolated-config
     (let [me (tu/make-ws {:name "me" :config {:resources {:static ["staging-1"]}}})
