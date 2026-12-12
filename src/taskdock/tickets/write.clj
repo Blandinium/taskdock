@@ -257,12 +257,10 @@
 
 (defn- run-write
   "Plan op from the command line, then show its draft (mode :draft) or apply it (mode :write)."
-  [ctx op argc mode]
+  [ctx op mode]
   (let [by (cmd/by! ctx)
         ws (cmd/ws! ctx)
-        {:keys [opts args]} ctx
-        _ (when (> (count args) argc)
-            (u/fail! u/exit-error (str "too many arguments for ticket " (name op))))
+        {:keys [opts]} ctx
         _ (when (:q opts)
             (u/fail! u/exit-error "ticket writes require live ticket data; remove -q"))
         tcfg (get-in ws [:config :tickets])
@@ -293,44 +291,44 @@
       (draft plans checks))))
 
 (defn create "Create a ticket, optionally linking it to the current item." [ctx]
-  (run-write ctx :create 0 :write))
+  (run-write ctx :create :write))
 
 (defn note "Post a ticket comment." [ctx]
-  (run-write ctx :note 1 :write))
+  (run-write ctx :note :write))
 
 (defn edit "Change a ticket's title or description." [ctx]
-  (run-write ctx :edit 1 :write))
+  (run-write ctx :edit :write))
 
 (defn status "Change a ticket's status." [ctx]
-  (run-write ctx :status 2 :write))
+  (run-write ctx :status :write))
 
 (defn assign "Change a ticket's assignee." [ctx]
-  (run-write ctx :assign 2 :write))
+  (run-write ctx :assign :write))
 
 (defn set-field "Change one field of a ticket: parent, priority, labels or fixVersions."
   [ctx]
-  (run-write ctx :set 3 :write))
+  (run-write ctx :set :write))
 
 (defn link "Link a ticket to another ticket." [ctx]
-  (run-write ctx :link 2 :write))
+  (run-write ctx :link :write))
 
 (defn draft-set "Show the draft of a field change; writes nothing." [ctx]
-  (run-write ctx :set 3 :draft))
+  (run-write ctx :set :draft))
 
 (defn draft-link "Show the draft of a new ticket link; writes nothing." [ctx]
-  (run-write ctx :link 2 :draft))
+  (run-write ctx :link :draft))
 
 (defn draft-create "Show the draft of a new ticket; writes nothing." [ctx]
-  (run-write ctx :create 0 :draft))
+  (run-write ctx :create :draft))
 
 (defn draft-note "Show the draft of a ticket comment; writes nothing." [ctx]
-  (run-write ctx :note 1 :draft))
+  (run-write ctx :note :draft))
 
 (defn draft-edit "Show the draft of a title or description change; writes nothing." [ctx]
-  (run-write ctx :edit 1 :draft))
+  (run-write ctx :edit :draft))
 
 (defn draft-status "Show the draft of a status change; writes nothing." [ctx]
-  (run-write ctx :status 2 :draft))
+  (run-write ctx :status :draft))
 
 (defn draft-assign "Show the draft of an assignee change; writes nothing." [ctx]
-  (run-write ctx :assign 2 :draft))
+  (run-write ctx :assign :draft))

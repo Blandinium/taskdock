@@ -63,6 +63,55 @@
       (is (= 1 (:exit (run-cli "add" "--root" root "--prompt-file" "x"))) "missing --title")
       (is (= 1 (:exit (run-cli "claim" "--root" root))) "no --by"))))
 
+(defn- usage-max-args
+  "The most positional args a usage line names: the words in capitals (`ID`, `[ID]`, `TYPE:REF`,
+  `GATES|none`) that are not the value of the flag before them; :many when one ends in `...`."
+  [c]
+  (let [flag? #(re-find #"^[\[(]?-|^\|$" %)
+        ts (drop (count (:cmd c)) (str/split (:usage c) #" "))
+        value? (map (fn [prev] (boolean (and prev (flag? prev) (not (re-find #"[\])]$" prev)))))
+                    (cons nil ts))
+        pos (keep (fn [[t v]] (when (and (not v) (not (flag? t))
+                                         (re-matches #"\[?[A-Z][A-Za-z:|]*\]?(\.\.\.)?" t))
+                                t))
+                  (map vector ts value?))]
+    (if (some #(str/ends-with? % "...") pos) :many (count pos))))
+
+(deftest positional-args-match-usage
+  (doseq [c cli/commands]
+    (is (= (usage-max-args c) (get c :max-args 0)) (:usage c))))
+
+(deftest stray-positional-args-exit-1
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "a")
+          agents-path (str (fs/path root "AGENTS.md"))
+          cfile (str (fs/path root "config.edn"))]
+      (testing "refresh drafts (a typo of refresh draft) writes nothing"
+        ;; Make AGENTS.md out of date, so a refresh would rewrite it.
+        (spit cfile (pr-str (assoc (read-string (slurp cfile)) :done-at :mr-merged)))
+        (let [before (slurp agents-path)
+              r (run-cli "refresh" "drafts" "--root" root)]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "unexpected argument: drafts"))
+          (is (not (str/includes? (:out r) "wrote")))
+          (is (= before (slurp agents-path)))))
+      (testing "every command refuses positional args it does not use"
+        (doseq [args [["move" id "extra" "--to" "other"]
+                      ["show" id "extra"]
+                      ["status" "extra"]
+                      ["unset" id "NAME" "extra"]
+                      ["ticket" "draft" "note" "PROJ-1" "extra" "--text" "x"]
+                      ["mr" "draft" "reply" "group/project!1" "1" "extra" "--text" "x"]]]
+          (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1"]))]
+            (is (= 1 (:exit r)) (str args))
+            (is (str/includes? (:err r) "unexpected argument: extra") (str args " " (:err r))))))
+      (testing "variadic commands still take many"
+        (doseq [args [["lock" "release" "a" "b" "c"]
+                      ["grant" id "commit" "push"]]]
+          (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1"]))]
+            (is (not (str/includes? (:err r) "unexpected argument")) (str args " " (:err r)))))))))
+
 (deftest global-flags-everywhere
   (tu/with-isolated-config
     (let [root (tu/make-ws)]

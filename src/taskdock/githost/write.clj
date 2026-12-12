@@ -362,9 +362,7 @@
 
 (defn run-write
   "Plan an MR write. Draft mode only reads live data."
-  [op mode {:keys [opts args] :as ctx}]
-  (when (> (count args) (case op :open 0 (:edit :note :review :approve :merge) 1 2))
-    (u/fail! u/exit-error (str "too many arguments for mr " (name op))))
+  [op mode {:keys [opts] :as ctx}]
   (let [approval? (= :approve op)
         apply? (= :write mode)
         ws (when (and approval? apply?) (cmd/ws! ctx))
