@@ -372,6 +372,33 @@
           (spit f (str/replace (slurp f) "Waits on:** T2" "Waits on:** ZZ9")))
         (is (str/includes? (:out (run-cli "doctor" "--root" me)) "waits on ZZ9, in an unknown workspace"))))))
 
+(deftest lock-views-over-workspaces
+  (tu/with-isolated-config
+    (let [shared (str (fs/path (tu/temp-dir) "locks"))
+          me (tu/make-ws {:name "me" :config {:locks-dir shared :resources {:static ["staging-1"]}}})
+          _infra (tu/make-ws {:prefix "OPS" :name "infra" :config {:locks-dir shared :resources {:static ["vpn"]}}})
+          solo (tu/make-ws {:prefix "S" :name "solo" :config {:resources {:static ["printer"]}}})]
+      (run-cli "lock" "take" "staging-1" "--root" me "--by" "s-1" "--why" "deploy")
+      (run-cli "lock" "take" "printer" "--root" solo "--by" "s-2")
+      (testing "without the flag: this workspace's folder only"
+        (is (not (str/includes? (:out (run-cli "lock" "list" "--root" solo)) "staging-1")))
+        (is (not (str/includes? (:out (run-cli "resources" "--root" me)) "printer"))))
+      (testing "lock list: one block per locks folder, a shared lock once"
+        (let [out (:out (run-cli "lock" "list" "--all-workspaces" "--root" me))]
+          (is (str/includes? out (str "== me, infra (" shared ")")) out)
+          (is (str/includes? out "== solo (") out)
+          (is (= 1 (count (re-seq #"(?m)^staging-1\s" out))) out)
+          (is (re-find #"(?m)^printer\s" out) out))
+        (let [d (json/parse-string (:out (run-cli "lock" "list" "--all-workspaces" "--root" me "--json")) true)]
+          (is (= ["staging-1" "printer"] (map :name d)))
+          (is (= shared (:locks-dir (first d))))))
+      (testing "resources: the resources of every workspace that shares the folder"
+        (let [out (:out (run-cli "resources" "--all-workspaces" "--root" me))]
+          (is (= 1 (count (re-seq #"(?m)^staging-1\s+held" out))) out)
+          (is (re-find #"(?m)^vpn\s+free" out) out)
+          (is (re-find #"(?m)^printer\s+held" out) out)
+          (is (< (str/index-of out "vpn") (str/index-of out "== solo")) out))))))
+
 (deftest move-between-workspaces
   (tu/with-isolated-config
     (let [me (tu/make-ws {:name "me" :config {:resources {:static ["staging-1"]}}})
@@ -379,13 +406,23 @@
           a (add! me "movable" "--needs" "nothing")
           b (add! me "waits on movable" "--waits-on" a)
           c (add! me "needs a resource" "--resources" "staging-1")]
-      (let [r (run-cli "move" a "--to" "infra" "--root" me)]
+      (let [r (run-cli "move" "draft" a "--to" "infra" "--root" me)
+            j (run-cli "move" "draft" a "--to" "infra" "--root" me "--json")]
         (is (zero? (:exit r)))
         (is (str/includes? (:out r) "draft only"))
-        (is (fs/exists? (fs/path me "open" "T1.md")) "a draft writes nothing"))
-      (is (= 1 (:exit (run-cli "move" c "--to" "infra" "--apply" "--root" me))) "unknown resource in the target")
-      (is (= 1 (:exit (run-cli "move" a "--to" "nowhere" "--apply" "--root" me))))
+        (is (str/includes? (:out r) (str "taskdock move " a " --to infra")))
+        (is (zero? (:exit j)))
+        (is (str/includes? (:out j) "\"draft\":true"))
+        (is (fs/exists? (fs/path me "open" "T1.md")) "a draft writes nothing")
+        (is (empty? (fs/list-dir (fs/path infra "open"))) "a draft writes nothing in the target"))
+      (is (= 1 (:exit (run-cli "move" "draft" c "--to" "infra" "--root" me))) "the draft checks resources too")
+      (is (= 1 (:exit (run-cli "move" c "--to" "infra" "--root" me))) "unknown resource in the target")
+      (is (= 1 (:exit (run-cli "move" a "--to" "nowhere" "--root" me))))
       (let [r (run-cli "move" a "--to" "infra" "--apply" "--root" me)]
+        (is (= 1 (:exit r)) "--apply is gone")
+        (is (str/includes? (:err r) "unknown flag: --apply"))
+        (is (fs/exists? (fs/path me "open" "T1.md")) "a refused move writes nothing"))
+      (let [r (run-cli "move" a "--to" "infra" "--root" me)]
         (is (zero? (:exit r)) (:err r))
         (is (str/includes? (:out r) "T1 -> OPS1 (infra)")))
       (let [new (slurp (str (fs/path infra "open" "OPS1.md")))
@@ -402,7 +439,7 @@
         (is (not (str/includes? (:out (run-cli "list" "--root" me)) "[waits on")))
         (is (zero? (:exit (run-cli "claim" b "--root" me "--by" "s-1")))))
       (testing "an in-progress item does not move"
-        (is (= 3 (:exit (run-cli "move" b "--to" "infra" "--apply" "--root" me))))))))
+        (is (= 3 (:exit (run-cli "move" b "--to" "infra" "--root" me))))))))
 
 (deftest agent-docs-and-agents-md
   (tu/with-isolated-config

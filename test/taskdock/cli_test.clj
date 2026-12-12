@@ -6,7 +6,8 @@
             [taskdock.admin :as admin]
             [taskdock.cli :as cli]
             [taskdock.item :as item]
-            [taskdock.test-util :as tu :refer [run-cli add!]]))
+            [taskdock.test-util :as tu :refer [run-cli add!]]
+            [taskdock.util :as u]))
 
 (deftest every-command-has-help
   (doseq [c cli/commands]
@@ -14,6 +15,29 @@
       (is (zero? (:exit r)) (str (:cmd c)))
       (is (str/starts-with? (:out r) (str "Usage: taskdock " (str/join " " (:cmd c)))))))
   (is (str/includes? (:out (run-cli "-h")) "Exit codes")))
+
+(deftest no-command-takes-apply
+  (testing "a preview is a draft command, never a flag"
+    (doseq [c cli/commands]
+      (is (not (contains? (:spec c) :apply)) (str (:cmd c))))
+    (let [names (set (map :cmd cli/commands))]
+      (doseq [[write draft] [[["ticket" "note"] ["ticket" "draft" "note"]]
+                             [["mr" "merge"] ["mr" "draft" "merge"]]
+                             [["move"] ["move" "draft"]]
+                             [["refresh"] ["refresh" "draft"]]]]
+        (is (and (names write) (names draft)) (str write " and " draft)))))
+  (testing "an old command line with --apply fails and names the flag"
+    (tu/with-isolated-config
+      (let [root (tu/make-ws)
+            id (add! root "a")]
+        (doseq [args [["ticket" "note" "PROJ-1" "--text" "x" "--apply"]
+                      ["mr" "note" "group/project!1" "--text" "x" "--apply"]
+                      ["mr" "approve" "group/project!1" "--sha" "abc" "--apply"]
+                      ["move" id "--to" "other" "--apply"]
+                      ["refresh" "--apply"]]]
+          (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1"]))]
+            (is (= 1 (:exit r)) (str args))
+            (is (str/includes? (:err r) "unknown flag: --apply") (str args " " (:err r)))))))))
 
 (deftest readme-command-reference
   (testing "the reference names every command and every flag"
@@ -39,11 +63,60 @@
       (is (= 1 (:exit (run-cli "add" "--root" root "--prompt-file" "x"))) "missing --title")
       (is (= 1 (:exit (run-cli "claim" "--root" root))) "no --by"))))
 
+(defn- usage-max-args
+  "The most positional args a usage line names: the words in capitals (`ID`, `[ID]`, `TYPE:REF`,
+  `GATES|none`) that are not the value of the flag before them; :many when one ends in `...`."
+  [c]
+  (let [flag? #(re-find #"^[\[(]?-|^\|$" %)
+        ts (drop (count (:cmd c)) (str/split (:usage c) #" "))
+        value? (map (fn [prev] (boolean (and prev (flag? prev) (not (re-find #"[\])]$" prev)))))
+                    (cons nil ts))
+        pos (keep (fn [[t v]] (when (and (not v) (not (flag? t))
+                                         (re-matches #"\[?[A-Z][A-Za-z:|]*\]?(\.\.\.)?" t))
+                                t))
+                  (map vector ts value?))]
+    (if (some #(str/ends-with? % "...") pos) :many (count pos))))
+
+(deftest positional-args-match-usage
+  (doseq [c cli/commands]
+    (is (= (usage-max-args c) (get c :max-args 0)) (:usage c))))
+
+(deftest stray-positional-args-exit-1
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "a")
+          agents-path (str (fs/path root "AGENTS.md"))
+          cfile (str (fs/path root "config.edn"))]
+      (testing "refresh drafts (a typo of refresh draft) writes nothing"
+        ;; Make AGENTS.md out of date, so a refresh would rewrite it.
+        (spit cfile (pr-str (assoc (read-string (slurp cfile)) :done-at :mr-merged)))
+        (let [before (slurp agents-path)
+              r (run-cli "refresh" "drafts" "--root" root)]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "unexpected argument: drafts"))
+          (is (not (str/includes? (:out r) "wrote")))
+          (is (= before (slurp agents-path)))))
+      (testing "every command refuses positional args it does not use"
+        (doseq [args [["move" id "extra" "--to" "other"]
+                      ["show" id "extra"]
+                      ["status" "extra"]
+                      ["unset" id "NAME" "extra"]
+                      ["ticket" "draft" "note" "PROJ-1" "extra" "--text" "x"]
+                      ["mr" "draft" "reply" "group/project!1" "1" "extra" "--text" "x"]]]
+          (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1"]))]
+            (is (= 1 (:exit r)) (str args))
+            (is (str/includes? (:err r) "unexpected argument: extra") (str args " " (:err r))))))
+      (testing "variadic commands still take many"
+        (doseq [args [["lock" "release" "a" "b" "c"]
+                      ["grant" id "commit" "push"]]]
+          (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1"]))]
+            (is (not (str/includes? (:err r) "unexpected argument")) (str args " " (:err r)))))))))
+
 (deftest global-flags-everywhere
   (tu/with-isolated-config
     (let [root (tu/make-ws)]
       (add! root "a")
-      (doseq [args [["list"] ["status"] ["next"] ["show" "T1"] ["path" "T1"] ["lock" "list"] ["resources"] ["config"] ["doctor"] ["refresh"]]]
+      (doseq [args [["list"] ["status"] ["next"] ["show" "T1"] ["path" "T1"] ["lock" "list"] ["resources"] ["config"] ["doctor"] ["refresh" "draft"]]]
         (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1" "-q" "--json"]))]
           (is (zero? (:exit r)) (str args " " (:err r)))
           (is (some? (json/parse-string (:out r))) (str args " prints JSON")))))))
@@ -104,6 +177,13 @@
                                               {:name "Area" :default "infra"}]
                                      :resources {:static ["staging-1"]}}})]
       (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example"))) "required field")
+      (testing "--resources: comma lists, repeatable"
+        (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2" "staging-3"]}}})
+              id (add! root "r" "--resources" "staging-1, Staging-2" "--resources" "staging-3,staging-1")]
+          (is (= ["staging-1" "staging-2" "staging-3"]
+                 (:resources (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true))))
+          (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example"
+                                   "--resources" "staging-1" "--resources" "nope"))))))
       (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example" "--field" "Product=tv"))))
       (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example" "--field" "product=web" "--resources" "nope"))))
       (let [id (add! root "x" "--field" "product=Web" "--field" "Owner=alice" "--resources" "Staging-1")
@@ -133,12 +213,13 @@
       (spit path original)
       (spit prompt-file "First line\n\n- **Custom:** prompt text\n")
       (testing "validation leaves the original bytes intact"
-        (doseq [args [["--title" "New title"] ["--prompt-file" prompt-file]
+        (doseq [args [[] ["--title" ""] ["--prompt-file" (str prompt-file ".missing")]
                       ["--title" "A\nB" "--prompt-file" prompt-file]
                       ["--title" "New title" "--prompt-file" (str prompt-file ".missing")]
                       ["--title" "New title" "--prompt-file" prompt-file "--include" "example"]]]
           (is (= 1 (:exit (apply edit args))) (str args)))
         (is (= 1 (:exit (with-in-str "\n " (edit "--title" "New title" "--prompt-file" "-")))))
+        (is (= 1 (:exit (with-in-str "\n " (edit "--prompt-file" "-")))))
         (is (= original (slurp path))))
       (testing "file input replaces both parts and preserves the exact fields and line endings"
         (let [r (edit "--title" "New title" "--prompt-file" prompt-file)
@@ -149,6 +230,15 @@
           (is (= expected text (item/render doc)))
           (is (= (item/fields (item/parse original)) (item/fields doc)))
           (is (= "First line\n\n- **Custom:** prompt text" (item/prompt doc)))))
+      (testing "--title alone keeps the prompt; --prompt-file alone keeps the title"
+        (let [r (edit "--title" "Only title")]
+          (is (zero? (:exit r)) (:err r))
+          (is (= (str/replace expected "New title" "Only title") (slurp path))))
+        (spit prompt-file "Only prompt\n")
+        (let [r (edit "--prompt-file" prompt-file)]
+          (is (zero? (:exit r)) (:err r))
+          (is (= (str "### " id " - Only title\r\n" fields "\r\n> Only prompt\r\n") (slurp path))))
+        (spit prompt-file "First line\n\n- **Custom:** prompt text\n"))
       (testing "stdin also works, including an older item without a prompt marker"
         (spit path (str "### " id " - Legacy title\r\n\r\n- **Custom:**  untouched "))
         (let [r (with-in-str "Stdin prompt\n" (edit "--title" "New title" "--prompt-file" "-" "--json"))]
@@ -164,6 +254,43 @@
         (is (= 3 (:exit (edit "--title" "Changed" "--prompt-file" prompt-file))))
         (is (str/starts-with? (:out (run-cli "show" "--root" root id)) (str "### " id " - New title")))))))
 
+(deftest result-and-reason-files
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          [a b c d] (mapv #(add! root %) ["a" "b" "c" "d"])
+          f (str (fs/path root "text.txt"))
+          field #(item/field (item/parse (slurp (:out (run-cli "path" "--root" root %)))) %2)
+          today (u/date-str)]
+      (testing "exactly one of the inline flag and the file flag"
+        (spit f "from a file")
+        (doseq [[cmd k] [["done" "result"] ["drop" "result"] ["block" "reason"]]]
+          (is (= 1 (:exit (run-cli cmd "--root" root a))) cmd)
+          (let [r (run-cli cmd "--root" root a (str "--" k) "x" (str "--" k "-file") f)]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) (str "give exactly one of --" k " and --" k "-file"))))))
+      (testing "a file with more than one line exits 1 like the inline flag; trimming comes first"
+        (spit f "first\nsecond\n")
+        (let [r (run-cli "done" "--root" root a "--result-file" f)]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "--result is one line")))
+        (let [r (with-in-str "a\nb" (run-cli "block" "--root" root a "--reason-file" "-"))]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "--reason is one line")))
+        (is (= 1 (:exit (with-in-str " \n" (run-cli "drop" "--root" root a "--result-file" "-")))))
+        (is (= 1 (:exit (run-cli "done" "--root" root a "--result-file" (str f ".missing")))))
+        (is (str/includes? (:out (run-cli "path" "--root" root a)) "open/")))
+      (testing "file and stdin forms keep quotes, backticks and $ as written"
+        (spit f "\n  ran `bb test`; \"$HOME\" kept  \n\n")
+        (is (zero? (:exit (run-cli "done" "--root" root a "--result-file" f))))
+        (is (= (str today ": ran `bb test`; \"$HOME\" kept") (field a "Result")))
+        (is (zero? (:exit (with-in-str "no longer needed\n" (run-cli "drop" "--root" root b "--result-file" "-")))))
+        (is (= (str today ": no longer needed") (field b "Result")))
+        (is (zero? (:exit (with-in-str "waits on `review`\n" (run-cli "block" "--root" root c "--reason-file" "-")))))
+        (is (= (str today ": waits on `review`") (field c "Blocked by"))))
+      (testing "a closed item is refused before stdin is read"
+        (is (= 3 (:exit (with-in-str "x\n" (run-cli "block" "--root" root a "--reason-file" "-")))))
+        (is (zero? (:exit (run-cli "done" "--root" root d "--result" "inline still works"))))))))
+
 (deftest depend-link-next-claim
   (tu/with-isolated-config
     (let [root (tu/make-ws)
@@ -176,8 +303,10 @@
         (is (str/includes? (:err r) "cycle T1 -> T2 -> T1")))
       (run-cli "depend" "--root" root a "--off" b)
       (is (str/ends-with? (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--mr" "server!12" "--ticket" "PROJ-1")) "open/T1.md"))
-      (is (= "PROJ-1, server!12" (:related (json/parse-string (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--json")) true)))
-          "no duplicates; --json keeps the new Related")
+      (let [r (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--json")]
+        (is (= ["PROJ-1" "server!12"] (:related (json/parse-string (:out r) true)))
+            "no duplicates; --json has the Related entries as a list")
+        (is (str/includes? (:err r) "PROJ-1: already in Related") "a skipped entry gets a message"))
       (is (= 1 (:exit (run-cli "link" "--root" root a "--mr" "not a ref"))))
       (let [r (run-cli "next" "--root" root "-n" "5" "--skip-version" "9.1")]
         (is (= ["T1"] (map #(first (str/split % #"\s+")) (str/split-lines (:out r)))))
@@ -272,8 +401,8 @@
           copilot-path (str (fs/path root ".github" "copilot-instructions.md"))]
       (testing "up to date"
         (let [doc (run-cli "doctor" "--root" root)
-              ref (run-cli "refresh" "--root" root)
-              app (run-cli "refresh" "--root" root "--apply")]
+              ref (run-cli "refresh" "draft" "--root" root)
+              app (run-cli "refresh" "--root" root)]
           (is (zero? (:exit doc)))
           (is (= "ok" (:out doc)))
           (is (zero? (:exit ref)))
@@ -281,7 +410,7 @@
           (is (zero? (:exit app)))
           (is (= "up to date" (:out app)))))
 
-      (testing "out of date from config change: doctor warns, --fix leaves it alone, refresh diffs then applies"
+      (testing "out of date from config change: doctor warns, --fix leaves it alone, refresh draft diffs, refresh rewrites"
         (let [cfile (str (fs/path root "config.edn"))
               before (slurp agents-path)]
           (spit cfile (pr-str (assoc (read-string (slurp cfile))
@@ -289,32 +418,33 @@
           (let [doc (run-cli "doctor" "--root" root)]
             (is (zero? (:exit doc)) "warning only, not error")
             (is (str/includes? (:out doc) "warn: AGENTS.md differs"))
-            (is (str/includes? (:out doc) "taskdock refresh")))
+            (is (str/includes? (:out doc) "run taskdock refresh (or taskdock refresh draft")))
           (let [fix (run-cli "doctor" "--root" root "--fix")]
             (is (zero? (:exit fix)))
             (is (str/includes? (:out fix) "warn: AGENTS.md differs"))
             (is (= before (slurp agents-path)) "doctor --fix never touches AGENTS.md"))
-          (let [ref (run-cli "refresh" "--root" root)]
+          (let [ref (run-cli "refresh" "draft" "--root" root)]
             (is (zero? (:exit ref)) "a diff is not an error")
             (is (str/includes? (:out ref) "--- AGENTS.md (current)"))
             (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
             (is (str/includes? (:out ref) "-Code work is done when its merge request is open"))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
-            (is (str/includes? (:out ref) "taskdock mr approve REF --apply --by alice"))
+            (is (str/includes? (:out ref) "taskdock mr approve REF --by alice"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
-            (is (= before (slurp agents-path)) "refresh without --apply writes nothing"))
-          (let [app (run-cli "refresh" "--root" root "--apply")]
+            (is (str/includes? (:out ref) "nothing written; run taskdock refresh to rewrite"))
+            (is (= before (slurp agents-path)) "refresh draft writes nothing"))
+          (let [app (run-cli "refresh" "--root" root)]
             (is (zero? (:exit app)) (:err app))
             (is (= "wrote: AGENTS.md" (:out app)))
             (is (str/includes? (slurp agents-path) "when its merge request is merged.")))
-          (is (zero? (:exit (run-cli "refresh" "--root" root))))
+          (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))))
           (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
 
       (testing "refresh shows a placeholder when the user has no configured id"
         (let [root (tu/make-ws {:config {:user {}}})
-              ref (run-cli "refresh" "--root" root)]
+              ref (run-cli "refresh" "draft" "--root" root)]
           (is (zero? (:exit ref)))
-          (is (str/includes? (:out ref) "taskdock mr approve REF --apply --by <your id>"))))
+          (is (str/includes? (:out ref) "taskdock mr approve REF --by <your id>"))))
 
       (testing "hand-edited files and missing file"
         (let [orig-agents (slurp agents-path)
@@ -329,8 +459,8 @@
           (let [fix (run-cli "doctor" "--root" root "--fix")]
             (is (zero? (:exit fix)))
             (is (= edited-agents (slurp agents-path)) "doctor --fix preserves hand edits"))
-          (let [ref (run-cli "refresh" "--root" root)
-                ref-json (run-cli "refresh" "--root" root "--json")]
+          (let [ref (run-cli "refresh" "draft" "--root" root)
+                ref-json (run-cli "refresh" "draft" "--root" root "--json")]
             (is (zero? (:exit ref)))
             (is (zero? (:exit ref-json)))
             (is (= ["AGENTS.md" "CLAUDE.md" ".github/copilot-instructions.md"]
@@ -341,14 +471,21 @@
             (is (= edited-agents (slurp agents-path)))
             (is (= edited-claude (slurp claude-path)))
             (is (not (fs/exists? copilot-path))))
-          (let [app (run-cli "refresh" "--root" root "--apply")]
+          (let [app (run-cli "refresh" "--root" root)]
             (is (zero? (:exit app)) (:err app))
             (is (= "wrote: AGENTS.md, CLAUDE.md, .github/copilot-instructions.md" (:out app)))
             (is (= orig-agents (slurp agents-path)))
             (is (= (admin/template "CLAUDE.md") (slurp claude-path)))
             (is (fs/exists? copilot-path)))
-          (is (zero? (:exit (run-cli "refresh" "--root" root))))
+          (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))))
           (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
+
+      (testing "--apply is gone: an unknown flag, and nothing is written"
+        (spit agents-path "edited\n")
+        (let [r (run-cli "refresh" "--root" root "--apply")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "unknown flag: --apply")))
+        (is (= "edited\n" (slurp agents-path))))
 
       (testing "missing AGENTS.md warns in doctor"
         (fs/delete agents-path)
@@ -356,7 +493,7 @@
           (is (zero? (:exit doc)))
           (is (str/includes? (:out doc) "warn: AGENTS.md is missing"))
           (is (str/includes? (:out doc) "taskdock refresh")))
-        (is (zero? (:exit (run-cli "refresh" "--root" root "--apply"))))
+        (is (zero? (:exit (run-cli "refresh" "--root" root))))
         (is (= "ok" (:out (run-cli "doctor" "--root" root)))))
 
       (testing "unified-diff line-ending fallback"
@@ -390,7 +527,7 @@
       (testing "a value with a line break is refused before the id is taken"
         ;; The parser ends a field's bullets at the first unindented line, so a second line
         ;; would hide the rest of that value and every repeated value after it.
-        (doseq [flag ["--needs" "--done" "--related"]]
+        (doseq [flag ["--needs" "--done" "--related" "--ticket" "--mr" "--related-item"]]
           (let [r (run-cli "add" "--root" root "--title" "multi" "--prompt-file" pf
                            flag "First\nsecond" flag "Third")]
             (is (= 1 (:exit r)) (str flag " " (:out r)))

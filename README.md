@@ -117,7 +117,7 @@ Open `~/todo/config.edn`. Every key is optional and commented. Check `:user` (yo
 The workspace `AGENTS.md` names you. If you changed `:user`, rewrite it:
 
 ```sh
-$ taskdock refresh --apply
+$ taskdock refresh
 wrote: AGENTS.md
 $ taskdock resources
 staging-1  free
@@ -311,8 +311,8 @@ Not shown: 9.1 1
 Seven commands write to a ticket: `ticket create`, `ticket edit`, `ticket status`,
 `ticket assign`, `ticket note`, `ticket set` and `ticket link`. Each works in two steps, with two commands that take the
 same arguments. `ticket draft VERB` reads the live ticket, prints the exact change as a draft,
-and writes nothing. `ticket VERB --apply` writes; without `--apply` it refuses. It writes only
-when every gate the write needs is passed, in one of two ways:
+and writes nothing. `ticket VERB` writes. It writes only when every gate the write needs is
+passed, in one of two ways:
 
 - `--item ID` names the item the session works on, the item names the ticket, and you granted
   the gate for that item (see [Grants](#grants)); or
@@ -326,13 +326,13 @@ $ taskdock grant T1 ticket-update,ticket-note --note "alice: you may move and co
 ~/todo/in-progress/T1.md
 ```
 
-It finds a second bug on the way and drafts a ticket for it. `--related` ends the description
+It finds a second bug on the way and drafts a ticket for it. `--mention` ends the description
 with a `Related:` line, and `--item` adds the new ticket to T1's `Related` once it exists:
 
 ```sh
 $ taskdock ticket draft create --title "Export drops the last row on empty files" \
     --text "Seen while fixing T1. Exporting an empty file drops the header row." \
-    --related PROJ-123 --item T1 --by claude-20261210-1608-a744
+    --mention PROJ-123 --item T1 --by claude-20261210-1608-a744
 Draft
 Create: Export drops the last row on empty files
 Project: PROJ
@@ -347,12 +347,12 @@ ticket-create: not granted
 ```
 
 A new ticket is seen by the whole team, so `ticket-create` cannot be granted ahead. The session
-shows you the draft and asks. Without your yes, `--apply` refuses:
+shows you the draft and asks. Without your yes, the write refuses:
 
 ```sh
-$ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744 --apply
+$ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744
 taskdock: missing or forbidden gates: ticket-create
-$ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744 --apply \
+$ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744 \
     --approved "yes, create the export ticket"
 PROJ-126 https://example.atlassian.net/browse/PROJ-126
 ~/todo/in-progress/T1.md
@@ -368,7 +368,7 @@ PROJ-123 — Login times out after 30 s
 Status: In Progress -> In Review
 Gates:
 ticket-update: granted
-$ taskdock ticket status PROJ-123 "In Review" --item T1 --by claude-20261210-1608-a744 --apply
+$ taskdock ticket status PROJ-123 "In Review" --item T1 --by claude-20261210-1608-a744
 PROJ-123 status: In Review
 ```
 
@@ -387,7 +387,7 @@ Gates:
 ticket-update: granted
 ticket-note: granted
 $ taskdock ticket assign PROJ-123 bob --note "Ready for review: the fix is in server!2701." \
-    --item T1 --by claude-20261210-1608-a744 --apply
+    --item T1 --by claude-20261210-1608-a744
 PROJ-123 assignee: Bob Smith
 Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=200#comment-200
 ```
@@ -402,7 +402,7 @@ Fixed: the session timeout now comes from config.
 Gates:
 ticket-note: granted
 $ taskdock ticket note PROJ-123 --text "Fixed: the session timeout now comes from config." \
-    --item T1 --by claude-20261210-1608-a744 --apply
+    --item T1 --by claude-20261210-1608-a744
 Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=201#comment-201
 ```
 
@@ -449,12 +449,22 @@ item reads them. You may edit an item's text by hand, but never move, rename or 
 by hand.
 
 On `add`, repeat `--needs` for each question and `--done` for each check: one value stays on
-the field line, several become indented bullets. Repeat `--related` for each reference, or give
-a comma list: the values share one `Related` line, separated by `, `, without duplicates. `add` checks them
-before it takes an id, so a refused `add` makes no item. A ticket or merge-request ref is checked
-as `link` checks it: with a ticket system or git host configured (and without `-q`), a ref that
-the server says does not exist stops `add`, and a ref that cannot be checked gets a warning and is
-kept. An item id of this or a registered workspace must exist. Other text is kept, with a warning.
+the field line, several become indented bullets. Four repeatable flags fill the `Related` line,
+in this order and without duplicates: `--ticket REF`, `--mr REF`, `--related-item ID` and
+`--related TEXT`. The first three also take comma lists (`--ticket PROJ-1,PROJ-2`); `--related`
+is one entry per flag. `link` takes the same flags, with the same checks.
+`link` compares whole entries: it skips an entry that is already in `Related` and prints a
+message for it on stderr. It refuses `--related-item` with the item's own id (no item can name
+itself).
+`add` checks them before it takes an id, so a refused `add` makes no item. A ticket or
+merge-request ref must have the right form; with a ticket system or git host configured (and
+without `-q`), a ref that the server says does not exist stops `add`, and a ref that cannot be
+checked gets a warning and is kept. `--related-item` must name an item of this or a registered
+workspace. `--related` text is kept as given, commas included, with no check, but it cannot
+hold a double quote: taskdock puts text that holds a comma in double quotes
+(`Related: PROJ-1, "see thread, from Ann"`), so the line splits back into its entries.
+With `--json`, `show`, `list`, `next` and `link` give `related` as a list of entries. A comma
+outside double quotes separates entries, also in a `Related` line written by hand.
 
 ### Tickets and refs
 
@@ -546,18 +556,25 @@ so it can finish without stopping. Only grantable gates can be granted: by defau
 
 ### Drafts
 
-Commands that change something outside the workspace show a draft first and act only with
-`--apply`. A draft writes nothing and exits 0.
+A command that needs a preview has a separate `draft` command. The draft takes the same
+arguments, writes nothing and exits 0. The command without `draft` acts at once. No command
+takes `--apply`.
 
-- A ticket write has its own draft command: `taskdock ticket draft note ...` shows the draft,
-  `taskdock ticket note ... --apply` posts it, and `taskdock ticket note` without `--apply`
-  refuses. Agents' permission rules match the start of a command, and a flag at the end cannot
-  tell a draft from a write. So a rule can allow `taskdock ticket draft` and ask before any
+Agents' permission rules match the start of a command, and a flag at the end cannot tell a
+draft from a write. With a separate command, a rule can allow `taskdock ... draft` and ask
+before the write.
+
+- Ticket writes: `taskdock ticket draft note ...` shows the draft, `taskdock ticket note ...`
+  posts it when its gates pass. A rule can allow `taskdock ticket draft` and ask before any
   other `taskdock ticket` command.
-- Merge request writes work the same way: `taskdock mr draft note ...` shows the draft,
-  `taskdock mr note ... --apply` posts it. A rule can allow `taskdock mr draft`, `mr show` and
+- Merge request writes: `taskdock mr draft note ...` shows the draft, `taskdock mr note ...`
+  posts it when its gates pass. A rule can allow `taskdock mr draft`, `mr show` and
   `mr threads`, and ask before any other `taskdock mr` command.
-- `move` shows its draft without `--apply` and moves with it. It changes only your own machine.
+- `taskdock move draft ID --to W` shows what a move does; `taskdock move ID --to W` moves the
+  item. It changes only your own machine, but it is the gate `move-item`: agents show you the
+  draft first.
+- `taskdock refresh draft` shows how the workspace agent files would change;
+  `taskdock refresh` rewrites them.
 
 ### Blocks
 
@@ -579,8 +596,12 @@ You can keep several workspaces, for example one per project and a personal one.
 registers each in your user config. Each has its own prefix, so an id names its workspace:
 `taskdock show OPS7` works from anywhere. Workspaces that point `:locks-dir` at one folder
 share their locks, so a test server is one resource for all of them. `Waits on` may name items
-in other workspaces. `status`, `list`, `next`, `session list` and `doctor` take
-`--all-workspaces`, and `move` moves an open or blocked item to another workspace.
+in other workspaces. `status`, `list`, `next`, `tickets`, `mrs`, `lock list`, `resources`,
+`session list` and `doctor` take `--all-workspaces`, and `move` moves an open or blocked item
+to another workspace. `lock list` and `resources` show one block per locks folder, so the locks
+of a shared folder show once. `tickets` shows one block per ticket system and query, and `mrs`
+one per git host: each block lists the items of every workspace that uses it. Workspaces
+without a ticket system or git host are left out of those two views.
 
 To share locks, set `:locks-dir` to the same folder in each workspace's `config.edn`, and list
 the shared resources once, in `resources.edn` in that folder:
@@ -598,7 +619,8 @@ unused and you may delete it. A `Waits on` id from another workspace must exist 
 `taskdock -h` lists every command; `taskdock <command> -h` prints its usage line and flags.
 Flags and positional arguments may come in any order, and `--` ends the flags. A flag that takes
 a value takes the next argument even when it starts with `-`. Repeating a single-value flag is a
-usage error. The text below is generated from the same source as `-h` (run `bb docs` in a
+usage error. An unknown flag, or a positional argument that the usage line does not name, is
+also a usage error (exit 1), so `taskdock refresh drafts` writes nothing. The text below is generated from the same source as `-h` (run `bb docs` in a
 checkout after changing a command), so the two always agree.
 
 <!-- command reference: generated by `bb docs` from src/taskdock/cli.clj; do not edit by hand -->
@@ -631,21 +653,24 @@ Global flags work with every command, before, inside or after it:
 New open item with a fresh id.
 
 ```text
-taskdock add --title T [--related R]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
+taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
 ```
 
 | Flag | What it does |
 |---|---|
-| `--blocks` | make these items wait on the new one |
+| `--blocks` | make these items wait on the new one, comma list or ranges; repeatable |
 | `--done` | a check that tells the item is finished; repeatable |
 | `--field` | extra field NAME=VALUE; repeatable |
-| `--include` | append blocks/&lt;name>.md to the prompt; repeatable |
+| `--include` | append blocks/&lt;name>.md to the prompt, comma list; repeatable |
+| `--mr` | merge request refs for Related, comma list, checked on the server unless -q; repeatable |
 | `--needs` | input to ask the user for first; repeatable |
 | `--prompt-file` | file with the prompt, or - for stdin |
-| `--related` | tickets, MRs, item ids, as comma lists; checked as link does; other text is kept with a warning; repeatable |
-| `--resources` | comma list of resource names |
+| `--related` | any text for Related, one entry per flag, no double quote; repeatable |
+| `--related-item` | ids of items of this or a registered workspace, for Related, comma list; repeatable |
+| `--resources` | resource names, comma list; repeatable |
+| `--ticket` | ticket refs for Related, comma list, checked on the server unless -q; repeatable |
 | `--title` | title, one line |
-| `--waits-on` | ids that must be done or dropped first |
+| `--waits-on` | ids that must be done or dropped first, comma list or ranges; repeatable |
 
 #### `claim`
 
@@ -658,7 +683,7 @@ taskdock claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-versio
 | Flag | What it does |
 |---|---|
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--start` | also lock its resources (start) in the same call |
 | `--timeout` | with --wait: give up after 90, 90s, 30m or 2h (exit 2) |
 | `--wait` | if a resource is held, block until you have it |
@@ -707,24 +732,26 @@ taskdock await-approval ID --note T
 Finished: to done/YYYY-MM; release its locks.
 
 ```text
-taskdock done ID --result T
+taskdock done ID (--result T | --result-file F)
 ```
 
 | Flag | What it does |
 |---|---|
-| `--result` | what changed, links, what is left |
+| `--result` | what changed, links, what is left; one line |
+| `--result-file` | file with the result, one line, or - for stdin |
 
 #### `block`
 
 To blocked; release its locks.
 
 ```text
-taskdock block ID --reason T
+taskdock block ID (--reason T | --reason-file F)
 ```
 
 | Flag | What it does |
 |---|---|
-| `--reason` | what it waits on |
+| `--reason` | what it waits on; one line |
+| `--reason-file` | file with the reason, one line, or - for stdin |
 
 #### `unblock`
 
@@ -747,19 +774,20 @@ taskdock release ID
 Given up: to dropped/YYYY-MM; release its locks.
 
 ```text
-taskdock drop ID --result T
+taskdock drop ID (--result T | --result-file F)
 ```
 
 | Flag | What it does |
 |---|---|
-| `--result` | why |
+| `--result` | why; one line |
+| `--result-file` | file with the reason, one line, or - for stdin |
 
 #### `grant`
 
 Record gates the user granted ahead for this item (none: nothing granted).
 
 ```text
-taskdock grant ID GATES|none [--note T]
+taskdock grant ID GATES|none... [--note T]
 ```
 
 | Flag | What it does |
@@ -779,17 +807,28 @@ taskdock answer ID (--text T | --text-file F)
 | `--text` | the answers |
 | `--text-file` | file with the answers, or - for stdin |
 
-#### `move`
+#### `move draft`
 
-Move an open or blocked item to another workspace.
+Show the draft of a move to another workspace; writes nothing.
 
 ```text
-taskdock move ID --to WORKSPACE [--apply]
+taskdock move draft ID --to WORKSPACE
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | do it (else show a draft) |
+| `--to` | target workspace |
+
+#### `move`
+
+Move an open or blocked item to another workspace (gate move-item: show move draft first).
+
+```text
+taskdock move ID --to WORKSPACE
+```
+
+| Flag | What it does |
+|---|---|
 | `--to` | target workspace |
 
 ### Items: content
@@ -812,10 +851,10 @@ taskdock path ID
 
 #### `edit`
 
-Replace an open item's title and prompt.
+Replace an open item's title, prompt or both (give at least one).
 
 ```text
-taskdock edit ID --title T --prompt-file F
+taskdock edit ID [--title T] [--prompt-file F]
 ```
 
 | Flag | What it does |
@@ -833,21 +872,23 @@ taskdock depend ID --on IDS | --off IDS
 
 | Flag | What it does |
 |---|---|
-| `--off` | ids to stop waiting on |
-| `--on` | ids to wait on |
+| `--off` | ids to stop waiting on, comma list or ranges; repeatable |
+| `--on` | ids to wait on, comma list or ranges; repeatable |
 
 #### `link`
 
-Add ticket and MR refs to Related.
+Add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket.
 
 ```text
-taskdock link ID [--ticket REF]... [--mr REF]...
+taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
 ```
 
 | Flag | What it does |
 |---|---|
-| `--mr` | merge request ref; repeatable |
-| `--ticket` | ticket ref; repeatable |
+| `--mr` | merge request refs, comma list, checked on the server unless -q; repeatable |
+| `--related` | any text, one entry per flag, no double quote; repeatable |
+| `--related-item` | ids of items of this or a registered workspace, comma list; repeatable |
+| `--ticket` | ticket refs, comma list, checked on the server unless -q; repeatable |
 
 #### `set`
 
@@ -893,8 +934,8 @@ taskdock list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N
 | `--all` | add done and dropped |
 | `--all-workspaces` | every registered workspace |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
-| `--state` | only these states |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
+| `--state` | only these states, comma list; repeatable |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 #### `next`
@@ -910,7 +951,7 @@ taskdock next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-worksp
 | `--all-workspaces` | every registered workspace |
 | `-n` | how many (default 1) |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 #### `refs`
@@ -926,21 +967,26 @@ taskdock refs ID
 Tickets by version, with the items that cover them.
 
 ```text
-taskdock tickets [--versions 8.1,9.0] [--query Q]
+taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--all-workspaces` | every registered workspace that has a ticket system: one block per ticket system and query |
 | `--query` | a native query, instead of :tickets :query |
-| `--versions` | versions to show, comma list of whole version names as the ticket system has them |
+| `--versions` | versions to show: whole version names as the ticket system has them, comma list; repeatable |
 
 #### `mrs`
 
 Your open merge requests, with the items that mention them.
 
 ```text
-taskdock mrs
+taskdock mrs [--all-workspaces]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--all-workspaces` | every registered workspace that has a git host: one block per git host |
 
 ### Merge requests
 
@@ -1071,7 +1117,7 @@ taskdock mr draft merge REF [--sha SHA] [--squash] [--delete-source-branch] [--i
 |---|---|
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item whose grants the draft checks |
-| `--sha` | reviewed head SHA from the draft, required to apply a merge |
+| `--sha` | reviewed head SHA from the draft, required to merge |
 | `--squash` | squash the source commits |
 
 #### `mr draft approve`
@@ -1086,22 +1132,21 @@ taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--it
 |---|---|
 | `--item` | item whose grants the draft checks |
 | `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft, required to apply an approval |
+| `--sha` | reviewed head SHA from the draft, required to approve |
 | `--unapprove` | withdraw your approval |
 
 ### Merge request writes
 
 #### `mr open`
 
-Open a merge request (refuses without --apply).
+Open a merge request; checks the gates first.
 
 ```text
-taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] --apply [--item ID] [--approved WORDS]
+taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--draft` | open as a draft |
 | `--item` | item for grants and audit |
@@ -1114,15 +1159,14 @@ taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T 
 
 #### `mr edit`
 
-Edit a merge request (refuses without --apply).
+Edit a merge request; checks the gates first.
 
 ```text
-taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] --apply [--item ID] [--approved WORDS]
+taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--draft` | mark as draft |
 | `--item` | item for grants and audit |
@@ -1133,15 +1177,14 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 
 #### `mr note`
 
-Post a merge request comment (refuses without --apply).
+Post a merge request comment; checks the gates first.
 
 ```text
-taskdock mr note REF (--text T | --text-file F) --apply [--item ID] [--approved WORDS]
+taskdock mr note REF (--text T | --text-file F) [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--text` | full text |
@@ -1149,15 +1192,14 @@ taskdock mr note REF (--text T | --text-file F) --apply [--item ID] [--approved 
 
 #### `mr reply`
 
-Reply to a merge request thread (refuses without --apply).
+Reply to a merge request thread; checks the gates first.
 
 ```text
-taskdock mr reply REF THREAD (--text T | --text-file F) --apply [--item ID] [--approved WORDS]
+taskdock mr reply REF THREAD (--text T | --text-file F) [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--text` | full text |
@@ -1165,30 +1207,28 @@ taskdock mr reply REF THREAD (--text T | --text-file F) --apply [--item ID] [--a
 
 #### `mr resolve`
 
-Resolve or reopen a merge request thread (refuses without --apply).
+Resolve or reopen a merge request thread; checks the gates first.
 
 ```text
-taskdock mr resolve REF THREAD [--unresolve] --apply [--item ID] [--approved WORDS]
+taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--unresolve` | reopen the thread |
 
 #### `mr review`
 
-Submit a merge request review (refuses without --apply).
+Submit a merge request review; checks the gates first.
 
 ```text
-taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F) --apply [--item ID] [--approved WORDS]
+taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F) [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--comment` | submit a comment |
 | `--item` | item for grants and audit |
@@ -1198,36 +1238,34 @@ taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F
 
 #### `mr merge`
 
-Merge an open, approved merge request with passing checks and no conflicts (refuses without --apply).
+Merge an open, approved merge request with passing checks and no conflicts; checks the gates first.
 
 ```text
-taskdock mr merge REF --sha SHA [--squash] [--delete-source-branch] --apply [--item ID] [--approved WORDS]
+taskdock mr merge REF --sha SHA [--squash] [--delete-source-branch] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item for grants and audit |
-| `--sha` | reviewed head SHA from the draft, required to apply a merge |
+| `--sha` | reviewed head SHA from the draft, required to merge |
 | `--squash` | squash the source commits |
 
 #### `mr approve`
 
-Approve and resolve review threads, or withdraw approval (human only) (refuses without --apply).
+Approve and resolve review threads, or withdraw approval (human only); checks the gates first.
 
 ```text
-taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] --apply [--item ID] [--approved WORDS]
+taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with mr draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft, required to apply an approval |
+| `--sha` | reviewed head SHA from the draft, required to approve |
 | `--unapprove` | withdraw your approval |
 
 ### Ticket drafts
@@ -1237,7 +1275,7 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] --apply [--
 Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
+taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
 ```
 
 | Flag | What it does |
@@ -1245,12 +1283,12 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item whose grants the draft checks |
-| `--label` | label; repeatable |
-| `--link` | typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable |
+| `--label` | labels, comma list; repeatable |
+| `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
+| `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
-| `--related` | related ticket ref, named in the description; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
@@ -1339,25 +1377,24 @@ taskdock ticket draft link REF TYPE:REF [--item ID]
 
 #### `ticket create`
 
-Create a ticket (refuses without --apply).
+Create a ticket; checks the gates first.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] --apply [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
-| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item for grants and audit |
-| `--label` | label; repeatable |
-| `--link` | typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable |
+| `--label` | labels, comma list; repeatable |
+| `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
+| `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
-| `--related` | related ticket ref, named in the description; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
@@ -1365,15 +1402,14 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 
 #### `ticket note`
 
-Post a ticket comment (refuses without --apply).
+Post a ticket comment; checks the gates first.
 
 ```text
-taskdock ticket note REF (--text T | --text-file F) [--item ID] --apply [--approved WORDS]
+taskdock ticket note REF (--text T | --text-file F) [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--text` | full text |
@@ -1381,15 +1417,14 @@ taskdock ticket note REF (--text T | --text-file F) [--item ID] --apply [--appro
 
 #### `ticket edit`
 
-Replace a ticket's title or description (refuses without --apply).
+Replace a ticket's title or description; checks the gates first.
 
 ```text
-taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] --apply [--approved WORDS]
+taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--text` | the new description, in full |
@@ -1398,59 +1433,55 @@ taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] --ap
 
 #### `ticket status`
 
-Change a ticket's status (refuses without --apply).
+Change a ticket's status; checks the gates first.
 
 ```text
-taskdock ticket status REF STATUS [--note T] [--item ID] --apply [--approved WORDS]
+taskdock ticket status REF STATUS [--note T] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |
 
 #### `ticket assign`
 
-Change a ticket's assignee (refuses without --apply).
+Change a ticket's assignee; checks the gates first.
 
 ```text
-taskdock ticket assign REF USER [--note T] [--item ID] --apply [--approved WORDS]
+taskdock ticket assign REF USER [--note T] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |
 
 #### `ticket set`
 
-Change a ticket's parent, priority, labels or fix-versions (Jira); labels and fix-versions take +x,-y (start with + or put -- before a first -y) (refuses without --apply).
+Change a ticket's parent, priority, labels or fix-versions (Jira); labels and fix-versions take +x,-y (start with + or put -- before a first -y); checks the gates first.
 
 ```text
-taskdock ticket set REF FIELD VALUE [--item ID] --apply [--approved WORDS]
+taskdock ticket set REF FIELD VALUE [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 
 #### `ticket link`
 
-Link a ticket: blocks:REF, blocked-by:REF or relates:REF (Jira) (refuses without --apply).
+Add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira); changes no item; checks the gates first.
 
 ```text
-taskdock ticket link REF TYPE:REF [--item ID] --apply [--approved WORDS]
+taskdock ticket link REF TYPE:REF [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--apply` | required: do the write (see the draft first with ticket draft) |
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 
@@ -1489,16 +1520,24 @@ taskdock lock release NAMES... [--all] [--force]
 Each held lock.
 
 ```text
-taskdock lock list
+taskdock lock list [--all-workspaces]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--all-workspaces` | every registered workspace: one block per locks folder, so a shared folder shows once |
 
 #### `resources`
 
 Every known resource: free or held.
 
 ```text
-taskdock resources
+taskdock resources [--all-workspaces]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--all-workspaces` | every registered workspace: one block per locks folder, so a shared folder shows once |
 
 ### Sessions
 
@@ -1571,17 +1610,21 @@ taskdock doctor [--fix] [--all-workspaces]
 | `--all-workspaces` | every registered workspace |
 | `--fix` | remove stale queue entries, add missing id markers |
 
-#### `refresh`
+#### `refresh draft`
 
-Diff or rewrite workspace agent instructions.
+Diff workspace agent instructions against templates and config; writes nothing.
 
 ```text
-taskdock refresh [--apply]
+taskdock refresh draft
 ```
 
-| Flag | What it does |
-|---|---|
-| `--apply` | rewrite the files that differ |
+#### `refresh`
+
+Rewrite the workspace agent instructions that differ.
+
+```text
+taskdock refresh
+```
 
 #### `import`
 
@@ -1611,7 +1654,7 @@ taskdock agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]
 |---|---|
 | `-n` | how many |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 <!-- end of command reference -->
@@ -1657,7 +1700,7 @@ Environment variables:
 ### Workspace config
 
 `config.edn` in the workspace folder. `taskdock init` writes it with every key and a comment
-for each. Run `taskdock refresh --apply` after a change: the workspace `AGENTS.md` is built
+for each. Run `taskdock refresh` after a change: the workspace `AGENTS.md` is built
 from the config.
 
 | Key | Default | What it does |
@@ -1821,7 +1864,8 @@ A 401 means a bad token (on Jira Cloud also check the email); a 403 means the to
 ### Refs in items
 
 An item names tickets and merge requests in its title and fields, usually `Related` (`taskdock
-link ID --ticket REF --mr REF` adds them there). The prompt is not searched: it often mentions
+link ID --ticket REF --mr REF` adds them there; `--related-item ID` and `--related TEXT` add
+item ids and free text). The prompt is not searched: it often mentions
 tickets only as background. `link` checks that each ref has the right form, and asks the
 server: a ref it does not know exits 1; a ref it cannot check (server down, no rights) is kept,
 with a warning. With `-q` it asks no server.
@@ -1895,7 +1939,7 @@ A project, and on Jira and Redmine a type. They come from config, and flags over
 
 `--project` comes first, then `:create :project`, then `:repo` (GitHub) or `:project` (GitLab).
 Without a project anywhere the command exits 1. An unknown type exits 1 and lists the valid ones.
-The text goes in as it is, in the system's own markup. `--related PROJ-12` ends the text with a
+The text goes in as it is, in the system's own markup. `--mention PROJ-12` ends the text with a
 line `Related: PROJ-12`.
 
 ### Jira
@@ -2076,14 +2120,13 @@ it prints the new ref and URL. With `--item ID`, it also adds the ref to the cla
 
 ```sh
 taskdock mr draft open --repo group/project --source export --title "Update export" --draft
-taskdock mr open --repo group/project --source export --title "Update export" --draft --apply --item T12
+taskdock mr open --repo group/project --source export --title "Update export" --draft --item T12
 taskdock mr draft edit 'group/project!12' --text-file description.md --ready
 ```
 
 `mr edit` sends only changed fields. Use `--draft` or `--ready` to change review status
 and `--text ""` to clear the description. If the requested values are already set,
-the command exits 0 without writing. Both commands require `--apply` and the `open-mr` gate
-to write. Pass the user's approval with `--approved WORDS` or use a grant on a claimed item
+the command exits 0 without writing. Both commands need the `open-mr` gate to write. Pass the user's approval with `--approved WORDS` or use a grant on a claimed item
 with `--item ID` when the workspace makes that gate grantable. For edits, the item must name
 the merge request. GitLab requires an `api` token, and GitHub fine-grained tokens need
 Pull requests (write).
@@ -2097,11 +2140,11 @@ exits 0 without writing.
 
 ```sh
 taskdock mr draft note 'group/project!12' --text-file comment.md --item T12
-taskdock mr note 'group/project!12' --text-file comment.md --apply --item T12
+taskdock mr note 'group/project!12' --text-file comment.md --item T12
 ```
 
-Each `mr draft VERB` reads live state and shows the proposed change and its gate. Applying a
-change requires `--apply` and the `mr-comment` gate. Pass the user's approval with
+Each `mr draft VERB` reads live state and shows the proposed change and its gate. `mr VERB`
+makes the change and needs the `mr-comment` gate. Pass the user's approval with
 `--approved WORDS`. If the workspace includes `:mr-comment` in `:gates :grantable`, you can
 pass `--item ID` to use a grant on an item claimed by your session that names the MR.
 Use an explicit pull request ref such as `owner/repo/pull/12` in the item for GitHub.
@@ -2122,13 +2165,13 @@ GitLab would run it as a quick action (`/merge`, `/approve`, `/close`), outside 
 
 ```sh
 taskdock mr draft approve 'group/project!12'
-taskdock mr approve 'group/project!12' --sha REVIEWED_SHA --apply
+taskdock mr approve 'group/project!12' --sha REVIEWED_SHA
 ```
 
 The draft shows the head SHA and lists unresolved review threads. Pass the SHA you reviewed
-as `--sha`. If the head changed, review the new head before approving. The apply command
+as `--sha`. If the head changed, review the new head before approving. `mr approve`
 requires the human identity from `:user :by` via `--by` or `TASKDOCK_BY`. Agents can draft an approval and ask the user
-to run the apply command. Approval happens first, then taskdock resolves the listed threads.
+to run `mr approve`. Approval happens first, then taskdock resolves the listed threads.
 If resolution fails, the approval stands and the command exits nonzero and reports the
 threads still open. Use `--keep-threads` to leave threads open. Use `--unapprove` to withdraw
 your approval without resolving threads. On GitHub, withdrawal uses the review dismissal API
@@ -2142,12 +2185,12 @@ beside the current head SHA even when you approved an earlier commit.
 
 ```sh
 taskdock mr draft merge 'group/project!12' --squash --delete-source-branch
-taskdock mr merge 'group/project!12' --sha REVIEWED_SHA --squash --delete-source-branch --apply --approved "Merge after CI passes"
+taskdock mr merge 'group/project!12' --sha REVIEWED_SHA --squash --delete-source-branch --approved "Merge after CI passes"
 ```
 
 Both commands check live state. The MR must be open, ready for review, conflict-free,
 and have passing CI and all required approvals. The draft shows the method, source branch
-deletion, and exact head SHA. Pass the SHA from the draft as `--sha` when applying.
+deletion, and exact head SHA. Pass the SHA from the draft as `--sha` to `mr merge`.
 Taskdock refuses if the live head differs and sends the reviewed SHA to the host so the
 host can reject a push that races with the merge. You can also pass `--sha` to the draft to
 check an expected head. The `merge` gate requires
@@ -2181,8 +2224,8 @@ Agents learn taskdock from the workspace `AGENTS.md`, which `taskdock init` writ
 claim, ask, start, wait and close, the gates, and a table of what differs per agent. `init`
 also writes two pointer files, `CLAUDE.md` (`@AGENTS.md`) and
 `.github/copilot-instructions.md`, for agents that look there first. After you change
-the config (`:user`, `:gates`, `:agents`, `:fields`, `:done-at`), `taskdock refresh` shows how these files would
-change and `taskdock refresh --apply` rewrites them.
+the config (`:user`, `:gates`, `:agents`, `:fields`, `:done-at`), `taskdock refresh draft` shows how these files would
+change and `taskdock refresh` rewrites them.
 
 An agent reads those files only when it starts in the workspace folder. Usually it starts in
 a project repo instead, so tell it once, in its global instructions, where your workspaces
@@ -2221,7 +2264,7 @@ locks in one call and spends no tokens while it waits. The others run the wait i
 foreground with a timeout below their own limit for one command, and run it again while it
 exits 2; each round keeps their place in the queue and costs a few tokens. These agent
 facts change often. If yours change, set `:background-wait` and `:max-block` under `:agents`
-in the config and run `taskdock refresh --apply`.
+in the config and run `taskdock refresh`.
 
 Two agents run commands in a sandbox that must be told about taskdock, or taskdock cannot
 write its state folder (`~/.local/state/taskdock`). `taskdock agent docs` prints the setup for

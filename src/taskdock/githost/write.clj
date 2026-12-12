@@ -353,7 +353,7 @@
         (u/fail! u/exit-error
                  (if user-by
                    (str "Ask the user to run this themselves: taskdock mr approve "
-                        (u/shell-quote ref) " --apply --by " (u/shell-quote user-by)
+                        (u/shell-quote ref) " --by " (u/shell-quote user-by)
                         (when-not (get-in ctx [:opts :unapprove])
                           (str " --sha " (u/shell-quote (or (get-in ctx [:opts :sha]) "REVIEWED_SHA"))))
                         (when (get-in ctx [:opts :unapprove]) " --unapprove")
@@ -362,16 +362,11 @@
 
 (defn run-write
   "Plan an MR write. Draft mode only reads live data."
-  [op mode {:keys [opts args] :as ctx}]
-  (when (> (count args) (case op :open 0 (:edit :note :review :approve :merge) 1 2))
-    (u/fail! u/exit-error (str "too many arguments for mr " (name op))))
+  [op mode {:keys [opts] :as ctx}]
   (let [approval? (= :approve op)
         apply? (= :write mode)
         ws (when (and approval? apply?) (cmd/ws! ctx))
         _ (when ws (require-human! ws (:by ctx) ctx))
-        _ (when (and apply? (not (:apply opts)))
-            (u/fail! u/exit-error (str "mr " (name op) " writes only with --apply. To see a draft: taskdock mr draft "
-                                       (name op))))
         _ (when (:q opts)
             (u/fail! u/exit-error "MR writes require live merge request data; remove -q"))
         ws (or ws (cmd/ws! ctx))

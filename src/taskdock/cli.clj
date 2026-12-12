@@ -30,6 +30,9 @@
    :h {:alias :help :coerce :boolean :desc "help"}})
 
 ;; Short spec builders: a string flag, a boolean flag, a repeatable string flag.
+;; The rule for list flags (AGENTS.md, Naming rules): a flag for ids or names is `many` and
+;; its values are read with u/split-lists, so it takes comma lists and repeats; a flag for free
+;; text is `many` and never split.
 (defn- s [desc] {:coerce :string :desc desc})
 (defn- b [desc] {:coerce :boolean :desc desc})
 (defn- many [desc] {:coerce [:string] :desc desc})
@@ -37,20 +40,17 @@
 ;; Flag sets shared by several commands.
 (def filter-spec
   {:skip (many "leave out these ids or ranges (T52,T53 or T73-T80); repeatable")
-   :skip-version (many "leave out items whose release lines are all these; repeatable")
+   :skip-version (many "leave out items whose release lines are all these, comma list; repeatable")
    :where (many "keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable")})
 
 (def wait-spec
   {:wait (b "if a resource is held, block until you have it")
    :timeout (s "with --wait: give up after 90, 90s, 30m or 2h (exit 2)")})
 
-(def apply-spec {:apply (b "do it (else show a draft)")})
-
 (def ticket-draft-spec {:item (s "item whose grants the draft checks")})
 
 (def ticket-write-spec
-  {:apply (b "required: do the write (see the draft first with ticket draft)")
-   :item (s "item for grants and audit")
+  {:item (s "item for grants and audit")
    :approved (s "the user's approval in their words")})
 
 (def ticket-text-spec {:text (s "full text") :text-file (s "file with the full text, or - for stdin")})
@@ -76,172 +76,189 @@
     {:text (str/join "\n" lines) :data {:agent (cmd/arg! ctx 0 "AGENT") :n n :lines (vec lines)}}))
 
 ;; The seven ticket writes. Each verb makes two commands: `ticket draft VERB` shows the draft
-;; and never writes; `ticket VERB --apply` writes. Both take the same arguments, so they share
-;; :args, :spec and the plan; only the write adds --apply and --approved. See taskdock.tickets.write
-;; for why a draft has its own command rather than a flag.
+;; and never writes; `ticket VERB` writes. Both take the same arguments, so they share :args,
+;; :spec and the plan; only the write adds --approved. See taskdock.tickets.write for why a
+;; draft has its own command rather than a flag.
 (def ^:private ticket-verbs
-  [{:verb "create" :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
+  [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
     :write-desc "create a ticket"
     :spec (merge ticket-text-spec
                  {:title (s "ticket title") :project (s "project") :type (s "ticket type")
-                  :label (many "label; repeatable")
-                  :related (many "related ticket ref, named in the description; repeatable")
+                  :label (many "labels, comma list; repeatable")
+                  :mention (many "related ticket refs, named in the description, comma list; repeatable")
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
-                  :link (many "typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable")
+                  :link (many "typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item")
                   :priority (s "priority, e.g. High (Jira)")
                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
                   :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
-   {:verb "note" :args "REF (--text T | --text-file F)"
+   {:verb "note" :max-args 1 :args "REF (--text T | --text-file F)"
     :what "a ticket comment" :draft ticket-write/draft-note :write ticket-write/note
     :write-desc "post a ticket comment" :spec ticket-text-spec}
-   {:verb "edit" :args "REF [--title T] [--text T | --text-file F]"
+   {:verb "edit" :max-args 1 :args "REF [--title T] [--text T | --text-file F]"
     :what "a title or description change" :draft ticket-write/draft-edit :write ticket-write/edit
     :write-desc "replace a ticket's title or description"
     :spec (merge ticket-text-spec
                  {:title (s "new ticket title") :text (s "the new description, in full")
                   :text-file (s "file with the new description, or - for stdin")})}
-   {:verb "status" :args "REF STATUS [--note T]"
+   {:verb "status" :max-args 2 :args "REF STATUS [--note T]"
     :what "a status change" :draft ticket-write/draft-status :write ticket-write/status
     :write-desc "change a ticket's status" :spec {:note (s "comment to post after the change")}}
-   {:verb "assign" :args "REF USER [--note T]"
+   {:verb "assign" :max-args 2 :args "REF USER [--note T]"
     :what "an assignee change" :draft ticket-write/draft-assign :write ticket-write/assign
     :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}
-   {:verb "set" :args "REF FIELD VALUE"
+   {:verb "set" :max-args 3 :args "REF FIELD VALUE"
     :what "a field change" :draft ticket-write/draft-set :write ticket-write/set-field
     :write-desc (str "change a ticket's parent, priority, labels or fix-versions (Jira); labels and "
                      "fix-versions take +x,-y (start with + or put -- before a first -y)")
     :spec {}}
-   {:verb "link" :args "REF TYPE:REF"
+   {:verb "link" :max-args 2 :args "REF TYPE:REF"
     :what "a new ticket link" :draft ticket-write/draft-link :write ticket-write/link
-    :write-desc "link a ticket: blocks:REF, blocked-by:REF or relates:REF (Jira)" :spec {}}])
+    :write-desc "add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira); changes no item" :spec {}}])
 
 (def ^:private ticket-commands
   (concat
-   (for [{:keys [verb args what draft spec]} ticket-verbs]
-     {:cmd ["ticket" "draft" verb] :group "Ticket drafts"
+   (for [{:keys [verb args what draft spec max-args]} ticket-verbs]
+     {:cmd ["ticket" "draft" verb] :max-args max-args :group "Ticket drafts"
       :usage (str "ticket draft " verb " " args " [--item ID]")
       :desc (str "show the draft of " what "; writes nothing") :run draft
       :spec (merge spec ticket-draft-spec)})
-   (for [{:keys [verb args write write-desc spec]} ticket-verbs]
-     {:cmd ["ticket" verb] :group "Ticket writes"
-      :usage (str "ticket " verb " " args " [--item ID] --apply [--approved WORDS]")
-      :desc (str write-desc " (refuses without --apply)") :run write
+   (for [{:keys [verb args write write-desc spec max-args]} ticket-verbs]
+     {:cmd ["ticket" verb] :max-args max-args :group "Ticket writes"
+      :usage (str "ticket " verb " " args " [--item ID] [--approved WORDS]")
+      :desc (str write-desc "; checks the gates first") :run write
       :spec (merge spec ticket-write-spec)})))
 
 (def ^:private mr-verbs
-  [{:verb "open" :args "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]"
+  [{:verb "open" :max-args 0 :args "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]"
     :what "open a merge request"
     :spec (merge ticket-text-spec {:repo (s "project path, GitLab alias or GitHub owner/repo")
                                   :source (s "pushed source branch")
                                   :target (s "target branch; defaults to the repository's default")
                                   :title (s "merge request title") :draft (b "open as a draft")})}
-   {:verb "edit" :args "REF [--title T] [--text T | --text-file F] [--draft | --ready]"
+   {:verb "edit" :max-args 1 :args "REF [--title T] [--text T | --text-file F] [--draft | --ready]"
     :what "edit a merge request"
     :spec (merge ticket-text-spec {:title (s "new merge request title")
                                   :draft (b "mark as draft") :ready (b "mark as ready for review")})}
-   {:verb "note" :args "REF (--text T | --text-file F)"
+   {:verb "note" :max-args 1 :args "REF (--text T | --text-file F)"
     :what "post a merge request comment" :spec ticket-text-spec}
-   {:verb "reply" :args "REF THREAD (--text T | --text-file F)"
+   {:verb "reply" :max-args 2 :args "REF THREAD (--text T | --text-file F)"
     :what "reply to a merge request thread" :spec ticket-text-spec}
-   {:verb "resolve" :args "REF THREAD [--unresolve]"
+   {:verb "resolve" :max-args 2 :args "REF THREAD [--unresolve]"
     :what "resolve or reopen a merge request thread"
     :spec {:unresolve (b "reopen the thread")}}
-   {:verb "review" :args "REF (--comment | --request-changes) (--text T | --text-file F)"
+   {:verb "review" :max-args 1 :args "REF (--comment | --request-changes) (--text T | --text-file F)"
     :what "submit a merge request review"
     :spec (merge ticket-text-spec {:comment (b "submit a comment")
                                   :request-changes (b "request changes")})}
-   {:verb "merge" :args "REF [--sha SHA] [--squash] [--delete-source-branch]"
+   {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--squash] [--delete-source-branch]"
     :write-args "REF --sha SHA [--squash] [--delete-source-branch]"
     :what "merge an open, approved merge request with passing checks and no conflicts"
-    :spec {:sha (s "reviewed head SHA from the draft, required to apply a merge")
+    :spec {:sha (s "reviewed head SHA from the draft, required to merge")
            :squash (b "squash the source commits")
            :delete-source-branch (b "delete the source branch after merging")}}
-   {:verb "approve" :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
+   {:verb "approve" :max-args 1 :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
     :what "approve and resolve review threads, or withdraw approval (human only)"
     :spec {:unapprove (b "withdraw your approval")
-           :sha (s "reviewed head SHA from the draft, required to apply an approval")
+           :sha (s "reviewed head SHA from the draft, required to approve")
            :keep-threads (b "leave unresolved threads open")}}])
 
 (def ^:private mr-write-commands
   (concat
-   (for [{:keys [verb args what spec]} mr-verbs]
-     {:cmd ["mr" "draft" verb] :group "Merge request drafts"
+   (for [{:keys [verb args what spec max-args]} mr-verbs]
+     {:cmd ["mr" "draft" verb] :max-args max-args :group "Merge request drafts"
       :usage (str "mr draft " verb " " args " [--item ID]")
       :desc (str "show a draft to " what)
       :run (partial mr-write/run-write (keyword verb) :draft)
       :spec (merge spec ticket-draft-spec)})
-   (for [{:keys [verb args write-args what spec]} mr-verbs]
-     {:cmd ["mr" verb] :group "Merge request writes"
-      :usage (str "mr " verb " " (or write-args args) " --apply [--item ID] [--approved WORDS]")
-      :desc (str what " (refuses without --apply)")
+   (for [{:keys [verb args write-args what spec max-args]} mr-verbs]
+     {:cmd ["mr" verb] :max-args max-args :group "Merge request writes"
+      :usage (str "mr " verb " " (or write-args args) " [--item ID] [--approved WORDS]")
+      :desc (str what "; checks the gates first")
       :run (partial mr-write/run-write (keyword verb) :write)
-      :spec (merge spec ticket-write-spec
-                   {:apply (b "required: do the write (see the draft first with mr draft)")})})))
+      :spec (merge spec ticket-write-spec)})))
 
 ;; Every command, in help order. :cmd is the words that name it (one to three), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
 ;; without a workspace (init makes one). :id-arg means its first positional arg is an item id,
 ;; which may pick the workspace (an id with another registered workspace's prefix).
+;; :max-args is the most positional args it takes (default 0; :many for no limit). The
+;; dispatcher refuses more, so a typo such as `refresh drafts` stops before it writes.
 (def commands
   (vec
    (concat
   [;; items: lifecycle
-   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
     :desc "new open item with a fresh id" :run cmd/add
-    :spec (merge {:title (s "title, one line") :related (many "tickets, MRs, item ids, as comma lists; checked as link does; other text is kept with a warning; repeatable")
-                  :resources (s "comma list of resource names")
-                  :waits-on (many "ids that must be done or dropped first")
-                  :blocks (many "make these items wait on the new one")
+    :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
+                  :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
+                  :related-item (many "ids of items of this or a registered workspace, for Related, comma list; repeatable")
+                  :related (many "any text for Related, one entry per flag, no double quote; repeatable")
+                  :resources (many "resource names, comma list; repeatable")
+                  :waits-on (many "ids that must be done or dropped first, comma list or ranges; repeatable")
+                  :blocks (many "make these items wait on the new one, comma list or ranges; repeatable")
                   :needs (many "input to ask the user for first; repeatable") :done (many "a check that tells the item is finished; repeatable")
                   :field (many "extra field NAME=VALUE; repeatable")
                   :prompt-file (s "file with the prompt, or - for stdin")
-                  :include (many "append blocks/<name>.md to the prompt; repeatable")})}
-   {:cmd ["claim"] :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
+                  :include (many "append blocks/<name>.md to the prompt, comma list; repeatable")})}
+   {:cmd ["claim"] :max-args 1 :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
     :desc "claim the first ready item or name an open ID; prints its path" :run cmd/claim :id-arg true
     :spec (merge filter-spec wait-spec
                  {:start (b "also lock its resources (start) in the same call")
                   :why (s "why, for the lock bodies")})}
-   {:cmd ["start"] :group "Items: lifecycle" :usage "start ID [--wait] [--timeout D]"
+   {:cmd ["start"] :max-args 1 :group "Items: lifecycle" :usage "start ID [--wait] [--timeout D]"
     :desc "check item dependencies, then lock every resource, all or nothing"
     :run cmd/start :id-arg true
     :spec (assoc wait-spec :wait (b "wait for unfinished dependencies, then for held resources"))}
-   {:cmd ["ask"] :group "Items: lifecycle" :usage "ask ID --note T" :desc "phase asking; notify the user"
+   {:cmd ["ask"] :max-args 1 :group "Items: lifecycle" :usage "ask ID --note T" :desc "phase asking; notify the user"
     :run cmd/ask :id-arg true :spec {:note (s "what you ask")}}
-   {:cmd ["await-approval"] :group "Items: lifecycle" :usage "await-approval ID --note T"
+   {:cmd ["await-approval"] :max-args 1 :group "Items: lifecycle" :usage "await-approval ID --note T"
     :desc "phase approval; notify the user" :run cmd/await-approval :id-arg true :spec {:note (s "what waits for a yes")}}
-   {:cmd ["done"] :group "Items: lifecycle" :usage "done ID --result T"
-    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true :spec {:result (s "what changed, links, what is left")}}
-   {:cmd ["block"] :group "Items: lifecycle" :usage "block ID --reason T"
-    :desc "to blocked; release its locks" :run cmd/block :id-arg true :spec {:reason (s "what it waits on")}}
-   {:cmd ["unblock"] :group "Items: lifecycle" :usage "unblock ID" :desc "blocked to open"
+   {:cmd ["done"] :max-args 1 :group "Items: lifecycle" :usage "done ID (--result T | --result-file F)"
+    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true
+    :spec {:result (s "what changed, links, what is left; one line")
+           :result-file (s "file with the result, one line, or - for stdin")}}
+   {:cmd ["block"] :max-args 1 :group "Items: lifecycle" :usage "block ID (--reason T | --reason-file F)"
+    :desc "to blocked; release its locks" :run cmd/block :id-arg true
+    :spec {:reason (s "what it waits on; one line")
+           :reason-file (s "file with the reason, one line, or - for stdin")}}
+   {:cmd ["unblock"] :max-args 1 :group "Items: lifecycle" :usage "unblock ID" :desc "blocked to open"
     :run cmd/unblock :id-arg true :spec {}}
-   {:cmd ["release"] :group "Items: lifecycle" :usage "release ID"
+   {:cmd ["release"] :max-args 1 :group "Items: lifecycle" :usage "release ID"
     :desc "give a claimed item back: to open; release its locks" :run cmd/release :id-arg true :spec {}}
-   {:cmd ["drop"] :group "Items: lifecycle" :usage "drop ID --result T"
-    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true :spec {:result (s "why")}}
-   {:cmd ["grant"] :group "Items: lifecycle" :usage "grant ID GATES|none [--note T]"
+   {:cmd ["drop"] :max-args 1 :group "Items: lifecycle" :usage "drop ID (--result T | --result-file F)"
+    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true
+    :spec {:result (s "why; one line")
+           :result-file (s "file with the reason, one line, or - for stdin")}}
+   {:cmd ["grant"] :max-args :many :group "Items: lifecycle" :usage "grant ID GATES|none... [--note T]"
     :desc "record gates the user granted ahead for this item (none: nothing granted)" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
-   {:cmd ["answer"] :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
+   {:cmd ["answer"] :max-args 1 :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
     :desc "append the user's answers to the item, dated" :run cmd/answer :id-arg true
     :spec {:text (s "the answers") :text-file (s "file with the answers, or - for stdin")}}
-   {:cmd ["move"] :group "Items: lifecycle" :usage "move ID --to WORKSPACE [--apply]"
-    :desc "move an open or blocked item to another workspace" :run move/move :id-arg true :spec (merge {:to (s "target workspace")} apply-spec)}
+   {:cmd ["move" "draft"] :max-args 1 :group "Items: lifecycle" :usage "move draft ID --to WORKSPACE"
+    :desc "show the draft of a move to another workspace; writes nothing" :run move/draft :id-arg true
+    :spec {:to (s "target workspace")}}
+   {:cmd ["move"] :max-args 1 :group "Items: lifecycle" :usage "move ID --to WORKSPACE"
+    :desc "move an open or blocked item to another workspace (gate move-item: show move draft first)"
+    :run move/move :id-arg true :spec {:to (s "target workspace")}}
    ;; items: content
-   {:cmd ["show"] :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
-   {:cmd ["path"] :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
-   {:cmd ["edit"] :group "Items: content" :usage "edit ID --title T --prompt-file F"
-    :desc "replace an open item's title and prompt" :run cmd/edit :id-arg true
+   {:cmd ["show"] :max-args 1 :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
+   {:cmd ["path"] :max-args 1 :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
+   {:cmd ["edit"] :max-args 1 :group "Items: content" :usage "edit ID [--title T] [--prompt-file F]"
+    :desc "replace an open item's title, prompt or both (give at least one)" :run cmd/edit :id-arg true
     :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")}}
-   {:cmd ["depend"] :group "Items: content" :usage "depend ID --on IDS | --off IDS"
+   {:cmd ["depend"] :max-args 1 :group "Items: content" :usage "depend ID --on IDS | --off IDS"
     :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
-    :spec {:on (many "ids to wait on") :off (many "ids to stop waiting on")}}
-   {:cmd ["link"] :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]..."
-    :desc "add ticket and MR refs to Related" :run cmd/link :id-arg true
-    :spec {:ticket (many "ticket ref; repeatable") :mr (many "merge request ref; repeatable")}}
-   {:cmd ["set"] :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
+    :spec {:on (many "ids to wait on, comma list or ranges; repeatable") :off (many "ids to stop waiting on, comma list or ranges; repeatable")}}
+   {:cmd ["link"] :max-args 1 :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
+    :desc "add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket" :run cmd/link :id-arg true
+    :spec {:ticket (many "ticket refs, comma list, checked on the server unless -q; repeatable")
+           :mr (many "merge request refs, comma list, checked on the server unless -q; repeatable")
+           :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
+           :related (many "any text, one entry per flag, no double quote; repeatable")}}
+   {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
     :run cmd/set-field :id-arg true :spec {}}
-   {:cmd ["unset"] :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"
+   {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"
     :run cmd/unset-field :id-arg true :spec {}}
    ;; views
    {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
@@ -251,31 +268,35 @@
            :all-workspaces (b "every registered workspace")}}
    {:cmd ["list"] :group "Views" :usage "list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
     :desc "one line per item" :run cmd/list-items
-    :spec (merge filter-spec {:state (many "only these states") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
+    :spec (merge filter-spec {:state (many "only these states, comma list; repeatable") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
    {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
     :desc "the next N ready items, without claiming" :run cmd/next-items
     :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
-   {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
-   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0] [--query Q]" :desc "tickets by version, with the items that cover them"
-    :run views/tickets :spec {:versions (s "versions to show, comma list of whole version names as the ticket system has them") :query (s "a native query, instead of :tickets :query")}}
-   {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}
-   {:cmd ["mr" "show"] :group "Merge requests" :usage "mr show REF"
+   {:cmd ["refs"] :max-args 1 :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
+   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by version, with the items that cover them"
+    :run views/tickets :spec {:versions (many "versions to show: whole version names as the ticket system has them, comma list; repeatable") :query (s "a native query, instead of :tickets :query")
+                              :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket system and query")}}
+   {:cmd ["mrs"] :group "Views" :usage "mrs [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
+    :spec {:all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
+   {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
     :desc "show a merge request with its checks, approvals and mergeability" :run mr-read/show :spec {}}
-   {:cmd ["mr" "threads"] :group "Merge requests" :usage "mr threads REF [--unresolved]"
+   {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
     :desc "show a merge request's review threads and notes" :run mr-read/threads
     :spec {:unresolved (b "show only unresolved review threads")}}]
   mr-write-commands
   ;; ticket drafts, then ticket writes
   ticket-commands
   [;; resources and locks
-   {:cmd ["lock" "take"] :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
+   {:cmd ["lock" "take"] :max-args :many :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
     :desc "lock by hand, all or nothing" :run cmd/lock-take
     :spec (merge wait-spec {:item (s "the item the lock is for") :why (s "why")})}
-   {:cmd ["lock" "release"] :group "Resources and locks" :usage "lock release NAMES... [--all] [--force]"
+   {:cmd ["lock" "release"] :max-args :many :group "Resources and locks" :usage "lock release NAMES... [--all] [--force]"
     :desc "release locks; --all = every lock this --by holds" :run cmd/lock-release
     :spec {:all (b "every lock this --by holds") :force (b "the user only: break a lock a dead session left")}}
-   {:cmd ["lock" "list"] :group "Resources and locks" :usage "lock list" :desc "each held lock" :run cmd/lock-list :spec {}}
-   {:cmd ["resources"] :group "Resources and locks" :usage "resources" :desc "every known resource: free or held" :run cmd/resources :spec {}}
+   {:cmd ["lock" "list"] :group "Resources and locks" :usage "lock list [--all-workspaces]" :desc "each held lock" :run cmd/lock-list
+    :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
+   {:cmd ["resources"] :group "Resources and locks" :usage "resources [--all-workspaces]" :desc "every known resource: free or held" :run cmd/resources
+    :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
    ;; sessions
    {:cmd ["session" "new"] :group "Sessions" :usage "session new --agent A" :desc "print a fresh session id"
     :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode, antigravity or other")}}
@@ -284,20 +305,23 @@
    {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries; keep repo locks of items in progress"
     :run cmd/session-end :spec {}}
    ;; workspace and agents
-   {:cmd ["init"] :group "Workspace and agents" :usage "init DIR [--prefix P] [--name N] [--force]"
+   {:cmd ["init"] :max-args 1 :group "Workspace and agents" :usage "init DIR [--prefix P] [--name N] [--force]"
     :desc "create a workspace" :run admin/init :no-ws true
     :spec {:prefix (s "id prefix, 1-8 letters (default T)") :name (s "register it under this name") :force (b "add the missing parts to a non-empty folder")}}
    {:cmd ["config"] :group "Workspace and agents" :usage "config" :desc "the config in effect, and where each value came from"
     :run admin/show-config :spec {}}
    {:cmd ["doctor"] :group "Workspace and agents" :usage "doctor [--fix] [--all-workspaces]" :desc "consistency check"
     :run admin/doctor :spec {:fix (b "remove stale queue entries, add missing id markers") :all-workspaces (b "every registered workspace")}}
-   {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh [--apply]" :desc "diff or rewrite workspace agent instructions"
-    :run admin/refresh :spec {:apply (b "rewrite the files that differ")}}
-   {:cmd ["import"] :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
+   {:cmd ["refresh" "draft"] :group "Workspace and agents" :usage "refresh draft"
+    :desc "diff workspace agent instructions against templates and config; writes nothing"
+    :run admin/refresh-draft :spec {}}
+   {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh"
+    :desc "rewrite the workspace agent instructions that differ" :run admin/refresh :spec {}}
+   {:cmd ["import"] :max-args 1 :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
     :run admin/import-root :spec {}}
-   {:cmd ["agent" "docs"] :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
+   {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
     :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
-   {:cmd ["agent" "spawn"] :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
+   {:cmd ["agent" "spawn"] :max-args 1 :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
     :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
     :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])))
 
@@ -639,11 +663,16 @@
               opts (parse-opts flags spec)
               ;; babashka.cli accepts any flag; taskdock refuses unknown ones, so a typo is not
               ;; silently ignored.
-              unknown (remove (set (keys spec)) (keys opts))]
+              unknown (remove (set (keys spec)) (keys opts))
+              ;; Positional args past :max-args are refused too, for the same reason.
+              max-args (get c :max-args 0)
+              extra (when-not (= :many max-args) (drop max-args pargs))]
           (cond
             (:h opts) (do (print (command-help c)) (flush) u/exit-ok)
             (seq unknown) (u/fail! u/exit-error (str "unknown flag: " (str/join ", " (map #(str "--" (name %)) unknown))
                                                      ". Run taskdock " (str/join " " (:cmd c)) " -h"))
+            (seq extra) (u/fail! u/exit-error (str "unexpected argument: " (str/join " " extra)
+                                                   ". Run taskdock " (str/join " " (:cmd c)) " -h"))
             :else
             (let [ucfg (config/user-config)
                   found (when-not (:no-ws c) (config/find-workspace opts ucfg))

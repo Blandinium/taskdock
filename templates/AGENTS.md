@@ -97,6 +97,8 @@ claim.
 
 6. Close: `taskdock done ITEM --result "..."` (what changed, links, what is left). If you must
    wait on a person for long: `taskdock block ITEM --reason "..."`, which frees the resources.
+   Both are one line. For text with quotes, backticks or `$`, write it to a file and use
+   `--result-file F` or `--reason-file F` (`-` reads stdin).
    Item commands never write to a ticket: to close or comment on the item's tickets, use the
    `ticket` commands (see "Tickets and merge requests"). Then say what is left and whether
    project docs or notes should change.
@@ -127,20 +129,21 @@ other. Never claim several at once.
 An id names its workspace by its prefix: `taskdock show OPS7` works from anywhere when OPS is a
 registered workspace. Otherwise pass `--workspace NAME`. `Waits on` may name items of other
 workspaces. `taskdock status --all-workspaces` shows every workspace. Move an item to another
-workspace only when the user asks (gate `move-item`): `taskdock move ITEM --to NAME` shows a
-draft; `--apply` moves it.
+workspace only when the user asks (gate `move-item`): `taskdock move draft ITEM --to NAME`
+shows a draft and writes nothing; `taskdock move ITEM --to NAME` moves it at once.
 
 ## Tickets and merge requests
 
 `taskdock refs ITEM` shows the tickets and merge requests an item names, with their live state.
 Record new ones with `taskdock link ITEM --ticket REF --mr REF`; it refuses a ref the server
-does not know. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
+does not know. `--related-item ID` adds an item id, `--related TEXT` any other text (no double
+quote); `add` takes the same four flags. `link` skips an entry that is already there, with a message. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
 only read.
 
 An item may name several tickets, and a ticket several items, so each `ticket` command names
 one ticket. Each write has two commands with the same arguments. First `taskdock ticket draft
 VERB ...` prints the draft and writes nothing: show it to the user. Then `taskdock ticket VERB
-... --apply` writes; without `--apply` it refuses. Run it only when every gate the draft lists
+...` writes; it refuses when a gate is missing. Run it only when every gate the draft lists
 is granted for the item (`--item ITEM`; the grant covers only tickets the item names) or with
 the user's yes for this write, in their words: `--approved "..."`.
 
@@ -152,7 +155,7 @@ taskdock ticket draft note REF --text-file F --item ITEM
 taskdock ticket draft edit REF --text-file F --item ITEM           # the description is out of date
 taskdock ticket draft set REF priority High --item ITEM           # also parent, labels +a,-b, fix-versions
 taskdock ticket draft link REF blocked-by:OTHER --item ITEM        # also blocks:REF, relates:REF
-taskdock ticket note REF --text-file F --item ITEM --apply         # the write, same arguments
+taskdock ticket note REF --text-file F --item ITEM                 # the write, same arguments
 ```
 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
@@ -166,7 +169,7 @@ ask the user which one.
 `taskdock mr threads REF [--unresolved]` its review threads, with the thread ids that `reply`
 and `resolve` take. Both only read. The `mr` writes work like the ticket writes: `taskdock mr
 draft VERB ...` reads the live merge request and prints the draft and its gate; `taskdock mr
-VERB ... --apply` writes, under the same rules: a grant (`--item ITEM`) covers only merge
+VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
 requests the item names (`link` them first); `mr open --item` adds the new one to the item.
 
 ```sh
@@ -177,8 +180,8 @@ taskdock mr draft reply REF THREAD --text-file F --item ITEM          # mr-comme
 taskdock mr draft resolve REF THREAD [--unresolve] --item ITEM        # mr-comment
 taskdock mr draft review REF (--comment | --request-changes) --text-file F --item ITEM  # mr-comment
 taskdock mr draft merge REF [--squash] [--delete-source-branch] --item ITEM            # merge
-taskdock mr merge REF --sha REVIEWED_SHA [--squash] [--delete-source-branch] --item ITEM --apply
-taskdock mr note REF --text-file F --item ITEM --apply                # the write, same arguments
+taskdock mr merge REF --sha REVIEWED_SHA [--squash] [--delete-source-branch] --item ITEM
+taskdock mr note REF --text-file F --item ITEM                        # the write, same arguments
 ```
 
 Push the branch before `mr open`. `mr merge` refuses unless the merge request is ready, its
@@ -251,27 +254,28 @@ taskdock claim [ID] [--start] [--skip IDS] [--skip-version V] [--where N=V]
 taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
-taskdock done ID --result T       taskdock drop ID --result T
-taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
-taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
+taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T | --result-file F)
+taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID      taskdock release ID
+taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
-taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr REF
-taskdock move ID --to WORKSPACE [--apply]
+taskdock depend ID --on IDS | --off IDS
+taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
+taskdock move draft ID --to WORKSPACE    taskdock move ID --to WORKSPACE
 taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
 taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE:REF
-taskdock ticket VERB ... (same arguments as the draft) --apply [--approved W]
+taskdock ticket VERB ... (same arguments as the draft) [--approved W]
 taskdock mr show REF    taskdock mr threads REF [--unresolved]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
 taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
 taskdock mr draft review REF (--comment | --request-changes) --text-file F
-taskdock mr VERB ... (same arguments as the draft) --apply [--approved W]   (never mr approve)
-taskdock refs ID    taskdock tickets    taskdock mrs
+taskdock mr VERB ... (same arguments as the draft) [--approved W]   (never mr approve)
+taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--all-workspaces]
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES
-taskdock lock list  taskdock resources
+taskdock lock list [--all-workspaces]  taskdock resources [--all-workspaces]
 taskdock session new --agent A    taskdock session list    taskdock session end
 ```

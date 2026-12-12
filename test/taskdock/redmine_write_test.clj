@@ -70,7 +70,7 @@
   (tu/with-isolated-config
     (let [state (atom {:status-id 1 :journals [{:id 100 :notes "First\n\n*Second*"}]})
           text "First\n\n*Second*"
-          approval ["--apply" "--approved" "write to the test project"]]
+          approval ["--approved" "write to the test project"]]
       (tu/with-fake-server [srv #(handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
                                                  :create {:project "proj" :type "Bug"}

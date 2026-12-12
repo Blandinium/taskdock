@@ -103,7 +103,7 @@
   `deps/skip-reason` takes."
   [ws opts]
   {:skip (set (id-list ws (:skip opts)))
-   :skip-versions (set (mapcat u/split-list (:skip-version opts)))
+   :skip-versions (set (u/split-lists (:skip-version opts)))
    :where (mapv (fn [w]
                   (let [[_ n v] (re-matches #"([^=]+)=(.*)" (str w))]
                     (when-not n (u/fail! u/exit-error (str "bad --where " w ": use NAME=VALUE")))
@@ -164,7 +164,7 @@
 
 (defn- read-prompt
   "The new item's prompt: the --prompt-file text (`-` reads stdin) followed by each --include
-  block from <root>/blocks/, joined by blank lines. Exit 1 if that is empty."
+  block (repeatable, comma lists) from <root>/blocks/, joined by blank lines. Exit 1 if that is empty."
   [{:keys [prompt-file include]} ws]
   (let [main (when prompt-file (read-prompt-file! prompt-file))
         blocks (mapv (fn [b]
@@ -172,14 +172,15 @@
                          (if (fs/exists? p)
                            (slurp (str p) :encoding "UTF-8")
                            (u/fail! u/exit-error (str "no block " p)))))
-                     include)
+                     (u/split-lists include))
         parts (remove str/blank? (cons main blocks))]
     (when (empty? parts)
       (u/fail! u/exit-error "the item needs a prompt: --prompt-file F (or - for stdin), or --include BLOCK"))
     (str/join "\n\n" (map str/trim parts))))
 
 (defn- one-line-values!
-  "The trimmed, non-blank values of a repeatable flag (--needs, --done, --related). Exit 1 when
+  "The trimmed, non-blank values of a repeatable flag (--needs, --done, --related; and
+  --ticket, --mr, --related-item before their comma lists are split). Exit 1 when
   one has a line break: each value becomes one line of the item (a bullet, or part of the
   Related line), and the item parser ends a field's bullets at the first unindented line, so
   a second line would drop that value's rest and every value after it."
@@ -217,29 +218,29 @@
       (when (and (:host e) (seq ms))
         (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))))
 
-(defn- sort-related!
-  "The --related values of `add`, split as comma lists, as {:refs :tickets :mrs}. Each entry is
-  a ticket ref, a merge-request ref, an item id of this or a registered workspace, or other
-  text. Exit 1 on an item id that does not exist. Other text gets a warning and is kept."
-  [ctx ws lk values]
-  (let [ucfg (or (:user-config ctx) {})
-        tcfg (get-in ws [:config :tickets])
+(defn- related-entries!
+  "The checked `Related` entries from the flags of `add` and `link`, or exit 1. Order:
+  --ticket, --mr, --related-item, --related, each in the order given, without duplicates.
+  Tickets and MRs must match the adapter patterns and exist on the server (see
+  check-refs-exist!). Item ids are made canonical and must name an item of this or a
+  registered workspace (lk). --ticket, --mr and --related-item also take comma lists.
+  --related text is kept as given: no split, no check, no warning. It may hold commas but no
+  double quote, as item/render-related quotes text with a comma."
+  [ctx ws lk opts]
+  (let [tcfg (get-in ws [:config :tickets])
         hcfg (get-in ws [:config :git-host])
-        entry (fn [e]
-                (let [{:keys [id prefix]} (ids/parse-key e)]
-                  (cond
-                    (tickets/valid-ref? tcfg e) {:ref e :ticket e}
-                    (githost/valid-ref? hcfg e) {:ref e :mr e}
-                    (and id (wss/known-prefix? ws ucfg prefix)) {:ref id :item id}
-                    :else {:ref e :text e})))
-        es (mapv entry (mapcat u/split-list values))]
-    (when-let [bad (seq (distinct (remove (comp some? lk) (keep :item es))))]
-      (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
-    (doseq [t (distinct (keep :text es))]
-      (u/warn! (str "warning: not a ticket, merge request or item id, kept as text: " t)))
-    {:refs (vec (distinct (map :ref es)))
-     :tickets (vec (distinct (keep :ticket es)))
-     :mrs (vec (distinct (keep :mr es)))}))
+        ts (u/split-lists (one-line-values! opts :ticket))
+        ms (u/split-lists (one-line-values! opts :mr))
+        raw-items (u/split-lists (one-line-values! opts :related-item))
+        texts (one-line-values! opts :related)]
+    (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
+    (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
+    (doseq [t texts] (when (str/includes? t "\"") (u/fail! u/exit-error (str "--related text cannot hold a double quote: " t))))
+    (let [items (map (fn [r] [r (ids/canonical (config/prefix ws) r)]) raw-items)]
+      (when-let [bad (seq (distinct (keep (fn [[r id]] (when-not (and id (lk id)) r)) items)))]
+        (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
+      (check-refs-exist! ctx ws (distinct ts) (distinct ms))
+      (vec (distinct (concat ts ms (map second items) texts))))))
 
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
@@ -251,8 +252,9 @@
         items (files/load-all ws)
         lk (lookup ctx ws items)
         known (comp some? lk)
-        resources (when-not (u/no-value? (:resources opts))
-                    (config/check-resources! ws (u/split-list (:resources opts))))
+        resources (some->> (seq (remove u/no-value? (u/split-lists (:resources opts))))
+                           (config/check-resources! ws)
+                           distinct vec)
         waits (id-list ws (:waits-on opts))
         blocks (id-list ws (:blocks opts))
         _ (when-let [bad (seq (remove known (concat waits blocks)))]
@@ -280,9 +282,8 @@
         def-names (set (map (comp str/lower-case :name) (field-defs ws)))
         extra (concat from-defs (remove #(def-names (str/lower-case (first %))) given))
         prompt (read-prompt opts ws)
-        ;; --related: refs are checked as `link` checks them, before the id is taken.
-        related (sort-related! ctx ws lk (one-line-values! opts :related))
-        _ (check-refs-exist! ctx ws (:tickets related) (:mrs related))
+        ;; Related: every check runs before the id is taken, as `link` runs them.
+        related (related-entries! ctx ws lk opts)
         needs (one-line-values! opts :needs)
         done (one-line-values! opts :done)
         ;; Only now take the id: every check above has passed.
@@ -290,7 +291,7 @@
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (str/join ", " (:refs related))) "-")]
+                                ["Related" (or (not-empty (item/render-related related)) "-")]
                                 ["Waits on" (ids/render-list waits)]
                                 ["Resources" (if (seq resources) (str/join ", " resources) "none")]
                                 ["Needs from the user" (add-field-value needs "None known")]
@@ -316,6 +317,29 @@
     (when (re-find #"[\r\n]" v) (u/fail! u/exit-error (str "--" (name k) " is one line")))
     v))
 
+(defn- one-line-source!
+  "The one-line text of --K or --K-file (`-` reads stdin), as a function that reads it: call it
+  after the state checks, so a refused call does not block on stdin. Exit 1 unless exactly one
+  of the two is given; the read exits 1 when the text is blank or has more than one line after
+  trimming, with the message of the inline flag."
+  [ctx k]
+  (let [fk (keyword (str (name k) "-file"))
+        opts (:opts ctx)]
+    (when (= (contains? opts k) (contains? opts fk))
+      (u/fail! u/exit-error (str "give exactly one of --" (name k) " and --" (name fk))))
+    (if (contains? opts k)
+      (let [v (one-line-opt! ctx k)] (fn [] v))
+      (let [path (opt! ctx fk)]
+        (fn []
+          (let [v (str/trim (if (= "-" path)
+                              (slurp *in*)
+                              (let [p (fs/expand-home path)]
+                                (if (fs/exists? p)
+                                  (slurp (str p) :encoding "UTF-8")
+                                  (u/fail! u/exit-error (str "no file " path))))))]
+            (when (str/blank? v) (u/fail! u/exit-error (str "missing --" (name k))))
+            (when (re-find #"[\r\n]" v) (u/fail! u/exit-error (str "--" (name k) " is one line")))
+            v))))))
 
 (defn- claim-update
   "The rewrite after a claim: `Claimed: by, stamp, uuid`. No phase: the item shows under NEEDS YOU
@@ -724,14 +748,16 @@
 
 (defn- finish!
   "The shared part of done, drop, block, unblock and release: check state and holder, move the
-  item, then release every lock taken for it, with a reminder for each repo left dirty."
-  [ctx {:keys [from to verb update]}]
+  item, then release every lock taken for it, with a reminder for each repo left dirty.
+  :text, when given, is called after the checks (it may read stdin) and :update gets its value."
+  [ctx {:keys [from to verb update text]}]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         it (files/get-item! ws id)]
     (files/check-state! it from verb)
     (files/check-holder! ws it (:by ctx))
-    (let [it' (files/transition! ws id {:from from :to to :verb verb :update update})
+    (let [update (if text (update (text)) update)
+          it' (files/transition! ws id {:from from :to to :verb verb :update update})
           ;; Locks go after the move: if the move fails, the session still holds its locks.
           released (lock/release-item-locks! (locks-dir ws) (:name ws) id)]
       (repos/remind! (config/repo-dirs ws) released)
@@ -741,31 +767,34 @@
 (defn done
   "Move an item to done/ with `Result: date: text`."
   [ctx]
-  (let [r (one-line-opt! ctx :result)]
-    (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close"
-                  :update #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                               (item/remove-field "Phase"))})))
+  (let [text (one-line-source! ctx :result)]
+    (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text
+                  :update (fn [r]
+                            #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
+                                 (item/remove-field "Phase")))})))
 
 (defn drop-item
   "Move an item to dropped/ with `Result: date: text`. (`drop` is taken in clojure.core.)"
   [ctx]
-  (let [r (one-line-opt! ctx :result)]
-    (finish! ctx {:from #{:open :in-progress :blocked} :to :dropped :verb "drop"
-                  :update #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                               (item/remove-field "Phase"))})))
+  (let [text (one-line-source! ctx :result)]
+    (finish! ctx {:from #{:open :in-progress :blocked} :to :dropped :verb "drop" :text text
+                  :update (fn [r]
+                            #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
+                                 (item/remove-field "Phase")))})))
 
 (defn block
   "Move an item to blocked/ with `Blocked by: date: reason`. The claim is removed: whoever
   unblocks it later may be another session."
   [ctx]
-  (let [r (one-line-opt! ctx :reason)]
-    (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block"
-                  :update #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
-                               (item/remove-field "Phase")
-                               (item/remove-field "Claimed")
-                               ;; Grants were given to the session that held the item; whoever
-                               ;; unblocks it asks again.
-                               (item/remove-field "Granted"))})))
+  (let [text (one-line-source! ctx :reason)]
+    (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block" :text text
+                  :update (fn [r]
+                            #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
+                                 (item/remove-field "Phase")
+                                 (item/remove-field "Claimed")
+                                 ;; Grants were given to the session that held the item; whoever
+                                 ;; unblocks it asks again.
+                                 (item/remove-field "Granted")))})))
 
 (defn unblock
   "Move a blocked item back to open/. `Blocked by:` stays as history, marked
@@ -839,56 +868,70 @@
     {:text (:path it) :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
 
 (defn add-related!
-  "Append already verified refs to an item's Related field in one atomic rewrite."
-  [ws id refs]
-  (files/rewrite! ws id
-                  {:update (fn [doc]
-                             (let [cur (item/field doc "Related")
-                                   refs (distinct (concat (when-not (u/no-value? cur)
-                                                           (u/split-list cur))
-                                                         refs))]
-                               (item/set-field doc "Related" (str/join ", " refs)
-                                               {:after "Added"})))}))
+  "Append already checked entries to an item's Related field in one atomic rewrite. The current
+  value is kept as it is. An entry equal to a whole entry already in it is skipped
+  (item/related-entries splits the value). Returns the rewritten item, with :skipped, the
+  entries that were already there."
+  [ws id entries]
+  (let [skipped (volatile! [])
+        it (files/rewrite!
+            ws id
+            {:update (fn [doc]
+                       (let [cur (item/field doc "Related")
+                             present (set (item/related-entries cur))
+                             new (vec (distinct (remove present entries)))
+                             _ (vreset! skipped (vec (filter present entries)))
+                             cur (when-not (u/no-value? cur) (str/trim cur))
+                             add (not-empty (item/render-related new))
+                             v (cond (nil? add) cur
+                                     (str/blank? cur) add
+                                     :else (str cur ", " add))]
+                         (item/set-field doc "Related" (or v "-") {:after "Added"})))})]
+    (assoc it :skipped @skipped)))
 
 (defn link
-  "Add ticket and merge-request refs to `Related:`, without duplicates. Refs are checked
-  against the workspace's adapter patterns."
+  "Add tickets, merge requests, item ids and text to `Related:`, without duplicates, with the
+  same checks as `add` (see related-entries!)."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         {:keys [opts]} ctx
-        tcfg (get-in ws [:config :tickets])
-        hcfg (get-in ws [:config :git-host])
-        ts (map str/trim (:ticket opts))
-        ms (map str/trim (:mr opts))]
-    (when (and (empty? ts) (empty? ms)) (u/fail! u/exit-error "give --ticket REF or --mr REF"))
-    (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
-    (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
-    (check-refs-exist! ctx ws ts ms)
-    (let [it (add-related! ws id (concat ts ms))
-          v (item/field (:doc it) "Related")]
-      ;; Print the path like every changing command; --json keeps the new Related value.
-      {:text (:path it) :data {:id id :related v :path (:path it)}})))
+        self? (some #(= id (ids/canonical (config/prefix ws) %))
+                    (u/split-lists (get opts :related-item)))
+        _ (when self? (u/fail! u/exit-error (str "--related-item " id ": no item can name itself")))
+        entries (related-entries! ctx ws (lookup ctx ws (files/load-all ws)) opts)]
+    (when (empty? entries)
+      (u/fail! u/exit-error "give --ticket REF, --mr REF, --related-item ID or --related TEXT"))
+    (let [it (add-related! ws id entries)]
+      (doseq [e (:skipped it)] (u/warn! (str e ": already in Related")))
+      ;; Print the path like every changing command; --json has the Related entries as a list.
+      {:text (:path it)
+       :data {:id id :related (item/related-entries (item/field (:doc it) "Related")) :path (:path it)}})))
 
 (defn edit
-  "Replace an open item's title and prompt together without changing its fields."
+  "Replace an open item's title, its prompt, or both, without changing its fields."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
-        title (read-title! ctx)
-        prompt-file (opt! ctx :prompt-file)]
+        {:keys [opts]} ctx
+        _ (when-not (or (contains? opts :title) (contains? opts :prompt-file))
+            (u/fail! u/exit-error "give --title, --prompt-file or both"))
+        title (when (contains? opts :title) (read-title! ctx))
+        prompt-file (when (contains? opts :prompt-file) (opt! ctx :prompt-file))]
     ;; Refuse closed or claimed items before potentially blocking on stdin. The store
     ;; rechecks the state when writing, as the item can be claimed while we read.
     (files/check-state! (files/get-item! ws id) #{:open} "edit")
-    (let [prompt (str/trim (read-prompt-file! prompt-file))]
-      (when (str/blank? prompt)
+    (let [prompt (when prompt-file (str/trim (read-prompt-file! prompt-file)))]
+      (when (and prompt-file (str/blank? prompt))
         (u/fail! u/exit-error "the item needs a non-blank prompt"))
       (let [replace-content (fn [doc]
                               (let [header (item/header-index doc)
                                     marker (item/prompt-index doc)]
                                 (when-not (and header (or (nil? marker) (< header marker)))
                                   (u/fail! u/exit-manual (str id " has no item header: fix it by hand")))
-                                (item/replace-title-and-prompt doc title prompt)))
+                                (cond-> doc
+                                  title (item/replace-title title)
+                                  prompt (item/replace-prompt prompt))))
             it (files/rewrite! ws id {:states #{:open} :verb "edit" :update replace-content})]
         {:text (:path it) :data {:id id :path (:path it)}}))))
 
@@ -919,18 +962,29 @@
 
 ;; ------------------------------------------------------------- views
 
-(defn- scope
-  "The workspaces a view covers: with --all-workspaces every registered one, else this one.
-  Each comes with its items and its cross-workspace lookup."
+(defn view-workspaces
+  "The workspaces a view covers: with --all-workspaces every registered one, else this one."
   [ctx]
   (let [wss (if (get-in ctx [:opts :all-workspaces])
               (wss/scope (:ws ctx) (:user-config ctx) true)
               [(ws! ctx)])]
     ;; No registry and no workspace here: the usual "no workspace" error.
     (when (empty? wss) (ws! ctx))
-    (vec (for [w wss]
-           (let [items (files/load-all w)]
-             {:ws w :items items :lookup (lookup ctx w items)})))))
+    wss))
+
+(defn- scope
+  "The workspaces a view covers (`view-workspaces`), each with its items and its
+  cross-workspace lookup."
+  [ctx]
+  (vec (for [w (view-workspaces ctx)]
+         (let [items (files/load-all w)]
+           {:ws w :items items :lookup (lookup ctx w items)}))))
+
+(defn group-header
+  "`== a, b (where)`: the header of one block of a multi-workspace view, for the workspaces
+  that share one source (a locks folder, a ticket system, a git host)."
+  [names where]
+  (str "== " (str/join ", " names) " (" where ")"))
 
 (defn list-items
   "Items in the live states (or --state, or --all), minus those the filters skip. With
@@ -940,7 +994,7 @@
         all? (:all-workspaces opts)
         states (if-let [s (:state opts)]
                  (set (map #(or (files/parse-state %) (u/fail! u/exit-error (str "bad state: " %)))
-                           (mapcat u/split-list s)))
+                           (u/split-lists s)))
                  (if (:all opts) (set files/states) deps/live-states))
         rows (vec (for [{:keys [ws items lookup]} (scope ctx)
                         :let [_ (cycle-warnings! items lookup)
@@ -1070,50 +1124,87 @@
     (and (:workspace l) (not= (:workspace l) (:name ws))) false
     :else (not= :in-progress (:state (lookup (:item l))))))
 
-(defn lock-list
-  "Every held lock, with age, the STALE? hint, and under it the sessions that wait for it."
+(defn- lock-groups
+  "The view's workspaces (each as `scope` gives it), grouped by locks folder in first-seen
+  order: workspaces that share a folder share its locks, so the folder is read once."
   [ctx]
-  (let [ws (ws! ctx)
-        ;; Across workspaces, so a repo lock kept for another workspace's item is seen as kept.
-        lk (lookup ctx ws (files/load-all ws))
-        repo-dirs (config/repo-dirs ws)
-        ;; A read-only view, but it may delete stale queue entries.
-        locks (queue/with-waiters (lock/list-locks (locks-dir ws)) (queue/live-entries! (locks-dir ws)))
-        rows (mapv (fn [l] (assoc l :age (u/age-since (:since l)) :stale (lock-stale? ws repo-dirs lk l))) locks)
-        lines (report/with-notes (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
-                                                (:age %) (or (:holder %) "?") (or (:why %) "-")
-                                                (if (:stale %) "STALE?" ""))
-                                       rows)
-                                 (mapv :waiters rows))]
-    ;; with-notes indents by two; this table never did, so trim that back off.
-    {:text (str/join "\n" (map #(subs % 2) lines))
-     :data rows}))
+  (u/group-in-order #(str (locks-dir (:ws %))) (scope ctx)))
 
-(defn resources
-  "Every known resource: free or held, and how many waiters queue for it."
+(defn- lock-rows
+  "The held locks of one group's folder, with age and the STALE? hint. A lock is judged in the
+  workspace that took it when that workspace is in the group, else in the group's first."
+  [group]
+  (let [dir (locks-dir (:ws (first group)))
+        by-name (into {} (map (juxt (comp :name :ws) identity) group))
+        ;; A read-only view, but it may delete stale queue entries.
+        locks (queue/with-waiters (lock/list-locks dir) (queue/live-entries! dir))]
+    (mapv (fn [l]
+            (let [{w :ws lk :lookup} (get by-name (:workspace l) (first group))]
+              (assoc l :age (u/age-since (:since l)) :stale (lock-stale? w (config/repo-dirs w) lk l))))
+          locks)))
+
+(defn- group-blocks
+  "One view's result over lock groups: without --all-workspaces the single group's lines; with
+  it, a header per group (`group-header`, its workspaces and folder) over its lines. Each row of
+  :data gets :locks-dir with --all-workspaces."
+  [ctx groups rows-of lines-of]
+  (let [all? (get-in ctx [:opts :all-workspaces])
+        per (mapv (fn [g] [g (rows-of g)]) groups)]
+    (if-not all?
+      (let [rows (second (first per))]
+        {:text (str/join "\n" (lines-of rows)) :data rows})
+      {:text (str/join "\n\n" (for [[g rows] per]
+                                  (str/join "\n" (cons (group-header (map (comp :name :ws) g) (str (locks-dir (:ws (first g)))))
+                                                        (lines-of rows)))))
+       :data (vec (for [[g rows] per r rows] (assoc r :locks-dir (str (locks-dir (:ws (first g)))))))})))
+
+(defn lock-list
+  "Every held lock, with age, the STALE? hint, and under it the sessions that wait for it.
+  --all-workspaces: one block per locks folder, so a shared folder's locks show once."
   [ctx]
-  (let [ws (ws! ctx)
-        spec (config/resource-spec ws)
-        locks (into {} (map (juxt :name identity) (lock/list-locks (locks-dir ws))))
+  (group-blocks ctx (lock-groups ctx) lock-rows
+                (fn [rows]
+                  ;; with-notes indents by two; this table never did, so trim that back off.
+                  (map #(subs % 2)
+                       (report/with-notes (mapv #(vector (:name %) (or (:workspace %) "-") (or (:item %) "-")
+                                                         (:age %) (or (:holder %) "?") (or (:why %) "-")
+                                                         (if (:stale %) "STALE?" ""))
+                                                rows)
+                                          (mapv :waiters rows))))))
+
+(defn- resource-rows
+  "Every resource the group's workspaces know (their own lists and the folder's shared one):
+  free or held, and how many waiters queue for it."
+  [group]
+  (let [dir (locks-dir (:ws (first group)))
+        specs (mapv (comp config/resource-spec :ws) group)
+        locks (into {} (map (juxt :name identity) (lock/list-locks dir)))
         ;; A read-only view, but it may delete stale queue entries, so the count is
         ;; of waiters that still run.
-        waiting (queue/waiter-counts (queue/live-entries! (locks-dir ws)))
+        waiting (queue/waiter-counts (queue/live-entries! dir))
         ;; Pattern-matched resources have no fixed list; show those that are held right now.
-        names (sort (distinct (concat (:names spec) (filter #(config/known-resource? spec %) (keys locks)))))
-        rows (mapv (fn [n]
-                     (let [l (locks n)]
-                       {:name n :free (nil? l) :holder (:holder l) :item (:item l)
-                        :workspace (:workspace l) :age (when l (u/age-since (:since l))) :why (:why l)
-                        :waiters (get waiting n 0)}))
-                   names)]
-    {:text (str/join "\n" (report/table (mapv (fn [r]
-                                                (into (if (:free r)
-                                                        [(:name r) "free"]
-                                                        [(:name r) "held" (str (:holder r) (when (:item r) (str " for " (:item r))))
-                                                         (:age r) (or (:why r) "")])
-                                                      (when (pos? (:waiters r)) [(str (:waiters r) " waiting")])))
-                                              rows) ""))
-     :data rows}))
+        names (sort (distinct (concat (mapcat :names specs)
+                                      (filter (fn [n] (some #(config/known-resource? % n) specs)) (keys locks)))))]
+    (mapv (fn [n]
+            (let [l (locks n)]
+              {:name n :free (nil? l) :holder (:holder l) :item (:item l)
+               :workspace (:workspace l) :age (when l (u/age-since (:since l))) :why (:why l)
+               :waiters (get waiting n 0)}))
+          names)))
+
+(defn resources
+  "Every known resource: free or held, and how many waiters queue for it. --all-workspaces: one
+  block per locks folder, with the resources of every workspace that uses it."
+  [ctx]
+  (group-blocks ctx (lock-groups ctx) resource-rows
+                (fn [rows]
+                  (report/table (mapv (fn [r]
+                                        (into (if (:free r)
+                                                [(:name r) "free"]
+                                                [(:name r) "held" (str (:holder r) (when (:item r) (str " for " (:item r))))
+                                                 (:age r) (or (:why r) "")])
+                                              (when (pos? (:waiters r)) [(str (:waiters r) " waiting")])))
+                                      rows) ""))))
 
 ;; ------------------------------------------------------------- sessions
 

@@ -2,9 +2,10 @@
   "Ticket write commands: plan and show drafts, check gates, then apply, audit and verify.
 
   Each write has two commands that share one plan: `ticket draft <verb>` only shows the draft,
-  `ticket <verb> --apply` writes. They are separate commands, not one command with a flag, because
+  `ticket <verb>` writes. They are separate commands, not one command with a flag, because
   permission rules (Claude Code's, among others) match the start of a command: a rule can allow
-  `taskdock ticket draft` and ask before `taskdock ticket`."
+  `taskdock ticket draft` and ask before `taskdock ticket`. The write still checks the gates
+  (grants on --item, or --approved) before it changes anything."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.lookups :as lookups]
@@ -76,19 +77,19 @@
           opts (:opts ctx)
           project (or (:project opts) project (:repo tcfg) (:project tcfg))
           type (or (:type opts) type)
-          related (mapv #(check-ref! tcfg %) (:related opts))
+          mentions (mapv #(check-ref! tcfg %) (u/split-lists (:mention opts)))
           text (writes/text-input! ctx)]
       (when (str/blank? project)
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
       (when (and type (#{:github :gitlab} (:adapter tcfg)))
         (u/fail! u/exit-error "--type is unavailable for this ticket system"))
       (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
-               :labels (vec (or (:label opts) labels))
-               :text (if (seq related)
-                       (str text "\n\nRelated: " (str/join ", " related))
+               :labels (or (not-empty (u/split-lists (:label opts))) (vec labels))
+               :text (if (seq mentions)
+                       (str text "\n\nRelated: " (str/join ", " mentions))
                        text)}
         (contains? opts :parent) (assoc :parent (check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
-        (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (:link opts)))
+        (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (u/split-lists (:link opts))))
         (contains? opts :priority) (assoc :priority (str/trim (cmd/opt! ctx :priority)))
         (contains? opts :assignee) (assoc :assignee (str/trim (cmd/opt! ctx :assignee)))))
     (cond-> {:op op :ref (check-ref! tcfg (cmd/arg! ctx 0 "REF"))}
@@ -256,16 +257,10 @@
 
 (defn- run-write
   "Plan op from the command line, then show its draft (mode :draft) or apply it (mode :write)."
-  [ctx op argc mode]
-  ;; Refuse before anything is read or planned: without --apply the write command does nothing.
-  (when (and (= :write mode) (not (:apply (:opts ctx))))
-    (u/fail! u/exit-error (str "ticket " (name op) " writes only with --apply. To see a draft: taskdock ticket draft "
-                               (name op))))
+  [ctx op mode]
   (let [by (cmd/by! ctx)
         ws (cmd/ws! ctx)
-        {:keys [opts args]} ctx
-        _ (when (> (count args) argc)
-            (u/fail! u/exit-error (str "too many arguments for ticket " (name op))))
+        {:keys [opts]} ctx
         _ (when (:q opts)
             (u/fail! u/exit-error "ticket writes require live ticket data; remove -q"))
         tcfg (get-in ws [:config :tickets])
@@ -295,45 +290,45 @@
       (apply-ticket! {:ws ws :by by :item it :approved approved :adapter adapter} checks plans)
       (draft plans checks))))
 
-(defn create "Create a ticket (needs --apply), optionally linking it to the current item." [ctx]
-  (run-write ctx :create 0 :write))
+(defn create "Create a ticket, optionally linking it to the current item." [ctx]
+  (run-write ctx :create :write))
 
-(defn note "Post a ticket comment (needs --apply)." [ctx]
-  (run-write ctx :note 1 :write))
+(defn note "Post a ticket comment." [ctx]
+  (run-write ctx :note :write))
 
-(defn edit "Change a ticket's title or description (needs --apply)." [ctx]
-  (run-write ctx :edit 1 :write))
+(defn edit "Change a ticket's title or description." [ctx]
+  (run-write ctx :edit :write))
 
-(defn status "Change a ticket's status (needs --apply)." [ctx]
-  (run-write ctx :status 2 :write))
+(defn status "Change a ticket's status." [ctx]
+  (run-write ctx :status :write))
 
-(defn assign "Change a ticket's assignee (needs --apply)." [ctx]
-  (run-write ctx :assign 2 :write))
+(defn assign "Change a ticket's assignee." [ctx]
+  (run-write ctx :assign :write))
 
-(defn set-field "Change one field of a ticket: parent, priority, labels or fixVersions (needs --apply)."
+(defn set-field "Change one field of a ticket: parent, priority, labels or fixVersions."
   [ctx]
-  (run-write ctx :set 3 :write))
+  (run-write ctx :set :write))
 
-(defn link "Link a ticket to another ticket (needs --apply)." [ctx]
-  (run-write ctx :link 2 :write))
+(defn link "Link a ticket to another ticket." [ctx]
+  (run-write ctx :link :write))
 
 (defn draft-set "Show the draft of a field change; writes nothing." [ctx]
-  (run-write ctx :set 3 :draft))
+  (run-write ctx :set :draft))
 
 (defn draft-link "Show the draft of a new ticket link; writes nothing." [ctx]
-  (run-write ctx :link 2 :draft))
+  (run-write ctx :link :draft))
 
 (defn draft-create "Show the draft of a new ticket; writes nothing." [ctx]
-  (run-write ctx :create 0 :draft))
+  (run-write ctx :create :draft))
 
 (defn draft-note "Show the draft of a ticket comment; writes nothing." [ctx]
-  (run-write ctx :note 1 :draft))
+  (run-write ctx :note :draft))
 
 (defn draft-edit "Show the draft of a title or description change; writes nothing." [ctx]
-  (run-write ctx :edit 1 :draft))
+  (run-write ctx :edit :draft))
 
 (defn draft-status "Show the draft of a status change; writes nothing." [ctx]
-  (run-write ctx :status 2 :draft))
+  (run-write ctx :status :draft))
 
 (defn draft-assign "Show the draft of an assignee change; writes nothing." [ctx]
-  (run-write ctx :assign 2 :draft))
+  (run-write ctx :assign :draft))

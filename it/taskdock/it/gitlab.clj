@@ -185,10 +185,10 @@
                            :git-host hcfg}))
           pf (str (fs/path (fs/parent root) "p.txt"))
           _ (spit pf "prompt")
-          add (fn [t rel] (-> (run-cli "add" "--root" root "--title" t "--related" rel "--prompt-file" pf) :out str/trim
+          add (fn [t & refs] (-> (apply run-cli "add" "--root" root "--title" t "--prompt-file" pf refs) :out str/trim
                               fs/file-name str (str/replace #"\.md$" "")))
-          a1 (add "Fix login" (str (ref i1) ", server!" m-merged))
-          a2 (add "Speed up" (str "server!" m-open))]
+          a1 (add "Fix login" "--ticket" (ref i1) "--mr" (str "server!" m-merged))
+          a2 (add "Speed up" "--mr" (str "server!" m-open))]
       (check! "cli refs"
               #(let [out (:out (run-cli "refs" "--root" root a1))]
                  (expect! (re-find #"grp/app#\d+\s+ticket\s+opened\s+Login fails" out) out)
@@ -217,7 +217,7 @@
         run! (fn [op & args]
                (let [{:keys [exit out err]}
                      (apply run-cli "ticket" op "--root" root "--by" "gitlab-it"
-                            "--apply" "--approved" "write to the disposable GitLab project" args)]
+                            "--approved" "write to the disposable GitLab project" args)]
                  (expect! (zero? exit) err)
                  out))
         record! (fn [{:keys [method url body]}]
@@ -274,7 +274,7 @@
                  (expect! (zero? exit) err)
                  out))
         write! (fn [command & args]
-                 (apply run! command ref "--apply" "--approved" "write to the disposable GitLab project" args))]
+                 (apply run! command ref "--approved" "write to the disposable GitLab project" args))]
     (try
       (spit tf token)
       (expect! (zero? (:exit (run-cli "init" root))) "could not initialize MR write workspace")
@@ -294,7 +294,7 @@
                                                              :content "Write check"}]}})
                             (expect! (str/includes? (apply run! "draft" "open" args) "write-check -> main")
                                      "draft did not resolve the default branch")
-                            (let [out (apply run! "open" "--apply" "--approved" "disposable project" args)
+                            (let [out (apply run! "open" "--approved" "disposable project" args)
                                   opened (re-find #"grp/server!\d+" out)
                                   duplicate (apply run-cli "mr" "draft" "open" "--root" root
                                                    "--by" "gitlab-it" args)]
@@ -304,8 +304,8 @@
                               opened)))]
         (check! "mr edit title, description and draft status"
                 #(let [args [opened "--title" "Updated write check" "--text" "Updated details" "--ready"]]
-                   (apply run! "edit" "--apply" "--approved" "disposable project" args)
-                   (expect! (str/includes? (apply run! "edit" "--apply" args) "Nothing to do")
+                   (apply run! "edit" "--approved" "disposable project" args)
+                   (expect! (str/includes? (apply run! "edit" args) "Nothing to do")
                             "repeated edit did not become a no-op"))))
       (check! "mr note"
               #(let [draft (run! "draft" "note" ref "--text" "A general note")]
@@ -327,7 +327,7 @@
         (check! "mr reply" #(write! "reply" thread "--text" "Reviewed the new line."))
         (check! "mr resolve" #(write! "resolve" thread))
         (check! "mr resolve again is a no-op"
-                #(let [out (run! "resolve" ref thread "--apply")]
+                #(let [out (run! "resolve" ref thread)]
                    (expect! (str/includes? out "Nothing to do") out)))
         (check! "mr unresolve" #(write! "resolve" thread "--unresolve"))
         (check! "mr review --comment"
@@ -336,28 +336,28 @@
                    (write! "review" "--comment" "--text" "Looks fine so far.")))
         ;; The ref comes back quoted: `!` is history expansion in interactive shells.
         (check! "mr approve refuses an agent and prints the command"
-                #(let [{:keys [exit err]} (run-cli "mr" "approve" ref "--apply" "--root" root
+                #(let [{:keys [exit err]} (run-cli "mr" "approve" ref "--root" root
                                                    "--by" "claude-it")]
                    (expect! (and (= 1 exit)
-                                 (str/includes? err (str "taskdock mr approve '" ref "' --apply")))
+                                 (str/includes? err (str "taskdock mr approve '" ref "' --by ")))
                             err)))
         ;; The root user wrote the MR; GitLab CE lets an author approve unless the project forbids it.
         (check! "mr approve again resolves the open thread, then unapprove"
                 #(let [draft (run! "draft" "approve" ref)
                        sha (:sha (http/json! c {:path path}))]
                    (expect! (str/includes? draft thread) (str "draft does not list " thread ": " draft))
-                   (expect! (str/includes? (run! "approve" ref "--apply" "--sha" sha "--keep-threads") " approved")
+                   (expect! (str/includes? (run! "approve" ref "--sha" sha "--keep-threads") " approved")
                             "approval did not verify")
-                   (expect! (str/includes? (run! "approve" ref "--apply" "--sha" sha) "already approved; resolved")
+                   (expect! (str/includes? (run! "approve" ref "--sha" sha) "already approved; resolved")
                             "repeat approval did not resolve the thread")
                    ;; GitLab keeps the resolved flag on each resolvable note of a discussion.
                    (expect! (some (fn [d] (and (= thread (str (:id d)))
                                         (every? :resolved (filter :resolvable (:notes d)))))
                                   (http/json! c {:path (str path "/discussions")}))
                             "the thread is still open after approval")
-                   (expect! (str/includes? (run! "approve" ref "--unapprove" "--apply") "approval withdrawn")
+                   (expect! (str/includes? (run! "approve" ref "--unapprove") "approval withdrawn")
                             "unapprove did not verify")
-                   (expect! (str/includes? (run! "approve" ref "--unapprove" "--apply") "nothing to withdraw")
+                   (expect! (str/includes? (run! "approve" ref "--unapprove") "nothing to withdraw")
                             "repeat unapprove did not report a no-op"))))
       (check! "mr merge requires a green pipeline and verifies the merged MR"
               #(let [mr (http/json! c {:path path})

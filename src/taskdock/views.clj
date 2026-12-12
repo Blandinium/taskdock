@@ -94,21 +94,53 @@
   [t]
   [(if (= :in-progress (:status-category t)) 0 1) (ids/sort-key (:id t))])
 
-(defn tickets
-  "`taskdock tickets [--versions 8.1,9.0] [--query Q]`: the query's tickets (or yours) by
-  version with the items that cover them, then the items whose tickets are all done.
-  Versions are whole names as the ticket system has them: `--versions` matches them exactly and
-  a ticket counts under its first version only. A documented limit, kept on purpose (README,
-  Limits)."
-  [ctx]
-  (let [ws (cmd/ws! ctx)
+(defn- source-text
+  "A short name for a ticket system or git host config, for a block header: the adapter and
+  its repo, project or URL."
+  [c]
+  (str/join " " (remove nil? [(some-> (:adapter c) name) (some c [:repo :project :base-url])])))
+
+(defn- grouped
+  "The view's workspaces whose config has a source (key, from ws->key; nil: none), grouped by
+  that key in first-seen order. Without --all-workspaces: just this workspace, whatever its key,
+  so the view fails as before when it has no source."
+  [ctx ws->key]
+  (if-not (get-in ctx [:opts :all-workspaces])
+    [[(cmd/ws! ctx)]]
+    (let [groups (u/group-in-order ws->key (filter ws->key (cmd/view-workspaces ctx)))]
+      ;; No workspace has one: the single-workspace error of this workspace (or of the first).
+      (if (seq groups) groups [[(or (:ws ctx) (first (cmd/view-workspaces ctx)))]]))))
+
+(defn- in-blocks
+  "Run view (group -> {:text :data}) on each group. Without --all-workspaces: the one group's
+  result. With it: a header per group (its workspaces and source) over its text, and :data a
+  vector of the groups' data, each with :workspaces."
+  [ctx groups source view]
+  (if-not (get-in ctx [:opts :all-workspaces])
+    (view (first groups))
+    (let [per (mapv (fn [g] [g (view g)]) groups)]
+      {:text (str/join "\n\n" (for [[g r] per]
+                                  (str (cmd/group-header (map :name g) (source (first g))) "\n" (:text r))))
+       :data (mapv (fn [[g r]] (assoc (:data r) :workspaces (mapv :name g))) per)})))
+
+(defn- tickets-query
+  "The query tickets runs in ws: --query, else the workspace's :tickets :query (nil: mine)."
+  [ctx ws]
+  (or (get-in ctx [:opts :query]) (get-in ws [:config :tickets :query])))
+
+(defn- tickets-of
+  "The tickets view of workspaces that share one ticket system and query: the query runs once,
+  and each ticket lists the items of every one of them that cover it."
+  [ctx group]
+  (let [ws (first group)
         e (env ctx ws)
         {:keys [opts]} ctx
-        q (or (:query opts) (get-in ws [:config :tickets :query]))
+        q (tickets-query ctx ws)
         {ts :tickets cached-at :cached-at} (lk/query! e q)
-        items (live-items ws)
-        ment (mentions e items)
-        wanted (some->> (:versions opts) u/split-list)
+        ;; Each workspace reads its items' refs with its own config, as `refs` would.
+        per-ws (mapv (fn [w] [(env ctx w) (live-items w)]) group)
+        ment (apply merge-with into (map (fn [[ew items]] (mentions ew items)) per-ws))
+        wanted (not-empty (u/split-lists (:versions opts)))
         by-v (group-by #(or (:version %) "") ts)
         shown (if wanted (distinct wanted) (sort-by version-key (keys by-v)))
         hidden (when wanted (sort-by version-key (remove (set wanted) (keys by-v))))
@@ -118,12 +150,13 @@
                  :tickets (mapv (fn [t] (assoc (dissoc t :cached-at) :items (get ment (lk/ticket-key e (:id t)) []))) vts)})
         ;; Part 2: live items whose ticket refs are all done or closed. Their tickets need not
         ;; be in the query, so they are looked up on their own.
-        irefs (into {} (map (fn [it] [it (lk/ticket-refs e (lk/item-text it))]) items))
-        states (lk/tickets! e (mapcat val irefs))
-        done-items (vec (for [it items
+        done-items (vec (for [[ew items] per-ws
+                              :let [irefs (into {} (map (fn [it] [it (lk/ticket-refs ew (lk/item-text it))]) items))
+                                    states (lk/tickets! ew (mapcat val irefs))]
+                              it items
                               :let [rs (get irefs it)]
                               :when (and (seq rs)
-                                         (every? #(lk/ticket-done? (get states (lk/ticket-key e %))) rs))]
+                                         (every? #(lk/ticket-done? (get states (lk/ticket-key ew %))) rs))]
                           {:id (:id it) :title (:title it) :tickets rs}))
         text (str/join
               "\n\n"
@@ -149,17 +182,33 @@
      :data {:versions (vec part1) :not-shown (vec hidden) :done-items done-items
             :cached-at cached-at}}))
 
+(defn tickets
+  "`taskdock tickets [--versions 8.1,9.0] [--query Q] [--all-workspaces]`: the query's tickets
+  (or yours) by version with the items that cover them, then the items whose tickets are all
+  done. Versions are whole names as the ticket system has them: `--versions` matches them
+  exactly and a ticket counts under its first version only. A documented limit, kept on purpose
+  (README, Limits). --all-workspaces: one block per ticket system and query, shared by the
+  workspaces that have the same; workspaces without a ticket system are left out."
+  [ctx]
+  (let [tkey (fn [w] (let [c (get-in w [:config :tickets])]
+                       (when (not= :none (:adapter c :none)) (assoc c :query (tickets-query ctx w)))))]
+    (in-blocks ctx (grouped ctx tkey)
+               (fn [w] (source-text (get-in w [:config :tickets])))
+               #(tickets-of ctx %))))
+
 ;; ------------------------------------------------------------- mrs
 
-(defn mrs
-  "`taskdock mrs`: your open merge requests with the items that mention them, then the live
-  items whose MR refs are all merged or closed."
-  [ctx]
-  (let [ws (cmd/ws! ctx)
-        e (env ctx ws)
+(defn- mrs-of
+  "The mrs view of workspaces that share one git host: your open merge requests, read once,
+  with the items of every one of them that mention each."
+  [ctx group]
+  (let [e (env ctx (first group))
         {ms :mrs cached-at :cached-at} (lk/my-mrs! e)
-        items (live-items ws)
-        refs-of (into {} (map (fn [it] [it (:mrs (item-refs e it))]) items))
+        ;; Each workspace reads its items' refs with its own config, as `refs` would.
+        refs-of (into {} (for [w group
+                               :let [ew (env ctx w)]
+                               it (live-items w)]
+                           [it (:mrs (item-refs ew it))]))
         ment (reduce (fn [acc [it rs]] (reduce #(update %1 (:key %2) (fnil conj []) (:id it)) acc rs))
                      {} refs-of)
         rows (mapv (fn [m] (assoc (dissoc m :cached-at) :items (get ment (lk/mr-key e (:ref m)) []))) ms)
@@ -183,6 +232,17 @@
                                           closed)
                                     "  ")))
      :data {:mrs rows :all-closed closed :cached-at cached-at}}))
+
+(defn mrs
+  "`taskdock mrs [--all-workspaces]`: your open merge requests with the items that mention
+  them, then the live items whose MR refs are all merged or closed. --all-workspaces: one block
+  per git host, shared by the workspaces that use the same; workspaces without one are left out."
+  [ctx]
+  (let [hkey (fn [w] (let [c (get-in w [:config :git-host])]
+                       (when (not= :none (:adapter c :none)) c)))]
+    (in-blocks ctx (grouped ctx hkey)
+               (fn [w] (source-text (get-in w [:config :git-host])))
+               #(mrs-of ctx %))))
 
 ;; ------------------------------------------------------------- status
 

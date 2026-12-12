@@ -11,16 +11,16 @@
 (deftest approval-handoff
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:user {:by "alice"}}})
-          args ["--root" root "mr" "approve" "group/project!12" "--apply"
+          args ["--root" root "mr" "approve" "group/project!12"
                 "--unapprove" "--keep-threads"]
           result (tu/result (apply tu/spawn (assoc (tu/env) "TASKDOCK_BY" "") args))]
       (is (= 1 (:exit result)))
       (is (= (str "taskdock: Ask the user to run this themselves: "
-                  "taskdock mr approve 'group/project!12' --apply --by alice"
+                  "taskdock mr approve 'group/project!12' --by alice"
                   " --unapprove --keep-threads")
              (:err result))))
     (let [root (tu/make-ws {:config {:user {}}})
-          result (run-cli "--root" root "--by" "agent" "mr" "approve" "group/project!12" "--apply")]
+          result (run-cli "--root" root "--by" "agent" "mr" "approve" "group/project!12")]
       (is (= 1 (:exit result)))
       (is (= "taskdock: :user :by is not set in config.edn. Ask the user to set it before approving."
              (:err result))))))
@@ -269,12 +269,11 @@
           (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
                                                       :base-url (str (:url srv) host-url)}}})
                 cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
-                apply! #(apply cli "merge" ref "--apply" "--sha" merge-head
+                apply! #(apply cli "merge" ref "--sha" merge-head
                                "--approved" "merge the reviewed head" %&)
                 writes #(filter remote-write? @(:requests srv))
                 audit (fs/path root "writes.log")]
-            (is (str/includes? (:err (cli "merge" ref)) "only with --apply"))
-            (let [missing (cli "merge" ref "--apply" "--approved" "merge the reviewed head")]
+            (let [missing (cli "merge" ref "--approved" "merge the reviewed head")]
               (is (= 1 (:exit missing)))
               (is (str/includes? (:err missing) "give --sha")))
             (is (empty? @(:requests srv)))
@@ -317,7 +316,7 @@
               (is (= 3 (:exit result)) (pr-str [adapter result]))
               (is (str/includes? (:err result) "head changed")))
             (reset! state ready)
-            (is (str/includes? (:err (cli "merge" ref "--apply" "--sha" merge-head))
+            (is (str/includes? (:err (cli "merge" ref "--sha" merge-head))
                                "missing or forbidden gates: merge"))
             (is (empty? (writes)))
             (is (not (fs/exists? audit)))
@@ -414,15 +413,15 @@
                                                               :token-env "PATH"))}})
                 cli #(apply run-cli "--root" root "--by" %&)
                 human #(apply cli "alice" %&)
-                approve #(apply human "mr" "approve" ref "--apply" "--sha" merge-head %&)
+                approve #(apply human "mr" "approve" ref "--sha" merge-head %&)
                 agent #(apply cli "agent" %&)
                 approval? #(if (= :gitlab adapter) (:approved @state)
                                (= "APPROVED" (get-in @state [:review :state])))]
-            (let [refused (agent "mr" "approve" ref "--apply" "--approved" "yes")]
+            (let [refused (agent "mr" "approve" ref "--approved" "yes")]
               (is (= 1 (:exit refused)))
               (is (str/includes? (:err refused) (str "taskdock mr approve "
                                                      (if (= :gitlab adapter) (str "'" ref "'") ref)
-                                                     " --apply --by alice")))
+                                                     " --by alice")))
               (is (empty? @(:requests srv))))
             (let [draft (as-json (agent "mr" "draft" "approve" ref "--json"))]
               (is (= merge-head (get-in draft [:changes 0 :sha])))
@@ -430,7 +429,7 @@
               (is (= true (get-in draft [:gates 0 :forbidden]))))
             (is (empty? (filter remote-write? @(:requests srv))))
             (is (str/includes? (:out (agent "mr" "draft" "approve" ref)) (str "Head: " merge-head)))
-            (is (str/includes? (:err (human "mr" "approve" ref "--apply")) "give --sha"))
+            (is (str/includes? (:err (human "mr" "approve" ref)) "give --sha"))
             (swap! state assoc :head (apply str (repeat 40 "a")))
             (is (= 3 (:exit (approve))))
             (is (empty? (filter remote-write? @(:requests srv))))
@@ -446,15 +445,15 @@
               (let [draft (as-json (agent "mr" "draft" "review" ref flag "--text" "Please update" "--json"))]
                 (is (= event (get-in draft [:changes 0 :event])))
                 (is (= "mr-comment" (get-in draft [:gates 0 :gate]))))
-              (is (= 1 (:exit (agent "mr" "review" ref flag "--text" "Please update" "--apply"))))
+              (is (= 1 (:exit (agent "mr" "review" ref flag "--text" "Please update"))))
               (is (zero? (:exit (agent "mr" "review" ref flag "--text" "Please update"
-                                       "--approved" "yes" "--apply")))))
+                                       "--approved" "yes")))))
             (when (= :gitlab adapter)
               (is (:requested @state))
               (testing "a GraphQL read-back error leaves the accepted review unverified"
                 (swap! state assoc :read-back-error true :requested false)
                 (let [review #(apply agent "mr" "review" ref "--request-changes" "--text" "Update"
-                                     "--approved" "yes" "--apply" %&)
+                                     "--approved" "yes" %&)
                       result (review)]
                   (is (zero? (:exit result)) (:err result))
                   (is (str/includes? (:out result) "change request read-back unavailable"))
@@ -466,13 +465,13 @@
                                      [["note" ref] "/submit_review approve"]
                                      [["reply" ref thread] "/unapprove"]
                                      [["note" ref] "Ready to go.\n/merge"]]]
-                  (let [result (apply agent "mr" (concat args ["--text" text "--approved" "yes" "--apply"]))]
+                  (let [result (apply agent "mr" (concat args ["--text" text "--approved" "yes"]))]
                     (is (= 1 (:exit result)))
                     (is (str/includes? (:err result) "quick action"))))
                 (is (= count-before (count (filter remote-write? @(:requests srv))))))
               (swap! state assoc :supported false :requested false)
               (let [result (agent "mr" "review" ref "--request-changes" "--text" "Update"
-                                  "--approved" "yes" "--apply")]
+                                  "--approved" "yes")]
                 (is (zero? (:exit result)))
                 (is (str/includes? (:out result) "posted as a note"))
                 (is (false? (:requested @state))))
@@ -508,11 +507,11 @@
               (swap! state assoc-in [:review :commit_id] (apply str (repeat 40 "a")))
               (is (zero? (:exit (approve "--keep-threads"))))
               (is (= merge-head (get-in @state [:review :commit_id]))))
-            (is (zero? (:exit (human "mr" "approve" ref "--apply" "--unapprove"))))
+            (is (zero? (:exit (human "mr" "approve" ref "--unapprove"))))
             (is (false? (:resolved @state)))
             (is (false? (approval?)))
             (let [start (count @(:requests srv))]
-              (doseq [args [["draft" "approve" ref "--unapprove"] ["approve" ref "--unapprove" "--apply"]]]
+              (doseq [args [["draft" "approve" ref "--unapprove"] ["approve" ref "--unapprove"]]]
                 (let [result (apply human "mr" args)]
                   (is (zero? (:exit result)) (:err result))
                   (is (= (str ref ": nothing to withdraw") (:out result)))))
@@ -546,33 +545,35 @@
             (doseq [id [item other]]
               (is (zero? (:exit (cli "claim" id))))
               (is (zero? (:exit (cli "grant" id "mr-comment" "--note" "review granted")))))
-            (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note"))))
-            (is (empty? @(:requests srv)))
+            (let [refused (cli "mr" "note" ref "--text" "Note")]
+              (is (= 1 (:exit refused)))
+              (is (str/includes? (:err refused) "missing or forbidden gates: mr-comment")))
+            (is (empty? (writes)))
             (let [draft (as-json (cli "mr" "draft" "note" ref "--text" "Note" "--item" item "--json"))]
               (is (= [{:gate "mr-comment" :granted true :basis "grant" :forbidden false}] (:gates draft)))
               (is (= "Note" (get-in draft [:changes 0 :text]))))
-            (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note" "--item" other "--apply"))))
-            (is (= 1 (:exit (cli "mr" "reply" ref "missing" "--text" "Reply" "--apply" "--approved" "yes"))))
-            (is (= 1 (:exit (cli "mr" "reply" ref "plain" "--text" "Reply" "--apply" "--approved" "yes"))))
-            (is (= 1 (:exit (cli "mr" "resolve" ref "plain" "--apply" "--approved" "yes"))))
+            (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note" "--item" other))))
+            (is (= 1 (:exit (cli "mr" "reply" ref "missing" "--text" "Reply" "--approved" "yes"))))
+            (is (= 1 (:exit (cli "mr" "reply" ref "plain" "--text" "Reply" "--approved" "yes"))))
+            (is (= 1 (:exit (cli "mr" "resolve" ref "plain" "--approved" "yes"))))
             (is (empty? (writes)))
             (is (not (fs/exists? audit)))
             (let [cache (fs/path root "cache" "lookups-mrs.edn")
                   key (case adapter :gitlab named-ref :github ref)]
               (fs/create-dirs (fs/parent cache))
               (spit (str cache) (pr-str {key :stale "other" :keep}))
-              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" "Note" "--item" item "--apply" "--json")))))
+              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" "Note" "--item" item "--json")))))
               (is (= {"other" :keep} (read-string (slurp (str cache))))))
             (let [path (fs/path root "reply.txt")]
               (spit (str path) "Reply")
-              (is (zero? (:exit (cli "mr" "reply" ref thread "--text-file" path "--apply" "--approved" "yes")))))
-            (is (true? (:after (as-json (cli "mr" "resolve" ref thread "--apply" "--item" item "--json")))))
-            (is (true? (:no-op (as-json (cli "mr" "resolve" ref thread "--apply" "--json")))))
-            (is (false? (:after (as-json (cli "mr" "resolve" ref thread "--unresolve" "--apply" "--item" item "--json")))))
+              (is (zero? (:exit (cli "mr" "reply" ref thread "--text-file" path "--approved" "yes")))))
+            (is (true? (:after (as-json (cli "mr" "resolve" ref thread "--item" item "--json")))))
+            (is (true? (:no-op (as-json (cli "mr" "resolve" ref thread "--json")))))
+            (is (false? (:after (as-json (cli "mr" "resolve" ref thread "--unresolve" "--item" item "--json")))))
             (is (= 4 (count (writes))))
             ;; An accepted write stays in the audit even if verification fails.
             (swap! state assoc :mismatch? true)
-            (let [failed (cli "mr" "note" ref "--text" "Note" "--apply" "--approved" "yes")]
+            (let [failed (cli "mr" "note" ref "--text" "Note" "--approved" "yes")]
               (is (= 4 (:exit failed)))
               (is (str/includes? (:err failed) "read-back did not show")))
             (let [entries (map #(json/parse-string % true) (str/split-lines (slurp (str audit))))]
@@ -647,14 +648,15 @@
                            "--text" "Original description" "--draft" "--item" item]
                 writes #(filter remote-write? @(:requests srv))]
             (is (zero? (:exit (cli "claim" item))))
-            (is (= 1 (:exit (apply mr "open" open-args))))
-            (is (empty? @(:requests srv)))
-            (is (= 1 (:exit (apply mr "open" "--apply" open-args))))
+            (let [refused (apply mr "open" open-args)]
+              (is (= 1 (:exit refused)))
+              (is (str/includes? (:err refused) "missing or forbidden gates: open-mr")))
+            (is (empty? (writes)))
             (is (zero? (:exit (cli "grant" item "open-mr" "--note" "approved for export"))))
             (when (= adapter :github)
               (let [fork-args (assoc open-args 3 "me:export")
                     requests-before (count @(:requests srv))]
-                (doseq [command [["draft" "open"] ["open" "--apply"]]]
+                (doseq [command [["draft" "open"] ["open"]]]
                   (let [result (apply mr (into command fork-args))]
                     (is (= 1 (:exit result)))
                     (is (str/includes? (:err result) "does not support owner:branch sources"))))
@@ -665,7 +667,7 @@
               (is (= "grant" (get-in draft [:gates 0 :basis]))))
             (is (empty? (writes)))
             (is (not (fs/exists? audit)))
-            (let [opened (as-json (apply mr "open" "--apply" "--json" open-args))]
+            (let [opened (as-json (apply mr "open" "--json" open-args))]
               (is (= ref (:ref opened)))
               (is (str/starts-with? (:url opened) "https://example.com/"))
               (is (str/includes? (slurp (:path opened)) (str "**Related:** " ref))))
@@ -675,26 +677,26 @@
             (is (= 1 (count (writes))))
             (when (= adapter :gitlab)
               ;; GitLab runs quick actions in MR descriptions too, outside the open-mr gate.
-              (let [result (mr "edit" ref "--text" "Done.\n/approve" "--apply" "--item" item)]
+              (let [result (mr "edit" ref "--text" "Done.\n/approve" "--item" item)]
                 (is (= 1 (:exit result)))
                 (is (str/includes? (:err result) "quick action")))
               (is (= 1 (count (writes)))))
             (let [draft (as-json (mr "draft" "edit" ref "--title" "Export" "--text" "" "--ready" "--json"))]
               (is (= {:text "" :draft false} (get-in draft [:changes 0 :fields]))))
-            (is (= 1 (:exit (mr "edit" ref "--draft" "--ready" "--apply" "--item" item))))
+            (is (= 1 (:exit (mr "edit" ref "--draft" "--ready" "--item" item))))
             (let [text-file (fs/path root "description.txt")]
               (spit (str text-file) "New description")
               (is (zero? (:exit (mr "edit" ref "--title" "Export" "--text-file" text-file
-                                    "--ready" "--apply" "--item" item)))))
+                                    "--ready" "--item" item)))))
             (is (= (if (= adapter :gitlab) {:title "Export" :description "New description"}
                        {:body "New description"})
                    (:json (second (writes)))))
             (is (false? (:draft @state)))
-            (is (zero? (:exit (mr "edit" ref "--draft" "--apply" "--item" item))))
+            (is (zero? (:exit (mr "edit" ref "--draft" "--item" item))))
             (is (true? (:draft @state)))
             (let [n (count (writes))]
               (is (true? (:no-op (as-json (mr "edit" ref "--draft" "--title" "Export"
-                                             "--text" "New description" "--apply" "--json")))))
+                                             "--text" "New description" "--json")))))
               (is (= n (count (writes)))))
             (let [log (slurp (str audit))
                   entries (map #(json/parse-string % true) (str/split-lines log))]
@@ -703,7 +705,7 @@
               (is (not (str/includes? log "New description"))))
             (when (= adapter :github)
               (swap! state assoc :reject-draft-change true)
-              (let [partial (mr "edit" ref "--title" "Edited title" "--ready" "--apply" "--item" item)]
+              (let [partial (mr "edit" ref "--title" "Edited title" "--ready" "--item" item)]
                 (is (= 1 (:exit partial)))
                 (is (str/includes? (:err partial) "fields updated, but draft status change failed"))
                 (is (= "Edited title" (:title @state)))
@@ -712,5 +714,5 @@
                                      (json/parse-string true) (get-in [:change :fields])))))
               (swap! state dissoc :reject-draft-change)
               (let [n (count (writes))]
-                (is (zero? (:exit (mr "edit" ref "--title" "Edited title" "--ready" "--apply" "--item" item))))
+                (is (zero? (:exit (mr "edit" ref "--title" "Edited title" "--ready" "--item" item))))
                 (is (= [:post] (mapv :method (drop n (writes)))))))))))))

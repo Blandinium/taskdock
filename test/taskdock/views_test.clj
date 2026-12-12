@@ -56,9 +56,9 @@
   (tu/with-isolated-config
     (tu/with-fake-server [srv handler]
       (let [root (ws-with (:url srv))
-            a (add! root "Fix login" "--related" "PROJ-1, server!12")
-            _b (add! root "Old work" "--related" "PROJ-2")
-            c (add! root "Speed up" "--related" "server!13")]
+            a (add! root "Fix login" "--ticket" "PROJ-1" "--mr" "server!12")
+            _b (add! root "Old work" "--ticket" "PROJ-2")
+            c (add! root "Speed up" "--mr" "server!13")]
         (testing "refs"
           (let [r (run-cli "refs" "--root" root a)]
             (is (zero? (:exit r)) (:err r))
@@ -79,7 +79,11 @@
             (is (re-find #"\| T2 \| PROJ-2 \| Old work \|" out)))
           (let [out (:out (run-cli "tickets" "--root" root "--versions" "9.9,9.1"))]
             (is (str/includes? out "## 9.1: 0 open"))
-            (is (str/includes? out "Not shown: 9.0 2, 9.10 1, no version 1") out)))
+            (is (str/includes? out "Not shown: 9.0 2, 9.10 1, no version 1") out))
+          (testing "--versions is repeatable and takes comma lists"
+            (let [out (:out (run-cli "tickets" "--root" root "--versions" "9.9" "--versions" "9.1,9.9"))]
+              (is (< (str/index-of out "## 9.9: 1 open") (str/index-of out "## 9.1: 0 open")) out)
+              (is (str/includes? out "Not shown: 9.0 2, 9.10 1, no version 1") out))))
         (testing "mrs"
           (let [out (:out (run-cli "mrs" "--root" root))]
             (is (re-find #"grp/server!13\s+draft\s+T3\s+Speed up" out) out)
@@ -97,12 +101,42 @@
             (is (zero? (:exit r)))
             (is (str/includes? (:out r) "MERGED"))
             (is (= before (count @(:requests srv))))
-            (is (re-find #"T4.*not cached|not cached" (:out (run-cli "refs" "--root" root (add! root "new" "--related" "PROJ-4" "-q") "-q"))))
+            (is (re-find #"T4.*not cached|not cached" (:out (run-cli "refs" "--root" root (add! root "new" "--ticket" "PROJ-4" "-q") "-q"))))
             (is (= before (count @(:requests srv))))))
         (testing "a fresh cache is used without -q too"
           (let [before (count @(:requests srv))]
             (run-cli "refs" "--root" root a)
             (is (= before (count @(:requests srv))))))))))
+
+(deftest tickets-and-mrs-over-workspaces
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv handler]
+      (let [cfg (fn [url] {:tickets {:adapter :jira :base-url url :email "alice@example.com" :token-env "PATH"
+                                     :query "project = PROJ ORDER BY Rank"}
+                           :git-host {:adapter :gitlab :base-url url :token-env "PATH"
+                                      :project-aliases {"server" "grp/server"}}})
+            me (tu/make-ws {:name "me" :config (cfg (:url srv))})
+            infra (tu/make-ws {:prefix "OPS" :name "infra" :config (cfg (:url srv))})
+            _bare (tu/make-ws {:prefix "B" :name "bare"})
+            _ (add! me "Fix login" "--ticket" "PROJ-1")
+            _ (add! infra "Login infra" "--ticket" "PROJ-1" "--mr" "server!13")
+            _ (add! infra "Old work" "--ticket" "PROJ-2")]
+        (testing "tickets: one block for both, the items of both workspaces"
+          (let [r (run-cli "tickets" "--all-workspaces" "--root" me)
+                out (:out r)]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? out (str "== me, infra (jira " (:url srv) ")")) out)
+            (is (= 1 (count (re-seq #"== " out))) "workspaces without a ticket system are left out")
+            (is (re-find #"\| PROJ-1 \| In Progress \| [^|]+ \| T1, OPS1 \|" out) out)
+            (is (re-find #"\| OPS2 \| PROJ-2 \| Old work \|" out) out))
+          (let [d (json/parse-string (:out (run-cli "tickets" "--all-workspaces" "--root" me "--json")) true)]
+            (is (= [["me" "infra"]] (map :workspaces d)))))
+        (testing "without the flag: this workspace's items only"
+          (is (re-find #"\| PROJ-1 \| In Progress \| [^|]+ \| T1 \|" (:out (run-cli "tickets" "--root" me)))))
+        (testing "mrs: one block per git host"
+          (let [out (:out (run-cli "mrs" "--all-workspaces" "--root" me))]
+            (is (str/includes? out (str "== me, infra (gitlab " (:url srv) ")")) out)
+            (is (re-find #"grp/server!13\s+draft\s+OPS1\s+Speed up" out) out)))))))
 
 (deftest tickets-offline-without-cache-exits-2
   (tu/with-isolated-config
@@ -126,64 +160,123 @@
         (testing "-q skips the check"
           (is (zero? (:exit (run-cli "link" "--root" root a "--ticket" "PROJ-77" "-q")))))))))
 
-(deftest link-warns-when-server-is-down
-  (tu/with-isolated-config
-    (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
-          root (ws-with (str "http://127.0.0.1:" port))
-          a (add! root "x")
-          r (run-cli "link" "--root" root a "--ticket" "PROJ-1")]
-      (is (zero? (:exit r)))
-      (is (str/includes? (:err r) "could not check PROJ-1")))))
+(defn- related-runner
+  "For cmd :add or :link, a fn of flag args that writes Related through that command and
+  returns {:r result :id id}: add makes a new item; link adds to a new empty item."
+  [root pf cmd]
+  (fn [& args]
+    (case cmd
+      :add (let [r (apply run-cli "add" "--root" root "--title" "y" "--prompt-file" pf args)]
+             {:r r :id (when (zero? (:exit r)) (str/replace (str (fs/file-name (str/trim (:out r)))) #"\.md$" ""))})
+      :link (let [id (add! root "target")]
+              {:r (apply run-cli "link" "--root" root id args) :id id}))))
 
-(deftest add-checks-related
-  (tu/with-isolated-config
-    (tu/with-fake-server [srv handler]
-      (let [root (ws-with (:url srv))
-            other (tu/make-ws {:prefix "OPS" :name "ops"})
-            _ (add! other "in another workspace")
-            a (add! root "x")
+(defn- related-of
+  "The Related entries of item id, as show --json gives them: a list."
+  [root id]
+  (:related (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true)))
+
+(defn- related-line [root id]
+  (some #(when (str/starts-with? % "- **Related:**") %)
+        (str/split-lines (:out (run-cli "show" "--root" root id)))))
+
+(deftest add-and-link-check-related
+  (doseq [cmd [:add :link]]
+    (tu/with-isolated-config
+      (tu/with-fake-server [srv handler]
+        (let [root (ws-with (:url srv))
+              other (tu/make-ws {:prefix "OPS" :name "ops"})
+              _ (add! other "in another workspace")
+              a (add! root "x")
+              pf (str (fs/path (fs/parent root) "prompt.txt"))
+              _ (spit pf "Prompt")
+              run (related-runner root pf cmd)
+              ok (fn [& args]
+                   (let [{:keys [r id]} (apply run args)]
+                     (is (zero? (:exit r)) (str cmd " " args " " (:err r)))
+                     (is (= "" (:err r)) (str cmd " " args))
+                     (related-of root id)))
+              fails (fn [msg & args]
+                      (let [{:keys [r]} (apply run args)]
+                        (is (= 1 (:exit r)) (str cmd " " args))
+                        (is (str/includes? (:err r) msg) (str cmd " " (:err r)))))
+              requests #(count @(:requests srv))]
+          (testing (str cmd ": --related is text, kept whole, with no check")
+            (is (= ["see thread, from Ann"] (ok "--related" "see thread, from Ann")))
+            (is (= ["T99"] (ok "--related" "T99")) "id-shaped text with a known prefix")
+            (is (= ["OPS9"] (ok "--related" "OPS9")))
+            (let [before (requests)]
+              (is (= ["PROJ-77"] (ok "--related" "PROJ-77")) "ticket-shaped text, without -q")
+              (is (= before (requests)) "no server call")))
+          (testing (str cmd ": --ticket and --mr are checked")
+            (fails "not a ticket ref: not a ref" "--ticket" "not a ref")
+            (fails "not a merge request ref: not a ref" "--mr" "not a ref")
+            (fails "PROJ-77: no such ticket" "--ticket" "PROJ-77")
+            (fails "server!99: no such merge request" "--mr" "server!99")
+            (let [before (requests)]
+              (is (= ["PROJ-77"] (ok "--ticket" "PROJ-77" "-q")))
+              (is (= before (requests)) "-q makes no server call")))
+          (testing (str cmd ": --related-item must name an item")
+            (is (= [a] (ok "--related-item" a)))
+            (is (= ["T1"] (ok "--related-item" "t001")) "a raw id is made canonical")
+            (is (= ["OPS1"] (ok "--related-item" "ops1")) "an item of a registered workspace")
+            (fails "no such item: T99" "--related-item" "T99")
+            (fails "no such item: OPS9" "--related-item" "OPS9")
+            (fails "no such item: what" "--related-item" "what"))
+          (testing (str cmd ": one order, no duplicates")
+            (is (= ["PROJ-1" "server!12" "T1" "a, b"]
+                   (ok "--related" "a, b" "--related-item" "T1" "--mr" "server!12" "--ticket" "PROJ-1"
+                       "--ticket" "PROJ-1" "--related-item" "t1" "--related" "a, b"))))
+          (testing (str cmd ": --ticket, --mr and --related-item take comma lists; --related does not")
+            (is (= ["PROJ-1" "server!12" "T1" "OPS1" "x, y"]
+                   (ok "--ticket" "PROJ-1, PROJ-1" "--mr" "server!12," "--related-item" "t1,ops1"
+                       "--related" "x, y")))
+            (fails "no such item: T99" "--related-item" "T1,T99"))
+          (testing (str cmd ": --related text with a comma is quoted, so it splits back whole")
+            (let [{:keys [r id]} (run "--related" "a, b" "--related" "c")]
+              (is (zero? (:exit r)) (:err r))
+              (is (= "- **Related:** \"a, b\", c" (related-line root id)))
+              (is (= ["a, b" "c"] (related-of root id)))))
+          (testing (str cmd ": --related text cannot hold a double quote")
+            (fails "--related text cannot hold a double quote: say \"hi\"" "--related" "say \"hi\""))
+          (when (= cmd :add)
+            (testing "a refused add uses up no id"
+              (let [n (count (fs/list-dir (fs/path root "open")))]
+                (fails "no such item: T99" "--ticket" "PROJ-1" "--related-item" "T99")
+                (fails "PROJ-77: no such ticket" "--ticket" "PROJ-77" "--related-item" "T1")
+                (is (= n (count (fs/list-dir (fs/path root "open")))))
+                (is (str/ends-with? (str/trim (:out (:r (run)))) (str "T" (inc n) ".md"))))))
+          (when (= cmd :link)
+            (testing "link compares whole entries: it skips a present one with a message, not part of one"
+              (let [id (add! root "z" "--ticket" "PROJ-1" "--related" "see thread, from Ann")
+                    r (run-cli "link" "--root" root id "--ticket" "PROJ-1" "--related" "see thread, from Ann"
+                               "--related" "from Ann" "--related-item" "T1")]
+                (is (zero? (:exit r)) (:err r))
+                (is (= ["PROJ-1: already in Related" "see thread, from Ann: already in Related"]
+                       (str/split-lines (:err r)))
+                    "one message per skipped entry; from Ann is new")
+                (is (= ["PROJ-1" "see thread, from Ann" "T1" "from Ann"] (related-of root id)))))
+            (testing "link refuses an item that names itself"
+              (let [r (run-cli "link" "--root" root a "--related-item" (str/lower-case a))]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) (str "--related-item " a ": no item can name itself")) (:err r)))
+              (let [r (run-cli "link" "--root" root a "--related-item" (str "OPS1," a))]
+                (is (= 1 (:exit r)) "also in a comma list")))
+              (let [r (run-cli "link" "--root" root a)]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) "--related-item ID or --related TEXT") (:err r)))))))))
+
+(deftest add-and-link-keep-refs-they-cannot-check
+  (doseq [cmd [:add :link]]
+    (tu/with-isolated-config
+      (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
+            root (ws-with (str "http://127.0.0.1:" port))
             pf (str (fs/path (fs/parent root) "prompt.txt"))
             _ (spit pf "Prompt")
-            add (fn [& args] (apply run-cli "add" "--root" root "--title" "y" "--prompt-file" pf args))
-            id-of (fn [r] (str/replace (str (fs/file-name (:out r))) #"\.md$" ""))
-            related (fn [r] (:related (json/parse-string (:out (run-cli "show" "--root" root (id-of r) "--json")) true)))]
-        (testing "valid refs and item ids are kept, joined with ', ', without duplicates"
-          (let [r (add "--related" "PROJ-1,server!12" "--related" (str a ", ops1") "--related" "PROJ-1")]
-            (is (zero? (:exit r)) (:err r))
-            (is (= "" (:err r)))
-            (is (= "PROJ-1, server!12, T1, OPS1" (related r)))))
-        (testing "other text is kept with a warning"
-          (let [r (add "--related" "PROJ-1, the login thread")]
-            (is (zero? (:exit r)) (:err r))
-            (is (str/includes? (:err r) "kept as text: the login thread"))
-            (is (= "PROJ-1, the login thread" (related r)))))
-        (testing "a missing ticket, merge request or item is refused before the id is taken"
-          (doseq [[v msg] [["PROJ-77" "PROJ-77: no such ticket"]
-                           ["server!99" "server!99: no such merge request"]
-                           ["T99" "no such item: T99"]
-                           ["OPS9" "no such item: OPS9"]]]
-            (let [r (add "--related" (str "PROJ-1, " v))]
-              (is (= 1 (:exit r)) v)
-              (is (str/includes? (:err r) msg) (:err r))))
-          (is (str/ends-with? (:out (add)) "T4.md") "the refused adds used no id"))
-        (testing "-q skips the server check, but not the item check"
-          (let [before (count @(:requests srv))
-                r (add "--related" "PROJ-77" "-q")]
-            (is (zero? (:exit r)) (:err r))
-            (is (= "PROJ-77" (related r)))
-            (is (= before (count @(:requests srv))))
-            (is (= 1 (:exit (add "--related" "T99" "-q"))))))))))
-
-(deftest add-keeps-refs-it-cannot-check
-  (tu/with-isolated-config
-    (let [port (with-open [s (java.net.ServerSocket. 0)] (.getLocalPort s))
-          root (ws-with (str "http://127.0.0.1:" port))
-          pf (str (fs/path (fs/parent root) "prompt.txt"))
-          _ (spit pf "Prompt")
-          r (run-cli "add" "--root" root "--title" "x" "--prompt-file" pf "--related" "PROJ-1")]
-      (is (zero? (:exit r)) (:err r))
-      (is (str/includes? (:err r) "could not check PROJ-1"))
-      (is (str/includes? (slurp (:out r)) "**Related:** PROJ-1")))))
+            {:keys [r id]} ((related-runner root pf cmd) "--ticket" "PROJ-1")]
+        (is (zero? (:exit r)) (str cmd " " (:err r)))
+        (is (str/includes? (:err r) "could not check PROJ-1") (str cmd))
+        (is (= ["PROJ-1"] (related-of root id)) (str cmd))))))
 
 (deftest spawn-prints-commands
   (tu/with-isolated-config

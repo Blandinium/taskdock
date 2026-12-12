@@ -196,6 +196,21 @@
        (remove str/blank?)
        vec))
 
+(defn split-lists
+  "The values of a repeatable flag that takes comma lists (`--resources a,b --resources c`), as
+  one vector of trimmed, non-empty parts. The rule for list flags (AGENTS.md, Naming rules): ids
+  and names take comma lists and repeat; free text only repeats and is never split."
+  [vals]
+  (vec (mapcat split-list (flatten [vals]))))
+
+(defn group-in-order
+  "xs grouped by (f x), as a vector of groups in the order each key is first seen. Unlike
+  group-by, the order holds for any number of keys."
+  [f xs]
+  (let [ks (distinct (map f xs))
+        m (group-by f xs)]
+    (mapv m ks)))
+
 ;; What a `--by` session name may look like. It ends up in file names and lock bodies, so it is
 ;; kept to safe characters.
 (def by-pattern #"^[A-Za-z0-9._-]{3,64}$")
