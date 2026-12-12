@@ -77,7 +77,7 @@
           opts (:opts ctx)
           project (or (:project opts) project (:repo tcfg) (:project tcfg))
           type (or (:type opts) type)
-          related (mapv #(check-ref! tcfg %) (:related opts))
+          mentions (mapv #(check-ref! tcfg %) (:mention opts))
           text (writes/text-input! ctx)]
       (when (str/blank? project)
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
@@ -85,8 +85,8 @@
         (u/fail! u/exit-error "--type is unavailable for this ticket system"))
       (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
                :labels (vec (or (:label opts) labels))
-               :text (if (seq related)
-                       (str text "\n\nRelated: " (str/join ", " related))
+               :text (if (seq mentions)
+                       (str text "\n\nRelated: " (str/join ", " mentions))
                        text)}
         (contains? opts :parent) (assoc :parent (check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
         (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (:link opts)))

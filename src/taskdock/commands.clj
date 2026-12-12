@@ -312,6 +312,29 @@
     (when (re-find #"[\r\n]" v) (u/fail! u/exit-error (str "--" (name k) " is one line")))
     v))
 
+(defn- one-line-source!
+  "The one-line text of --K or --K-file (`-` reads stdin), as a function that reads it: call it
+  after the state checks, so a refused call does not block on stdin. Exit 1 unless exactly one
+  of the two is given; the read exits 1 when the text is blank or has more than one line after
+  trimming, with the message of the inline flag."
+  [ctx k]
+  (let [fk (keyword (str (name k) "-file"))
+        opts (:opts ctx)]
+    (when (= (contains? opts k) (contains? opts fk))
+      (u/fail! u/exit-error (str "give exactly one of --" (name k) " and --" (name fk))))
+    (if (contains? opts k)
+      (let [v (one-line-opt! ctx k)] (fn [] v))
+      (let [path (opt! ctx fk)]
+        (fn []
+          (let [v (str/trim (if (= "-" path)
+                              (slurp *in*)
+                              (let [p (fs/expand-home path)]
+                                (if (fs/exists? p)
+                                  (slurp (str p) :encoding "UTF-8")
+                                  (u/fail! u/exit-error (str "no file " path))))))]
+            (when (str/blank? v) (u/fail! u/exit-error (str "missing --" (name k))))
+            (when (re-find #"[\r\n]" v) (u/fail! u/exit-error (str "--" (name k) " is one line")))
+            v))))))
 
 (defn- claim-update
   "The rewrite after a claim: `Claimed: by, stamp, uuid`. No phase: the item shows under NEEDS YOU
@@ -720,14 +743,16 @@
 
 (defn- finish!
   "The shared part of done, drop, block, unblock and release: check state and holder, move the
-  item, then release every lock taken for it, with a reminder for each repo left dirty."
-  [ctx {:keys [from to verb update]}]
+  item, then release every lock taken for it, with a reminder for each repo left dirty.
+  :text, when given, is called after the checks (it may read stdin) and :update gets its value."
+  [ctx {:keys [from to verb update text]}]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         it (files/get-item! ws id)]
     (files/check-state! it from verb)
     (files/check-holder! ws it (:by ctx))
-    (let [it' (files/transition! ws id {:from from :to to :verb verb :update update})
+    (let [update (if text (update (text)) update)
+          it' (files/transition! ws id {:from from :to to :verb verb :update update})
           ;; Locks go after the move: if the move fails, the session still holds its locks.
           released (lock/release-item-locks! (locks-dir ws) (:name ws) id)]
       (repos/remind! (config/repo-dirs ws) released)
@@ -737,31 +762,34 @@
 (defn done
   "Move an item to done/ with `Result: date: text`."
   [ctx]
-  (let [r (one-line-opt! ctx :result)]
-    (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close"
-                  :update #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                               (item/remove-field "Phase"))})))
+  (let [text (one-line-source! ctx :result)]
+    (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text
+                  :update (fn [r]
+                            #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
+                                 (item/remove-field "Phase")))})))
 
 (defn drop-item
   "Move an item to dropped/ with `Result: date: text`. (`drop` is taken in clojure.core.)"
   [ctx]
-  (let [r (one-line-opt! ctx :result)]
-    (finish! ctx {:from #{:open :in-progress :blocked} :to :dropped :verb "drop"
-                  :update #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                               (item/remove-field "Phase"))})))
+  (let [text (one-line-source! ctx :result)]
+    (finish! ctx {:from #{:open :in-progress :blocked} :to :dropped :verb "drop" :text text
+                  :update (fn [r]
+                            #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
+                                 (item/remove-field "Phase")))})))
 
 (defn block
   "Move an item to blocked/ with `Blocked by: date: reason`. The claim is removed: whoever
   unblocks it later may be another session."
   [ctx]
-  (let [r (one-line-opt! ctx :reason)]
-    (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block"
-                  :update #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
-                               (item/remove-field "Phase")
-                               (item/remove-field "Claimed")
-                               ;; Grants were given to the session that held the item; whoever
-                               ;; unblocks it asks again.
-                               (item/remove-field "Granted"))})))
+  (let [text (one-line-source! ctx :reason)]
+    (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block" :text text
+                  :update (fn [r]
+                            #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
+                                 (item/remove-field "Phase")
+                                 (item/remove-field "Claimed")
+                                 ;; Grants were given to the session that held the item; whoever
+                                 ;; unblocks it asks again.
+                                 (item/remove-field "Granted")))})))
 
 (defn unblock
   "Move a blocked item back to open/. `Blocked by:` stays as history, marked
@@ -866,24 +894,29 @@
       {:text (:path it) :data {:id id :related v :path (:path it)}})))
 
 (defn edit
-  "Replace an open item's title and prompt together without changing its fields."
+  "Replace an open item's title, its prompt, or both, without changing its fields."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
-        title (read-title! ctx)
-        prompt-file (opt! ctx :prompt-file)]
+        {:keys [opts]} ctx
+        _ (when-not (or (contains? opts :title) (contains? opts :prompt-file))
+            (u/fail! u/exit-error "give --title, --prompt-file or both"))
+        title (when (contains? opts :title) (read-title! ctx))
+        prompt-file (when (contains? opts :prompt-file) (opt! ctx :prompt-file))]
     ;; Refuse closed or claimed items before potentially blocking on stdin. The store
     ;; rechecks the state when writing, as the item can be claimed while we read.
     (files/check-state! (files/get-item! ws id) #{:open} "edit")
-    (let [prompt (str/trim (read-prompt-file! prompt-file))]
-      (when (str/blank? prompt)
+    (let [prompt (when prompt-file (str/trim (read-prompt-file! prompt-file)))]
+      (when (and prompt-file (str/blank? prompt))
         (u/fail! u/exit-error "the item needs a non-blank prompt"))
       (let [replace-content (fn [doc]
                               (let [header (item/header-index doc)
                                     marker (item/prompt-index doc)]
                                 (when-not (and header (or (nil? marker) (< header marker)))
                                   (u/fail! u/exit-manual (str id " has no item header: fix it by hand")))
-                                (item/replace-title-and-prompt doc title prompt)))
+                                (cond-> doc
+                                  title (item/replace-title title)
+                                  prompt (item/replace-prompt prompt))))
             it (files/rewrite! ws id {:states #{:open} :verb "edit" :update replace-content})]
         {:text (:path it) :data {:id id :path (:path it)}}))))
 

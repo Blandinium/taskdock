@@ -197,16 +197,22 @@
        (map #(if (str/blank? %) ">" (str "> " %)))
        (str/join "\n")))
 
-(defn replace-title-and-prompt
-  "Replace the title and all text below the prompt marker. Keep every other line above it
-  byte for byte. The doc must have an item header; older items may lack a prompt marker."
-  [doc title prompt]
+(defn replace-title
+  "Replace the title on the item header line. Keep every other line byte for byte. The doc must
+  have an item header."
+  [doc title]
   (let [lines (:lines doc)
         i (header-index doc)
         line (get lines i)
         prefix (re-find #"^###\s+\S+\s+-\s+" (strip-cr line))
-        end (when (str/ends-with? line "\r") "\r")
-        lines (assoc lines i (str prefix title end))
+        end (when (str/ends-with? line "\r") "\r")]
+    (assoc doc :lines (assoc lines i (str prefix title end)))))
+
+(defn replace-prompt
+  "Replace all text below the prompt marker. Keep every line above it byte for byte. Older items
+  may lack a prompt marker: then one is added at the end."
+  [doc prompt]
+  (let [lines (:lines doc)
         before-prompt (if-let [marker (prompt-index doc)]
                         (subvec lines 0 (inc marker))
                         (let [last-line (peek lines)

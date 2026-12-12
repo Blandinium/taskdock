@@ -97,6 +97,8 @@ claim.
 
 6. Close: `taskdock done ITEM --result "..."` (what changed, links, what is left). If you must
    wait on a person for long: `taskdock block ITEM --reason "..."`, which frees the resources.
+   Both are one line. For text with quotes, backticks or `$`, write it to a file and use
+   `--result-file F` or `--reason-file F` (`-` reads stdin).
    Item commands never write to a ticket: to close or comment on the item's tickets, use the
    `ticket` commands (see "Tickets and merge requests"). Then say what is left and whether
    project docs or notes should change.
@@ -252,8 +254,8 @@ taskdock claim [ID] [--start] [--skip IDS] [--skip-version V] [--where N=V]
 taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
-taskdock done ID --result T       taskdock drop ID --result T
-taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
+taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T | --result-file F)
+taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID      taskdock release ID
 taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock depend ID --on IDS | --off IDS

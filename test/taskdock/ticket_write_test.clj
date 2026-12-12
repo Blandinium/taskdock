@@ -106,12 +106,14 @@
                  (:gates draft)))
           (is (nil? (get-in draft [:changes 0 :adapter-data]))))
         (let [{:keys [exit out]} (ticket root "create" "--title" "Example"
-                                         "--text" "Description" "--related" "#1" "--related" "#2"
+                                         "--text" "Description" "--mention" "#1" "--mention" "#2"
                                          "--label" "alice" "--label" "task")]
           (is (= 0 exit))
           (is (str/includes? out "Project: alice/project"))
           (is (str/includes? out "Labels: alice, task"))
           (is (str/includes? out "Description\n\nRelated: #1, #2")))
+        (is (= 1 (:exit (ticket root "create" "--title" "Example" "--text" "D" "--related" "#1")))
+            "create takes --mention, not --related")
         (is (= 1 (:exit (ticket root "note" "#42" "--text" "hello" "--text-file" "-"))))
         (is (empty? (writes events)))
         (is (nil? (audit root)))))))
@@ -283,12 +285,12 @@
                                                                :labels ["default"]}}}})
                 id (claim root "PROJ-1" ["ticket-note" "Post comment"])
                 create ["create" "--title" "Example" "--text" "First\nSecond"
-                        "--related" "PROJ-12" "--related" "PROJ-15" "--item" id]]
+                        "--mention" "PROJ-12" "--mention" "PROJ-15" "--item" id]]
             (testing "draft and approval do not post"
               (is (= 0 (:exit (apply ticket root create))))
               (is (= 1 (:exit (apply ticket root (concat create [:write])))))
               (is (empty? (filter jira-write? @(:requests srv)))))
-            (testing "create uses defaults, appends related refs, and links the item"
+            (testing "create uses defaults, appends mentioned refs, and links the item"
               (let [r (apply ticket root (concat create [:write "--approved" "Create it"]))]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (str/includes? (:out r) "/browse/PROJ-99"))

@@ -77,15 +77,15 @@
 ;; :spec and the plan; only the write adds --approved. See taskdock.tickets.write for why a
 ;; draft has its own command rather than a flag.
 (def ^:private ticket-verbs
-  [{:verb "create" :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
+  [{:verb "create" :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
     :write-desc "create a ticket"
     :spec (merge ticket-text-spec
                  {:title (s "ticket title") :project (s "project") :type (s "ticket type")
                   :label (many "label; repeatable")
-                  :related (many "related ticket ref, named in the description; repeatable")
+                  :mention (many "related ticket ref, named in the description; repeatable")
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
-                  :link (many "typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable")
+                  :link (many "typed link from the new ticket to another ticket: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable; changes no item")
                   :priority (s "priority, e.g. High (Jira)")
                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
                   :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
@@ -111,7 +111,7 @@
     :spec {}}
    {:verb "link" :args "REF TYPE:REF"
     :what "a new ticket link" :draft ticket-write/draft-link :write ticket-write/link
-    :write-desc "link a ticket: blocks:REF, blocked-by:REF or relates:REF (Jira)" :spec {}}])
+    :write-desc "add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira); changes no item" :spec {}}])
 
 (def ^:private ticket-commands
   (concat
@@ -209,16 +209,22 @@
     :run cmd/ask :id-arg true :spec {:note (s "what you ask")}}
    {:cmd ["await-approval"] :group "Items: lifecycle" :usage "await-approval ID --note T"
     :desc "phase approval; notify the user" :run cmd/await-approval :id-arg true :spec {:note (s "what waits for a yes")}}
-   {:cmd ["done"] :group "Items: lifecycle" :usage "done ID --result T"
-    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true :spec {:result (s "what changed, links, what is left")}}
-   {:cmd ["block"] :group "Items: lifecycle" :usage "block ID --reason T"
-    :desc "to blocked; release its locks" :run cmd/block :id-arg true :spec {:reason (s "what it waits on")}}
+   {:cmd ["done"] :group "Items: lifecycle" :usage "done ID (--result T | --result-file F)"
+    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true
+    :spec {:result (s "what changed, links, what is left; one line")
+           :result-file (s "file with the result, one line, or - for stdin")}}
+   {:cmd ["block"] :group "Items: lifecycle" :usage "block ID (--reason T | --reason-file F)"
+    :desc "to blocked; release its locks" :run cmd/block :id-arg true
+    :spec {:reason (s "what it waits on; one line")
+           :reason-file (s "file with the reason, one line, or - for stdin")}}
    {:cmd ["unblock"] :group "Items: lifecycle" :usage "unblock ID" :desc "blocked to open"
     :run cmd/unblock :id-arg true :spec {}}
    {:cmd ["release"] :group "Items: lifecycle" :usage "release ID"
     :desc "give a claimed item back: to open; release its locks" :run cmd/release :id-arg true :spec {}}
-   {:cmd ["drop"] :group "Items: lifecycle" :usage "drop ID --result T"
-    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true :spec {:result (s "why")}}
+   {:cmd ["drop"] :group "Items: lifecycle" :usage "drop ID (--result T | --result-file F)"
+    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true
+    :spec {:result (s "why; one line")
+           :result-file (s "file with the reason, one line, or - for stdin")}}
    {:cmd ["grant"] :group "Items: lifecycle" :usage "grant ID GATES|none [--note T]"
     :desc "record gates the user granted ahead for this item (none: nothing granted)" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
    {:cmd ["answer"] :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
@@ -233,14 +239,14 @@
    ;; items: content
    {:cmd ["show"] :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
    {:cmd ["path"] :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
-   {:cmd ["edit"] :group "Items: content" :usage "edit ID --title T --prompt-file F"
-    :desc "replace an open item's title and prompt" :run cmd/edit :id-arg true
+   {:cmd ["edit"] :group "Items: content" :usage "edit ID [--title T] [--prompt-file F]"
+    :desc "replace an open item's title, prompt or both (give at least one)" :run cmd/edit :id-arg true
     :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")}}
    {:cmd ["depend"] :group "Items: content" :usage "depend ID --on IDS | --off IDS"
     :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
     :spec {:on (many "ids to wait on") :off (many "ids to stop waiting on")}}
    {:cmd ["link"] :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
-    :desc "add tickets, MRs, items or text to Related" :run cmd/link :id-arg true
+    :desc "add tickets, MRs, items or text to the item's Related field; changes no ticket" :run cmd/link :id-arg true
     :spec {:ticket (many "ticket ref, checked on the server unless -q; repeatable")
            :mr (many "merge request ref, checked on the server unless -q; repeatable")
            :related-item (many "id of an item of this or a registered workspace; repeatable")

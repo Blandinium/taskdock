@@ -326,13 +326,13 @@ $ taskdock grant T1 ticket-update,ticket-note --note "alice: you may move and co
 ~/todo/in-progress/T1.md
 ```
 
-It finds a second bug on the way and drafts a ticket for it. `--related` ends the description
+It finds a second bug on the way and drafts a ticket for it. `--mention` ends the description
 with a `Related:` line, and `--item` adds the new ticket to T1's `Related` once it exists:
 
 ```sh
 $ taskdock ticket draft create --title "Export drops the last row on empty files" \
     --text "Seen while fixing T1. Exporting an empty file drops the header row." \
-    --related PROJ-123 --item T1 --by claude-20261210-1608-a744
+    --mention PROJ-123 --item T1 --by claude-20261210-1608-a744
 Draft
 Create: Export drops the last row on empty files
 Project: PROJ
@@ -719,24 +719,26 @@ taskdock await-approval ID --note T
 Finished: to done/YYYY-MM; release its locks.
 
 ```text
-taskdock done ID --result T
+taskdock done ID (--result T | --result-file F)
 ```
 
 | Flag | What it does |
 |---|---|
-| `--result` | what changed, links, what is left |
+| `--result` | what changed, links, what is left; one line |
+| `--result-file` | file with the result, one line, or - for stdin |
 
 #### `block`
 
 To blocked; release its locks.
 
 ```text
-taskdock block ID --reason T
+taskdock block ID (--reason T | --reason-file F)
 ```
 
 | Flag | What it does |
 |---|---|
-| `--reason` | what it waits on |
+| `--reason` | what it waits on; one line |
+| `--reason-file` | file with the reason, one line, or - for stdin |
 
 #### `unblock`
 
@@ -759,12 +761,13 @@ taskdock release ID
 Given up: to dropped/YYYY-MM; release its locks.
 
 ```text
-taskdock drop ID --result T
+taskdock drop ID (--result T | --result-file F)
 ```
 
 | Flag | What it does |
 |---|---|
-| `--result` | why |
+| `--result` | why; one line |
+| `--result-file` | file with the reason, one line, or - for stdin |
 
 #### `grant`
 
@@ -835,10 +838,10 @@ taskdock path ID
 
 #### `edit`
 
-Replace an open item's title and prompt.
+Replace an open item's title, prompt or both (give at least one).
 
 ```text
-taskdock edit ID --title T --prompt-file F
+taskdock edit ID [--title T] [--prompt-file F]
 ```
 
 | Flag | What it does |
@@ -861,7 +864,7 @@ taskdock depend ID --on IDS | --off IDS
 
 #### `link`
 
-Add tickets, MRs, items or text to Related.
+Add tickets, MRs, items or text to the item's Related field; changes no ticket.
 
 ```text
 taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
@@ -1254,7 +1257,7 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
+taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
 ```
 
 | Flag | What it does |
@@ -1263,11 +1266,11 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item whose grants the draft checks |
 | `--label` | label; repeatable |
-| `--link` | typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable |
+| `--link` | typed link from the new ticket to another ticket: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable; changes no item |
+| `--mention` | related ticket ref, named in the description; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
-| `--related` | related ticket ref, named in the description; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
@@ -1359,7 +1362,7 @@ taskdock ticket draft link REF TYPE:REF [--item ID]
 Create a ticket; checks the gates first.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1369,11 +1372,11 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item for grants and audit |
 | `--label` | label; repeatable |
-| `--link` | typed link: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable |
+| `--link` | typed link from the new ticket to another ticket: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable; changes no item |
+| `--mention` | related ticket ref, named in the description; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
-| `--related` | related ticket ref, named in the description; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
@@ -1453,7 +1456,7 @@ taskdock ticket set REF FIELD VALUE [--item ID] [--approved WORDS]
 
 #### `ticket link`
 
-Link a ticket: blocks:REF, blocked-by:REF or relates:REF (Jira); checks the gates first.
+Add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira); changes no item; checks the gates first.
 
 ```text
 taskdock ticket link REF TYPE:REF [--item ID] [--approved WORDS]
@@ -1910,7 +1913,7 @@ A project, and on Jira and Redmine a type. They come from config, and flags over
 
 `--project` comes first, then `:create :project`, then `:repo` (GitHub) or `:project` (GitLab).
 Without a project anywhere the command exits 1. An unknown type exits 1 and lists the valid ones.
-The text goes in as it is, in the system's own markup. `--related PROJ-12` ends the text with a
+The text goes in as it is, in the system's own markup. `--mention PROJ-12` ends the text with a
 line `Related: PROJ-12`.
 
 ### Jira

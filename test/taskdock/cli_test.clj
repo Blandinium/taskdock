@@ -6,7 +6,8 @@
             [taskdock.admin :as admin]
             [taskdock.cli :as cli]
             [taskdock.item :as item]
-            [taskdock.test-util :as tu :refer [run-cli add!]]))
+            [taskdock.test-util :as tu :refer [run-cli add!]]
+            [taskdock.util :as u]))
 
 (deftest every-command-has-help
   (doseq [c cli/commands]
@@ -156,12 +157,13 @@
       (spit path original)
       (spit prompt-file "First line\n\n- **Custom:** prompt text\n")
       (testing "validation leaves the original bytes intact"
-        (doseq [args [["--title" "New title"] ["--prompt-file" prompt-file]
+        (doseq [args [[] ["--title" ""] ["--prompt-file" (str prompt-file ".missing")]
                       ["--title" "A\nB" "--prompt-file" prompt-file]
                       ["--title" "New title" "--prompt-file" (str prompt-file ".missing")]
                       ["--title" "New title" "--prompt-file" prompt-file "--include" "example"]]]
           (is (= 1 (:exit (apply edit args))) (str args)))
         (is (= 1 (:exit (with-in-str "\n " (edit "--title" "New title" "--prompt-file" "-")))))
+        (is (= 1 (:exit (with-in-str "\n " (edit "--prompt-file" "-")))))
         (is (= original (slurp path))))
       (testing "file input replaces both parts and preserves the exact fields and line endings"
         (let [r (edit "--title" "New title" "--prompt-file" prompt-file)
@@ -172,6 +174,15 @@
           (is (= expected text (item/render doc)))
           (is (= (item/fields (item/parse original)) (item/fields doc)))
           (is (= "First line\n\n- **Custom:** prompt text" (item/prompt doc)))))
+      (testing "--title alone keeps the prompt; --prompt-file alone keeps the title"
+        (let [r (edit "--title" "Only title")]
+          (is (zero? (:exit r)) (:err r))
+          (is (= (str/replace expected "New title" "Only title") (slurp path))))
+        (spit prompt-file "Only prompt\n")
+        (let [r (edit "--prompt-file" prompt-file)]
+          (is (zero? (:exit r)) (:err r))
+          (is (= (str "### " id " - Only title\r\n" fields "\r\n> Only prompt\r\n") (slurp path))))
+        (spit prompt-file "First line\n\n- **Custom:** prompt text\n"))
       (testing "stdin also works, including an older item without a prompt marker"
         (spit path (str "### " id " - Legacy title\r\n\r\n- **Custom:**  untouched "))
         (let [r (with-in-str "Stdin prompt\n" (edit "--title" "New title" "--prompt-file" "-" "--json"))]
@@ -186,6 +197,43 @@
         (is (zero? (:exit (run-cli "block" "--root" root id "--by" "alice" "--reason" "pending"))))
         (is (= 3 (:exit (edit "--title" "Changed" "--prompt-file" prompt-file))))
         (is (str/starts-with? (:out (run-cli "show" "--root" root id)) (str "### " id " - New title")))))))
+
+(deftest result-and-reason-files
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          [a b c d] (mapv #(add! root %) ["a" "b" "c" "d"])
+          f (str (fs/path root "text.txt"))
+          field #(item/field (item/parse (slurp (:out (run-cli "path" "--root" root %)))) %2)
+          today (u/date-str)]
+      (testing "exactly one of the inline flag and the file flag"
+        (spit f "from a file")
+        (doseq [[cmd k] [["done" "result"] ["drop" "result"] ["block" "reason"]]]
+          (is (= 1 (:exit (run-cli cmd "--root" root a))) cmd)
+          (let [r (run-cli cmd "--root" root a (str "--" k) "x" (str "--" k "-file") f)]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) (str "give exactly one of --" k " and --" k "-file"))))))
+      (testing "a file with more than one line exits 1 like the inline flag; trimming comes first"
+        (spit f "first\nsecond\n")
+        (let [r (run-cli "done" "--root" root a "--result-file" f)]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "--result is one line")))
+        (let [r (with-in-str "a\nb" (run-cli "block" "--root" root a "--reason-file" "-"))]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "--reason is one line")))
+        (is (= 1 (:exit (with-in-str " \n" (run-cli "drop" "--root" root a "--result-file" "-")))))
+        (is (= 1 (:exit (run-cli "done" "--root" root a "--result-file" (str f ".missing")))))
+        (is (str/includes? (:out (run-cli "path" "--root" root a)) "open/")))
+      (testing "file and stdin forms keep quotes, backticks and $ as written"
+        (spit f "\n  ran `bb test`; \"$HOME\" kept  \n\n")
+        (is (zero? (:exit (run-cli "done" "--root" root a "--result-file" f))))
+        (is (= (str today ": ran `bb test`; \"$HOME\" kept") (field a "Result")))
+        (is (zero? (:exit (with-in-str "no longer needed\n" (run-cli "drop" "--root" root b "--result-file" "-")))))
+        (is (= (str today ": no longer needed") (field b "Result")))
+        (is (zero? (:exit (with-in-str "waits on `review`\n" (run-cli "block" "--root" root c "--reason-file" "-")))))
+        (is (= (str today ": waits on `review`") (field c "Blocked by"))))
+      (testing "a closed item is refused before stdin is read"
+        (is (= 3 (:exit (with-in-str "x\n" (run-cli "block" "--root" root a "--reason-file" "-")))))
+        (is (zero? (:exit (run-cli "done" "--root" root d "--result" "inline still works"))))))))
 
 (deftest depend-link-next-claim
   (tu/with-isolated-config
