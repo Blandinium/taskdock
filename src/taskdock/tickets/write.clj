@@ -77,19 +77,19 @@
           opts (:opts ctx)
           project (or (:project opts) project (:repo tcfg) (:project tcfg))
           type (or (:type opts) type)
-          mentions (mapv #(check-ref! tcfg %) (:mention opts))
+          mentions (mapv #(check-ref! tcfg %) (u/split-lists (:mention opts)))
           text (writes/text-input! ctx)]
       (when (str/blank? project)
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
       (when (and type (#{:github :gitlab} (:adapter tcfg)))
         (u/fail! u/exit-error "--type is unavailable for this ticket system"))
       (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
-               :labels (vec (or (:label opts) labels))
+               :labels (or (not-empty (u/split-lists (:label opts))) (vec labels))
                :text (if (seq mentions)
                        (str text "\n\nRelated: " (str/join ", " mentions))
                        text)}
         (contains? opts :parent) (assoc :parent (check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
-        (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (:link opts)))
+        (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (u/split-lists (:link opts))))
         (contains? opts :priority) (assoc :priority (str/trim (cmd/opt! ctx :priority)))
         (contains? opts :assignee) (assoc :assignee (str/trim (cmd/opt! ctx :assignee)))))
     (cond-> {:op op :ref (check-ref! tcfg (cmd/arg! ctx 0 "REF"))}

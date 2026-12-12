@@ -128,6 +128,13 @@
                                               {:name "Area" :default "infra"}]
                                      :resources {:static ["staging-1"]}}})]
       (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example"))) "required field")
+      (testing "--resources: comma lists, repeatable"
+        (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2" "staging-3"]}}})
+              id (add! root "r" "--resources" "staging-1, Staging-2" "--resources" "staging-3,staging-1")]
+          (is (= ["staging-1" "staging-2" "staging-3"]
+                 (:resources (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true))))
+          (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example"
+                                   "--resources" "staging-1" "--resources" "nope"))))))
       (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example" "--field" "Product=tv"))))
       (is (= 1 (:exit (run-cli "add" "--root" root "--title" "x" "--include" "example" "--field" "product=web" "--resources" "nope"))))
       (let [id (add! root "x" "--field" "product=Web" "--field" "Owner=alice" "--resources" "Staging-1")

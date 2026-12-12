@@ -450,8 +450,9 @@ by hand.
 
 On `add`, repeat `--needs` for each question and `--done` for each check: one value stays on
 the field line, several become indented bullets. Four repeatable flags fill the `Related` line,
-one entry per flag, in this order and without duplicates: `--ticket REF`, `--mr REF`,
-`--related-item ID` and `--related TEXT`. `link` takes the same flags, with the same checks.
+in this order and without duplicates: `--ticket REF`, `--mr REF`, `--related-item ID` and
+`--related TEXT`. The first three also take comma lists (`--ticket PROJ-1,PROJ-2`); `--related`
+is one entry per flag. `link` takes the same flags, with the same checks.
 `add` checks them before it takes an id, so a refused `add` makes no item. A ticket or
 merge-request ref must have the right form; with a ticket system or git host configured (and
 without `-q`), a ref that the server says does not exist stops `add`, and a ref that cannot be
@@ -640,24 +641,24 @@ Global flags work with every command, before, inside or after it:
 New open item with a fresh id.
 
 ```text
-taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
+taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
 ```
 
 | Flag | What it does |
 |---|---|
-| `--blocks` | make these items wait on the new one |
+| `--blocks` | make these items wait on the new one, comma list or ranges; repeatable |
 | `--done` | a check that tells the item is finished; repeatable |
 | `--field` | extra field NAME=VALUE; repeatable |
-| `--include` | append blocks/&lt;name>.md to the prompt; repeatable |
-| `--mr` | merge request ref for Related, checked on the server unless -q; repeatable |
+| `--include` | append blocks/&lt;name>.md to the prompt, comma list; repeatable |
+| `--mr` | merge request refs for Related, comma list, checked on the server unless -q; repeatable |
 | `--needs` | input to ask the user for first; repeatable |
 | `--prompt-file` | file with the prompt, or - for stdin |
 | `--related` | any text for Related, kept as given, one entry per flag; repeatable |
-| `--related-item` | id of an item of this or a registered workspace, for Related; repeatable |
-| `--resources` | comma list of resource names |
-| `--ticket` | ticket ref for Related, checked on the server unless -q; repeatable |
+| `--related-item` | ids of items of this or a registered workspace, for Related, comma list; repeatable |
+| `--resources` | resource names, comma list; repeatable |
+| `--ticket` | ticket refs for Related, comma list, checked on the server unless -q; repeatable |
 | `--title` | title, one line |
-| `--waits-on` | ids that must be done or dropped first |
+| `--waits-on` | ids that must be done or dropped first, comma list or ranges; repeatable |
 
 #### `claim`
 
@@ -670,7 +671,7 @@ taskdock claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-versio
 | Flag | What it does |
 |---|---|
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--start` | also lock its resources (start) in the same call |
 | `--timeout` | with --wait: give up after 90, 90s, 30m or 2h (exit 2) |
 | `--wait` | if a resource is held, block until you have it |
@@ -859,8 +860,8 @@ taskdock depend ID --on IDS | --off IDS
 
 | Flag | What it does |
 |---|---|
-| `--off` | ids to stop waiting on |
-| `--on` | ids to wait on |
+| `--off` | ids to stop waiting on, comma list or ranges; repeatable |
+| `--on` | ids to wait on, comma list or ranges; repeatable |
 
 #### `link`
 
@@ -872,10 +873,10 @@ taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--relat
 
 | Flag | What it does |
 |---|---|
-| `--mr` | merge request ref, checked on the server unless -q; repeatable |
+| `--mr` | merge request refs, comma list, checked on the server unless -q; repeatable |
 | `--related` | any text, kept as given, one entry per flag; repeatable |
-| `--related-item` | id of an item of this or a registered workspace; repeatable |
-| `--ticket` | ticket ref, checked on the server unless -q; repeatable |
+| `--related-item` | ids of items of this or a registered workspace, comma list; repeatable |
+| `--ticket` | ticket refs, comma list, checked on the server unless -q; repeatable |
 
 #### `set`
 
@@ -921,8 +922,8 @@ taskdock list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N
 | `--all` | add done and dropped |
 | `--all-workspaces` | every registered workspace |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
-| `--state` | only these states |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
+| `--state` | only these states, comma list; repeatable |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 #### `next`
@@ -938,7 +939,7 @@ taskdock next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-worksp
 | `--all-workspaces` | every registered workspace |
 | `-n` | how many (default 1) |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 #### `refs`
@@ -954,13 +955,13 @@ taskdock refs ID
 Tickets by version, with the items that cover them.
 
 ```text
-taskdock tickets [--versions 8.1,9.0] [--query Q]
+taskdock tickets [--versions 8.1,9.0]... [--query Q]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--query` | a native query, instead of :tickets :query |
-| `--versions` | versions to show, comma list of whole version names as the ticket system has them |
+| `--versions` | versions to show: whole version names as the ticket system has them, comma list; repeatable |
 
 #### `mrs`
 
@@ -1265,9 +1266,9 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item whose grants the draft checks |
-| `--label` | label; repeatable |
-| `--link` | typed link from the new ticket to another ticket: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable; changes no item |
-| `--mention` | related ticket ref, named in the description; repeatable |
+| `--label` | labels, comma list; repeatable |
+| `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
+| `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
@@ -1371,9 +1372,9 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--item` | item for grants and audit |
-| `--label` | label; repeatable |
-| `--link` | typed link from the new ticket to another ticket: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable; changes no item |
-| `--mention` | related ticket ref, named in the description; repeatable |
+| `--label` | labels, comma list; repeatable |
+| `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
+| `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
 | `--project` | project |
@@ -1628,7 +1629,7 @@ taskdock agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]
 |---|---|
 | `-n` | how many |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
-| `--skip-version` | leave out items whose release lines are all these; repeatable |
+| `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 <!-- end of command reference -->

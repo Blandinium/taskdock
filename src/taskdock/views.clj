@@ -108,7 +108,7 @@
         {ts :tickets cached-at :cached-at} (lk/query! e q)
         items (live-items ws)
         ment (mentions e items)
-        wanted (some->> (:versions opts) u/split-list)
+        wanted (not-empty (u/split-lists (:versions opts)))
         by-v (group-by #(or (:version %) "") ts)
         shown (if wanted (distinct wanted) (sort-by version-key (keys by-v)))
         hidden (when wanted (sort-by version-key (remove (set wanted) (keys by-v))))

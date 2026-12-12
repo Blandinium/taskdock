@@ -106,12 +106,12 @@
                  (:gates draft)))
           (is (nil? (get-in draft [:changes 0 :adapter-data]))))
         (let [{:keys [exit out]} (ticket root "create" "--title" "Example"
-                                         "--text" "Description" "--mention" "#1" "--mention" "#2"
-                                         "--label" "alice" "--label" "task")]
+                                         "--text" "Description" "--mention" "#1" "--mention" "#2,#3"
+                                         "--label" "alice" "--label" "task, bug")]
           (is (= 0 exit))
           (is (str/includes? out "Project: alice/project"))
-          (is (str/includes? out "Labels: alice, task"))
-          (is (str/includes? out "Description\n\nRelated: #1, #2")))
+          (is (str/includes? out "Labels: alice, task, bug") "--label takes comma lists")
+          (is (str/includes? out "Description\n\nRelated: #1, #2, #3") "--mention takes comma lists"))
         (is (= 1 (:exit (ticket root "create" "--title" "Example" "--text" "D" "--related" "#1")))
             "create takes --mention, not --related")
         (is (= 1 (:exit (ticket root "note" "#42" "--text" "hello" "--text-file" "-"))))

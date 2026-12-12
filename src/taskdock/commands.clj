@@ -103,7 +103,7 @@
   `deps/skip-reason` takes."
   [ws opts]
   {:skip (set (id-list ws (:skip opts)))
-   :skip-versions (set (mapcat u/split-list (:skip-version opts)))
+   :skip-versions (set (u/split-lists (:skip-version opts)))
    :where (mapv (fn [w]
                   (let [[_ n v] (re-matches #"([^=]+)=(.*)" (str w))]
                     (when-not n (u/fail! u/exit-error (str "bad --where " w ": use NAME=VALUE")))
@@ -164,7 +164,7 @@
 
 (defn- read-prompt
   "The new item's prompt: the --prompt-file text (`-` reads stdin) followed by each --include
-  block from <root>/blocks/, joined by blank lines. Exit 1 if that is empty."
+  block (repeatable, comma lists) from <root>/blocks/, joined by blank lines. Exit 1 if that is empty."
   [{:keys [prompt-file include]} ws]
   (let [main (when prompt-file (read-prompt-file! prompt-file))
         blocks (mapv (fn [b]
@@ -172,14 +172,15 @@
                          (if (fs/exists? p)
                            (slurp (str p) :encoding "UTF-8")
                            (u/fail! u/exit-error (str "no block " p)))))
-                     include)
+                     (u/split-lists include))
         parts (remove str/blank? (cons main blocks))]
     (when (empty? parts)
       (u/fail! u/exit-error "the item needs a prompt: --prompt-file F (or - for stdin), or --include BLOCK"))
     (str/join "\n\n" (map str/trim parts))))
 
 (defn- one-line-values!
-  "The trimmed, non-blank values of a repeatable flag (--needs, --done, --related). Exit 1 when
+  "The trimmed, non-blank values of a repeatable flag (--needs, --done, --related; and
+  --ticket, --mr, --related-item before their comma lists are split). Exit 1 when
   one has a line break: each value becomes one line of the item (a bullet, or part of the
   Related line), and the item parser ends a field's bullets at the first unindented line, so
   a second line would drop that value's rest and every value after it."
@@ -222,13 +223,14 @@
   --ticket, --mr, --related-item, --related, each in the order given, without duplicates.
   Tickets and MRs must match the adapter patterns and exist on the server (see
   check-refs-exist!). Item ids are made canonical and must name an item of this or a
-  registered workspace (lk). --related text is kept as given: no split, no check, no warning."
+  registered workspace (lk). --ticket, --mr and --related-item also take comma lists.
+  --related text is kept as given: no split, no check, no warning."
   [ctx ws lk opts]
   (let [tcfg (get-in ws [:config :tickets])
         hcfg (get-in ws [:config :git-host])
-        ts (one-line-values! opts :ticket)
-        ms (one-line-values! opts :mr)
-        raw-items (one-line-values! opts :related-item)
+        ts (u/split-lists (one-line-values! opts :ticket))
+        ms (u/split-lists (one-line-values! opts :mr))
+        raw-items (u/split-lists (one-line-values! opts :related-item))
         texts (one-line-values! opts :related)]
     (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
     (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
@@ -248,8 +250,9 @@
         items (files/load-all ws)
         lk (lookup ctx ws items)
         known (comp some? lk)
-        resources (when-not (u/no-value? (:resources opts))
-                    (config/check-resources! ws (u/split-list (:resources opts))))
+        resources (some->> (seq (remove u/no-value? (u/split-lists (:resources opts))))
+                           (config/check-resources! ws)
+                           distinct vec)
         waits (id-list ws (:waits-on opts))
         blocks (id-list ws (:blocks opts))
         _ (when-let [bad (seq (remove known (concat waits blocks)))]
@@ -968,7 +971,7 @@
         all? (:all-workspaces opts)
         states (if-let [s (:state opts)]
                  (set (map #(or (files/parse-state %) (u/fail! u/exit-error (str "bad state: " %)))
-                           (mapcat u/split-list s)))
+                           (u/split-lists s)))
                  (if (:all opts) (set files/states) deps/live-states))
         rows (vec (for [{:keys [ws items lookup]} (scope ctx)
                         :let [_ (cycle-warnings! items lookup)

@@ -256,7 +256,7 @@ taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
 taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T | --result-file F)
 taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID      taskdock release ID
-taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
+taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock depend ID --on IDS | --off IDS
 taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...

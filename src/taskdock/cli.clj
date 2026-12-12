@@ -30,6 +30,9 @@
    :h {:alias :help :coerce :boolean :desc "help"}})
 
 ;; Short spec builders: a string flag, a boolean flag, a repeatable string flag.
+;; The rule for list flags (AGENTS.md, Naming rules): a flag for ids or names is `many` and
+;; its values are read with u/split-lists, so it takes comma lists and repeats; a flag for free
+;; text is `many` and never split.
 (defn- s [desc] {:coerce :string :desc desc})
 (defn- b [desc] {:coerce :boolean :desc desc})
 (defn- many [desc] {:coerce [:string] :desc desc})
@@ -37,7 +40,7 @@
 ;; Flag sets shared by several commands.
 (def filter-spec
   {:skip (many "leave out these ids or ranges (T52,T53 or T73-T80); repeatable")
-   :skip-version (many "leave out items whose release lines are all these; repeatable")
+   :skip-version (many "leave out items whose release lines are all these, comma list; repeatable")
    :where (many "keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable")})
 
 (def wait-spec
@@ -82,10 +85,10 @@
     :write-desc "create a ticket"
     :spec (merge ticket-text-spec
                  {:title (s "ticket title") :project (s "project") :type (s "ticket type")
-                  :label (many "label; repeatable")
-                  :mention (many "related ticket ref, named in the description; repeatable")
+                  :label (many "labels, comma list; repeatable")
+                  :mention (many "related ticket refs, named in the description, comma list; repeatable")
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
-                  :link (many "typed link from the new ticket to another ticket: blocks:REF, blocked-by:REF or relates:REF (Jira); repeatable; changes no item")
+                  :link (many "typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item")
                   :priority (s "priority, e.g. High (Jira)")
                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
                   :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
@@ -183,19 +186,19 @@
   (vec
    (concat
   [;; items: lifecycle
-   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
     :desc "new open item with a fresh id" :run cmd/add
-    :spec (merge {:title (s "title, one line") :ticket (many "ticket ref for Related, checked on the server unless -q; repeatable")
-                  :mr (many "merge request ref for Related, checked on the server unless -q; repeatable")
-                  :related-item (many "id of an item of this or a registered workspace, for Related; repeatable")
+    :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
+                  :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
+                  :related-item (many "ids of items of this or a registered workspace, for Related, comma list; repeatable")
                   :related (many "any text for Related, kept as given, one entry per flag; repeatable")
-                  :resources (s "comma list of resource names")
-                  :waits-on (many "ids that must be done or dropped first")
-                  :blocks (many "make these items wait on the new one")
+                  :resources (many "resource names, comma list; repeatable")
+                  :waits-on (many "ids that must be done or dropped first, comma list or ranges; repeatable")
+                  :blocks (many "make these items wait on the new one, comma list or ranges; repeatable")
                   :needs (many "input to ask the user for first; repeatable") :done (many "a check that tells the item is finished; repeatable")
                   :field (many "extra field NAME=VALUE; repeatable")
                   :prompt-file (s "file with the prompt, or - for stdin")
-                  :include (many "append blocks/<name>.md to the prompt; repeatable")})}
+                  :include (many "append blocks/<name>.md to the prompt, comma list; repeatable")})}
    {:cmd ["claim"] :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
     :desc "claim the first ready item or name an open ID; prints its path" :run cmd/claim :id-arg true
     :spec (merge filter-spec wait-spec
@@ -244,12 +247,12 @@
     :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")}}
    {:cmd ["depend"] :group "Items: content" :usage "depend ID --on IDS | --off IDS"
     :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
-    :spec {:on (many "ids to wait on") :off (many "ids to stop waiting on")}}
+    :spec {:on (many "ids to wait on, comma list or ranges; repeatable") :off (many "ids to stop waiting on, comma list or ranges; repeatable")}}
    {:cmd ["link"] :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
     :desc "add tickets, MRs, items or text to the item's Related field; changes no ticket" :run cmd/link :id-arg true
-    :spec {:ticket (many "ticket ref, checked on the server unless -q; repeatable")
-           :mr (many "merge request ref, checked on the server unless -q; repeatable")
-           :related-item (many "id of an item of this or a registered workspace; repeatable")
+    :spec {:ticket (many "ticket refs, comma list, checked on the server unless -q; repeatable")
+           :mr (many "merge request refs, comma list, checked on the server unless -q; repeatable")
+           :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
            :related (many "any text, kept as given, one entry per flag; repeatable")}}
    {:cmd ["set"] :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
     :run cmd/set-field :id-arg true :spec {}}
@@ -263,13 +266,13 @@
            :all-workspaces (b "every registered workspace")}}
    {:cmd ["list"] :group "Views" :usage "list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
     :desc "one line per item" :run cmd/list-items
-    :spec (merge filter-spec {:state (many "only these states") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
+    :spec (merge filter-spec {:state (many "only these states, comma list; repeatable") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
    {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
     :desc "the next N ready items, without claiming" :run cmd/next-items
     :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
    {:cmd ["refs"] :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
-   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0] [--query Q]" :desc "tickets by version, with the items that cover them"
-    :run views/tickets :spec {:versions (s "versions to show, comma list of whole version names as the ticket system has them") :query (s "a native query, instead of :tickets :query")}}
+   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q]" :desc "tickets by version, with the items that cover them"
+    :run views/tickets :spec {:versions (many "versions to show: whole version names as the ticket system has them, comma list; repeatable") :query (s "a native query, instead of :tickets :query")}}
    {:cmd ["mrs"] :group "Views" :usage "mrs" :desc "your open merge requests, with the items that mention them" :run views/mrs :spec {}}
    {:cmd ["mr" "show"] :group "Merge requests" :usage "mr show REF"
     :desc "show a merge request with its checks, approvals and mergeability" :run mr-read/show :spec {}}

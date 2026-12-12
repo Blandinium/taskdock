@@ -79,7 +79,11 @@
             (is (re-find #"\| T2 \| PROJ-2 \| Old work \|" out)))
           (let [out (:out (run-cli "tickets" "--root" root "--versions" "9.9,9.1"))]
             (is (str/includes? out "## 9.1: 0 open"))
-            (is (str/includes? out "Not shown: 9.0 2, 9.10 1, no version 1") out)))
+            (is (str/includes? out "Not shown: 9.0 2, 9.10 1, no version 1") out))
+          (testing "--versions is repeatable and takes comma lists"
+            (let [out (:out (run-cli "tickets" "--root" root "--versions" "9.9" "--versions" "9.1,9.9"))]
+              (is (< (str/index-of out "## 9.9: 1 open") (str/index-of out "## 9.1: 0 open")) out)
+              (is (str/includes? out "Not shown: 9.0 2, 9.10 1, no version 1") out))))
         (testing "mrs"
           (let [out (:out (run-cli "mrs" "--root" root))]
             (is (re-find #"grp/server!13\s+draft\s+T3\s+Speed up" out) out)
@@ -187,6 +191,11 @@
             (is (= "PROJ-1, server!12, T1, a, b"
                    (ok "--related" "a, b" "--related-item" "T1" "--mr" "server!12" "--ticket" "PROJ-1"
                        "--ticket" "PROJ-1" "--related-item" "t1" "--related" "a, b"))))
+          (testing (str cmd ": --ticket, --mr and --related-item take comma lists; --related does not")
+            (is (= "PROJ-1, server!12, T1, OPS1, x, y"
+                   (ok "--ticket" "PROJ-1, PROJ-1" "--mr" "server!12," "--related-item" "t1,ops1"
+                       "--related" "x, y")))
+            (fails "no such item: T99" "--related-item" "T1,T99"))
           (when (= cmd :add)
             (testing "a refused add uses up no id"
               (let [n (count (fs/list-dir (fs/path root "open")))]
