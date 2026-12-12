@@ -57,7 +57,7 @@
            :grantable (str/join ", " (map #(str "`" (name %) "`") (:grantable g)))
            :approval (gate-list (:approval g))
            :forbidden (gate-list (:forbidden g))
-           :approve-command (str "taskdock mr approve REF --apply --by "
+           :approve-command (str "taskdock mr approve REF --by "
                                  (or (some-> (get-in cfg [:user :by]) u/shell-quote) "<your id>")
                                  " --sha REVIEWED_SHA")
            :agents (agents/agents-table cfg)
@@ -340,10 +340,10 @@
         expected (agents-md ws)]
     (cond
       (not (fs/exists? p))
-      [{:level :warn :msg "AGENTS.md is missing; run taskdock refresh --apply"}]
+      [{:level :warn :msg "AGENTS.md is missing; run taskdock refresh"}]
 
       (not= (slurp (str p) :encoding "UTF-8") expected)
-      [{:level :warn :msg "AGENTS.md differs from templates/AGENTS.md and config.edn; run taskdock refresh --apply (or taskdock refresh to see the diff)"}])))
+      [{:level :warn :msg "AGENTS.md differs from templates/AGENTS.md and config.edn; run taskdock refresh (or taskdock refresh draft to see the diff)"}])))
 
 (defn- problems-ws
   "Every problem of one workspace's own: file system, config, items, AGENTS.md. Its locks folder
@@ -508,15 +508,15 @@
                        groups)]
         (str header "\n" (str/join "\n" hunks))))))
 
-(defn refresh
-  "`taskdock refresh [--apply]`: diff AGENTS.md, CLAUDE.md and .github/copilot-instructions.md
-  against what templates and config.edn would write now. Without --apply, prints the diff and
-  writes nothing. With --apply, rewrites each differing file atomically. Exit 0 either way, as
-  `doctor` does for the same finding: exit 1 means an error, and the output (or --json
-  :up-to-date) says whether anything differs."
-  [ctx]
+(defn- run-refresh
+  "Compare AGENTS.md, CLAUDE.md and .github/copilot-instructions.md with what templates and
+  config.edn would write now. Mode :draft prints the diff and writes nothing; mode :write
+  rewrites each differing file atomically. Exit 0 either way, as `doctor` does for the same
+  finding: exit 1 means an error, and the output (or --json :up-to-date) says whether anything
+  differs."
+  [ctx mode]
   (let [ws (cmd/ws! ctx)
-        apply? (boolean (get-in ctx [:opts :apply]))
+        apply? (= :write mode)
         entries (keep (fn [{:keys [path label expected]}]
                         (let [current (when (fs/exists? path)
                                         (slurp (str path) :encoding "UTF-8"))]
@@ -544,10 +544,22 @@
                         entries)
             labels (mapv :label entries)]
         {:text (str (str/join "\n" diffs)
-                    "\nnothing written; run taskdock refresh --apply to rewrite")
+                    "\nnothing written; run taskdock refresh to rewrite")
          :data {:up-to-date false :changed labels :written []
                 :diffs (zipmap labels diffs)}
          :exit u/exit-ok}))))
+
+(defn refresh-draft
+  "`taskdock refresh draft`: print the diff of the workspace agent instructions; writes nothing.
+  A separate command, not a flag, so a permission rule can allow it and ask before `refresh`."
+  [ctx]
+  (run-refresh ctx :draft))
+
+(defn refresh
+  "`taskdock refresh`: rewrite the workspace agent instructions that differ from what templates
+  and config.edn would write now."
+  [ctx]
+  (run-refresh ctx :write))
 
 ;; ------------------------------------------------------------- import
 

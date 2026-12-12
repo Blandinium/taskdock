@@ -2,9 +2,10 @@
   "Ticket write commands: plan and show drafts, check gates, then apply, audit and verify.
 
   Each write has two commands that share one plan: `ticket draft <verb>` only shows the draft,
-  `ticket <verb> --apply` writes. They are separate commands, not one command with a flag, because
+  `ticket <verb>` writes. They are separate commands, not one command with a flag, because
   permission rules (Claude Code's, among others) match the start of a command: a rule can allow
-  `taskdock ticket draft` and ask before `taskdock ticket`."
+  `taskdock ticket draft` and ask before `taskdock ticket`. The write still checks the gates
+  (grants on --item, or --approved) before it changes anything."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.lookups :as lookups]
@@ -257,10 +258,6 @@
 (defn- run-write
   "Plan op from the command line, then show its draft (mode :draft) or apply it (mode :write)."
   [ctx op argc mode]
-  ;; Refuse before anything is read or planned: without --apply the write command does nothing.
-  (when (and (= :write mode) (not (:apply (:opts ctx))))
-    (u/fail! u/exit-error (str "ticket " (name op) " writes only with --apply. To see a draft: taskdock ticket draft "
-                               (name op))))
   (let [by (cmd/by! ctx)
         ws (cmd/ws! ctx)
         {:keys [opts args]} ctx
@@ -295,26 +292,26 @@
       (apply-ticket! {:ws ws :by by :item it :approved approved :adapter adapter} checks plans)
       (draft plans checks))))
 
-(defn create "Create a ticket (needs --apply), optionally linking it to the current item." [ctx]
+(defn create "Create a ticket, optionally linking it to the current item." [ctx]
   (run-write ctx :create 0 :write))
 
-(defn note "Post a ticket comment (needs --apply)." [ctx]
+(defn note "Post a ticket comment." [ctx]
   (run-write ctx :note 1 :write))
 
-(defn edit "Change a ticket's title or description (needs --apply)." [ctx]
+(defn edit "Change a ticket's title or description." [ctx]
   (run-write ctx :edit 1 :write))
 
-(defn status "Change a ticket's status (needs --apply)." [ctx]
+(defn status "Change a ticket's status." [ctx]
   (run-write ctx :status 2 :write))
 
-(defn assign "Change a ticket's assignee (needs --apply)." [ctx]
+(defn assign "Change a ticket's assignee." [ctx]
   (run-write ctx :assign 2 :write))
 
-(defn set-field "Change one field of a ticket: parent, priority, labels or fixVersions (needs --apply)."
+(defn set-field "Change one field of a ticket: parent, priority, labels or fixVersions."
   [ctx]
   (run-write ctx :set 3 :write))
 
-(defn link "Link a ticket to another ticket (needs --apply)." [ctx]
+(defn link "Link a ticket to another ticket." [ctx]
   (run-write ctx :link 2 :write))
 
 (defn draft-set "Show the draft of a field change; writes nothing." [ctx]

@@ -353,7 +353,7 @@
         (u/fail! u/exit-error
                  (if user-by
                    (str "Ask the user to run this themselves: taskdock mr approve "
-                        (u/shell-quote ref) " --apply --by " (u/shell-quote user-by)
+                        (u/shell-quote ref) " --by " (u/shell-quote user-by)
                         (when-not (get-in ctx [:opts :unapprove])
                           (str " --sha " (u/shell-quote (or (get-in ctx [:opts :sha]) "REVIEWED_SHA"))))
                         (when (get-in ctx [:opts :unapprove]) " --unapprove")
@@ -369,9 +369,6 @@
         apply? (= :write mode)
         ws (when (and approval? apply?) (cmd/ws! ctx))
         _ (when ws (require-human! ws (:by ctx) ctx))
-        _ (when (and apply? (not (:apply opts)))
-            (u/fail! u/exit-error (str "mr " (name op) " writes only with --apply. To see a draft: taskdock mr draft "
-                                       (name op))))
         _ (when (:q opts)
             (u/fail! u/exit-error "MR writes require live merge request data; remove -q"))
         ws (or ws (cmd/ws! ctx))

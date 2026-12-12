@@ -379,13 +379,23 @@
           a (add! me "movable" "--needs" "nothing")
           b (add! me "waits on movable" "--waits-on" a)
           c (add! me "needs a resource" "--resources" "staging-1")]
-      (let [r (run-cli "move" a "--to" "infra" "--root" me)]
+      (let [r (run-cli "move" "draft" a "--to" "infra" "--root" me)
+            j (run-cli "move" "draft" a "--to" "infra" "--root" me "--json")]
         (is (zero? (:exit r)))
         (is (str/includes? (:out r) "draft only"))
-        (is (fs/exists? (fs/path me "open" "T1.md")) "a draft writes nothing"))
-      (is (= 1 (:exit (run-cli "move" c "--to" "infra" "--apply" "--root" me))) "unknown resource in the target")
-      (is (= 1 (:exit (run-cli "move" a "--to" "nowhere" "--apply" "--root" me))))
+        (is (str/includes? (:out r) (str "taskdock move " a " --to infra")))
+        (is (zero? (:exit j)))
+        (is (str/includes? (:out j) "\"draft\":true"))
+        (is (fs/exists? (fs/path me "open" "T1.md")) "a draft writes nothing")
+        (is (empty? (fs/list-dir (fs/path infra "open"))) "a draft writes nothing in the target"))
+      (is (= 1 (:exit (run-cli "move" "draft" c "--to" "infra" "--root" me))) "the draft checks resources too")
+      (is (= 1 (:exit (run-cli "move" c "--to" "infra" "--root" me))) "unknown resource in the target")
+      (is (= 1 (:exit (run-cli "move" a "--to" "nowhere" "--root" me))))
       (let [r (run-cli "move" a "--to" "infra" "--apply" "--root" me)]
+        (is (= 1 (:exit r)) "--apply is gone")
+        (is (str/includes? (:err r) "unknown flag: --apply"))
+        (is (fs/exists? (fs/path me "open" "T1.md")) "a refused move writes nothing"))
+      (let [r (run-cli "move" a "--to" "infra" "--root" me)]
         (is (zero? (:exit r)) (:err r))
         (is (str/includes? (:out r) "T1 -> OPS1 (infra)")))
       (let [new (slurp (str (fs/path infra "open" "OPS1.md")))
@@ -402,7 +412,7 @@
         (is (not (str/includes? (:out (run-cli "list" "--root" me)) "[waits on")))
         (is (zero? (:exit (run-cli "claim" b "--root" me "--by" "s-1")))))
       (testing "an in-progress item does not move"
-        (is (= 3 (:exit (run-cli "move" b "--to" "infra" "--apply" "--root" me))))))))
+        (is (= 3 (:exit (run-cli "move" b "--to" "infra" "--root" me))))))))
 
 (deftest agent-docs-and-agents-md
   (tu/with-isolated-config

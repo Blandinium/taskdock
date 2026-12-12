@@ -224,7 +224,7 @@
                                                   :status-labels ["in progress" "blocked"]}}})
               run! (fn [op & args]
                      (apply tu/run-cli "ticket" op "--root" root "--by" "github-test"
-                            "--approved" "Write to the fake server" "--apply" args))
+                            "--approved" "Write to the fake server" args))
               ok! (fn [op & args]
                     (let [{:keys [exit out err]} (apply run! op args)]
                       (is (zero? exit) err)

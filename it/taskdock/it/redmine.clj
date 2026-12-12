@@ -153,7 +153,7 @@
         run! (fn [op & args]
                (let [{:keys [exit out err]}
                      (apply run-cli "ticket" op "--root" root "--by" "redmine-it"
-                            "--apply" "--approved" "write to the disposable Redmine project" args)]
+                            "--approved" "write to the disposable Redmine project" args)]
                  (expect! (zero? exit) err)
                  out))
         record! (fn [{:keys [method url body]}]

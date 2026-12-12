@@ -1,12 +1,15 @@
 (ns taskdock.move
-  "`taskdock move ID --to WORKSPACE`, between registered workspaces.
+  "`taskdock move ID --to WORKSPACE` and `taskdock move draft ID --to WORKSPACE`, between
+  registered workspaces.
 
   The item gets a new id in the target, with a `Moved from:` line. The old item gets
   `Moved to:` and goes to dropped/ with Result `moved to <new id>`. Waits on the old id follow
   the move (deps/follow-moves), so nothing that waited on it is lost.
 
-  Without --apply it only prints the draft (gate :move-item: the agent shows it to the user
-  first)."
+  `move draft` only prints the draft and writes nothing; `move` moves at once. Moving is the
+  approval gate :move-item, so an agent shows the draft to the user first. The draft is its own
+  command, not a flag, so a permission rule can allow `taskdock move draft` and ask before
+  `taskdock move`."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -37,9 +40,9 @@
       (item/remove-field "Result")
       (item/set-field "Moved from" old-id)))
 
-(defn move
-  "Move an open or blocked item to another registered workspace."
-  [ctx]
+(defn- run-move
+  "Check the move, then show its draft (mode :draft) or move the item (mode :write)."
+  [ctx mode]
   (let [ws (cmd/ws! ctx)
         id (cmd/canon! ws (cmd/arg! ctx 0 "ID"))
         to (cmd/opt! ctx :to)
@@ -55,8 +58,8 @@
                    ":\n  new item in " to "/" (files/state-names (:state it)) " with a new id and `Moved from: " id "`"
                    "\n  " id " goes to dropped/ with `Moved to:` and Result `moved to <new id>`"
                    "\n  gate: move-item (the user's yes first)")]
-    (if-not (get-in ctx [:opts :apply])
-      {:text (str draft "\ndraft only: nothing written. Run again with --apply.")
+    (if (= :draft mode)
+      {:text (str draft "\ndraft only: nothing written. To move: taskdock move " id " --to " (u/shell-quote to))
        :data {:id id :to to :draft true}}
       ;; Order matters:
       ;; 1. Reserve the new id in the target (a marker; an unused one only burns a number).
@@ -73,3 +76,13 @@
             created (files/create-item! t new-id (item/render (moved-doc (:doc dropped) new-id id)) (:state it))]
         {:text (str (:path created) "\n" id " -> " new-id " (" to "); old item: " (:path dropped))
          :data {:id id :new-id new-id :to to :path (:path created) :old-path (:path dropped)}}))))
+
+(defn draft
+  "`move draft ID --to W`: check the move and show its draft; writes nothing."
+  [ctx]
+  (run-move ctx :draft))
+
+(defn move
+  "`move ID --to W`: move an open or blocked item to another registered workspace."
+  [ctx]
+  (run-move ctx :write))

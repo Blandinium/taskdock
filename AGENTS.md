@@ -51,7 +51,7 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 | `gates` | approval gate lists |
 | `report` | output of list, next, status, lock list and resources |
 | `tickets.core`, `githost.core` | ref patterns, query parsing, `adapter` from config |
-| `tickets.write` | ticket write commands: drafts, gates, apply, audit log, verify |
+| `tickets.write` | ticket write commands: drafts, gates, the write, audit log, verify |
 | `tickets.{jira,redmine,github,gitlab}` | ticket adapters: reads and writes |
 | `githost.{gitlab,github}` | merge-request adapters (read only) |
 | `http` | JSON requests, tokens, 429 retries, the parallel pool; secrets scrubbed from errors |
@@ -63,7 +63,8 @@ Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-too
 
 - Item commands are bare verbs (`claim`, `done`, `set`). Resource, session, agent and ticket
   commands are a noun group (`lock take`, `session end`, `ticket note`). A ticket write's draft is
-  its own command, `ticket draft VERB`, so permission rules can tell it from the write.
+  its own command, `ticket draft VERB`, so permission rules can tell it from the write. The same
+  holds for `mr draft VERB`, `move draft` and `refresh draft`; no command takes `--apply`.
 - Read-only commands never change state. Commands that change an item print its new path.
 - `--wait [--timeout]` waits for locks and, on `start`, for unfinished item dependencies first.
   Exit 0 means you have the locks. Exit 2 means the wait timed out. Set dependencies with `depend`.
@@ -100,7 +101,8 @@ out. New code follows the same style.
   waits for others.
 - Ids are never reused (`ids/` markers are never deleted).
 - The item format round-trips byte for byte; unknown fields are kept.
-- No remote write without `--apply` and its gates.
+- No remote write without its gates. No command takes `--apply`: a preview is always its own
+  `draft` command that never writes (`ticket draft`, `mr draft`, `move draft`, `refresh draft`).
 - No user data in the repo: examples use `example.com`, `alice`, `PROJ-123`, `staging-1`.
 
 Add features only when the user asks.

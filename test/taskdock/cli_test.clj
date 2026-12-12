@@ -15,6 +15,29 @@
       (is (str/starts-with? (:out r) (str "Usage: taskdock " (str/join " " (:cmd c)))))))
   (is (str/includes? (:out (run-cli "-h")) "Exit codes")))
 
+(deftest no-command-takes-apply
+  (testing "a preview is a draft command, never a flag"
+    (doseq [c cli/commands]
+      (is (not (contains? (:spec c) :apply)) (str (:cmd c))))
+    (let [names (set (map :cmd cli/commands))]
+      (doseq [[write draft] [[["ticket" "note"] ["ticket" "draft" "note"]]
+                             [["mr" "merge"] ["mr" "draft" "merge"]]
+                             [["move"] ["move" "draft"]]
+                             [["refresh"] ["refresh" "draft"]]]]
+        (is (and (names write) (names draft)) (str write " and " draft)))))
+  (testing "an old command line with --apply fails and names the flag"
+    (tu/with-isolated-config
+      (let [root (tu/make-ws)
+            id (add! root "a")]
+        (doseq [args [["ticket" "note" "PROJ-1" "--text" "x" "--apply"]
+                      ["mr" "note" "group/project!1" "--text" "x" "--apply"]
+                      ["mr" "approve" "group/project!1" "--sha" "abc" "--apply"]
+                      ["move" id "--to" "other" "--apply"]
+                      ["refresh" "--apply"]]]
+          (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1"]))]
+            (is (= 1 (:exit r)) (str args))
+            (is (str/includes? (:err r) "unknown flag: --apply") (str args " " (:err r)))))))))
+
 (deftest readme-command-reference
   (testing "the reference names every command and every flag"
     (let [md (cli/reference-markdown)]
@@ -43,7 +66,7 @@
   (tu/with-isolated-config
     (let [root (tu/make-ws)]
       (add! root "a")
-      (doseq [args [["list"] ["status"] ["next"] ["show" "T1"] ["path" "T1"] ["lock" "list"] ["resources"] ["config"] ["doctor"] ["refresh"]]]
+      (doseq [args [["list"] ["status"] ["next"] ["show" "T1"] ["path" "T1"] ["lock" "list"] ["resources"] ["config"] ["doctor"] ["refresh" "draft"]]]
         (let [r (apply run-cli (concat args ["--root" root "--by" "alice-1" "-q" "--json"]))]
           (is (zero? (:exit r)) (str args " " (:err r)))
           (is (some? (json/parse-string (:out r))) (str args " prints JSON")))))))
@@ -272,8 +295,8 @@
           copilot-path (str (fs/path root ".github" "copilot-instructions.md"))]
       (testing "up to date"
         (let [doc (run-cli "doctor" "--root" root)
-              ref (run-cli "refresh" "--root" root)
-              app (run-cli "refresh" "--root" root "--apply")]
+              ref (run-cli "refresh" "draft" "--root" root)
+              app (run-cli "refresh" "--root" root)]
           (is (zero? (:exit doc)))
           (is (= "ok" (:out doc)))
           (is (zero? (:exit ref)))
@@ -281,7 +304,7 @@
           (is (zero? (:exit app)))
           (is (= "up to date" (:out app)))))
 
-      (testing "out of date from config change: doctor warns, --fix leaves it alone, refresh diffs then applies"
+      (testing "out of date from config change: doctor warns, --fix leaves it alone, refresh draft diffs, refresh rewrites"
         (let [cfile (str (fs/path root "config.edn"))
               before (slurp agents-path)]
           (spit cfile (pr-str (assoc (read-string (slurp cfile))
@@ -289,32 +312,33 @@
           (let [doc (run-cli "doctor" "--root" root)]
             (is (zero? (:exit doc)) "warning only, not error")
             (is (str/includes? (:out doc) "warn: AGENTS.md differs"))
-            (is (str/includes? (:out doc) "taskdock refresh")))
+            (is (str/includes? (:out doc) "run taskdock refresh (or taskdock refresh draft")))
           (let [fix (run-cli "doctor" "--root" root "--fix")]
             (is (zero? (:exit fix)))
             (is (str/includes? (:out fix) "warn: AGENTS.md differs"))
             (is (= before (slurp agents-path)) "doctor --fix never touches AGENTS.md"))
-          (let [ref (run-cli "refresh" "--root" root)]
+          (let [ref (run-cli "refresh" "draft" "--root" root)]
             (is (zero? (:exit ref)) "a diff is not an error")
             (is (str/includes? (:out ref) "--- AGENTS.md (current)"))
             (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
             (is (str/includes? (:out ref) "-Code work is done when its merge request is open"))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
-            (is (str/includes? (:out ref) "taskdock mr approve REF --apply --by alice"))
+            (is (str/includes? (:out ref) "taskdock mr approve REF --by alice"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
-            (is (= before (slurp agents-path)) "refresh without --apply writes nothing"))
-          (let [app (run-cli "refresh" "--root" root "--apply")]
+            (is (str/includes? (:out ref) "nothing written; run taskdock refresh to rewrite"))
+            (is (= before (slurp agents-path)) "refresh draft writes nothing"))
+          (let [app (run-cli "refresh" "--root" root)]
             (is (zero? (:exit app)) (:err app))
             (is (= "wrote: AGENTS.md" (:out app)))
             (is (str/includes? (slurp agents-path) "when its merge request is merged.")))
-          (is (zero? (:exit (run-cli "refresh" "--root" root))))
+          (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))))
           (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
 
       (testing "refresh shows a placeholder when the user has no configured id"
         (let [root (tu/make-ws {:config {:user {}}})
-              ref (run-cli "refresh" "--root" root)]
+              ref (run-cli "refresh" "draft" "--root" root)]
           (is (zero? (:exit ref)))
-          (is (str/includes? (:out ref) "taskdock mr approve REF --apply --by <your id>"))))
+          (is (str/includes? (:out ref) "taskdock mr approve REF --by <your id>"))))
 
       (testing "hand-edited files and missing file"
         (let [orig-agents (slurp agents-path)
@@ -329,8 +353,8 @@
           (let [fix (run-cli "doctor" "--root" root "--fix")]
             (is (zero? (:exit fix)))
             (is (= edited-agents (slurp agents-path)) "doctor --fix preserves hand edits"))
-          (let [ref (run-cli "refresh" "--root" root)
-                ref-json (run-cli "refresh" "--root" root "--json")]
+          (let [ref (run-cli "refresh" "draft" "--root" root)
+                ref-json (run-cli "refresh" "draft" "--root" root "--json")]
             (is (zero? (:exit ref)))
             (is (zero? (:exit ref-json)))
             (is (= ["AGENTS.md" "CLAUDE.md" ".github/copilot-instructions.md"]
@@ -341,14 +365,21 @@
             (is (= edited-agents (slurp agents-path)))
             (is (= edited-claude (slurp claude-path)))
             (is (not (fs/exists? copilot-path))))
-          (let [app (run-cli "refresh" "--root" root "--apply")]
+          (let [app (run-cli "refresh" "--root" root)]
             (is (zero? (:exit app)) (:err app))
             (is (= "wrote: AGENTS.md, CLAUDE.md, .github/copilot-instructions.md" (:out app)))
             (is (= orig-agents (slurp agents-path)))
             (is (= (admin/template "CLAUDE.md") (slurp claude-path)))
             (is (fs/exists? copilot-path)))
-          (is (zero? (:exit (run-cli "refresh" "--root" root))))
+          (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))))
           (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
+
+      (testing "--apply is gone: an unknown flag, and nothing is written"
+        (spit agents-path "edited\n")
+        (let [r (run-cli "refresh" "--root" root "--apply")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "unknown flag: --apply")))
+        (is (= "edited\n" (slurp agents-path))))
 
       (testing "missing AGENTS.md warns in doctor"
         (fs/delete agents-path)
@@ -356,7 +387,7 @@
           (is (zero? (:exit doc)))
           (is (str/includes? (:out doc) "warn: AGENTS.md is missing"))
           (is (str/includes? (:out doc) "taskdock refresh")))
-        (is (zero? (:exit (run-cli "refresh" "--root" root "--apply"))))
+        (is (zero? (:exit (run-cli "refresh" "--root" root))))
         (is (= "ok" (:out (run-cli "doctor" "--root" root)))))
 
       (testing "unified-diff line-ending fallback"

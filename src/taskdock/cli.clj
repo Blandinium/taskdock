@@ -44,13 +44,10 @@
   {:wait (b "if a resource is held, block until you have it")
    :timeout (s "with --wait: give up after 90, 90s, 30m or 2h (exit 2)")})
 
-(def apply-spec {:apply (b "do it (else show a draft)")})
-
 (def ticket-draft-spec {:item (s "item whose grants the draft checks")})
 
 (def ticket-write-spec
-  {:apply (b "required: do the write (see the draft first with ticket draft)")
-   :item (s "item for grants and audit")
+  {:item (s "item for grants and audit")
    :approved (s "the user's approval in their words")})
 
 (def ticket-text-spec {:text (s "full text") :text-file (s "file with the full text, or - for stdin")})
@@ -76,9 +73,9 @@
     {:text (str/join "\n" lines) :data {:agent (cmd/arg! ctx 0 "AGENT") :n n :lines (vec lines)}}))
 
 ;; The seven ticket writes. Each verb makes two commands: `ticket draft VERB` shows the draft
-;; and never writes; `ticket VERB --apply` writes. Both take the same arguments, so they share
-;; :args, :spec and the plan; only the write adds --apply and --approved. See taskdock.tickets.write
-;; for why a draft has its own command rather than a flag.
+;; and never writes; `ticket VERB` writes. Both take the same arguments, so they share :args,
+;; :spec and the plan; only the write adds --approved. See taskdock.tickets.write for why a
+;; draft has its own command rather than a flag.
 (def ^:private ticket-verbs
   [{:verb "create" :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--related REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
@@ -125,8 +122,8 @@
       :spec (merge spec ticket-draft-spec)})
    (for [{:keys [verb args write write-desc spec]} ticket-verbs]
      {:cmd ["ticket" verb] :group "Ticket writes"
-      :usage (str "ticket " verb " " args " [--item ID] --apply [--approved WORDS]")
-      :desc (str write-desc " (refuses without --apply)") :run write
+      :usage (str "ticket " verb " " args " [--item ID] [--approved WORDS]")
+      :desc (str write-desc "; checks the gates first") :run write
       :spec (merge spec ticket-write-spec)})))
 
 (def ^:private mr-verbs
@@ -154,13 +151,13 @@
    {:verb "merge" :args "REF [--sha SHA] [--squash] [--delete-source-branch]"
     :write-args "REF --sha SHA [--squash] [--delete-source-branch]"
     :what "merge an open, approved merge request with passing checks and no conflicts"
-    :spec {:sha (s "reviewed head SHA from the draft, required to apply a merge")
+    :spec {:sha (s "reviewed head SHA from the draft, required to merge")
            :squash (b "squash the source commits")
            :delete-source-branch (b "delete the source branch after merging")}}
    {:verb "approve" :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
     :what "approve and resolve review threads, or withdraw approval (human only)"
     :spec {:unapprove (b "withdraw your approval")
-           :sha (s "reviewed head SHA from the draft, required to apply an approval")
+           :sha (s "reviewed head SHA from the draft, required to approve")
            :keep-threads (b "leave unresolved threads open")}}])
 
 (def ^:private mr-write-commands
@@ -173,11 +170,10 @@
       :spec (merge spec ticket-draft-spec)})
    (for [{:keys [verb args write-args what spec]} mr-verbs]
      {:cmd ["mr" verb] :group "Merge request writes"
-      :usage (str "mr " verb " " (or write-args args) " --apply [--item ID] [--approved WORDS]")
-      :desc (str what " (refuses without --apply)")
+      :usage (str "mr " verb " " (or write-args args) " [--item ID] [--approved WORDS]")
+      :desc (str what "; checks the gates first")
       :run (partial mr-write/run-write (keyword verb) :write)
-      :spec (merge spec ticket-write-spec
-                   {:apply (b "required: do the write (see the draft first with mr draft)")})})))
+      :spec (merge spec ticket-write-spec)})))
 
 ;; Every command, in help order. :cmd is the words that name it (one to three), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
@@ -225,8 +221,12 @@
    {:cmd ["answer"] :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
     :desc "append the user's answers to the item, dated" :run cmd/answer :id-arg true
     :spec {:text (s "the answers") :text-file (s "file with the answers, or - for stdin")}}
-   {:cmd ["move"] :group "Items: lifecycle" :usage "move ID --to WORKSPACE [--apply]"
-    :desc "move an open or blocked item to another workspace" :run move/move :id-arg true :spec (merge {:to (s "target workspace")} apply-spec)}
+   {:cmd ["move" "draft"] :group "Items: lifecycle" :usage "move draft ID --to WORKSPACE"
+    :desc "show the draft of a move to another workspace; writes nothing" :run move/draft :id-arg true
+    :spec {:to (s "target workspace")}}
+   {:cmd ["move"] :group "Items: lifecycle" :usage "move ID --to WORKSPACE"
+    :desc "move an open or blocked item to another workspace (gate move-item: show move draft first)"
+    :run move/move :id-arg true :spec {:to (s "target workspace")}}
    ;; items: content
    {:cmd ["show"] :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
    {:cmd ["path"] :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
@@ -291,8 +291,11 @@
     :run admin/show-config :spec {}}
    {:cmd ["doctor"] :group "Workspace and agents" :usage "doctor [--fix] [--all-workspaces]" :desc "consistency check"
     :run admin/doctor :spec {:fix (b "remove stale queue entries, add missing id markers") :all-workspaces (b "every registered workspace")}}
-   {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh [--apply]" :desc "diff or rewrite workspace agent instructions"
-    :run admin/refresh :spec {:apply (b "rewrite the files that differ")}}
+   {:cmd ["refresh" "draft"] :group "Workspace and agents" :usage "refresh draft"
+    :desc "diff workspace agent instructions against templates and config; writes nothing"
+    :run admin/refresh-draft :spec {}}
+   {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh"
+    :desc "rewrite the workspace agent instructions that differ" :run admin/refresh :spec {}}
    {:cmd ["import"] :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
     :run admin/import-root :spec {}}
    {:cmd ["agent" "docs"] :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"

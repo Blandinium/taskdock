@@ -40,11 +40,11 @@
   (apply tu/run-cli (concat args ["--root" root "--by" "alice-1"])))
 
 (defn- ticket
-  "Run `ticket OP ARGS --apply` as given, and `ticket draft OP ARGS` when args have no --apply:
-  the same arguments make a draft or a write."
+  "Run `ticket OP ARGS` (the write) when args hold the marker :write, and `ticket draft OP ARGS`
+  otherwise: the same arguments make a draft or a write. The marker is not passed on."
   [root & args]
-  (if (some #{"--apply"} args)
-    (apply td root "ticket" args)
+  (if (some #{:write} args)
+    (apply td root "ticket" (remove #{:write} args))
     (apply td root "ticket" "draft" args)))
 
 (defn- claim [root ref & grants]
@@ -79,13 +79,20 @@
             (is (str/includes? out (str "Usage: taskdock ticket draft " op)))
             (is (not (str/includes? out "--apply")))
             (is (not (str/includes? out "--approved")))))
-        (testing "a write without --apply refuses, plans nothing and writes nothing"
+        (testing "--apply is gone: an unknown flag on the write and the draft; nothing planned"
+          (doseq [args [["ticket" "note" "#42" "--text" "hello" "--apply"]
+                        ["ticket" "draft" "note" "#42" "--text" "hello" "--apply"]]]
+            (let [{:keys [exit err]} (apply td root args)]
+              (is (= 1 exit))
+              (is (str/includes? err "unknown flag: --apply"))))
+          (is (empty? @events)))
+        (testing "a write without a grant or --approved refuses and writes nothing"
           (let [{:keys [exit err]} (td root "ticket" "note" "#42" "--text" "hello")]
             (is (= 1 exit))
-            (is (str/includes? err "taskdock ticket draft note")))
-          (is (empty? @events)))
-        (testing "a draft takes no --apply or --approved"
-          (doseq [flag ["--apply" "--approved=yes"]]
+            (is (str/includes? err "missing or forbidden gates: ticket-note")))
+          (is (empty? (writes events))))
+        (testing "a draft takes no --approved"
+          (doseq [flag ["--approved=yes"]]
             (let [{:keys [exit err]} (td root "ticket" "draft" "note" "#42" "--text" "hello" flag)]
               (is (= 1 exit))
               (is (str/includes? err "unknown flag")))))
@@ -120,20 +127,20 @@
         (testing "apply needs both gates before either write"
           (let [partial (claim root "#42" ["ticket-update" "Update only"])
                 r (ticket root "status" "#42" "Closed" "--note" "Ready"
-                          "--item" partial "--apply")]
+                          "--item" partial :write)]
             (is (= 1 (:exit r)))
             (is (str/includes? (:err r) "ticket-note"))
             (is (not (str/includes? (:err r) "ticket-update")))))
         (testing "the item has to exist, be held by the session, and name the ref for a grant"
           (doseq [item ["T999" open other]]
-            (is (= 1 (:exit (ticket root "assign" "#42" "bob" "--item" item "--apply")))))
-          (is (= 1 (:exit (tu/run-cli "ticket" "assign" "#42" "bob" "--apply"
+            (is (= 1 (:exit (ticket root "assign" "#42" "bob" "--item" item :write)))))
+          (is (= 1 (:exit (tu/run-cli "ticket" "assign" "#42" "bob"
                                       "--root" root "--by" "bob-1" "--item" id))))
           (is (empty? (writes events)))
           (is (nil? (audit root))))
         (testing "equivalent refs and separate grant entries cover both writes"
           (let [r (ticket root "status" "alice/project#42" "Closed" "--note" "Ready\nDetails"
-                          "--item" id "--apply")]
+                          "--item" id :write)]
             (is (= 0 (:exit r)) (pr-str r))
             (is (str/includes? (:out r) "status: Closed"))
             (is (str/includes? (:out r) "#comment-1")))
@@ -144,7 +151,7 @@
           (is (= [id id] (mapv :item (audit root)))))
         (testing "fresh approval can cover a ref absent from the item's grants"
           (let [r (ticket root "assign" "#42" "bob" "--item" other
-                          "--approved" "Yes, assign #42 to bob" "--apply")]
+                          "--approved" "Yes, assign #42 to bob" :write)]
             (is (= 0 (:exit r)) (pr-str r))
             (is (str/includes? (:out r) "assignee: bob")))
           (let [entry (last (audit root))]
@@ -163,7 +170,7 @@
             events (atom [])
             id (claim root "#1")
             grant (td root "grant" id "ticket-create" "--note" "Create it")
-            args ["create" "--title" "Example" "--text" "Description" "--item" id "--apply"]]
+            args ["create" "--title" "Example" "--text" "Description" "--item" id :write]]
         (is (= (if grantable? 0 1) (:exit grant)))
         (with-redefs [tickets/adapter (constantly (stub events {}))]
           (when-not grantable?
@@ -185,21 +192,21 @@
           forbidden (tu/make-ws {:config (assoc cfg :gates {:forbidden [:ticket-note]})})
           events (atom [])]
       (with-redefs [tickets/adapter (constantly (stub events {}))]
-        (let [r (ticket forbidden "note" "#42" "--text" "Hello" "--approved" "Post it" "--apply")]
+        (let [r (ticket forbidden "note" "#42" "--text" "Hello" "--approved" "Post it" :write)]
           (is (= 1 (:exit r)))
           (is (str/includes? (:err r) "forbidden gates: ticket-note")))
-        (let [r (ticket root "status" "#42" "Open" "--note" "No change" "--apply")]
+        (let [r (ticket root "status" "#42" "Open" "--note" "No change" :write)]
           (is (= 0 (:exit r)))
           (is (str/includes? (:out r) "Nothing to do")))
         (is (empty? (writes events)))
         (is (nil? (audit root))))
       (with-redefs [tickets/adapter (constantly (stub events {:mismatch? true}))]
-        (let [r (ticket root "status" "#42" "Closed" "--apply" "--approved" "Close #42")]
+        (let [r (ticket root "status" "#42" "Closed" :write "--approved" "Close #42")]
           (is (= 4 (:exit r)))
           (is (str/includes? (:err r) "read-back did not show"))))
       (with-redefs [tickets/adapter (constantly (stub events {:fail-note? true}))]
         (let [r (ticket root "assign" "#42" "bob" "--note" "Ready"
-                        "--apply" "--approved" "Assign bob and post the comment")]
+                        :write "--approved" "Assign bob and post the comment")]
           (is (= 1 (:exit r)))
           (is (str/includes? (:err r) "change was made"))
           (is (str/includes? (:err r) "comment failed"))))
@@ -279,10 +286,10 @@
                         "--related" "PROJ-12" "--related" "PROJ-15" "--item" id]]
             (testing "draft and approval do not post"
               (is (= 0 (:exit (apply ticket root create))))
-              (is (= 1 (:exit (apply ticket root (concat create ["--apply"])))))
+              (is (= 1 (:exit (apply ticket root (concat create [:write])))))
               (is (empty? (filter jira-write? @(:requests srv)))))
             (testing "create uses defaults, appends related refs, and links the item"
-              (let [r (apply ticket root (concat create ["--apply" "--approved" "Create it"]))]
+              (let [r (apply ticket root (concat create [:write "--approved" "Create it"]))]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (str/includes? (:out r) "/browse/PROJ-99"))
                 (is (str/includes? (:out (td root "show" id)) "PROJ-99"))
@@ -295,7 +302,7 @@
             (testing "flags override config"
               (let [r (ticket root "create" "--title" "Override" "--text" "Body"
                               "--project" "ALT" "--type" "Bug" "--label" "one" "--label" "two"
-                              "--apply" "--approved" "Create override")]
+                              :write "--approved" "Create override")]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (= {:key "ALT"} (get-in @state [:issue :fields :project])))
                 (is (= {:id "2"} (get-in @state [:issue :fields :issuetype])))
@@ -306,7 +313,7 @@
                     n (count @(:requests srv))]
                 (is (= 0 (:exit (apply ticket root args))))
                 (is (not-any? #(= :post (:method %)) (drop n @(:requests srv))))
-                (let [r (apply ticket root (concat args ["--apply" "--json"]))]
+                (let [r (apply ticket root (concat args [:write "--json"]))]
                   (is (= 0 (:exit r)) (pr-str r))
                   (is (= "123" (:comment-id (json/parse-string (:out r) true))))
                   (is (str/includes? (:out r) "#comment-123"))
@@ -329,7 +336,7 @@
               (is (str/includes? (:err r) "Task, Bug"))))
           (is (= 1 (:exit (apply ticket no-project args))))
           (is (empty? (filter jira-write? @(:requests srv))))
-          (let [r (apply ticket root (concat args ["--type" "Task" "--apply" "--approved" "Create it"]))]
+          (let [r (apply ticket root (concat args ["--type" "Task" :write "--approved" "Create it"]))]
             (is (= 0 (:exit r)) (pr-str r))
             (is (not (contains? (get-in @state [:issue :fields]) :labels)))))))))
 
@@ -497,7 +504,7 @@
                 (is (= 0 (:exit d)))
                 (is (str/includes? (:out d) "To Do -> In Progress"))
                 (is (empty? (filter #(= :post (:method %)) (:calls @state)))))
-              (let [r (ticket root "status" "PROJ-1" "wip" "--item" id "--apply")]
+              (let [r (ticket root "status" "PROJ-1" "wip" "--item" id :write)]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (str/includes? (:out r) "PROJ-1 status: In Progress"))
                 (is (= "In Progress" (:status @state)))
@@ -506,7 +513,7 @@
 
             (testing "already in that status writes nothing and exits 0"
               (let [before-calls (count (:calls @state))
-                    r (ticket root "status" "PROJ-1" "in progress" "--item" id "--apply")]
+                    r (ticket root "status" "PROJ-1" "in progress" "--item" id :write)]
                 (is (= 0 (:exit r)))
                 (is (str/includes? (:out r) "Already at In Progress"))
                 (is (= 1 (- (count (:calls @state)) before-calls)))))
@@ -529,7 +536,7 @@
                 (is (str/includes? (:err r) "make the change by hand"))))
 
             (testing "transition needing resolution uses :resolutions case-insensitively"
-              (let [r (ticket root "status" "PROJ-1" "done" "--item" id "--apply")]
+              (let [r (ticket root "status" "PROJ-1" "done" "--item" id :write)]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (= {:transition {:id "31"} :fields {:resolution {:name "Done"}}}
                        (:last-transition @state)))))
@@ -556,7 +563,7 @@
               id (claim root "PROJ-1" ["ticket-update" "Update status"])
               refs #(:out (td root "refs" id))]
           (is (re-find #"PROJ-1\s+ticket\s+To Do" (refs)) "refs fills the cache")
-          (is (zero? (:exit (ticket root "status" "PROJ-1" "In Progress" "--item" id "--apply"))))
+          (is (zero? (:exit (ticket root "status" "PROJ-1" "In Progress" "--item" id :write))))
           (testing "refs shows the written status at once, although the cache is still fresh"
             (is (re-find #"PROJ-1\s+ticket\s+In Progress" (refs)))))))))
 
@@ -586,24 +593,24 @@
                                                      :users {"bob" alias-val}}}})
                 id (claim root "PROJ-1" ["ticket-update" "Assign ticket"])]
             (testing "none when already unassigned writes nothing"
-              (let [r (ticket root "assign" "PROJ-1" "none" "--item" id "--apply")]
+              (let [r (ticket root "assign" "PROJ-1" "none" "--item" id :write)]
                 (is (= 0 (:exit r)))
                 (is (str/includes? (:out r) "Already at none"))
                 (is (empty? (filter #(= :put (:method %)) (:calls @state))))))
 
             (testing "me assigns via /myself with deployment-specific body"
-              (let [r (ticket root "assign" "PROJ-1" "me" "--item" id "--apply")]
+              (let [r (ticket root "assign" "PROJ-1" "me" "--item" id :write)]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (str/includes? (:out r) "PROJ-1 assignee: Alice"))
                 (is (= (if (= deployment :cloud) {:accountId "acc-alice"} {:name "alice"})
                        (:last-assignee @state))))
-              (let [noop (ticket root "assign" "PROJ-1" "me" "--item" id "--apply")]
+              (let [noop (ticket root "assign" "PROJ-1" "me" "--item" id :write)]
                 (is (= 0 (:exit noop)))
                 (is (str/includes? (:out noop) "Already at Alice"))))
 
             (testing "alias: username= on DC; on Cloud an accountId alias falls back to accountId="
               (let [n (count (:calls @state))
-                    r (ticket root "assign" "PROJ-1" "bob" "--item" id "--apply")
+                    r (ticket root "assign" "PROJ-1" "bob" "--item" id :write)
                     searches (filterv #(str/ends-with? (:uri %) "/user/assignable/search")
                                       (drop n (:calls @state)))]
                 (is (= 0 (:exit r)) (pr-str r))
@@ -618,7 +625,7 @@
 
             (testing "already assigned to that user: says so, no PUT, exit 0"
               (let [n (count (:calls @state))
-                    r (ticket root "assign" "PROJ-1" "bob" "--item" id "--apply")]
+                    r (ticket root "assign" "PROJ-1" "bob" "--item" id :write)]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (str/includes? (:out r) "Already at Bob Example"))
                 (is (empty? (filter #(= :put (:method %)) (drop n (:calls @state)))))))
@@ -643,13 +650,13 @@
                   (swap! state update :assignable pop))))
 
             (testing "unique name prefers whole name over part"
-              (let [r (ticket root "assign" "PROJ-1" "Alice" "--item" id "--apply")]
+              (let [r (ticket root "assign" "PROJ-1" "Alice" "--item" id :write)]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (= (if (= deployment :cloud) {:accountId "acc-alice"} {:name "alice"})
                        (:last-assignee @state)))))
 
             (testing "none unassigns with nil accountId on Cloud or nil name on DC"
-              (let [r (ticket root "assign" "PROJ-1" "none" "--item" id "--apply")]
+              (let [r (ticket root "assign" "PROJ-1" "none" "--item" id :write)]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (str/includes? (:out r) "PROJ-1 assignee: none"))
                 (is (= (if (= deployment :cloud) {:accountId nil} {:name nil})
@@ -687,7 +694,7 @@
                   (is (str/includes? (:err ambig) "Carol Hidden (acc-carol)"))
                   (is (str/includes? (:err ambig) "Carol Two (acc-carol2)")))
                 (swap! state assoc :assignable [carol-hidden])
-                (let [ok (ticket root "assign" "PROJ-1" "Carol Hidden" "--item" id "--apply")]
+                (let [ok (ticket root "assign" "PROJ-1" "Carol Hidden" "--item" id :write)]
                   (is (= 0 (:exit ok)) (pr-str ok))
                   (is (= {:accountId "acc-carol"} (:last-assignee @state))))))))))))
 
@@ -705,7 +712,7 @@
               id (claim root "PROJ-1" ["ticket-update" "Update"] ["ticket-note" "Comment"])]
           (testing "status --note applies transition first then comment"
             (let [r (ticket root "status" "PROJ-1" "In Progress" "--note" "Starting work"
-                            "--item" id "--apply")]
+                            "--item" id :write)]
               (is (= 0 (:exit r)) (pr-str r))
               (is (str/includes? (:out r) "PROJ-1 status: In Progress"))
               (is (str/includes? (:out r) "#comment-123"))
@@ -713,7 +720,7 @@
           (testing "assign --note makes the change and reports failure if comment fails"
             (swap! state assoc :fail-comment? true)
             (let [r (ticket root "assign" "PROJ-1" "me" "--note" "Taking this"
-                            "--item" id "--apply")]
+                            "--item" id :write)]
               (is (= 1 (:exit r)))
               (is (str/includes? (:err r) "change was made"))
               (is (str/includes? (:err r) "comment failed"))
@@ -776,7 +783,7 @@
               ref "alice/project#42"
               create ["create" "--title" "Example" "--text" "Example description"]
               run! (fn [& args]
-                     (let [r (apply ticket root (concat args ["--apply" "--approved" "Test write"]))]
+                     (let [r (apply ticket root (concat args [:write "--approved" "Test write"]))]
                        (is (= 0 (:exit r)) (pr-str r))
                        (:out r)))
               write-count #(count (filter (comp #{:post :put} :method) @(:requests srv)))]
@@ -789,7 +796,7 @@
                             ["edit" ref "--text" text]
                             ["status" ref "closed" "--note" text]]]
               (doseq [args requests
-                      flags [[] ["--apply" "--approved" "Test write"]]]
+                      flags [[] [:write "--approved" "Test write"]]]
                 (let [{:keys [exit err]} (apply ticket root (concat args flags))]
                   (is (= 1 exit))
                   (is (str/includes? err "quick action"))))
@@ -804,7 +811,7 @@
           (let [before (write-count)]
             (is (str/includes? (run! "assign" ref "bob") "Nothing to do"))
             (is (str/includes? (run! "assign" ref "bo") "Nothing to do"))
-            (is (= 1 (:exit (ticket root "assign" ref "missing" "--apply" "--approved" "Test write"))))
+            (is (= 1 (:exit (ticket root "assign" ref "missing" :write "--approved" "Test write"))))
             (is (= before (write-count))))
           (run! "assign" ref "me")
           (is (= ["alice"] (mapv :username (:assignees @state))))
@@ -891,7 +898,7 @@
               (is (str/includes? out "ticket-update: granted"))
               (is (nil? (:puts @state)))))
           (testing "apply sends ADF, and the read-back accepts split text nodes"
-            (let [r (apply ticket root (concat args ["--apply"]))]
+            (let [r (apply ticket root (concat args [:write]))]
               (is (= 0 (:exit r)) (pr-str r))
               (is (str/includes? (:out r) "PROJ-1 edited: "))
               (is (= [{:summary "New title" :description (adf/markdown->adf md)}] (:puts @state)))
@@ -899,18 +906,18 @@
                       :description-first-line "## Goal"}
                      (:change (last (audit root)))))))
           (testing "the same text again is a no-op"
-            (let [{:keys [exit out]} (apply ticket root (concat args ["--apply"]))]
+            (let [{:keys [exit out]} (apply ticket root (concat args [:write]))]
               (is (= 0 exit))
               (is (str/includes? out "Nothing to do"))
               (is (= 1 (count (:puts @state))))))
           (testing "a title alone leaves the description"
-            (let [r (ticket root "edit" "PROJ-1" "--title" "Third" "--item" id "--apply")]
+            (let [r (ticket root "edit" "PROJ-1" "--title" "Third" "--item" id :write)]
               (is (= 0 (:exit r)) (pr-str r))
               (is (= {:summary "Third"} (last (:puts @state))))))
           (testing "edit needs something to change"
             (is (= 1 (:exit (ticket root "edit" "PROJ-1" "--item" id)))))
           (testing "comments are Markdown too"
-            (let [r (ticket root "note" "PROJ-1" "--text" "Done in **ci**." "--apply"
+            (let [r (ticket root "note" "PROJ-1" "--text" "Done in **ci**." :write
                             "--approved" "Post it")]
               (is (= 0 (:exit r)) (pr-str r))
               (is (= (adf/markdown->adf "Done in **ci**.") (:comment @state))))))))))
@@ -949,17 +956,17 @@
               (is (str/includes? out (str "New description:\n" text)))
               (is (nil? (:patches @state)))))
           (testing "apply sends the text as it is"
-            (let [r (apply ticket root (concat args ["--apply"]))]
+            (let [r (apply ticket root (concat args [:write]))]
               (is (= 0 (:exit r)) (pr-str r))
               (is (str/includes? (:out r) "alice/project#42 edited: "))
               (is (= [{:title "New title" :body text}] (:patches @state)))))
           (testing "the same text again is a no-op, though GitHub stored CRLF"
-            (let [{:keys [exit out]} (apply ticket root (concat args ["--apply"]))]
+            (let [{:keys [exit out]} (apply ticket root (concat args [:write]))]
               (is (= 0 exit))
               (is (str/includes? out "Nothing to do"))
               (is (= 1 (count (:patches @state))))))
           (testing "a title alone leaves the body"
-            (let [r (ticket root "edit" "#42" "--title" "Third" "--item" id "--apply")]
+            (let [r (ticket root "edit" "#42" "--title" "Third" "--item" id :write)]
               (is (= 0 (:exit r)) (pr-str r))
               (is (= {:title "Third"} (last (:patches @state)))))))))))
 

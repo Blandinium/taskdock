@@ -10,10 +10,11 @@
   (apply tu/run-cli (concat args ["--root" root "--by" "alice-1"])))
 
 (defn- ticket
-  "`ticket ARGS` when args hold --apply, else `ticket draft ARGS`."
+  "`ticket ARGS` (the write) when args hold the marker :write, else `ticket draft ARGS`. The
+  marker is not passed on."
   [root & args]
-  (if (some #{"--apply"} args)
-    (apply td root "ticket" args)
+  (if (some #{:write} args)
+    (apply td root "ticket" (remove #{:write} args))
     (apply td root "ticket" "draft" args)))
 
 (defn- claim [root ref & grants]
@@ -148,7 +149,7 @@
             (is (not (str/includes? out "same title")))
             (is (nil? (:created @state)))))
         (testing "apply creates the issue under the parent, with links in the right direction"
-          (let [r (apply ticket root (concat args ["--apply" "--approved" "Create it"]))
+          (let [r (apply ticket root (concat args [:write "--approved" "Create it"]))
                 created (:created @state)]
             (is (= 0 (:exit r)) (pr-str r))
             (is (str/includes? (:out r) "IN-100"))
@@ -184,12 +185,12 @@
             (is (= 0 exit))
             (is (str/includes? out "Open tickets with the same title (the write refuses unless --allow-duplicate):\n- IN-5 Existing task (To Do)"))))
         (testing "the write refuses, even with approval"
-          (let [r (apply ticket root (concat args ["--apply" "--approved" "Create it"]))]
+          (let [r (apply ticket root (concat args [:write "--approved" "Create it"]))]
             (is (= 1 (:exit r)))
             (is (str/includes? (:err r) "an open ticket has the same title: IN-5"))
             (is (nil? (:created @state)))))
         (testing "--allow-duplicate creates it"
-          (let [r (apply ticket root (concat args ["--allow-duplicate" "--apply" "--approved" "Create it"]))]
+          (let [r (apply ticket root (concat args ["--allow-duplicate" :write "--approved" "Create it"]))]
             (is (= 0 (:exit r)) (pr-str r))
             (is (some? (:created @state)))))
         (testing "a title that only contains another one is no duplicate"
@@ -210,7 +211,7 @@
               (is (= 0 exit) out)
               (is (str/includes? out line))
               (is (str/includes? out "ticket-update: granted")))
-            (let [r (ticket root "set" "IN-5" field value "--item" id "--apply")]
+            (let [r (ticket root "set" "IN-5" field value "--item" id :write)]
               (is (= 0 (:exit r)) (pr-str r))
               (is (str/includes? (:out r) (str "IN-5 " (name field)))))))
         (let [issue (get-in @state [:issues "IN-5"])]
@@ -223,13 +224,13 @@
                  (nth (:puts @state) 2))))
         (testing "the same value again is a no-op"
           (let [n (count (:puts @state))
-                {:keys [exit out]} (ticket root "set" "IN-5" "priority" "Highest" "--item" id "--apply")]
+                {:keys [exit out]} (ticket root "set" "IN-5" "priority" "Highest" "--item" id :write)]
             (is (= 0 exit))
             (is (str/includes? out "Nothing to do"))
             (is (= n (count (:puts @state))))))
         (testing "a first removal works after --"
           ;; Flags must come before --: td would append --root and --by after it.
-          (let [r (tu/run-cli "ticket" "set" "IN-5" "labels" "--item" id "--apply"
+          (let [r (tu/run-cli "ticket" "set" "IN-5" "labels" "--item" id
                               "--root" root "--by" "alice-1" "--" "-infra")]
             (is (= 0 (:exit r)) (pr-str r))
             (is (= ["ci"] (get-in @state [:issues "IN-5" :labels])))))
@@ -243,7 +244,7 @@
               (is (str/includes? (:err r) message) (:err r)))))
         (testing "a write the server ignores fails the read-back"
           (swap! state assoc :ignore-put true)
-          (let [r (ticket root "set" "IN-5" "priority" "Low" "--item" id "--apply")]
+          (let [r (ticket root "set" "IN-5" "priority" "Low" "--item" id :write)]
             (is (= 4 (:exit r)) (pr-str r))
             (is (str/includes? (:err r) "read-back did not show the set write for IN-5"))))))))
 
@@ -257,14 +258,14 @@
             (is (= 0 exit))
             (is (str/includes? out "IN-5 — Existing task\nLink: blocked-by IN-14 The blocker"))
             (is (str/includes? out "ticket-update: not granted")))
-          (is (= 1 (:exit (apply ticket root (concat args ["--apply"]))))))
+          (is (= 1 (:exit (apply ticket root (concat args [:write]))))))
         (testing "apply links in the right direction and reads it back"
-          (let [r (apply ticket root (concat args ["--apply" "--approved" "Link it"]))]
+          (let [r (apply ticket root (concat args [:write "--approved" "Link it"]))]
             (is (= 0 (:exit r)) (pr-str r))
             (is (str/includes? (:out r) "IN-5 links: blocked-by IN-14 The blocker"))
             (is (= [["Blocks" "IN-14" "IN-5"]] (:links @state)))))
         (testing "the same link again is a no-op"
-          (let [{:keys [exit out]} (apply ticket root (concat args ["--apply" "--approved" "Link it"]))]
+          (let [{:keys [exit out]} (apply ticket root (concat args [:write "--approved" "Link it"]))]
             (is (= 0 exit))
             (is (str/includes? out "Nothing to do"))
             (is (= 1 (count (:links @state))))))))))
@@ -274,13 +275,13 @@
     (fn [root state _]
       (testing "a task under an epic uses the Epic Link field"
         (let [r (ticket root "create" "--title" "DC task" "--text" "B" "--parent" "IN-3"
-                        "--apply" "--approved" "Create it")]
+                        :write "--approved" "Create it")]
           (is (= 0 (:exit r)) (pr-str r))
           (is (= "IN-3" (get-in @state [:created (keyword epic-field)])))
           (is (nil? (get-in @state [:created :parent])))))
       (testing "a sub-task uses parent"
         (let [r (ticket root "create" "--title" "DC sub" "--text" "B" "--type" "Sub-task"
-                        "--parent" "IN-5" "--apply" "--approved" "Create it")]
+                        "--parent" "IN-5" :write "--approved" "Create it")]
           (is (= 0 (:exit r)) (pr-str r))
           (is (= {:key "IN-5"} (get-in @state [:created :parent])))))
       (testing "a task under a task is refused"
@@ -331,7 +332,7 @@
         (let [root (tu/make-ws {:config {:tickets {:adapter :github :repo "o/r" :base-url (:url srv)}}})
               args ["create" "--title" "Child" "--text" "Body" "--parent" "#1"]]
           (is (str/includes? (:out (apply ticket root args)) "Parent: o/r#1 Parent issue"))
-          (let [r (apply ticket root (concat args ["--apply" "--approved" "Create it"]))]
+          (let [r (apply ticket root (concat args [:write "--approved" "Create it"]))]
             (is (= 0 (:exit r)) (pr-str r))
             (is (= [1007] (:subs @state))))
           (let [r (ticket root "create" "--title" "Child" "--text" "Body" "--parent" "#404")]
@@ -362,6 +363,6 @@
                                                     :create {:project "p" :type "Task"}}}})
               args ["create" "--title" "Child" "--text" "Body" "--parent" "#12"]]
           (is (str/includes? (:out (apply ticket root args)) "Parent: #12 Parent task"))
-          (let [r (apply ticket root (concat args ["--apply" "--approved" "Create it"]))]
+          (let [r (apply ticket root (concat args [:write "--approved" "Create it"]))]
             (is (= 0 (:exit r)) (pr-str r))
             (is (= 12 (get-in @state [:created :parent_issue_id])))))))))
