@@ -91,7 +91,7 @@
      :phase-line (:phase-line it)
      :path (:path it)
      :added (:added it)
-     :related (:related it)
+     :related (item/related-entries (:related it))
      :waits-on (:waits it)
      :unmet-waits (mapv :id unmet)
      :ready (deps/ready? it lookup)

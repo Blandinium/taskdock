@@ -171,8 +171,14 @@
       :link (let [id (add! root "target")]
               {:r (apply run-cli "link" "--root" root id args) :id id}))))
 
-(defn- related-of [root id]
+(defn- related-of
+  "The Related entries of item id, as show --json gives them: a list."
+  [root id]
   (:related (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true)))
+
+(defn- related-line [root id]
+  (some #(when (str/starts-with? % "- **Related:**") %)
+        (str/split-lines (:out (run-cli "show" "--root" root id)))))
 
 (deftest add-and-link-check-related
   (doseq [cmd [:add :link]]
@@ -196,11 +202,11 @@
                         (is (str/includes? (:err r) msg) (str cmd " " (:err r)))))
               requests #(count @(:requests srv))]
           (testing (str cmd ": --related is text, kept whole, with no check")
-            (is (= "see thread, from Ann" (ok "--related" "see thread, from Ann")))
-            (is (= "T99" (ok "--related" "T99")) "id-shaped text with a known prefix")
-            (is (= "OPS9" (ok "--related" "OPS9")))
+            (is (= ["see thread, from Ann"] (ok "--related" "see thread, from Ann")))
+            (is (= ["T99"] (ok "--related" "T99")) "id-shaped text with a known prefix")
+            (is (= ["OPS9"] (ok "--related" "OPS9")))
             (let [before (requests)]
-              (is (= "PROJ-77" (ok "--related" "PROJ-77")) "ticket-shaped text, without -q")
+              (is (= ["PROJ-77"] (ok "--related" "PROJ-77")) "ticket-shaped text, without -q")
               (is (= before (requests)) "no server call")))
           (testing (str cmd ": --ticket and --mr are checked")
             (fails "not a ticket ref: not a ref" "--ticket" "not a ref")
@@ -208,24 +214,31 @@
             (fails "PROJ-77: no such ticket" "--ticket" "PROJ-77")
             (fails "server!99: no such merge request" "--mr" "server!99")
             (let [before (requests)]
-              (is (= "PROJ-77" (ok "--ticket" "PROJ-77" "-q")))
+              (is (= ["PROJ-77"] (ok "--ticket" "PROJ-77" "-q")))
               (is (= before (requests)) "-q makes no server call")))
           (testing (str cmd ": --related-item must name an item")
-            (is (= a (ok "--related-item" a)))
-            (is (= "T1" (ok "--related-item" "t001")) "a raw id is made canonical")
-            (is (= "OPS1" (ok "--related-item" "ops1")) "an item of a registered workspace")
+            (is (= [a] (ok "--related-item" a)))
+            (is (= ["T1"] (ok "--related-item" "t001")) "a raw id is made canonical")
+            (is (= ["OPS1"] (ok "--related-item" "ops1")) "an item of a registered workspace")
             (fails "no such item: T99" "--related-item" "T99")
             (fails "no such item: OPS9" "--related-item" "OPS9")
             (fails "no such item: what" "--related-item" "what"))
           (testing (str cmd ": one order, no duplicates")
-            (is (= "PROJ-1, server!12, T1, a, b"
+            (is (= ["PROJ-1" "server!12" "T1" "a, b"]
                    (ok "--related" "a, b" "--related-item" "T1" "--mr" "server!12" "--ticket" "PROJ-1"
                        "--ticket" "PROJ-1" "--related-item" "t1" "--related" "a, b"))))
           (testing (str cmd ": --ticket, --mr and --related-item take comma lists; --related does not")
-            (is (= "PROJ-1, server!12, T1, OPS1, x, y"
+            (is (= ["PROJ-1" "server!12" "T1" "OPS1" "x, y"]
                    (ok "--ticket" "PROJ-1, PROJ-1" "--mr" "server!12," "--related-item" "t1,ops1"
                        "--related" "x, y")))
             (fails "no such item: T99" "--related-item" "T1,T99"))
+          (testing (str cmd ": --related text with a comma is quoted, so it splits back whole")
+            (let [{:keys [r id]} (run "--related" "a, b" "--related" "c")]
+              (is (zero? (:exit r)) (:err r))
+              (is (= "- **Related:** \"a, b\", c" (related-line root id)))
+              (is (= ["a, b" "c"] (related-of root id)))))
+          (testing (str cmd ": --related text cannot hold a double quote")
+            (fails "--related text cannot hold a double quote: say \"hi\"" "--related" "say \"hi\""))
           (when (= cmd :add)
             (testing "a refused add uses up no id"
               (let [n (count (fs/list-dir (fs/path root "open")))]
@@ -234,14 +247,24 @@
                 (is (= n (count (fs/list-dir (fs/path root "open")))))
                 (is (str/ends-with? (str/trim (:out (:r (run)))) (str "T" (inc n) ".md"))))))
           (when (= cmd :link)
-            (testing "link adds to Related without duplicates, text with a comma included"
-              (let [id (add! root "z" "--ticket" "PROJ-1" "--related" "see thread, from Ann")]
-                (is (zero? (:exit (run-cli "link" "--root" root id "--ticket" "PROJ-1" "--related" "see thread, from Ann"
-                                           "--related" "see thread" "--related-item" "T1"))))
-                (is (= "PROJ-1, see thread, from Ann, T1" (related-of root id))))
+            (testing "link compares whole entries: it skips a present one with a message, not part of one"
+              (let [id (add! root "z" "--ticket" "PROJ-1" "--related" "see thread, from Ann")
+                    r (run-cli "link" "--root" root id "--ticket" "PROJ-1" "--related" "see thread, from Ann"
+                               "--related" "from Ann" "--related-item" "T1")]
+                (is (zero? (:exit r)) (:err r))
+                (is (= ["PROJ-1: already in Related" "see thread, from Ann: already in Related"]
+                       (str/split-lines (:err r)))
+                    "one message per skipped entry; from Ann is new")
+                (is (= ["PROJ-1" "see thread, from Ann" "T1" "from Ann"] (related-of root id)))))
+            (testing "link refuses an item that names itself"
+              (let [r (run-cli "link" "--root" root a "--related-item" (str/lower-case a))]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) (str "--related-item " a ": no item can name itself")) (:err r)))
+              (let [r (run-cli "link" "--root" root a "--related-item" (str "OPS1," a))]
+                (is (= 1 (:exit r)) "also in a comma list")))
               (let [r (run-cli "link" "--root" root a)]
                 (is (= 1 (:exit r)))
-                (is (str/includes? (:err r) "--related-item ID or --related TEXT") (:err r))))))))))
+                (is (str/includes? (:err r) "--related-item ID or --related TEXT") (:err r)))))))))
 
 (deftest add-and-link-keep-refs-they-cannot-check
   (doseq [cmd [:add :link]]
@@ -253,7 +276,7 @@
             {:keys [r id]} ((related-runner root pf cmd) "--ticket" "PROJ-1")]
         (is (zero? (:exit r)) (str cmd " " (:err r)))
         (is (str/includes? (:err r) "could not check PROJ-1") (str cmd))
-        (is (= "PROJ-1" (related-of root id)) (str cmd))))))
+        (is (= ["PROJ-1"] (related-of root id)) (str cmd))))))
 
 (deftest spawn-prints-commands
   (tu/with-isolated-config

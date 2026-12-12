@@ -224,7 +224,8 @@
   Tickets and MRs must match the adapter patterns and exist on the server (see
   check-refs-exist!). Item ids are made canonical and must name an item of this or a
   registered workspace (lk). --ticket, --mr and --related-item also take comma lists.
-  --related text is kept as given: no split, no check, no warning."
+  --related text is kept as given: no split, no check, no warning. It may hold commas but no
+  double quote, as item/render-related quotes text with a comma."
   [ctx ws lk opts]
   (let [tcfg (get-in ws [:config :tickets])
         hcfg (get-in ws [:config :git-host])
@@ -234,6 +235,7 @@
         texts (one-line-values! opts :related)]
     (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
     (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
+    (doseq [t texts] (when (str/includes? t "\"") (u/fail! u/exit-error (str "--related text cannot hold a double quote: " t))))
     (let [items (map (fn [r] [r (ids/canonical (config/prefix ws) r)]) raw-items)]
       (when-let [bad (seq (distinct (keep (fn [[r id]] (when-not (and id (lk id)) r)) items)))]
         (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
@@ -289,7 +291,7 @@
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (str/join ", " related)) "-")]
+                                ["Related" (or (not-empty (item/render-related related)) "-")]
                                 ["Waits on" (ids/render-list waits)]
                                 ["Resources" (if (seq resources) (str/join ", " resources) "none")]
                                 ["Needs from the user" (add-field-value needs "None known")]
@@ -867,19 +869,25 @@
 
 (defn add-related!
   "Append already checked entries to an item's Related field in one atomic rewrite. The current
-  value is kept as it is. An entry already in it is skipped; an entry can hold a comma
-  (--related text), so the check looks for the whole entry between separators."
+  value is kept as it is. An entry equal to a whole entry already in it is skipped
+  (item/related-entries splits the value). Returns the rewritten item, with :skipped, the
+  entries that were already there."
   [ws id entries]
-  (files/rewrite! ws id
-                  {:update (fn [doc]
-                             (let [cur (item/field doc "Related")
-                                   cur (when-not (u/no-value? cur) (str/trim cur))
-                                   has? (fn [v e] (and v (str/includes? (str ", " v ", ") (str ", " e ", "))))
-                                   v (reduce (fn [v e] (cond (has? v e) v
-                                                             (str/blank? v) e
-                                                             :else (str v ", " e)))
-                                             cur entries)]
-                               (item/set-field doc "Related" (or v "-") {:after "Added"})))}))
+  (let [skipped (volatile! [])
+        it (files/rewrite!
+            ws id
+            {:update (fn [doc]
+                       (let [cur (item/field doc "Related")
+                             present (set (item/related-entries cur))
+                             new (vec (distinct (remove present entries)))
+                             _ (vreset! skipped (vec (filter present entries)))
+                             cur (when-not (u/no-value? cur) (str/trim cur))
+                             add (not-empty (item/render-related new))
+                             v (cond (nil? add) cur
+                                     (str/blank? cur) add
+                                     :else (str cur ", " add))]
+                         (item/set-field doc "Related" (or v "-") {:after "Added"})))})]
+    (assoc it :skipped @skipped)))
 
 (defn link
   "Add tickets, merge requests, item ids and text to `Related:`, without duplicates, with the
@@ -888,13 +896,17 @@
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         {:keys [opts]} ctx
+        self? (some #(= id (ids/canonical (config/prefix ws) %))
+                    (u/split-lists (get opts :related-item)))
+        _ (when self? (u/fail! u/exit-error (str "--related-item " id ": no item can name itself")))
         entries (related-entries! ctx ws (lookup ctx ws (files/load-all ws)) opts)]
     (when (empty? entries)
       (u/fail! u/exit-error "give --ticket REF, --mr REF, --related-item ID or --related TEXT"))
-    (let [it (add-related! ws id entries)
-          v (item/field (:doc it) "Related")]
-      ;; Print the path like every changing command; --json keeps the new Related value.
-      {:text (:path it) :data {:id id :related v :path (:path it)}})))
+    (let [it (add-related! ws id entries)]
+      (doseq [e (:skipped it)] (u/warn! (str e ": already in Related")))
+      ;; Print the path like every changing command; --json has the Related entries as a list.
+      {:text (:path it)
+       :data {:id id :related (item/related-entries (item/field (:doc it) "Related")) :path (:path it)}})))
 
 (defn edit
   "Replace an open item's title, its prompt, or both, without changing its fields."

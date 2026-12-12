@@ -303,8 +303,10 @@
         (is (str/includes? (:err r) "cycle T1 -> T2 -> T1")))
       (run-cli "depend" "--root" root a "--off" b)
       (is (str/ends-with? (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--mr" "server!12" "--ticket" "PROJ-1")) "open/T1.md"))
-      (is (= "PROJ-1, server!12" (:related (json/parse-string (:out (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--json")) true)))
-          "no duplicates; --json keeps the new Related")
+      (let [r (run-cli "link" "--root" root a "--ticket" "PROJ-1" "--json")]
+        (is (= ["PROJ-1" "server!12"] (:related (json/parse-string (:out r) true)))
+            "no duplicates; --json has the Related entries as a list")
+        (is (str/includes? (:err r) "PROJ-1: already in Related") "a skipped entry gets a message"))
       (is (= 1 (:exit (run-cli "link" "--root" root a "--mr" "not a ref"))))
       (let [r (run-cli "next" "--root" root "-n" "5" "--skip-version" "9.1")]
         (is (= ["T1"] (map #(first (str/split % #"\s+")) (str/split-lines (:out r)))))

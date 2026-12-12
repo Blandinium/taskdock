@@ -193,7 +193,7 @@
     :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
                   :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
                   :related-item (many "ids of items of this or a registered workspace, for Related, comma list; repeatable")
-                  :related (many "any text for Related, kept as given, one entry per flag; repeatable")
+                  :related (many "any text for Related, one entry per flag, no double quote; repeatable")
                   :resources (many "resource names, comma list; repeatable")
                   :waits-on (many "ids that must be done or dropped first, comma list or ranges; repeatable")
                   :blocks (many "make these items wait on the new one, comma list or ranges; repeatable")
@@ -251,11 +251,11 @@
     :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
     :spec {:on (many "ids to wait on, comma list or ranges; repeatable") :off (many "ids to stop waiting on, comma list or ranges; repeatable")}}
    {:cmd ["link"] :max-args 1 :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
-    :desc "add tickets, MRs, items or text to the item's Related field; changes no ticket" :run cmd/link :id-arg true
+    :desc "add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket" :run cmd/link :id-arg true
     :spec {:ticket (many "ticket refs, comma list, checked on the server unless -q; repeatable")
            :mr (many "merge request refs, comma list, checked on the server unless -q; repeatable")
            :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
-           :related (many "any text, kept as given, one entry per flag; repeatable")}}
+           :related (many "any text, one entry per flag, no double quote; repeatable")}}
    {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
     :run cmd/set-field :id-arg true :spec {}}
    {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"

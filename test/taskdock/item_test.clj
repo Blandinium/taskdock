@@ -145,3 +145,16 @@
                  (item/fields d)))
           (is (= ["**Prompt:**" "x"] (item/field-bullets d "Done when")))
           (is (= "real prompt" (item/prompt d))))))))
+
+(deftest related-entries-split-back
+  (testing "render-related quotes an entry with a comma; related-entries splits it back whole"
+    (let [es ["PROJ-1" "see thread, from Ann" "T1" "from Ann"]]
+      (is (= "PROJ-1, \"see thread, from Ann\", T1, from Ann" (item/render-related es)))
+      (is (= es (item/related-entries (item/render-related es))))))
+  (testing "no value, blanks and spaces"
+    (is (= [] (item/related-entries "-")))
+    (is (= [] (item/related-entries nil)))
+    (is (= ["a" "b"] (item/related-entries " a ,, b ,")))
+    (is (= ["a, b"] (item/related-entries "\" a, b \""))))
+  (testing "a hand-written value without quotes splits on every comma"
+    (is (= ["see thread" "from Ann"] (item/related-entries "see thread, from Ann")))))

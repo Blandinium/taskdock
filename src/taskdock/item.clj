@@ -17,7 +17,8 @@
       > Fix the login page so that ...
 
   Nothing outside the header, the field lines and the prompt is interpreted; it is kept as is."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [taskdock.util :as u]))
 
 ;; Fields a person writes and the tool reads.
 (def builtin-fields ["Added" "Related" "Waits on" "Resources" "Needs from the user" "Done when"])
@@ -264,3 +265,33 @@
      :fields (fields doc)
      :extra (extra-fields doc)
      :prompt (prompt doc)}))
+
+;; ------------------------------------------------------------- Related
+
+(defn render-related
+  "The `Related` value for entries: joined with \", \"; an entry that holds a comma is put in
+  double quotes, so related-entries can split the value again. Entries never hold a double
+  quote (add and link refuse one)."
+  [entries]
+  (str/join ", " (map #(if (str/includes? % ",") (str "\"" % "\"") %) entries)))
+
+(defn related-entries
+  "The entries of a `Related` value, as render-related writes it: split on commas outside
+  double quotes, trimmed, the quotes around an entry taken off. No value (\"-\") gives []."
+  [v]
+  (if (u/no-value? v)
+    []
+    (let [[parts cur] (reduce (fn [[parts cur q?] c]
+                                (cond
+                                  (= c \") [parts (str cur c) (not q?)]
+                                  (and (= c \,) (not q?)) [(conj parts cur) "" q?]
+                                  :else [parts (str cur c) q?]))
+                              [[] "" false]
+                              v)]
+      (->> (conj parts cur)
+           (map str/trim)
+           (map #(if (and (> (count %) 1) (str/starts-with? % "\"") (str/ends-with? % "\""))
+                   (str/trim (subs % 1 (dec (count %))))
+                   %))
+           (remove str/blank?)
+           vec))))

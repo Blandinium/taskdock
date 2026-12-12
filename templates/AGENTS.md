@@ -136,8 +136,8 @@ shows a draft and writes nothing; `taskdock move ITEM --to NAME` moves it at onc
 
 `taskdock refs ITEM` shows the tickets and merge requests an item names, with their live state.
 Record new ones with `taskdock link ITEM --ticket REF --mr REF`; it refuses a ref the server
-does not know. `--related-item ID` adds an item id, `--related TEXT` any other text; `add` takes
-the same four flags. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
+does not know. `--related-item ID` adds an item id, `--related TEXT` any other text (no double
+quote); `add` takes the same four flags. `link` skips an entry that is already there, with a message. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
 only read.
 
 An item may name several tickets, and a ticket several items, so each `ticket` command names

@@ -453,11 +453,18 @@ the field line, several become indented bullets. Four repeatable flags fill the 
 in this order and without duplicates: `--ticket REF`, `--mr REF`, `--related-item ID` and
 `--related TEXT`. The first three also take comma lists (`--ticket PROJ-1,PROJ-2`); `--related`
 is one entry per flag. `link` takes the same flags, with the same checks.
+`link` compares whole entries: it skips an entry that is already in `Related` and prints a
+message for it on stderr. It refuses `--related-item` with the item's own id (no item can name
+itself).
 `add` checks them before it takes an id, so a refused `add` makes no item. A ticket or
 merge-request ref must have the right form; with a ticket system or git host configured (and
 without `-q`), a ref that the server says does not exist stops `add`, and a ref that cannot be
 checked gets a warning and is kept. `--related-item` must name an item of this or a registered
-workspace. `--related` text is kept as given, commas included, with no check.
+workspace. `--related` text is kept as given, commas included, with no check, but it cannot
+hold a double quote: taskdock puts text that holds a comma in double quotes
+(`Related: PROJ-1, "see thread, from Ann"`), so the line splits back into its entries.
+`show --json` and `link --json` give `related` as a list of entries. A comma outside double
+quotes separates entries, also in a `Related` line written by hand.
 
 ### Tickets and refs
 
@@ -658,7 +665,7 @@ taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [-
 | `--mr` | merge request refs for Related, comma list, checked on the server unless -q; repeatable |
 | `--needs` | input to ask the user for first; repeatable |
 | `--prompt-file` | file with the prompt, or - for stdin |
-| `--related` | any text for Related, kept as given, one entry per flag; repeatable |
+| `--related` | any text for Related, one entry per flag, no double quote; repeatable |
 | `--related-item` | ids of items of this or a registered workspace, for Related, comma list; repeatable |
 | `--resources` | resource names, comma list; repeatable |
 | `--ticket` | ticket refs for Related, comma list, checked on the server unless -q; repeatable |
@@ -870,7 +877,7 @@ taskdock depend ID --on IDS | --off IDS
 
 #### `link`
 
-Add tickets, MRs, items or text to the item's Related field; changes no ticket.
+Add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket.
 
 ```text
 taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
@@ -879,7 +886,7 @@ taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--relat
 | Flag | What it does |
 |---|---|
 | `--mr` | merge request refs, comma list, checked on the server unless -q; repeatable |
-| `--related` | any text, kept as given, one entry per flag; repeatable |
+| `--related` | any text, one entry per flag, no double quote; repeatable |
 | `--related-item` | ids of items of this or a registered workspace, comma list; repeatable |
 | `--ticket` | ticket refs, comma list, checked on the server unless -q; repeatable |
 
