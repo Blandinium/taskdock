@@ -463,8 +463,8 @@ checked gets a warning and is kept. `--related-item` must name an item of this o
 workspace. `--related` text is kept as given, commas included, with no check, but it cannot
 hold a double quote: taskdock puts text that holds a comma in double quotes
 (`Related: PROJ-1, "see thread, from Ann"`), so the line splits back into its entries.
-`show --json` and `link --json` give `related` as a list of entries. A comma outside double
-quotes separates entries, also in a `Related` line written by hand.
+With `--json`, `show`, `list`, `next` and `link` give `related` as a list of entries. A comma
+outside double quotes separates entries, also in a `Related` line written by hand.
 
 ### Tickets and refs
 
