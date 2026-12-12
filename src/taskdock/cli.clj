@@ -183,9 +183,12 @@
   (vec
    (concat
   [;; items: lifecycle
-   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--related R]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
     :desc "new open item with a fresh id" :run cmd/add
-    :spec (merge {:title (s "title, one line") :related (many "tickets, MRs, item ids, as comma lists; checked as link does; other text is kept with a warning; repeatable")
+    :spec (merge {:title (s "title, one line") :ticket (many "ticket ref for Related, checked on the server unless -q; repeatable")
+                  :mr (many "merge request ref for Related, checked on the server unless -q; repeatable")
+                  :related-item (many "id of an item of this or a registered workspace, for Related; repeatable")
+                  :related (many "any text for Related, kept as given, one entry per flag; repeatable")
                   :resources (s "comma list of resource names")
                   :waits-on (many "ids that must be done or dropped first")
                   :blocks (many "make these items wait on the new one")
@@ -236,9 +239,12 @@
    {:cmd ["depend"] :group "Items: content" :usage "depend ID --on IDS | --off IDS"
     :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
     :spec {:on (many "ids to wait on") :off (many "ids to stop waiting on")}}
-   {:cmd ["link"] :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]..."
-    :desc "add ticket and MR refs to Related" :run cmd/link :id-arg true
-    :spec {:ticket (many "ticket ref; repeatable") :mr (many "merge request ref; repeatable")}}
+   {:cmd ["link"] :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
+    :desc "add tickets, MRs, items or text to Related" :run cmd/link :id-arg true
+    :spec {:ticket (many "ticket ref, checked on the server unless -q; repeatable")
+           :mr (many "merge request ref, checked on the server unless -q; repeatable")
+           :related-item (many "id of an item of this or a registered workspace; repeatable")
+           :related (many "any text, kept as given, one entry per flag; repeatable")}}
    {:cmd ["set"] :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
     :run cmd/set-field :id-arg true :spec {}}
    {:cmd ["unset"] :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"

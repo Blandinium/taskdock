@@ -421,7 +421,7 @@
       (testing "a value with a line break is refused before the id is taken"
         ;; The parser ends a field's bullets at the first unindented line, so a second line
         ;; would hide the rest of that value and every repeated value after it.
-        (doseq [flag ["--needs" "--done" "--related"]]
+        (doseq [flag ["--needs" "--done" "--related" "--ticket" "--mr" "--related-item"]]
           (let [r (run-cli "add" "--root" root "--title" "multi" "--prompt-file" pf
                            flag "First\nsecond" flag "Third")]
             (is (= 1 (:exit r)) (str flag " " (:out r)))

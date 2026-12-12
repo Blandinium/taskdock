@@ -119,10 +119,10 @@
                   (pr-str {:tickets (assoc cfg :query {"project_id" "proj" "status_id" "open" "sort" "id"})}))
           pf (str (fs/path (fs/parent root) "p.txt"))
           _ (spit pf "prompt")
-          add (fn [t rel] (-> (run-cli "add" "--root" root "--title" t "--related" rel "--prompt-file" pf) :out str/trim
+          add (fn [t & refs] (-> (apply run-cli "add" "--root" root "--title" t "--prompt-file" pf refs) :out str/trim
                               fs/file-name str (str/replace #"\.md$" "")))
-          a1 (add "Fix login" (str "#" i1))
-          _a2 (add "Old" (str "#" i2))]
+          a1 (add "Fix login" "--ticket" (str "#" i1))
+          _a2 (add "Old" "--ticket" (str "#" i2))]
       (check! "cli refs"
               #(let [r (run-cli "refs" "--root" root a1)]
                  (expect! (zero? (:exit r)) (:err r))

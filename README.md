@@ -449,12 +449,14 @@ item reads them. You may edit an item's text by hand, but never move, rename or 
 by hand.
 
 On `add`, repeat `--needs` for each question and `--done` for each check: one value stays on
-the field line, several become indented bullets. Repeat `--related` for each reference, or give
-a comma list: the values share one `Related` line, separated by `, `, without duplicates. `add` checks them
-before it takes an id, so a refused `add` makes no item. A ticket or merge-request ref is checked
-as `link` checks it: with a ticket system or git host configured (and without `-q`), a ref that
-the server says does not exist stops `add`, and a ref that cannot be checked gets a warning and is
-kept. An item id of this or a registered workspace must exist. Other text is kept, with a warning.
+the field line, several become indented bullets. Four repeatable flags fill the `Related` line,
+one entry per flag, in this order and without duplicates: `--ticket REF`, `--mr REF`,
+`--related-item ID` and `--related TEXT`. `link` takes the same flags, with the same checks.
+`add` checks them before it takes an id, so a refused `add` makes no item. A ticket or
+merge-request ref must have the right form; with a ticket system or git host configured (and
+without `-q`), a ref that the server says does not exist stops `add`, and a ref that cannot be
+checked gets a warning and is kept. `--related-item` must name an item of this or a registered
+workspace. `--related` text is kept as given, commas included, with no check.
 
 ### Tickets and refs
 
@@ -638,7 +640,7 @@ Global flags work with every command, before, inside or after it:
 New open item with a fresh id.
 
 ```text
-taskdock add --title T [--related R]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
+taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R] [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
 ```
 
 | Flag | What it does |
@@ -647,10 +649,13 @@ taskdock add --title T [--related R]... [--resources R] [--waits-on IDS] [--bloc
 | `--done` | a check that tells the item is finished; repeatable |
 | `--field` | extra field NAME=VALUE; repeatable |
 | `--include` | append blocks/&lt;name>.md to the prompt; repeatable |
+| `--mr` | merge request ref for Related, checked on the server unless -q; repeatable |
 | `--needs` | input to ask the user for first; repeatable |
 | `--prompt-file` | file with the prompt, or - for stdin |
-| `--related` | tickets, MRs, item ids, as comma lists; checked as link does; other text is kept with a warning; repeatable |
+| `--related` | any text for Related, kept as given, one entry per flag; repeatable |
+| `--related-item` | id of an item of this or a registered workspace, for Related; repeatable |
 | `--resources` | comma list of resource names |
+| `--ticket` | ticket ref for Related, checked on the server unless -q; repeatable |
 | `--title` | title, one line |
 | `--waits-on` | ids that must be done or dropped first |
 
@@ -856,16 +861,18 @@ taskdock depend ID --on IDS | --off IDS
 
 #### `link`
 
-Add ticket and MR refs to Related.
+Add tickets, MRs, items or text to Related.
 
 ```text
-taskdock link ID [--ticket REF]... [--mr REF]...
+taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
 ```
 
 | Flag | What it does |
 |---|---|
-| `--mr` | merge request ref; repeatable |
-| `--ticket` | ticket ref; repeatable |
+| `--mr` | merge request ref, checked on the server unless -q; repeatable |
+| `--related` | any text, kept as given, one entry per flag; repeatable |
+| `--related-item` | id of an item of this or a registered workspace; repeatable |
+| `--ticket` | ticket ref, checked on the server unless -q; repeatable |
 
 #### `set`
 
@@ -1828,7 +1835,8 @@ A 401 means a bad token (on Jira Cloud also check the email); a 403 means the to
 ### Refs in items
 
 An item names tickets and merge requests in its title and fields, usually `Related` (`taskdock
-link ID --ticket REF --mr REF` adds them there). The prompt is not searched: it often mentions
+link ID --ticket REF --mr REF` adds them there; `--related-item ID` and `--related TEXT` add
+item ids and free text). The prompt is not searched: it often mentions
 tickets only as background. `link` checks that each ref has the right form, and asks the
 server: a ref it does not know exits 1; a ref it cannot check (server down, no rights) is kept,
 with a warning. With `-q` it asks no server.

@@ -185,10 +185,10 @@
                            :git-host hcfg}))
           pf (str (fs/path (fs/parent root) "p.txt"))
           _ (spit pf "prompt")
-          add (fn [t rel] (-> (run-cli "add" "--root" root "--title" t "--related" rel "--prompt-file" pf) :out str/trim
+          add (fn [t & refs] (-> (apply run-cli "add" "--root" root "--title" t "--prompt-file" pf refs) :out str/trim
                               fs/file-name str (str/replace #"\.md$" "")))
-          a1 (add "Fix login" (str (ref i1) ", server!" m-merged))
-          a2 (add "Speed up" (str "server!" m-open))]
+          a1 (add "Fix login" "--ticket" (ref i1) "--mr" (str "server!" m-merged))
+          a2 (add "Speed up" "--mr" (str "server!" m-open))]
       (check! "cli refs"
               #(let [out (:out (run-cli "refs" "--root" root a1))]
                  (expect! (re-find #"grp/app#\d+\s+ticket\s+opened\s+Login fails" out) out)

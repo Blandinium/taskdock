@@ -217,29 +217,26 @@
       (when (and (:host e) (seq ms))
         (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))))
 
-(defn- sort-related!
-  "The --related values of `add`, split as comma lists, as {:refs :tickets :mrs}. Each entry is
-  a ticket ref, a merge-request ref, an item id of this or a registered workspace, or other
-  text. Exit 1 on an item id that does not exist. Other text gets a warning and is kept."
-  [ctx ws lk values]
-  (let [ucfg (or (:user-config ctx) {})
-        tcfg (get-in ws [:config :tickets])
+(defn- related-entries!
+  "The checked `Related` entries from the flags of `add` and `link`, or exit 1. Order:
+  --ticket, --mr, --related-item, --related, each in the order given, without duplicates.
+  Tickets and MRs must match the adapter patterns and exist on the server (see
+  check-refs-exist!). Item ids are made canonical and must name an item of this or a
+  registered workspace (lk). --related text is kept as given: no split, no check, no warning."
+  [ctx ws lk opts]
+  (let [tcfg (get-in ws [:config :tickets])
         hcfg (get-in ws [:config :git-host])
-        entry (fn [e]
-                (let [{:keys [id prefix]} (ids/parse-key e)]
-                  (cond
-                    (tickets/valid-ref? tcfg e) {:ref e :ticket e}
-                    (githost/valid-ref? hcfg e) {:ref e :mr e}
-                    (and id (wss/known-prefix? ws ucfg prefix)) {:ref id :item id}
-                    :else {:ref e :text e})))
-        es (mapv entry (mapcat u/split-list values))]
-    (when-let [bad (seq (distinct (remove (comp some? lk) (keep :item es))))]
-      (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
-    (doseq [t (distinct (keep :text es))]
-      (u/warn! (str "warning: not a ticket, merge request or item id, kept as text: " t)))
-    {:refs (vec (distinct (map :ref es)))
-     :tickets (vec (distinct (keep :ticket es)))
-     :mrs (vec (distinct (keep :mr es)))}))
+        ts (one-line-values! opts :ticket)
+        ms (one-line-values! opts :mr)
+        raw-items (one-line-values! opts :related-item)
+        texts (one-line-values! opts :related)]
+    (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
+    (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
+    (let [items (map (fn [r] [r (ids/canonical (config/prefix ws) r)]) raw-items)]
+      (when-let [bad (seq (distinct (keep (fn [[r id]] (when-not (and id (lk id)) r)) items)))]
+        (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
+      (check-refs-exist! ctx ws (distinct ts) (distinct ms))
+      (vec (distinct (concat ts ms (map second items) texts))))))
 
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
@@ -280,9 +277,8 @@
         def-names (set (map (comp str/lower-case :name) (field-defs ws)))
         extra (concat from-defs (remove #(def-names (str/lower-case (first %))) given))
         prompt (read-prompt opts ws)
-        ;; --related: refs are checked as `link` checks them, before the id is taken.
-        related (sort-related! ctx ws lk (one-line-values! opts :related))
-        _ (check-refs-exist! ctx ws (:tickets related) (:mrs related))
+        ;; Related: every check runs before the id is taken, as `link` runs them.
+        related (related-entries! ctx ws lk opts)
         needs (one-line-values! opts :needs)
         done (one-line-values! opts :done)
         ;; Only now take the id: every check above has passed.
@@ -290,7 +286,7 @@
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (str/join ", " (:refs related))) "-")]
+                                ["Related" (or (not-empty (str/join ", " related)) "-")]
                                 ["Waits on" (ids/render-list waits)]
                                 ["Resources" (if (seq resources) (str/join ", " resources) "none")]
                                 ["Needs from the user" (add-field-value needs "None known")]
@@ -839,33 +835,32 @@
     {:text (:path it) :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
 
 (defn add-related!
-  "Append already verified refs to an item's Related field in one atomic rewrite."
-  [ws id refs]
+  "Append already checked entries to an item's Related field in one atomic rewrite. The current
+  value is kept as it is. An entry already in it is skipped; an entry can hold a comma
+  (--related text), so the check looks for the whole entry between separators."
+  [ws id entries]
   (files/rewrite! ws id
                   {:update (fn [doc]
                              (let [cur (item/field doc "Related")
-                                   refs (distinct (concat (when-not (u/no-value? cur)
-                                                           (u/split-list cur))
-                                                         refs))]
-                               (item/set-field doc "Related" (str/join ", " refs)
-                                               {:after "Added"})))}))
+                                   cur (when-not (u/no-value? cur) (str/trim cur))
+                                   has? (fn [v e] (and v (str/includes? (str ", " v ", ") (str ", " e ", "))))
+                                   v (reduce (fn [v e] (cond (has? v e) v
+                                                             (str/blank? v) e
+                                                             :else (str v ", " e)))
+                                             cur entries)]
+                               (item/set-field doc "Related" (or v "-") {:after "Added"})))}))
 
 (defn link
-  "Add ticket and merge-request refs to `Related:`, without duplicates. Refs are checked
-  against the workspace's adapter patterns."
+  "Add tickets, merge requests, item ids and text to `Related:`, without duplicates, with the
+  same checks as `add` (see related-entries!)."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         {:keys [opts]} ctx
-        tcfg (get-in ws [:config :tickets])
-        hcfg (get-in ws [:config :git-host])
-        ts (map str/trim (:ticket opts))
-        ms (map str/trim (:mr opts))]
-    (when (and (empty? ts) (empty? ms)) (u/fail! u/exit-error "give --ticket REF or --mr REF"))
-    (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
-    (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
-    (check-refs-exist! ctx ws ts ms)
-    (let [it (add-related! ws id (concat ts ms))
+        entries (related-entries! ctx ws (lookup ctx ws (files/load-all ws)) opts)]
+    (when (empty? entries)
+      (u/fail! u/exit-error "give --ticket REF, --mr REF, --related-item ID or --related TEXT"))
+    (let [it (add-related! ws id entries)
           v (item/field (:doc it) "Related")]
       ;; Print the path like every changing command; --json keeps the new Related value.
       {:text (:path it) :data {:id id :related v :path (:path it)}})))

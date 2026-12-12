@@ -134,7 +134,8 @@ shows a draft and writes nothing; `taskdock move ITEM --to NAME` moves it at onc
 
 `taskdock refs ITEM` shows the tickets and merge requests an item names, with their live state.
 Record new ones with `taskdock link ITEM --ticket REF --mr REF`; it refuses a ref the server
-does not know. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
+does not know. `--related-item ID` adds an item id, `--related TEXT` any other text; `add` takes
+the same four flags. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
 only read.
 
 An item may name several tickets, and a ticket several items, so each `ticket` command names
@@ -253,9 +254,10 @@ taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
 taskdock done ID --result T       taskdock drop ID --result T
 taskdock block ID --reason T      taskdock unblock ID      taskdock release ID
-taskdock add --title T --prompt-file F [--resources R] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
+taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
-taskdock depend ID --on IDS | --off IDS     taskdock link ID --ticket REF --mr REF
+taskdock depend ID --on IDS | --off IDS
+taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
 taskdock move draft ID --to WORKSPACE    taskdock move ID --to WORKSPACE
 taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
