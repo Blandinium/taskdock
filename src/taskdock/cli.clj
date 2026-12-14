@@ -80,12 +80,13 @@
 ;; :spec and the plan; only the write adds --approved. See taskdock.tickets.write for why a
 ;; draft has its own command rather than a flag.
 (def ^:private ticket-verbs
-  [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
+  [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
     :write-desc "create a ticket"
     :spec (merge ticket-text-spec
                  {:title (s "ticket title") :project (s "project") :type (s "ticket type")
                   :label (many "labels, comma list; repeatable")
+                  :component (many "components, comma list; repeatable (Jira)")
                   :mention (many "related ticket refs, named in the description, comma list; repeatable")
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
                   :link (many "typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item")
@@ -109,8 +110,8 @@
     :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}
    {:verb "set" :max-args 3 :args "REF FIELD VALUE"
     :what "a field change" :draft ticket-write/draft-set :write ticket-write/set-field
-    :write-desc (str "change a ticket's parent, priority, labels or fix-versions (Jira); labels and "
-                     "fix-versions take +x,-y (start with + or put -- before a first -y)")
+    :write-desc (str "change a ticket's parent, priority, labels, fix-versions or component (Jira); "
+                     "labels, fix-versions and component take +x,-y (start with + or put -- before a first -y)")
     :spec {}}
    {:verb "link" :max-args 2 :args "REF TYPE:REF"
     :what "a new ticket link" :draft ticket-write/draft-link :write ticket-write/link

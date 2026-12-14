@@ -1,5 +1,5 @@
 (ns taskdock.jira-fields-test
-  "Jira parent, priority, assignee, typed links and the duplicate check on create, and `ticket set`
+  "Jira parent, priority, assignee, components, typed links and the duplicate check on create, and `ticket set`
   and `ticket link` on an existing ticket, against a fake Jira that keeps its issues in an atom.
   Also: the adapters that refuse these options, and the GitHub and Redmine parent."
   (:require [clojure.string :as str]
@@ -30,7 +30,7 @@
   {"IN-2" {:summary "Ops" :issuetype {:name "Epic"}}
    "IN-3" {:summary "CI" :issuetype {:name "Epic"}}
    "IN-5" {:summary "Existing task" :issuetype {:name "Task"} :parent {:key "IN-2"}
-           :priority {:name "Medium"} :labels ["old"] :fixVersions []
+           :priority {:name "Medium"} :labels ["old"] :fixVersions [] :components [{:name "Legacy"}]
            :status {:name "To Do" :statusCategory {:key "new"}}}
    "IN-14" {:summary "The blocker" :issuetype {:name "Task"}}
    "IN-28" {:summary "The blocked one" :issuetype {:name "Task"}}})
@@ -56,7 +56,9 @@
                (cond-> (merge issue fields)
                  (:labels update) (clojure.core/update :labels ops (:labels update) identity)
                  (:fixVersions update)
-                 (clojure.core/update :fixVersions ops (:fixVersions update) #(select-keys % [:name]))))))))
+                 (clojure.core/update :fixVersions ops (:fixVersions update) #(select-keys % [:name]))
+                 (:components update)
+                 (clojure.core/update :components ops (:components update) #(select-keys % [:name]))))))))
 
 (defn- handler
   "A fake Jira, Cloud (api 3) or Data Center (api 2) after the uri."
@@ -82,7 +84,7 @@
             f (:fields json)
             assignee (:assignee f)]
         (swap! state assoc-in [:issues k]
-               (cond-> (select-keys f [:summary :priority :labels :parent (keyword epic-field)])
+               (cond-> (select-keys f [:summary :priority :labels :components :parent (keyword epic-field)])
                  assignee (assoc :assignee (assoc assignee :displayName "Bob Lead"))))
         (swap! state assoc :created f)
         [201 {:key k}])
@@ -108,6 +110,9 @@
 
       (= path "/project/IN/versions")
       [200 [{:name "1.0"} {:name "2.0"}]]
+
+      (= path "/project/IN/components")
+      [200 [{:id "1" :name "Backend"} {:id "2" :name "Integration"} {:id "3" :name "Legacy"}]]
 
       (= path "/issueLinkType")
       [200 {:issueLinkTypes [{:name "Blocks" :inward "is blocked by" :outward "blocks"}
@@ -162,6 +167,40 @@
                     {:type {:name "Blocks"} :inwardIssue {:key "IN-14"}}]
                    (get-in @state [:issues "IN-100" :issuelinks])))))))))
 
+(deftest create-with-components
+  (with-jira :cloud
+    (fn [root state _]
+      (let [args ["create" "--title" "Bug" "--text" "B" "--component" "backend,INTEGRATION"
+                  "--component" "Backend"]]
+        (testing "the draft shows the components as Jira names them, once each"
+          (let [{:keys [exit out]} (apply ticket root args)]
+            (is (= 0 exit) out)
+            (is (str/includes? out "Components: Backend, Integration"))
+            (is (nil? (:created @state)))))
+        (testing "apply sends them and reads them back"
+          (let [r (apply ticket root (concat args [:write "--approved" "Create it"]))]
+            (is (= 0 (:exit r)) (pr-str r))
+            (is (= [{:name "Backend"} {:name "Integration"}] (get-in @state [:created :components])))))
+        (testing "an unknown name is refused with the known names"
+          (let [r (ticket root "create" "--title" "T" "--text" "B" "--component" "Frontend")]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "unknown component in IN: Frontend; components: Backend, Integration, Legacy")
+                (:err r))))
+        (testing "without the flag, no components"
+          (is (not (str/includes? (:out (ticket root "create" "--title" "T" "--text" "B")) "Components:"))))))))
+
+(deftest create-takes-default-components-from-config
+  (tu/with-isolated-config
+    (let [state (atom {:issues (issues) :next 99})]
+      (tu/with-fake-server [srv #(handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv) :deployment :cloud
+                                                    :create {:project "IN" :type "Task"
+                                                             :components ["Integration"]}}}})]
+          (is (str/includes? (:out (ticket root "create" "--title" "T" "--text" "B"))
+                             "Components: Integration"))
+          (is (str/includes? (:out (ticket root "create" "--title" "T" "--text" "B" "--component" "Legacy"))
+                             "Components: Legacy")))))))
+
 (deftest create-checks-its-values
   (with-jira :cloud
     (fn [root state _]
@@ -205,7 +244,8 @@
                 [["parent" "IN-3" "Parent: IN-2 Ops -> IN-3 CI" #(get-in % [:parent :key])]
                  ["priority" "highest" "Priority: Medium -> Highest" #(get-in % [:priority :name])]
                  ["labels" "+ci,-old,+infra" "Labels: old -> ci, infra" :labels]
-                 ["fix-versions" "+2.0" "Fix versions: none -> 2.0" #(mapv :name (:fixVersions %))]]]
+                 ["fix-versions" "+2.0" "Fix versions: none -> 2.0" #(mapv :name (:fixVersions %))]
+                 ["component" "+backend,-Legacy" "Components: Legacy -> Backend" #(mapv :name (:components %))]]]
           (testing field
             (let [{:keys [exit out]} (ticket root "set" "IN-5" field value "--item" id)]
               (is (= 0 exit) out)
@@ -218,7 +258,8 @@
           (is (= {:key "IN-3"} (:parent issue)))
           (is (= "Highest" (get-in issue [:priority :name])))
           (is (= ["ci" "infra"] (:labels issue)))
-          (is (= [{:name "2.0"}] (:fixVersions issue))))
+          (is (= [{:name "2.0"}] (:fixVersions issue)))
+          (is (= [{:name "Backend"}] (:components issue))))
         (testing "labels send only the changes"
           (is (= {:update {:labels [{:add "ci"} {:add "infra"} {:remove "old"}]}}
                  (nth (:puts @state) 2))))
@@ -236,6 +277,7 @@
             (is (= ["ci"] (get-in @state [:issues "IN-5" :labels])))))
         (testing "bad values"
           (doseq [[args message] [[["fix-versions" "+9.9"] "unknown version in IN: 9.9; versions: 1.0, 2.0"]
+                                  [["component" "+Frontend"] "unknown component in IN: Frontend; components: Backend, Integration, Legacy"]
                                   [["colour" "red"] "ticket set changes one of"]
                                   [["parent" "IN-404"] "Jira ticket not found: IN-404"]
                                   [["labels" "+"] "give names to add"]]]
@@ -295,15 +337,26 @@
                             [{:adapter :github :repo "o/r"} ["--priority" "High"]]
                             [{:adapter :github :repo "o/r"} ["--link" "blocks:#2"]]
                             [{:adapter :redmine :base-url "http://127.0.0.1:1" :create {:project "p"}}
-                             ["--assignee" "bob"]]]]
+                             ["--assignee" "bob"]]
+                            [{:adapter :github :repo "o/r"} ["--component" "Backend"]]
+                            [{:adapter :gitlab :base-url "http://127.0.0.1:1" :project "g/p"} ["--component" "Backend"]]
+                            [{:adapter :redmine :base-url "http://127.0.0.1:1" :create {:project "p"}}
+                             ["--component" "Backend"]]]]
       (let [root (tu/make-ws {:config {:tickets tickets}})
             r (apply ticket root "create" "--title" "T" "--text" "B" flag)]
         (is (= 1 (:exit r)) (pr-str [tickets flag]))
         (is (str/includes? (:err r) (str (first flag) " is unavailable for this ticket system")))))
-    (let [root (tu/make-ws {:config {:tickets {:adapter :github :repo "o/r"}}})
-          r (ticket root "set" "o/r#1" "priority" "High")]
+    (let [root (tu/make-ws {:config {:tickets {:adapter :github :repo "o/r"
+                                               :create {:components ["Backend"]}}}})
+          r (ticket root "create" "--title" "T" "--text" "B")]
       (is (= 1 (:exit r)))
-      (is (str/includes? (:err r) "ticket set is not available for this ticket system")))))
+      (is (str/includes? (:err r) ":tickets :create :components in the config is unavailable for this ticket system")
+          (:err r)))
+    (let [root (tu/make-ws {:config {:tickets {:adapter :github :repo "o/r"}}})]
+      (doseq [[field value] [["priority" "High"] ["component" "+Backend"]]]
+        (let [r (ticket root "set" "o/r#1" field value)]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "ticket set is not available for this ticket system")))))))
 
 (defn- github-handler [state {:keys [uri method json]}]
   (cond

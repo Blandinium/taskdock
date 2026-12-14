@@ -155,7 +155,7 @@ taskdock ticket draft assign REF USER --note "..." --item ITEM     # hand the re
 taskdock ticket draft status REF STATUS --item ITEM                # finished: then post the Result
 taskdock ticket draft note REF --text-file F --item ITEM
 taskdock ticket draft edit REF --text-file F --item ITEM           # the description is out of date
-taskdock ticket draft set REF priority High --item ITEM           # also parent, labels +a,-b, fix-versions
+taskdock ticket draft set REF priority High --item ITEM           # also parent, labels +a,-b, fix-versions, component
 taskdock ticket draft link REF blocked-by:OTHER --item ITEM        # also blocks:REF, relates:REF
 taskdock ticket note REF --text-file F --item ITEM                 # the write, same arguments
 ```

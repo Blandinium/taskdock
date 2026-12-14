@@ -40,10 +40,11 @@
 (def set-fields
   "The fields `ticket set` changes, by the names it takes (case is ignored)."
   {"parent" :parent "priority" :priority "labels" :labels
-   "fix-versions" :fix-versions "fixversions" :fix-versions})
+   "fix-versions" :fix-versions "fixversions" :fix-versions
+   "component" :components "components" :components})
 
 (defn- parse-changes
-  "A labels or fixVersions value: a comma list in which `+x` or `x` adds x and `-x` removes it.
+  "A labels, fixVersions or components value: a comma list in which `+x` or `x` adds x and `-x` removes it.
   -> {:add [...] :remove [...]}."
   [value]
   (let [entries (remove str/blank? (map str/trim (str/split (str value) #",")))
@@ -64,20 +65,21 @@
         field (get set-fields (str/lower-case field-name))
         value (cmd/arg! ctx 2 "VALUE")]
     (when-not field
-      (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions; got: "
+      (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions, component; got: "
                                  field-name)))
     (cond-> {:field field}
-      (#{:labels :fix-versions} field) (assoc :changes (parse-changes value))
+      (#{:labels :fix-versions :components} field) (assoc :changes (parse-changes value))
       (= :parent field) (assoc :value (check-ref! tcfg (str/trim value)))
       (= :priority field) (assoc :value (str/trim value)))))
 
 (defn- request [ctx tcfg op]
   (if (= :create op)
-    (let [{:keys [project type labels]} (:create tcfg)
+    (let [{:keys [project type labels components]} (:create tcfg)
           opts (:opts ctx)
           project (or (:project opts) project (:repo tcfg) (:project tcfg))
           type (or (:type opts) type)
           mentions (mapv #(check-ref! tcfg %) (u/split-lists (:mention opts)))
+          components (or (not-empty (u/split-lists (:component opts))) (not-empty (vec components)))
           text (writes/text-input! ctx)]
       (when (str/blank? project)
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
@@ -88,6 +90,7 @@
                :text (if (seq mentions)
                        (str text "\n\nRelated: " (str/join ", " mentions))
                        text)}
+        components (assoc :components components)
         (contains? opts :parent) (assoc :parent (check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
         (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (u/split-lists (:link opts))))
         (contains? opts :priority) (assoc :priority (str/trim (cmd/opt! ctx :priority)))
@@ -107,12 +110,16 @@
 
 ;; The create options that only some adapters support; an adapter lists its own in :create-opts.
 (def ^:private create-opts {:parent "--parent" :links "--link" :priority "--priority"
-                            :assignee "--assignee"})
+                            :assignee "--assignee" :components "--component"})
 
-(defn- check-create-opts! [adapter req]
+(defn- check-create-opts! [adapter req opts]
   (doseq [[k flag] create-opts]
     (when (and (contains? req k) (not (contains? (:create-opts adapter #{}) k)))
-      (u/fail! u/exit-error (str flag " is unavailable for this ticket system")))))
+      (u/fail! u/exit-error
+               (str (if (and (= :components k) (not (seq (:component opts))))
+                      ":tickets :create :components in the config"
+                      flag)
+                    " is unavailable for this ticket system")))))
 
 (defn- gate-checks [ws adapter it ref required approved]
   (let [env {:tcfg (get-in ws [:config :tickets]) :tickets adapter}
@@ -126,6 +133,7 @@
 (defn- audit-change [plan]
   (case (:op plan)
     :create (cond-> (select-keys plan [:op :title])
+              (seq (:components plan)) (assoc :components (:components plan))
               (:parent plan) (assoc :parent (:parent plan))
               (seq (:links plan)) (assoc :links (mapv #(select-keys % [:kind :ref]) (:links plan))))
     :note {:op :note :first-line (or (first (str/split-lines (:text plan))) "")}
@@ -160,20 +168,22 @@
   (if (nil? value) "none" (str value)))
 
 (def ^:private field-label
-  {:parent "Parent" :priority "Priority" :labels "Labels" :fix-versions "Fix versions"})
+  {:parent "Parent" :priority "Priority" :labels "Labels" :fix-versions "Fix versions"
+   :components "Components"})
 
 (defn- link-line [{:keys [kind ref title]}]
   (str kind " " ref (when title (str " " title))))
 
 (defn- create-details
   "The draft of a new ticket: each field it sets, then the description."
-  [{:keys [title project type labels parent parent-title priority assignee assignee-display links
+  [{:keys [title project type labels components parent parent-title priority assignee assignee-display links
            duplicates text] :as plan}]
   (str "Create: " title "\nProject: " project
        "\nType: " (display type)
        ;; An adapter without labels (Redmine) leaves :labels out of its plan; so does the draft.
        (when (contains? plan :labels)
          (str "\nLabels: " (display (not-empty (str/join ", " labels)))))
+       (when (seq components) (str "\nComponents: " (str/join ", " components)))
        (when parent (str "\nParent: " parent (when parent-title (str " " parent-title))))
        (when priority (str "\nPriority: " priority))
        (when (contains? plan :assignee) (str "\nAssignee: " (display (or assignee-display assignee))))
@@ -216,7 +226,7 @@
                                                         :else "not granted")))
                                            checks)))))
      :data {:draft (not noop?) :no-op (boolean noop?) :changes
-            (mapv #(select-keys % [:op :ref :title :text :project :type :labels :before :after
+            (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display
                                    :links :duplicates :field])
@@ -274,7 +284,7 @@
         _ (when-not (contains? (:ops adapter #{:create :note :status :assign}) op)
             (u/fail! u/exit-error (str "ticket " (name op)
                                        " is not available for this ticket system")))
-        _ (when (= :create op) (check-create-opts! adapter req))
+        _ (when (= :create op) (check-create-opts! adapter req opts))
         plan ((:plan-write adapter) req)
         ;; Refuse a duplicate before the gates: a granted gate must not create it either.
         _ (when (and (= :write mode) (seq (:duplicates plan)) (not (:allow-duplicate opts)))
@@ -305,7 +315,7 @@
 (defn assign "Change a ticket's assignee." [ctx]
   (run-write ctx :assign :write))
 
-(defn set-field "Change one field of a ticket: parent, priority, labels or fixVersions."
+(defn set-field "Change one field of a ticket: parent, priority, labels, fixVersions or components."
   [ctx]
   (run-write ctx :set :write))
 

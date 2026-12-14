@@ -1289,13 +1289,14 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
+taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
+| `--component` | components, comma list; repeatable (Jira) |
 | `--item` | item whose grants the draft checks |
 | `--label` | labels, comma list; repeatable |
 | `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
@@ -1394,7 +1395,7 @@ taskdock ticket draft link REF TYPE:REF [--item ID]
 Create a ticket; checks the gates first.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1402,6 +1403,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
+| `--component` | components, comma list; repeatable (Jira) |
 | `--item` | item for grants and audit |
 | `--label` | labels, comma list; repeatable |
 | `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
@@ -1475,7 +1477,7 @@ taskdock ticket assign REF USER [--note T] [--item ID] [--approved WORDS]
 
 #### `ticket set`
 
-Change a ticket's parent, priority, labels or fix-versions (Jira); labels and fix-versions take +x,-y (start with + or put -- before a first -y); checks the gates first.
+Change a ticket's parent, priority, labels, fix-versions or component (Jira); labels, fix-versions and component take +x,-y (start with + or put -- before a first -y); checks the gates first.
 
 ```text
 taskdock ticket set REF FIELD VALUE [--item ID] [--approved WORDS]
@@ -1785,7 +1787,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:repo` | GitHub: the `owner/repo` a bare `#12` points to |
 | `:project` | GitLab: the `group/project` a bare `#12` points to |
 | `:in-progress-statuses` | Redmine: the statuses that count as in progress |
-| `:create` | defaults for `ticket create`: `{:project "PROJ" :type "Task" :labels ["from-taskdock"]}` |
+| `:create` | defaults for `ticket create`: `{:project "PROJ" :type "Task" :labels ["from-taskdock"]}`; Jira also `:components ["Backend"]` |
 | `:statuses` | short names for `ticket status`: `{"wip" "In Progress"}` |
 | `:resolutions` | Jira: the resolution to set per target status, `{"Done" "Done"}` |
 | `:status-labels` | GitHub, GitLab: labels that stand for statuses, `["in progress" "blocked"]` |
@@ -1986,7 +1988,9 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   by display name or email. An alias in `:users` may also hold a username (Data Center) or an
   accountId (Cloud), which match exactly.
 - **Create.** `--project` is the project key. `--type` is the issue type (`Task`, `Bug`), and it
-  is required. `--label` sets labels.
+  is required. `--label` sets labels. `--component` sets components (default:
+  `:create :components`); taskdock checks each name against the project's components and exits
+  1 with the known names when one is unknown. The draft shows `Components: ...`.
 - **Create options.** `--parent REF` puts the new issue under REF; the draft shows
   `Parent: KEY summary`. Cloud uses the `parent` field in every project type; Data Center uses
   `parent` for a sub-task and the Epic Link field under an epic (not tested against a live Data
@@ -1994,9 +1998,10 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   `me` or `none`. `--link TYPE:REF` (`blocks`, `blocked-by`, `relates`) links the new issue.
   Before a create, taskdock searches the project for an open issue with the same summary; the
   draft lists it and the write refuses unless `--allow-duplicate`.
-- **Set.** `ticket set REF FIELD VALUE` changes `parent`, `priority`, `labels` or
-  `fix-versions`. Labels and fix versions take `+x,-y` (a bare name adds); put `--` before a
-  value that starts with `-`. It needs `ticket-update`, and reads the value back.
+- **Set.** `ticket set REF FIELD VALUE` changes `parent`, `priority`, `labels`,
+  `fix-versions` or `component`. Labels, fix versions and components take `+x,-y` (a bare name
+  adds); put `--` before a value that starts with `-`. A version or component to add must exist
+  in the project. It needs `ticket-update`, and reads the value back.
 - **Link.** `ticket link REF TYPE:REF` adds a typed link and reads it back in its direction. It
   needs `ticket-update`. A link that is already there is a no-op.
 - **Text.** Data Center gets the text of `create`, `edit` and `note` as it is (wiki markup).

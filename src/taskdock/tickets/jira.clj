@@ -447,7 +447,7 @@
       text? (assoc :after-text (shown-text cfg doc) :jira-description doc)
       (not (or title? text?)) (assoc :noop? true))))
 
-;; ---- Parent, priority, labels, fix versions, links and duplicates ----
+;; ---- Parent, priority, labels, fix versions, components, links and duplicates ----
 
 (defn- raw-issue!
   "One raw issue with the fields fs, failing with exit 1 if Jira says it does not exist."
@@ -518,6 +518,25 @@
   [cfg c project]
   (mapv :name (http/json! c {:path (str (api cfg) "/project/" (http/enc project) "/versions")})))
 
+(defn- project-components
+  "All component names of project. Cloud (API 3) and Data Center (API 2) both return a list."
+  [cfg c project]
+  (mapv :name (http/json! c {:path (str (api cfg) "/project/" (http/enc project) "/components")})))
+
+(defn- known-name
+  "The name in known that matches wanted without case, or exit 1 with the known names. what is
+  the singular and plural noun for the message, e.g. [\"version\" \"versions\"]."
+  [[one many] project known wanted]
+  (or (some #(when (= (str/lower-case wanted) (str/lower-case %)) %) known)
+      (u/fail! u/exit-error (str "unknown " one " in " project ": " wanted
+                                 "; " many ": " (or (not-empty (str/join ", " known)) "none")))))
+
+(defn- plan-components
+  "The component names as project has them, without repeats, or exit 1 on an unknown name."
+  [cfg c project names]
+  (let [known (project-components cfg c project)]
+    (vec (distinct (map #(known-name ["component" "components"] project known %) names)))))
+
 (def ^:private link-kinds
   "How taskdock's link types map to Jira. Jira's POST /issueLink takes the blocker as
   inwardIssue and the blocked issue as outwardIssue for type Blocks (checked on Jira Cloud in
@@ -578,7 +597,8 @@
            (filter #(= (norm-title title) (norm-title (:title %))))
            (mapv #(select-keys % [:id :title :status]))))))
 
-(defn- plan-create [cfg c {:keys [project type parent priority assignee links title] :as req}]
+(defn- plan-create [cfg c {:keys [project type parent priority assignee links title components]
+                           :as req}]
   (let [types (issue-types cfg c project)
         names (mapv :name types)
         chosen (some #(when (= (str/lower-case (str type))
@@ -596,6 +616,7 @@
                      :duplicates (duplicates cfg c project title))
         parent (merge (plan-parent cfg c parent (boolean (:subtask chosen))))
         priority (assoc :priority (plan-priority cfg c priority))
+        (seq components) (assoc :components (plan-components cfg c project components))
         assignee (assoc :assignee-display (jira-user-display cfg user)
                         :jira-assignee-id (jira-user-id cfg user))
         (seq links) (assoc :links (plan-links cfg c links))))))
@@ -615,7 +636,7 @@
   [cfg c {:keys [ref field value changes] :as req}]
   (let [epic (when (and (= :parent field) (not (cloud? cfg))) (epic-link-field cfg c))
         issue (raw-issue! cfg c ref (cond-> ["summary" "issuetype" "project" "parent" "priority"
-                                             "labels" "fixVersions"]
+                                             "labels" "fixVersions" "components"]
                                       epic (conj epic)))
         f (:fields issue)
         base (assoc req :title (:summary f))
@@ -638,17 +659,24 @@
                              :jira-after after
                              :jira-update {:labels (vec (concat (map (fn [l] {:add l}) (remove (set cur) after))
                                                                 (map (fn [l] {:remove l}) (remove (set after) cur))))})))
-      :fix-versions (let [known (project-versions cfg c (get-in f [:project :key]))
-                          canon (fn [v] (or (some #(when (= (str/lower-case v) (str/lower-case %)) %) known)
-                                            (u/fail! u/exit-error
-                                                     (str "unknown version in " (get-in f [:project :key]) ": " v
-                                                          "; versions: " (or (show-list known) "none")))))
+      :fix-versions (let [project (get-in f [:project :key])
+                          known (project-versions cfg c project)
+                          canon #(known-name ["version" "versions"] project known %)
                           cur (mapv :name (:fixVersions f))
                           after (apply-changes cur {:add (mapv canon (:add changes)) :remove (:remove changes)})]
                       (noop (assoc base :before (show-list cur) :after (show-list after) :value (show-list after)
                                    :jira-after after
                                    :jira-update {:fixVersions (vec (concat (map (fn [v] {:add {:name v}}) (remove (set cur) after))
-                                                                           (map (fn [v] {:remove {:name v}}) (remove (set after) cur))))}))))))
+                                                                           (map (fn [v] {:remove {:name v}}) (remove (set after) cur))))})))
+      :components (let [project (get-in f [:project :key])
+                        cur (mapv :name (:components f))
+                        ;; Only the added names need checking: a removed one may be gone already.
+                        added (plan-components cfg c project (:add changes))
+                        after (apply-changes cur {:add added :remove (:remove changes)})]
+                    (noop (assoc base :before (show-list cur) :after (show-list after) :value (show-list after)
+                                 :jira-after after
+                                 :jira-update {:components (vec (concat (map (fn [n] {:add {:name n}}) (remove (set cur) after))
+                                                                        (map (fn [n] {:remove {:name n}}) (remove (set after) cur))))}))))))
 
 (defn- plan-link
   "Plan new links of ref; a link that is already there is a no-op."
@@ -684,7 +712,7 @@
     nil
     (catch Exception e (ex-message e))))
 
-(defn- apply-write [cfg c {:keys [op ref text project title labels jira-type-id
+(defn- apply-write [cfg c {:keys [op ref text project title labels components jira-type-id
                                   jira-transition-id jira-resolution jira-assignee-id
                                   after-title jira-description parent jira-parent-field priority
                                   links jira-fields jira-update] :as plan}]
@@ -715,6 +743,8 @@
                                                                :summary title
                                                                :description (jira-text cfg text)}
                                                         (seq labels) (assoc :labels labels)
+                                                        (seq components)
+                                                        (assoc :components (mapv #(hash-map :name %) components))
                                                         parent (merge (parent-value jira-parent-field parent))
                                                         priority (assoc :priority {:name priority})
                                                         (contains? plan :jira-assignee-id)
@@ -746,11 +776,12 @@
     (every? #(has-link? issuelinks (:jira-type %) %) links)))
 
 (defn- created-ok?
-  "true when the new issue ref shows the parent, priority and assignee of plan."
-  [cfg c ref {:keys [parent jira-parent-field priority jira-assignee-id] :as plan}]
-  (let [f (:fields (raw-issue! cfg c ref (cond-> ["summary" "priority" "assignee"]
+  "true when the new issue ref shows the parent, priority, assignee and components of plan."
+  [cfg c ref {:keys [parent jira-parent-field priority jira-assignee-id components] :as plan}]
+  (let [f (:fields (raw-issue! cfg c ref (cond-> ["summary" "priority" "assignee" "components"]
                                            parent (conj jira-parent-field))))]
     (and (or (nil? parent) (= parent (read-parent f jira-parent-field)))
+         (or (empty? components) (= (set components) (set (map :name (:components f)))))
          (or (nil? priority) (= priority (get-in f [:priority :name])))
          (or (not (contains? plan :jira-assignee-id))
              (= jira-assignee-id (jira-user-id cfg (:assignee f)))))))
@@ -762,12 +793,14 @@
                                             :parent jira-parent-field
                                             :priority "priority"
                                             :labels "labels"
-                                            :fix-versions "fixVersions")]))]
+                                            :fix-versions "fixVersions"
+                                            :components "components")]))]
     (case field
       :parent (= value (read-parent f jira-parent-field))
       :priority (= value (get-in f [:priority :name]))
       :labels (= (set jira-after) (set (:labels f)))
-      :fix-versions (= (set jira-after) (set (map :name (:fixVersions f)))))))
+      :fix-versions (= (set jira-after) (set (map :name (:fixVersions f))))
+      :components (= (set jira-after) (set (map :name (:components f)))))))
 
 (defn- verify-write [cfg c {:keys [op text after jira-assignee-id after-title jira-description
                                    links field value] :as plan}
@@ -817,12 +850,12 @@
 
 (defn adapter
   "The Jira adapter for cfg: read functions and create, comment, edit, status, assign, set (parent,
-  priority, labels, fix versions) and link writes."
+  priority, labels, fix versions, components) and link writes."
   [cfg]
   (let [c (delay (client cfg))]
     {:kind :jira
      :ops #{:create :note :edit :status :assign :set :link}
-     :create-opts #{:parent :links :priority :assignee}
+     :create-opts #{:parent :links :priority :assignee :components}
      :search (fn [jql _opts] (search* cfg @c jql))
      :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
      :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))

@@ -44,7 +44,8 @@
  ;; {:adapter :gitlab :base-url "https://gitlab.example.com" :token-file "~/tokens/gitlab.token"
  ;;  :project "group/project" :query {"project_id" "group/project" "state" "opened"}}
  ;; For the `ticket` write commands, add to the map above (all optional):
- ;;  :create {:project "PROJ" :type "Task" :labels ["from-taskdock"]}   ; defaults for `ticket create`
+ ;;  :create {:project "PROJ" :type "Task" :labels ["from-taskdock"]   ; defaults for `ticket create`
+ ;;           :components ["Backend"]}                                ; Jira only
  ;;  :statuses {"wip" "In Progress" "done" "Resolved"}   ; aliases for `ticket status`
  ;;  :resolutions {"Done" "Done"}                        ; Jira: resolution per target status
  ;;  :status-labels ["in progress" "blocked"]            ; GitHub, GitLab: statuses kept as labels
