@@ -268,14 +268,14 @@
           (let [r (run-cli cmd "--root" root a (str "--" k) "x" (str "--" k "-file") f)]
             (is (= 1 (:exit r)))
             (is (str/includes? (:err r) (str "give exactly one of --" k " and --" k "-file"))))))
-      (testing "a file with more than one line exits 1 like the inline flag; trimming comes first"
+      (testing "a file with more than one line exits 1 and names the file flag; trimming comes first"
         (spit f "first\nsecond\n")
         (let [r (run-cli "done" "--root" root a "--result-file" f)]
           (is (= 1 (:exit r)))
-          (is (str/includes? (:err r) "--result is one line")))
+          (is (str/includes? (:err r) "--result-file must hold one line")))
         (let [r (with-in-str "a\nb" (run-cli "block" "--root" root a "--reason-file" "-"))]
           (is (= 1 (:exit r)))
-          (is (str/includes? (:err r) "--reason is one line")))
+          (is (str/includes? (:err r) "--reason-file must hold one line")))
         (is (= 1 (:exit (with-in-str " \n" (run-cli "drop" "--root" root a "--result-file" "-")))))
         (is (= 1 (:exit (run-cli "done" "--root" root a "--result-file" (str f ".missing")))))
         (is (str/includes? (:out (run-cli "path" "--root" root a)) "open/")))

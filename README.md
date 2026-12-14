@@ -738,7 +738,7 @@ taskdock done ID (--result T | --result-file F)
 | Flag | What it does |
 |---|---|
 | `--result` | what changed, links, what is left; one line |
-| `--result-file` | file with the result, one line, or - for stdin |
+| `--result-file` | file with the result on one line (to avoid shell quoting), or - for stdin |
 
 #### `block`
 
@@ -751,7 +751,7 @@ taskdock block ID (--reason T | --reason-file F)
 | Flag | What it does |
 |---|---|
 | `--reason` | what it waits on; one line |
-| `--reason-file` | file with the reason, one line, or - for stdin |
+| `--reason-file` | file with the reason on one line (to avoid shell quoting), or - for stdin |
 
 #### `unblock`
 
@@ -780,7 +780,7 @@ taskdock drop ID (--result T | --result-file F)
 | Flag | What it does |
 |---|---|
 | `--result` | why; one line |
-| `--result-file` | file with the reason, one line, or - for stdin |
+| `--result-file` | file with the reason on one line (to avoid shell quoting), or - for stdin |
 
 #### `grant`
 

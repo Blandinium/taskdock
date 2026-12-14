@@ -321,7 +321,7 @@
   "The one-line text of --K or --K-file (`-` reads stdin), as a function that reads it: call it
   after the state checks, so a refused call does not block on stdin. Exit 1 unless exactly one
   of the two is given; the read exits 1 when the text is blank or has more than one line after
-  trimming, with the message of the inline flag."
+  trimming. The error names the flag that was given."
   [ctx k]
   (let [fk (keyword (str (name k) "-file"))
         opts (:opts ctx)]
@@ -338,7 +338,10 @@
                                   (slurp (str p) :encoding "UTF-8")
                                   (u/fail! u/exit-error (str "no file " path))))))]
             (when (str/blank? v) (u/fail! u/exit-error (str "missing --" (name k))))
-            (when (re-find #"[\r\n]" v) (u/fail! u/exit-error (str "--" (name k) " is one line")))
+            ;; The value becomes one field line of the item: see item/field-re.
+            (when (re-find #"[\r\n]" v)
+              (u/fail! u/exit-error (str "--" (name fk) " must hold one line; put details in the"
+                                         " merge request or ticket and link it")))
             v))))))
 
 (defn- claim-update

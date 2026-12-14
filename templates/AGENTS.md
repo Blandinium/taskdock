@@ -97,8 +97,10 @@ claim.
 
 6. Close: `taskdock done ITEM --result "..."` (what changed, links, what is left). If you must
    wait on a person for long: `taskdock block ITEM --reason "..."`, which frees the resources.
-   Both are one line. For text with quotes, backticks or `$`, write it to a file and use
-   `--result-file F` or `--reason-file F` (`-` reads stdin).
+   Both are one line, also from a file: the text becomes one field line of the item. Put
+   details where the team sees them (the merge request or the ticket) and link them in the
+   result. For text with quotes, backticks or `$`, write the line to a file and use
+   `--result-file F` or `--reason-file F` (`-` reads stdin); the file only avoids shell quoting.
    Item commands never write to a ticket: to close or comment on the item's tickets, use the
    `ticket` commands (see "Tickets and merge requests"). Then say what is left and whether
    project docs or notes should change.

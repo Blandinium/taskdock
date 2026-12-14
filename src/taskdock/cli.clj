@@ -217,11 +217,11 @@
    {:cmd ["done"] :max-args 1 :group "Items: lifecycle" :usage "done ID (--result T | --result-file F)"
     :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true
     :spec {:result (s "what changed, links, what is left; one line")
-           :result-file (s "file with the result, one line, or - for stdin")}}
+           :result-file (s "file with the result on one line (to avoid shell quoting), or - for stdin")}}
    {:cmd ["block"] :max-args 1 :group "Items: lifecycle" :usage "block ID (--reason T | --reason-file F)"
     :desc "to blocked; release its locks" :run cmd/block :id-arg true
     :spec {:reason (s "what it waits on; one line")
-           :reason-file (s "file with the reason, one line, or - for stdin")}}
+           :reason-file (s "file with the reason on one line (to avoid shell quoting), or - for stdin")}}
    {:cmd ["unblock"] :max-args 1 :group "Items: lifecycle" :usage "unblock ID" :desc "blocked to open"
     :run cmd/unblock :id-arg true :spec {}}
    {:cmd ["release"] :max-args 1 :group "Items: lifecycle" :usage "release ID"
@@ -229,7 +229,7 @@
    {:cmd ["drop"] :max-args 1 :group "Items: lifecycle" :usage "drop ID (--result T | --result-file F)"
     :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true
     :spec {:result (s "why; one line")
-           :result-file (s "file with the reason, one line, or - for stdin")}}
+           :result-file (s "file with the reason on one line (to avoid shell quoting), or - for stdin")}}
    {:cmd ["grant"] :max-args :many :group "Items: lifecycle" :usage "grant ID GATES|none... [--note T]"
     :desc "record gates the user granted ahead for this item (none: nothing granted)" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
    {:cmd ["answer"] :max-args 1 :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
