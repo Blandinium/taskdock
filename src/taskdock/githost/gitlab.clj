@@ -92,7 +92,11 @@
                     (= "not_approved" status) false
                     (number? approvals_left) (zero? approvals_left)
                     (number? approvals_required) (or (zero? approvals_required) (true? approved))
-                    :else (or (true? approved) (= "mergeable" status)))]
+                    :else (or (true? approved) (= "mergeable" status)))
+        ;; Without rule counts, name what confirmed the approval.
+        approval-basis (when (and approved? (not (number? approvals_left))
+                                  (not (number? approvals_required)))
+                         (if (true? approved) "approved flag" (str "merge status " status)))]
     (with-meta
       (assoc m
              :state (case (:state mr)
@@ -110,7 +114,7 @@
                              status status
                              (= "can_be_merged" (:merge_status mr)) "mergeable")
              :description (:description mr))
-      {:merge {:sha (:sha mr) :approved? approved?
+      {:merge {:sha (:sha mr) :approved? approved? :approval-basis approval-basis
                :pipeline (:head_pipeline mr)
                :ready? (or (= "mergeable" status)
                            (and (nil? status) (= "can_be_merged" (:merge_status mr))))

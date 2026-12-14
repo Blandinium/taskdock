@@ -118,6 +118,7 @@
                                        (zero? (or required 0))))
                    :ready? (and (= "MERGEABLE" (:mergeable pr))
                                 (#{"CLEAN" "HAS_HOOKS"} (:mergeStateStatus pr)))
+                   :approval-basis (when (= "APPROVED" (:reviewDecision pr)) "review decision APPROVED")
                    :readiness-status (if (= "UNKNOWN" (:mergeable pr))
                                        "UNKNOWN"
                                        (:mergeStateStatus pr))

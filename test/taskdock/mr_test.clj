@@ -210,7 +210,7 @@
   [adapter state {:keys [uri method json]}]
   (let [{:keys [closed draft checks approvals conflicts unknown-head head moved merged
                 branch-moved unverified pipeline-sha pipeline-ref pipeline-parents
-                mergeable merge-status]} @state
+                mergeable merge-status required review-decision ce]} @state
         sha (when-not unknown-head (or head merge-head))
         gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
         github-path "/api/v3/repos/owner/repo/pulls/12"]
@@ -229,7 +229,11 @@
             :head_pipeline {:status checks :sha (or pipeline-sha sha) :ref pipeline-ref}}]
 
       (= uri (str gitlab-path "/approvals"))
-      [200 {:approvals_required 1 :approved_by [{}] :approvals_left (if approvals 0 1)}]
+      [200 (case ce
+             ;; GitLab CE gives no rule counts: only the approved flag and the approvers.
+             :flag {:approved true :approved_by [{}]}
+             :status {:approved false :approved_by []}
+             {:approvals_required 1 :approved_by [{}] :approvals_left (if approvals 0 1)})]
 
       (= uri "/api/v4/projects/group%2Fproject")
       [200 {:merge_method "merge" :squash_option "default_off"
@@ -253,7 +257,11 @@
                                   :headRefOid sha :headRefName "topic/export"
                                   :isCrossRepository true :headRepository {:id "fork-repo"}
                                   :statusCheckRollup {:state (some-> checks str/upper-case)}
-                                  :reviewDecision (if approvals "APPROVED" "REVIEW_REQUIRED")
+                                  :reviewDecision (cond (= :none review-decision) nil
+                                                        approvals "APPROVED"
+                                                        :else "REVIEW_REQUIRED")
+                                  :baseRef (when required
+                                             {:refUpdateRule {:requiredApprovingReviewCount required}})
                                   :latestOpinionatedReviews {:nodes [{:state "APPROVED"}]}
                                   :mergeable (if conflicts "CONFLICTING" (or mergeable "MERGEABLE"))
                                   :mergeStateStatus (if conflicts "DIRTY" (or merge-status "CLEAN"))}}}}]
@@ -310,7 +318,25 @@
               (is (str/includes? (:out draft) "squash"))
               (is (str/includes? (:out draft) "Delete source branch: yes"))
               (is (str/includes? (:out draft) merge-head))
-              (is (str/includes? (:out draft) "merge: not granted")))
+              (is (str/includes? (:out draft) "merge: not granted"))
+              (is (str/includes? (:out draft)
+                                 (if (= :gitlab adapter)
+                                   "\nChecks: success\nApprovals: 1 given, 1 required\nReadiness: mergeable\n"
+                                   (str "\nChecks: success\nApprovals: 1 given; confirmed by review decision APPROVED"
+                                        "\nReadiness: mergeable, merge state CLEAN\n")))
+                  (:out draft)))
+            (doseq [[adapter* condition expected]
+                    [[:github {:required 1} "Approvals: 1 given, 1 required; confirmed by review decision APPROVED\n"]
+                     [:github {:review-decision :none :required 0} "Approvals: 1 given, 0 required\n"]
+                     [:github {:merge-status "HAS_HOOKS"} "Readiness: mergeable, merge state HAS_HOOKS\n"]
+                     [:gitlab {:ce :flag} "Approvals: 1 given; confirmed by approved flag\n"]
+                     [:gitlab {:ce :status} "Approvals: 0 given; confirmed by merge status mergeable\n"]]
+                    :when (= adapter* adapter)]
+              (reset! state (merge ready condition))
+              (let [draft (cli "draft" "merge" ref)]
+                (is (zero? (:exit draft)) (:err draft))
+                (is (str/includes? (:out draft) expected) (:out draft))))
+            (reset! state ready)
             (is (zero? (:exit (cli "draft" "merge" ref "--sha" merge-head))))
             (reset! state (assoc ready :head "new-head"))
             (doseq [result [(cli "draft" "merge" ref "--sha" merge-head) (apply!)]]

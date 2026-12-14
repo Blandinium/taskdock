@@ -2210,7 +2210,10 @@ taskdock mr merge 'group/project!12' --sha REVIEWED_SHA --squash --delete-source
 
 Both commands check live state. The MR must be open, ready for review, conflict-free,
 and have passing CI and all required approvals. The draft shows the method, source branch
-deletion, and exact head SHA. Pass the SHA from the draft as `--sha` to `mr merge`.
+deletion, and exact head SHA. It also shows the values it checked: the checks state, the
+approvals given and required, and the merge readiness. Where the host gives only a
+decision, the draft names it, for example `confirmed by review decision APPROVED` on GitHub.
+Pass the SHA from the draft as `--sha` to `mr merge`.
 Taskdock refuses if the live head differs and sends the reviewed SHA to the host so the
 host can reject a push that races with the merge. You can also pass `--sha` to the draft to
 check an expected head. The `merge` gate requires

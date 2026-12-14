@@ -170,7 +170,7 @@
         _ (when (and apply? (nil? expected))
             (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft merge"))
         {:keys [url title state draft checks mergeability] :as detail} (live! adapter :mr-detail ref)
-        {:keys [sha approved? ready? readiness-status]} (:merge (meta detail))]
+        {:keys [sha approved? approval-basis ready? readiness-status]} (:merge (meta detail))]
     (cond
       (not (same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
       (or draft (= :draft state)) (u/fail! u/exit-error "cannot merge a draft merge request")
@@ -186,8 +186,32 @@
                                                ". Retry shortly.")))
       (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
     (require-reviewed-head! expected sha "merging")
-    (merge {:op :merge :ref ref :url url :title title :sha sha}
+    ;; Every refusal above has passed: keep the values checked, so the draft can show them.
+    (merge {:op :merge :ref ref :url url :title title :sha sha
+            :checks checks
+            :approvals (cond-> (select-keys (:approvals detail) [:given :required])
+                         approval-basis (assoc :confirmed-by approval-basis))
+            :readiness (cond-> {:mergeability mergeability}
+                         (and readiness-status (not= readiness-status mergeability))
+                         (assoc :status readiness-status))}
            ((:merge-options adapter) ref detail opts))))
+
+(defn- merge-checks-draft
+  "Render the checks, approvals and readiness that merge-plan! confirmed."
+  [{:keys [checks approvals readiness]}]
+  (let [{:keys [given required confirmed-by]} approvals
+        counts (str/join ", " (cond-> []
+                                (some? given) (conj (str given " given"))
+                                (some? required) (conj (str required " required"))))
+        approval (cond
+                   (and (seq counts) confirmed-by) (str counts "; confirmed by " confirmed-by)
+                   confirmed-by (str "confirmed by " confirmed-by)
+                   (seq counts) counts
+                   :else "confirmed")]
+    (str "\nChecks: " checks
+         "\nApprovals: " approval
+         "\nReadiness: " (:mergeability readiness)
+         (when-let [status (:status readiness)] (str ", merge state " status)))))
 
 (defn- field-draft
   "Display the branches on creation and the fields to be written."
@@ -215,7 +239,8 @@
                     :resolve (str "\nResolution: " (resolution before) " -> " (resolution after))
                     :merge (str "\nMerge method: " (:method plan)
                                 "\nDelete source branch: " (if (:delete-source-branch plan) "yes" "no")
-                                "\nHead: " (:sha plan))
+                                "\nHead: " (:sha plan)
+                                (merge-checks-draft plan))
                     :review (str "\nReview: " event
                                  (when note-only " (request changes unavailable; post as a note)")
                                  "\n" text)
