@@ -64,7 +64,8 @@ drop                  give the item up: dropped, locks freed
 ## Install
 
 You need [babashka](https://babashka.org) (`bb`) 1.3.190 or newer, and the file watcher of your
-platform. taskdock waits for locks with the watcher and never polls:
+platform. taskdock waits for locks with the watcher and never polls for them. Only `mr wait`
+asks a git host again at intervals, since a host sends no event a file watcher could see:
 
 | Platform | Watcher | Install |
 |---|---|---|
@@ -568,8 +569,8 @@ before the write.
   posts it when its gates pass. A rule can allow `taskdock ticket draft` and ask before any
   other `taskdock ticket` command.
 - Merge request writes: `taskdock mr draft note ...` shows the draft, `taskdock mr note ...`
-  posts it when its gates pass. A rule can allow `taskdock mr draft`, `mr show` and
-  `mr threads`, and ask before any other `taskdock mr` command.
+  posts it when its gates pass. A rule can allow `taskdock mr draft`, `mr show`,
+  `mr threads` and `mr wait`, and ask before any other `taskdock mr` command.
 - `taskdock move draft ID --to W` shows what a move does; `taskdock move ID --to W` moves the
   item. It changes only your own machine, but it is the gate `move-item`: agents show you the
   draft first.
@@ -1009,6 +1010,19 @@ taskdock mr threads REF [--unresolved]
 | Flag | What it does |
 |---|---|
 | `--unresolved` | show only unresolved review threads |
+
+#### `mr wait`
+
+Wait until a merge request's checks are final: exit 0 passed, 1 failed or closed, 2 timeout; no checks yet counts as pending.
+
+```text
+taskdock mr wait REF [--timeout D] [--interval D]
+```
+
+| Flag | What it does |
+|---|---|
+| `--interval` | ask the host again after this long: 30s by default, at least 10s |
+| `--timeout` | give up after 90, 90s, 30m or 2h (exit 2); default: wait until the checks are final |
 
 ### Merge request drafts
 
@@ -2102,6 +2116,12 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - `taskdock mr show REF` shows branches, checks, approvals and mergeability.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
   `--unresolved` for unresolved review threads only. Both commands support `--json`.
+- `taskdock mr wait REF [--timeout D] [--interval D]` waits until the checks are final: exit 0
+  when they pass, 1 when they fail or the merge request closes first, 2 when `--timeout` runs
+  out. No checks yet counts as pending, because CI often reports its first status a minute
+  after the merge request opens. It asks the host every 30 s (`--interval`, at least 10 s) and
+  stops on HTTP 429. On GitLab, a finished pipeline of an older head counts as pending.
+  It works like `start --wait`, so agents use it in place of `gh pr checks --watch` or a loop.
 - Use a GitLab token with `read_api`. Required approval counts depend on the GitLab edition.
   GitHub requires a token for the GraphQL reads, including for public repositories.
   Use a fine-grained token with Pull requests (read), or a classic token with `repo`

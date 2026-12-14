@@ -12,6 +12,8 @@
   `:open-target` resolves a repository and base branch and reports any duplicate.
   `:apply-write` sends a validated plan and returns a receipt identifying the write.
   `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.
+  `:checks-at-head?` (optional) takes the MR ref and its `:mr-detail` and says whether the
+  reported checks belong to the current head; GitLab needs it, GitHub's rollup always does.
   The adapters live in taskdock.githost.{gitlab,github}."
   (:require [clojure.string :as str]))
 

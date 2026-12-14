@@ -328,6 +328,12 @@
                      (fetch cfg ref #(let [approved (own-approval @c %)]
                                        {:approved? approved :approved-head? approved})))
      :merge-options (fn [ref detail opts] (merge-options @c cfg ref detail opts))
+     ;; The head pipeline pointer lags a push: until it moves, its status is the old head's.
+     :checks-at-head? (fn [ref detail]
+                        (let [{:keys [project num]} (parse-ref cfg ref)
+                              {:keys [sha pipeline]} (:merge (meta detail))]
+                          (boolean (pipeline-at-head? @c (str "/projects/" (http/enc project))
+                                                      num sha pipeline))))
      :mr-threads (fn [ref]
                    (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
      :request-changes-supported? (fn [] (request-changes-supported? @c))

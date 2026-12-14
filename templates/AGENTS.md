@@ -169,7 +169,10 @@ ask the user which one.
 
 `taskdock mr show REF` shows a merge request's branches, checks, approvals and mergeability;
 `taskdock mr threads REF [--unresolved]` its review threads, with the thread ids that `reply`
-and `resolve` take. Both only read. The `mr` writes work like the ticket writes: `taskdock mr
+and `resolve` take. Both only read. To wait for CI, run `taskdock mr wait REF [--timeout D]`
+the way you run `start --wait` (see "Per agent"): exit 0 when the checks pass, 1 when they
+fail or the merge request closes, 2 on timeout. "No checks yet" counts as pending. Use it in
+place of `gh pr checks --watch`, `glab ci status` or a loop of your own. The `mr` writes work like the ticket writes: `taskdock mr
 draft VERB ...` reads the live merge request and prints the draft and its gate; `taskdock mr
 VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
 requests the item names (`link` them first); `mr open --item` adds the new one to the item.
@@ -246,7 +249,7 @@ says it is allowed.
 - Move, rename or create item files by hand. Editing an item's text is fine.
 - Edit or delete lock or queue files, or break a lock.
 - Add features or fields to taskdock.
-- Poll in a loop of your own: `--wait` blocks for you.
+- Poll in a loop of your own: `--wait` blocks for you, and `mr wait` waits for checks.
 - Print tokens or other secrets.
 
 ## Quick reference
@@ -268,7 +271,7 @@ taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket dra
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
 taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE:REF
 taskdock ticket VERB ... (same arguments as the draft) [--approved W]
-taskdock mr show REF    taskdock mr threads REF [--unresolved]
+taskdock mr show REF    taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F

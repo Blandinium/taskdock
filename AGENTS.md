@@ -25,7 +25,9 @@ fake-server tests in `taskdock.adapters-test`, `taskdock.views-test`,
 Ask to run `bb test` outside the sandbox; meanwhile run the other namespaces one by one.
 
 Waiting for a lock needs the platform's file watcher: `inotifywait` (inotify-tools) on Linux,
-`fswatch` on macOS, PowerShell on Windows. taskdock never polls.
+`fswatch` on macOS, PowerShell on Windows. taskdock never polls files or locks. The one
+exception is `mr wait`: a git host sends no event a watcher could see, so it asks the host
+again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 
 ## Namespaces
 

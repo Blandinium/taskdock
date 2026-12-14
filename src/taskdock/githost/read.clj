@@ -1,26 +1,39 @@
 (ns taskdock.githost.read
-  "The mr show and mr threads commands. Adapters normalize host data for text and JSON."
+  "The mr show, mr threads and mr wait commands. Adapters normalize host data for text and
+  JSON. mr wait is the one place where taskdock polls: a host sends no event that a local
+  file watcher could see, so it asks the host again at a fixed interval."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.githost.core :as host]
+            [taskdock.http :as http]
             [taskdock.util :as u]))
 
-(defn- fetch!
-  "Fetch a command's data or report a usage or lookup error."
-  [{:keys [args opts] :as ctx} operation]
+(defn- target!
+  "The ref and the adapter of a command, or a usage error."
+  [{:keys [args opts] :as ctx}]
   (let [ref (cmd/arg! ctx 0 "merge request ref")
         ws (cmd/ws! ctx)]
     (when (> (count args) 1)
       (u/fail! u/exit-error "expected one merge request ref"))
     (when (:q opts)
-      (u/fail! u/exit-error "merge request details and threads are unavailable with -q"))
-    (let [adapter (or (host/adapter (get-in ws [:config :git-host]))
-                      (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))
-          result ((operation adapter) ref)]
-      (cond
-        (:error result) (u/fail! u/exit-error (:error result))
-        (:missing result) (u/fail! u/exit-error (str "merge request not found: " ref))
-        :else result))))
+      (u/fail! u/exit-error "merge request details, threads and checks are unavailable with -q"))
+    [ref (or (host/adapter (get-in ws [:config :git-host]))
+             (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))]))
+
+(defn- lookup!
+  "Run an adapter operation for ref, or report a lookup error."
+  [adapter operation ref]
+  (let [result ((operation adapter) ref)]
+    (cond
+      (:error result) (u/fail! u/exit-error (:error result))
+      (:missing result) (u/fail! u/exit-error (str "merge request not found: " ref))
+      :else result)))
+
+(defn- fetch!
+  "Fetch a command's data or report a usage or lookup error."
+  [ctx operation]
+  (let [[ref adapter] (target! ctx)]
+    (lookup! adapter operation ref)))
 
 (defn- display
   "One value on a labeled line, using a dash for unavailable data."
@@ -54,3 +67,82 @@
                             (when file (str "  " file (when line (str ":" line))))
                             (apply str (for [{:keys [author date text]} notes]
                                          (str "\n" (display author) "  " (display date) "\n" text))))))}))
+
+;; ------------------------------------------------------------------ mr wait
+
+(def default-interval-ms
+  "How often mr wait asks the host again when --interval is not given."
+  30000)
+
+(def min-interval-ms
+  "The shortest --interval: a shorter one spends the host's rate limit for no gain."
+  10000)
+
+;; Tests bind these, so a wait runs without real sleeps and against a fake clock.
+(def ^:dynamic *sleep!* (fn [ms] (Thread/sleep (long ms))))
+(def ^:dynamic *clock* u/epoch-ms)
+
+;; Check states, lower case: GitHub's statusCheckRollup and GitLab's head pipeline status.
+;; nil means the host reports no checks yet: a CI router can add its first status a minute
+;; after the merge request opens, so that is pending, not a result. A state that is in
+;; neither set is final and not a pass (failure, error, failed, canceled, skipped, manual).
+(def ^:private pending-checks
+  #{nil "pending" "expected" "created" "waiting_for_resource" "preparing" "running"
+    "scheduled" "canceling"})
+(def ^:private passed-checks #{"success"})
+
+(defn- checks-state
+  "What a detail says about the checks: :pending, :passed or :failed. A final GitLab
+  status of an older head pipeline is pending: the pipeline of the new head comes next."
+  [adapter ref {:keys [checks] :as detail}]
+  (cond
+    (contains? pending-checks checks) :pending
+    (and (:checks-at-head? adapter) (not ((:checks-at-head? adapter) ref detail))) :pending
+    (contains? passed-checks checks) :passed
+    :else :failed))
+
+(defn- poll!
+  "One lookup for mr wait. A 429 stops the wait: http/request! already waited out the
+  host's Retry-After, so asking again soon would only extend the limit."
+  [adapter ref]
+  (try
+    (lookup! adapter :mr-detail ref)
+    (catch clojure.lang.ExceptionInfo e
+      (if (= 429 (http/status-of e))
+        (u/fail! u/exit-error (str "the git host rate-limits taskdock (HTTP 429): stopped waiting for "
+                                   ref ". Wait a few minutes, then run mr wait again with a longer --interval"))
+        (throw e)))))
+
+(defn wait
+  "Wait until the checks of one merge request are final: exit 0 when they pass, 1 when they
+  fail or the merge request closes first, 2 when --timeout runs out. No checks yet is pending.
+  Without --timeout it waits until the checks are final."
+  [{:keys [opts] :as ctx}]
+  (let [[ref adapter] (target! ctx)
+        timeout-ms (u/parse-duration-ms (:timeout opts))
+        interval-ms (or (u/parse-duration-ms (:interval opts)) default-interval-ms)
+        _ (when (< interval-ms min-interval-ms)
+            (u/fail! u/exit-error (str "--interval must be at least " (quot min-interval-ms 1000) "s")))
+        start (*clock*)
+        line (fn [{:keys [checks url]}] (str "Checks: " (display checks) "  " (display url)))]
+    (loop [shown nil]
+      (let [{:keys [state] :as mr} (poll! adapter ref)
+            result (checks-state adapter ref mr)
+            waited (- (*clock*) start)]
+        (cond
+          (= :passed result) {:data mr :text (line mr)}
+          (= :failed result) {:data mr :text (line mr) :exit u/exit-error}
+          (#{:merged :closed} state)
+          {:data mr :exit u/exit-error
+           :text (str (line mr) "\nthe merge request is " (name state) " and has no final checks")}
+          (and timeout-ms (>= waited timeout-ms))
+          {:data mr :exit u/exit-unavailable
+           :text (str "still waiting after " (u/fmt-wait waited) ". " (line mr))}
+          :else
+          (let [now-shown (display (:checks mr))]
+            ;; Say what it waits for once per state, not every round.
+            (when (not= shown now-shown)
+              (u/warn! (str "waiting for the checks of " ref ": "
+                            (if (:checks mr) now-shown "none reported yet"))))
+            (*sleep!* (cond->> interval-ms timeout-ms (min (max 0 (- timeout-ms waited)))))
+            (recur now-shown)))))))

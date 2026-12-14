@@ -282,7 +282,12 @@
     :desc "show a merge request with its checks, approvals and mergeability" :run mr-read/show :spec {}}
    {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
     :desc "show a merge request's review threads and notes" :run mr-read/threads
-    :spec {:unresolved (b "show only unresolved review threads")}}]
+    :spec {:unresolved (b "show only unresolved review threads")}}
+   {:cmd ["mr" "wait"] :max-args 1 :group "Merge requests" :usage "mr wait REF [--timeout D] [--interval D]"
+    :desc "wait until a merge request's checks are final: exit 0 passed, 1 failed or closed, 2 timeout; no checks yet counts as pending"
+    :run mr-read/wait
+    :spec {:timeout (s "give up after 90, 90s, 30m or 2h (exit 2); default: wait until the checks are final")
+           :interval (s "ask the host again after this long: 30s by default, at least 10s")}}]
   mr-write-commands
   ;; ticket drafts, then ticket writes
   ticket-commands

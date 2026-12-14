@@ -4,6 +4,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.githost.read :as mr-read]
             [taskdock.test-util :as tu :refer [run-cli]]))
 
 (def ^:private date "2026-12-11T12:00:00Z")
@@ -716,3 +717,88 @@
               (let [n (count (writes))]
                 (is (zero? (:exit (mr "edit" ref "--title" "Edited title" "--ready" "--item" item))))
                 (is (= [:post] (mapv :method (drop n (writes)))))))))))))
+
+(defn- wait-server
+  "Serve one merge request whose checks follow `rounds`: each detail read takes the next
+  round and the last one stays. A round is {:checks :state :pipeline-sha :status}."
+  [adapter rounds {:keys [uri json]}]
+  (let [gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
+        detail? (or (= uri gitlab-path) (and (= :github adapter) (= uri "/api/graphql")))
+        {:keys [checks state pipeline-sha status]}
+        (if detail?
+          (ffirst (swap-vals! rounds #(if (next %) (vec (rest %)) %)))
+          (first @rounds))]
+    (cond
+      status [status {}]
+
+      (= uri gitlab-path)
+      [200 {:title "Wait export" :web_url "https://example.com/group/project/-/merge_requests/12"
+            :state (or state "opened") :sha merge-head
+            :head_pipeline (when checks {:status checks :sha (or pipeline-sha merge-head)})}]
+
+      (= uri (str gitlab-path "/approvals"))
+      [200 {:approvals_required 0 :approved_by []}]
+
+      (and (= :github adapter) (= uri "/api/graphql") (str/includes? (:query json) "statusCheckRollup"))
+      [200 {:data {:repository
+                   {:pullRequest {:title "Wait export" :url "https://example.com/owner/repo/pull/12"
+                                  :state (str/upper-case (or state "open")) :isDraft false
+                                  :headRefOid merge-head
+                                  :statusCheckRollup (when checks {:state (str/upper-case checks)})
+                                  :latestOpinionatedReviews {:nodes []}}}}}]
+
+      :else [404 {}])))
+
+(deftest mr-wait-for-checks
+  (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
+                                   [:github "owner/repo/pull/12" "/api/v3"]]]
+    (tu/with-isolated-config
+      (let [rounds (atom [])
+            clock (atom 0)
+            sleeps (atom [])]
+        (tu/with-fake-server [srv (partial wait-server adapter rounds)]
+          (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
+                                                      :base-url (str (:url srv) host-url)}}})
+                wait (fn [rs & flags]
+                       (reset! rounds (vec rs))
+                       (reset! clock 0)
+                       (reset! sleeps [])
+                       (binding [mr-read/*clock* (fn [] @clock)
+                                 mr-read/*sleep!* (fn [ms] (swap! sleeps conj ms) (swap! clock + ms))]
+                         (apply run-cli "--root" root "mr" "wait" ref flags)))]
+            (testing "no checks yet, then running, then success"
+              (let [r (wait [{} {:checks "running"} {:checks "success"}])]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (str/starts-with? (:out r) "Checks: success"))
+                (is (= [30000 30000] @sleeps))
+                (is (str/includes? (:err r) "none reported yet"))
+                (is (str/includes? (:err r) "running"))))
+            (testing "a failed check exits 1"
+              (let [r (wait [{:checks "running"} {:checks (if (= :github adapter) "failure" "failed")}]
+                            "--interval" "10")]
+                (is (= 1 (:exit r)) (pr-str r))
+                (is (= [10000] @sleeps))))
+            (testing "the timeout exits 2 and never sleeps past it"
+              (let [r (wait [{}] "--timeout" "45")]
+                (is (= 2 (:exit r)) (pr-str r))
+                (is (= [30000 15000] @sleeps))
+                (is (str/includes? (:out r) "still waiting after 45s"))))
+            (testing "a closed merge request with pending checks exits 1"
+              (let [r (wait [{:state "closed"}])]
+                (is (= 1 (:exit r)) (pr-str r))
+                (is (str/includes? (:out r) "is closed and has no final checks"))))
+            (testing "HTTP 429 stops the wait"
+              (let [r (wait [{:status 429}])]
+                (is (= 1 (:exit r)) (pr-str r))
+                (is (str/includes? (:err r) "rate-limits"))
+                (is (empty? @sleeps))))
+            (when (= :gitlab adapter)
+              (testing "a passed pipeline of an older head is pending"
+                (let [r (wait [{:checks "success" :pipeline-sha "previous-head"} {:checks "success"}])]
+                  (is (= 0 (:exit r)) (pr-str r))
+                  (is (= [30000] @sleeps)))))
+            (testing "a short interval and -q are refused before any request"
+              (let [before (count @(:requests srv))]
+                (is (str/includes? (:err (wait [] "--interval" "5")) "at least 10s"))
+                (is (= 1 (:exit (wait [] "-q"))))
+                (is (= before (count @(:requests srv))))))))))))
