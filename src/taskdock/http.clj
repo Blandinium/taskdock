@@ -107,9 +107,8 @@
 (defn- error-detail
   "One line from an error body: the server's own message when it sends one (Jira
   `errorMessages`, Redmine and GitLab `errors`/`message`, GitHub `message`), else a snippet."
-  [body]
-  (let [j (try (json/parse-string (str body) true) (catch Exception _ nil))
-        msg (cond
+  [body j]
+  (let [msg (cond
               (map? j) (or (some->> (:errorMessages j) seq (str/join "; "))
                            (some->> (:errors j) (#(if (map? %) (vals %) %)) seq flatten (str/join "; "))
                            (:message j) (:error j))
@@ -118,11 +117,12 @@
 
 (defn request!
   "Send one request through client c. opts: :method (:get), :path (appended to base) or :url,
-  :query (map), :body (encoded as JSON), :headers, :omit-error-detail? (for endpoints that
-  might echo submitted text). Returns {:status :headers :body} with the body
+   :query (map), :body (encoded as JSON), :headers, :omit-error-detail? (for endpoints that
+   might echo submitted text), :error-hint (fn of status and parsed error body, returning
+   extra guidance or nil). Returns {:status :headers :body} with the body
   parsed as JSON (keyword keys) when it is JSON. A 429, or a 503 for a non-POST request, with
   Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw with :http/status."
-  [c {:keys [method path url query body headers omit-error-detail?] :or {method :get}}]
+  [c {:keys [method path url query body headers omit-error-detail? error-hint] :or {method :get}}]
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
       (let [resp (try
@@ -160,18 +160,22 @@
                                                   b)))
 
           :else
-          (u/fail! u/exit-error
-                   (scrub c (str (:name c) ": " (str/upper-case (name method)) " " (short-url url)
-                                 ": HTTP " status
-                                 (case (int status)
-                                   401 (if (= "jira" (:name c)) " (check the token and, for Jira Cloud, the email)" " (check the token)")
-                                   403 " (the token lacks rights)"
-                                   404 " (not found)"
-                                   "")
-                                 (when-not omit-error-detail?
-                                   (let [d (error-detail (:body resp))]
-                                     (when-not (str/blank? d) (str ": " d))))))
-                   {:http/status status}))))))
+          (let [body (:body resp)
+                parsed (when (or error-hint (not omit-error-detail?))
+                         (try (json/parse-string (str body) true) (catch Exception _ nil)))
+                detail (when-not omit-error-detail? (error-detail body parsed))
+                hint (when error-hint (error-hint status parsed))]
+            (u/fail! u/exit-error
+                     (scrub c (str (:name c) ": " (str/upper-case (name method)) " " (short-url url)
+                                   ": HTTP " status
+                                   (case (int status)
+                                     401 (if (= "jira" (:name c)) " (check the token and, for Jira Cloud, the email)" " (check the token)")
+                                     403 " (the token lacks rights)"
+                                     404 " (not found)"
+                                     "")
+                                   (when-not (str/blank? detail) (str ": " detail))
+                                   (when hint (str ". " hint))))
+                     {:http/status status})))))))
 
 (defn json!
   "request! and return only the parsed body."

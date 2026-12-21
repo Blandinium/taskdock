@@ -111,12 +111,12 @@
    {:verb "assign" :max-args 2 :args "REF USER [--note T]"
     :what "an assignee change" :draft ticket-write/draft-assign :write ticket-write/assign
     :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}
-   {:verb "set" :max-args 3 :args "REF FIELD VALUE"
+   {:verb "set" :max-args 3 :args "REF FIELD VALUE [--field NAME=VALUE]..."
     :what "a field change (Jira fields or a Redmine custom field by name or ID)"
     :draft ticket-write/draft-set :write ticket-write/set-field
     :write-desc (str "change a Redmine custom field by name or ID, or a Jira ticket's parent, priority, labels, fix-versions or component; "
                      "labels, fix-versions and component take +x,-y (start with + or put -- before a first -y)")
-    :spec {}}
+    :spec {:field (many "additional custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")}}
    {:verb "link" :max-args 2 :args "REF TYPE:REF"
     :what "a new ticket link" :draft ticket-write/draft-link :write ticket-write/link
     :write-desc "add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira); changes no item" :spec {}}])
