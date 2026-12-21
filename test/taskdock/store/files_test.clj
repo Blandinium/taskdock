@@ -94,7 +94,7 @@
         script (str "(def f (java.io.RandomAccessFile. " (pr-str path) " \"rw\"))"
                     "(def l (.lock (.getChannel f)))"
                     "(println \"locked\") (flush) (Thread/sleep 600000)")
-        proc (p/process ["bb" "-e" script] {:err :inherit})]
+        proc (p/process {:err :inherit} "bb" "-e" script)]
     ;; The first line of output says the OS lock is taken.
     (.readLine (java.io.BufferedReader. (io/reader (:out proc))))
     proc))

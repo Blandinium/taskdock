@@ -223,4 +223,4 @@
           (if keep?
             (println "kept container" cname "at" url)
             (ct/rm! cname)))))
-    (System/exit (ck/summary!))))
+    (when (pos? (ck/summary!)) (throw (ex-info "checks failed" {:babashka/exit 1})))))

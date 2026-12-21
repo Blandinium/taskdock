@@ -14,15 +14,15 @@
         ;; Exit codes as the clj-kondo CLI: 2 for warnings, 3 for errors.
         :task (let [{:keys [summary] :as r} (kondo/run! {:lint ["src" "test"]})]
                 (kondo/print! r)
-                (cond (pos? (:error summary)) (System/exit 3)
-                      (pos? (:warning summary)) (System/exit 2)))}
+                (cond (pos? (:error summary)) (throw (ex-info "lint: errors" {:babashka/exit 3}))
+                      (pos? (:warning summary)) (throw (ex-info "lint: warnings" {:babashka/exit 2}))))}
   it {:doc "Live adapter test in a container: bb it redmine|gitlab [--record] [--keep]"
       :extra-paths ["it"]
       :task (let [[adapter & more] *command-line-args*
                   nss {"redmine" 'taskdock.it.redmine "gitlab" 'taskdock.it.gitlab}]
               (if-let [ns (get nss adapter)]
                 (do (require ns) (apply (ns-resolve ns '-main) more))
-                (do (println "usage: bb it redmine|gitlab [--record] [--keep]") (System/exit 1))))}
+                (throw (ex-info "usage: bb it redmine|gitlab [--record] [--keep]" {:babashka/exit 1}))))}
   smoke {:doc "Checks against your own server: bb smoke jira|github|redmine|gitlab [--write --project P] (env: see it/README.md)"
          :extra-paths ["it"]
          :requires ([taskdock.it.smoke :as smoke])

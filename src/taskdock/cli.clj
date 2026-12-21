@@ -715,6 +715,9 @@
 (defn -main
   "Run and exit the process with the command's exit code."
   [& args]
+  ;; System/exit, not ex-info with :babashka/exit: bb prints an ex-info message even when it is
+  ;; empty, which would add a blank stderr line after every error, and exit 0 by ex-info waits
+  ;; for live non-daemon threads instead of ending the process.
   (let [code (run args)]
     (flush)
     (System/exit code)))

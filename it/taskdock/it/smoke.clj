@@ -226,12 +226,11 @@
         refusal (when write? (write-refusal #(System/getenv %) a project))]
     (cond
       (not (#{:jira :github :redmine :gitlab} a))
-      (do (println "usage: bb smoke jira|github|redmine|gitlab [--record DIR]   (env: see it/README.md)")
-          (println "     bb smoke jira|github --write --project KEY|owner/repo [--record DIR]")
-          (System/exit 1))
+      (throw (ex-info (str "usage: bb smoke jira|github|redmine|gitlab [--record DIR]   (env: see it/README.md)\n"
+                           "       bb smoke jira|github --write --project KEY|owner/repo [--record DIR]")
+                      {:babashka/exit 1}))
       refusal
-      (do (println (str "FAIL  " refusal))
-          (System/exit 1))
+      (throw (ex-info (str "FAIL  " refusal) {:babashka/exit 1}))
       :else
       (if-let [cfg (config a (when write? project))]
         (let [dir (second (drop-while #(not= "--record" %) more))
@@ -242,5 +241,6 @@
           (ck/with-recording [dir host secrets]
             (checks! a cfg)
             (when write? (write-checks! a cfg)))
-          (System/exit (ck/summary!)))
-        (System/exit 1)))))
+          (when (pos? (ck/summary!)) (throw (ex-info "checks failed" {:babashka/exit 1}))))
+        ;; config has printed the missing env vars.
+        (throw (ex-info "smoke: settings missing" {:babashka/exit 1}))))))

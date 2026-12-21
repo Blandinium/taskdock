@@ -26,4 +26,5 @@
   (let [nss (if (seq args) (map symbol args) test-namespaces)]
     (apply require nss)
     (let [{:keys [fail error]} (apply t/run-tests nss)]
-      (System/exit (if (zero? (+ fail error)) 0 1)))))
+      (when (pos? (+ fail error))
+        (throw (ex-info (str fail " failed, " error " errors") {:babashka/exit 1}))))))
