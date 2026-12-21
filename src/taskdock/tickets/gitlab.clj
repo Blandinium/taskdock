@@ -25,10 +25,10 @@
                   :secrets [token]})))
 
 (defn paged
-  "Every element of a GitLab list endpoint, following the X-Next-Page header."
-  [c path params]
+  "Every element of a GitLab list endpoint, following X-Next-Page. Accepts extra request options."
+  [c path params & [opts]]
   (loop [page 1 acc []]
-    (let [r (http/request! c {:path path :query (merge params {"per_page" 100 "page" page})})
+    (let [r (http/request! c (assoc opts :path path :query (merge params {"per_page" 100 "page" page})))
           acc (into acc (:body r))
           nxt (some-> (get-in r [:headers "x-next-page"]) str/trim not-empty parse-long)]
       (if nxt (recur nxt acc) acc))))

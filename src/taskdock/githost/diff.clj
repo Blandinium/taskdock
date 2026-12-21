@@ -37,9 +37,13 @@
                                                 (when (if line
                                                         (and (= line (:line pin))
                                                              (or (nil? old-line) (= old-line (:old-line pin))))
-                                                        (and (= old-line (:old-line pin)) (nil? (:line pin))))
+                                                        (= old-line (:old-line pin)))
                                                   pin))
-                                               (lines patch))]
+                                                (lines patch))]
+                            (when (and (nil? line) (:line pin))
+                              (u/fail! u/exit-error
+                                       (str (location comment) " is a context line; use --line " (:line pin)
+                                            " with --file " new-path)))
                             (merge comment pin {:old-path old-path :new-path new-path}))))
                       files)
                 (u/fail! u/exit-error (str (location comment) " is outside the available diff"))))

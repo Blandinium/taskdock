@@ -154,22 +154,24 @@
                  {:title (s "new merge request title")
                   :draft (b "mark as draft") :ready (b "mark as ready for review")})}
    {:verb "note" :max-args 1 :args "REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) [--sha SHA]]"
-     :what "post a merge request comment"
-     :spec (merge ticket-text-spec {:file (s "file path in the diff")
+    :write-args "REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) --sha SHA]"
+    :what "post a merge request comment"
+    :spec (merge ticket-text-spec {:file (s "file path in the diff")
                                    :line (s "line number on the new side")
                                    :old-line (s "line number on the old side; use alone for a deletion")
-                                   :sha (s "require this head for a line comment")})}
+                                   :sha (s "reviewed head SHA from the draft, required to post a line comment")})}
    {:verb "reply" :max-args 2 :args "REF THREAD (--text T | --text-file F)"
     :what "reply to a merge request thread" :spec ticket-text-spec}
    {:verb "resolve" :max-args 2 :args "REF THREAD [--unresolve]"
     :what "resolve or reopen a merge request thread"
     :spec {:unresolve (b "reopen the thread")}}
-    {:verb "review" :max-args 1 :args "REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F [--sha SHA]]"
+   {:verb "review" :max-args 1 :args "REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F [--sha SHA]]"
+    :write-args "REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F --sha SHA]"
     :what "submit a merge request review"
     :spec (merge ticket-text-spec {:comment (b "submit a comment")
                                    :request-changes (b "request changes")
                                    :comments-file (s "JSON array of {file, line and/or old-line, text} objects; - for stdin")
-                                   :sha (s "require this head for a review with line comments")})}
+                                   :sha (s "reviewed head SHA from the draft, required to post a review with line comments")})}
    {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--squash] [--delete-source-branch]"
     :write-args "REF --sha SHA [--squash] [--delete-source-branch]"
     :what "merge an open, approved merge request with passing checks and no conflicts"

@@ -175,17 +175,20 @@
 
 (defn- inline-plan!
   "Pin a note or a batch of review comments to the current head and the actual diff lines."
-  [adapter op {:keys [opts] :as ctx} {:keys [ref text] :as plan} sha]
+  [adapter op apply? {:keys [opts] :as ctx} {:keys [ref text] :as plan}]
   (let [position (select-keys opts [:file :line :old-line])
         comments (case op
                    :note (when (seq position) [(inline-input! (assoc position :text text))])
                    :review (review-comments! ctx)
                    nil)
-        expected (when (and (#{:note :review} op) (contains? opts :sha)) (cmd/opt! ctx :sha))]
+         expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
+         sha (:sha (meta plan))]
     (when (and expected (empty? comments))
       (u/fail! u/exit-error "--sha requires a line comment or --comments-file"))
     (if (seq comments)
       (do
+        (when (and apply? (nil? expected))
+          (u/fail! u/exit-error (str "give --sha with the reviewed head shown by mr draft " (name op))))
         (when (str/blank? sha)
           (u/fail! u/exit-error "the merge request head SHA is unavailable"))
         (require-reviewed-head! expected sha "commenting")
@@ -321,10 +324,10 @@
                                 "\nHead: " (:sha plan)
                                 (merge-checks-draft plan))
                     :review (str "\nReview: " event
-                                  (when note-only
-                                    (if (seq comments)
-                                      " (request changes unavailable; submit a comment review)"
-                                      " (request changes unavailable; post as a note)"))
+                                 (when note-only
+                                   (if (seq comments)
+                                     " (request changes unavailable; submit a comment review)"
+                                     " (request changes unavailable; post as a note)"))
                                  "\n" text)
                     :approve (str (cond unapprove "\nWithdraw approval"
                                         already-approved "\nAlready approved"
@@ -332,15 +335,15 @@
                                   (when-not unapprove (str "\nHead: " (:sha plan)))
                                   (when (some? threads)
                                     (str "\nResolve threads: " (if (seq threads) (str/join ", " threads) "none"))))
-                     (when text (str "\nComment:\n" text)))
-                   (when (seq comments)
-                     (str "\nHead: " sha
-                          (apply str (for [comment comments]
-                                       (str "\n" (diff/location comment) "\n" (:text comment))))))
+                    (when text (str "\nComment:\n" text)))
+                  (when (seq comments)
+                    (str "\nHead: " sha
+                         (apply str (for [comment comments]
+                                      (str "\n" (diff/location comment) "\n" (:text comment))))))
                   "\nGates:\n" (name gate) ": "
                   (cond forbidden "forbidden" granted "granted" :else "not granted")))
      :data {:draft (not noop?) :no-op (boolean noop?)
-             :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch :diff-refs
+            :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch :diff-refs
                               :host-deletes-branch?)] :gates checks}}))
 
 (defn- matching-note?
@@ -360,13 +363,13 @@
                          (or (= :edit op)
                              (and (= :opened (:state actual))
                                   (= source (:source actual)) (= target (:target actual))))))
-     :note (if (seq comments)
-             ((:verify-inline adapter) plan receipt)
-             (when id (matching-note? adapter id text ((:read-note adapter) ref id))))
-     :review (and (if (seq comments)
-                    ((:verify-inline adapter) plan receipt)
-                    (or (not= :gitlab (:kind adapter))
-                        (and id (matching-note? adapter id text ((:read-note adapter) ref id)))))
+    :note (if (seq comments)
+            ((:verify-inline adapter) plan receipt)
+            (when id (matching-note? adapter id text ((:read-note adapter) ref id))))
+    :review (and (if (seq comments)
+                   ((:verify-inline adapter) plan receipt)
+                   (or (not= :gitlab (:kind adapter))
+                       (and id (matching-note? adapter id text ((:read-note adapter) ref id)))))
                  ((:verify-review adapter) plan receipt))
     :approve ((:verify-review adapter) plan receipt)
     :merge (= :merged (:state (live! adapter :mr-info ref)))
@@ -376,8 +379,8 @@
     :resolve (= after (:resolved (find-thread (live! adapter :mr-threads ref) thread)))))
 
 (defn- apply-plan!
-   "Apply, invalidate the old cache and audit the accepted write before verification."
-   [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove comments] :as plan}]
+  "Apply, invalidate the old cache and audit the accepted write before verification."
+  [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove comments] :as plan}]
   (writes/require-gates! checks)
   (let [{:keys [id url status-error people-error incomplete-fields review-error branch-error note-only]
          :as receipt} ((:apply-write host) plan)
@@ -393,8 +396,8 @@
                                                                         :event :unapprove :sha :method
                                                                         :squash :delete-source-branch])
                                                       (select-keys receipt [:note-only :dismissed]))
-                                          partial? (assoc :partial true)
-                                          (seq comments) (assoc :lines (mapv #(select-keys % [:file :line :old-line]) comments))
+                                         partial? (assoc :partial true)
+                                         (seq comments) (assoc :lines (mapv #(select-keys % [:file :line :old-line]) comments))
                                          (seq changed) (assoc :fields (sort (keys changed))))
                                :gate gate :basis basis
                                :approval (when (= basis :approval) approved)})
@@ -427,9 +430,9 @@
                           (throw e))))]
       (when branch-error
         (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
-       (when review-error
-         (u/fail! u/exit-error (str ref (if (seq comments) " review" (str " comment " id))
-                                   " posted, but requesting changes failed: " review-error)))
+      (when review-error
+        (u/fail! u/exit-error (str ref (if (seq comments) " review" (str " comment " id))
+                                  " posted, but requesting changes failed: " review-error)))
       (when people-error
         (u/fail! u/exit-error
                  (str ref (if (= :open op) " opened, but " ": ") people-error
@@ -438,19 +441,19 @@
                     :open (str ref " " url)
                     :edit (str ref " edited: " url)
                     :note (str ref " comment " id)
-                     :review (cond
-                               (seq comments) (str ref " review" (when id (str " " id))
-                                                   ": " (count comments) " line comments"
-                                                   (when note-only " (request changes unavailable)"))
-                               note-only (str ref " comment " id " posted as a note (request changes unavailable)")
-                               :else (str ref " review " id " " (:event plan)))
+                    :review (cond
+                              (seq comments) (str ref " review" (when id (str " " id))
+                                                  ": " (count comments) " line comments"
+                                                  (when note-only " (request changes unavailable)"))
+                              note-only (str ref " comment " id " posted as a note (request changes unavailable)")
+                              :else (str ref " review " id " " (:event plan)))
                     :approve (str ref (if unapprove " approval withdrawn" " approved"))
                     :merge (str ref " merged")
                     :reply (str ref " " thread " reply " id)
                     :resolve (str ref " " thread " " (resolution after)))
                   (when (= :unavailable read-back) " (change request read-back unavailable)")
                   (when linked (str "\n" (:path linked))))
-        :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
+       :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
                (= :unavailable read-back) (assoc :read-back read-back)
                linked (assoc :path (:path linked)))})))
 
@@ -517,18 +520,18 @@
         it (when (contains? opts :item) (writes/claimed-item! ws by (cmd/opt! ctx :item)))
         approved (when (contains? opts :approved) (cmd/opt! ctx :approved))
         fields? (#{:open :edit} op)
-         plan (cond
+        plan (cond
                fields? (field-plan! adapter op ctx)
                (= :merge op) (merge-plan! adapter apply? ctx)
                (#{:review :approve} op) (review-plan! adapter op apply? ctx)
-                :else (comment-plan! adapter op ctx))
-         plan (if (#{:note :review} op)
-                (inline-plan! adapter op ctx plan (:sha (meta plan)))
-                plan)
+               :else (comment-plan! adapter op ctx))
+        plan (if (#{:note :review} op)
+               (inline-plan! adapter op apply? ctx plan)
+               plan)
         ;; Check comment text and a new description alike: GitLab runs quick actions in both.
         _ (when-let [validate (:validate-text adapter)]
-             (doseq [text (concat [(:text plan) (get-in plan [:fields :text])] (map :text (:comments plan)))
-                     :when text]
+            (doseq [text (concat [(:text plan) (get-in plan [:fields :text])] (map :text (:comments plan)))
+                    :when text]
               (validate text)))
         required (when-not (:noop? plan) [(cond approval? :approve-mr
                                                fields? :open-mr

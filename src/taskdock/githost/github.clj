@@ -444,7 +444,7 @@
                                     text (assoc :body text)
                                     sha (assoc :commit_id sha)
                                     (seq comments) (assoc :comments comments))
-                             :omit-error-detail? true}) [:id]))
+                            :omit-error-detail? true}) [:id]))
 
 (defn- check-head!
   "Reject a changed head before showing or posting pins."
@@ -534,18 +534,18 @@
   [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove sha comments] :as plan}]
   (case op
     :merge (merge! c repo num plan)
-     :note (if (seq comments)
-             (write-inline! c parsed plan)
-             (select-keys (http/json! c {:method :post
-                                      :path (str "/repos/" repo "/issues/" num "/comments")
-                                      :body {:body text} :omit-error-detail? true})
-                          [:id]))
+    :note (if (seq comments)
+            (write-inline! c parsed plan)
+            (select-keys (http/json! c {:method :post
+                                       :path (str "/repos/" repo "/issues/" num "/comments")
+                                       :body {:body text} :omit-error-detail? true})
+                         [:id]))
     :reply (mutation-id! c "addPullRequestReviewThreadReply"
                              "AddPullRequestReviewThreadReplyInput" :comment
                              {:pullRequestReviewThreadId thread :body text})
-     :review (if (seq comments)
-               (write-inline! c parsed plan)
-               (submit-review! c parsed event text nil nil))
+    :review (if (seq comments)
+              (write-inline! c parsed plan)
+              (submit-review! c parsed event text nil nil))
     :approve (if unapprove
                (loop [[review & more] (own-approvals c parsed) dismissed []]
                  (if review
@@ -566,7 +566,7 @@
                  ;; after planning, and keep the request pinned if a push races the check.
                  (when-not (= sha (get-in (rest-pull c parsed) [:head :sha]))
                    (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
-                  (submit-review! c parsed "APPROVE" nil sha nil)))
+                 (submit-review! c parsed "APPROVE" nil sha nil)))
     :resolve (let [[mutation input] (if after
                                      ["resolveReviewThread" "ResolveReviewThreadInput"]
                                      ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
@@ -579,10 +579,10 @@
     {:kind :github
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
-      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
-      :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
-      :verify-inline (fn [{:keys [ref] :as plan} {:keys [id]}]
-                       (verify-inline @c (parse-ref ref) plan id))
+     :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
+     :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
+     :verify-inline (fn [{:keys [ref] :as plan} {:keys [id]}]
+                      (verify-inline @c (parse-ref ref) plan id))
      :mr-fields (fn [ref]
                   (fetch ref #(when-let [pr (rest-pull @c %)]
                                  (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)

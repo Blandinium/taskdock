@@ -606,8 +606,8 @@ To send several comments as one review, pass a JSON file such as `comments.json`
 taskdock mr draft review REF --comment --text "Two points on the diff" --comments-file comments.json
 ```
 
-After approval, use the matching command without `draft` and pass `--sha` with the head from
-the draft to refuse a changed head. On GitLab, clear any existing draft notes on that MR first.
+The write command requires `--sha` with the head shown by the draft. If the head changed, review
+the new diff and draft again. On GitLab, clear any existing draft notes on that MR first.
 Older GitLab versions publish all drafts for the account on that MR, so avoid adding drafts in
 another session while submitting the review.
 
@@ -1115,7 +1115,7 @@ taskdock mr draft note REF (--text T | --text-file F) [--file PATH (--line N [--
 | `--item` | item whose grants the draft checks |
 | `--line` | line number on the new side |
 | `--old-line` | line number on the old side; use alone for a deletion |
-| `--sha` | require this head for a line comment |
+| `--sha` | reviewed head SHA from the draft, required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 
@@ -1160,7 +1160,7 @@ taskdock mr draft review REF (--comment | --request-changes) (--text T | --text-
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects; - for stdin |
 | `--item` | item whose grants the draft checks |
 | `--request-changes` | request changes |
-| `--sha` | require this head for a review with line comments |
+| `--sha` | reviewed head SHA from the draft, required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 
@@ -1243,7 +1243,7 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 Post a merge request comment; checks the gates first.
 
 ```text
-taskdock mr note REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) [--sha SHA]] [--item ID] [--approved WORDS]
+taskdock mr note REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) --sha SHA] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1253,7 +1253,7 @@ taskdock mr note REF (--text T | --text-file F) [--file PATH (--line N [--old-li
 | `--item` | item for grants and audit |
 | `--line` | line number on the new side |
 | `--old-line` | line number on the old side; use alone for a deletion |
-| `--sha` | require this head for a line comment |
+| `--sha` | reviewed head SHA from the draft, required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 
@@ -1291,7 +1291,7 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--approved WORDS]
 Submit a merge request review; checks the gates first.
 
 ```text
-taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F [--sha SHA]] [--item ID] [--approved WORDS]
+taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F --sha SHA] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1301,7 +1301,7 @@ taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects; - for stdin |
 | `--item` | item for grants and audit |
 | `--request-changes` | request changes |
-| `--sha` | require this head for a review with line comments |
+| `--sha` | reviewed head SHA from the draft, required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 

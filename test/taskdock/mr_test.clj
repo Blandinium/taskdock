@@ -14,11 +14,12 @@
 
 (defn- gitlab-inline-server
   "Model renamed-file diffs, staged draft notes and the new IDs assigned on publication."
-  [state {:keys [uri method json]}]
+  [state {:keys [uri method json query]}]
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)
-        refs {:base_sha "base" :start_sha "start" :head_sha "head"}]
+        head (get @state :head "head")
+        refs {:base_sha "base" :start_sha "start" :head_sha head}]
     (case [method suffix]
-      [:get ""] [200 {:sha "head" :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"}]
+      [:get ""] [200 {:sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"}]
       [:get "/diffs"] [200 [{:old_path "old.clj" :new_path "new.clj" :diff line-patch}]]
       [:post "/discussions"] (let [note (assoc json :id 101 :author {:id 1})]
                               (swap! state assoc :single {:id "line" :notes [note]})
@@ -26,7 +27,11 @@
       [:get "/discussions/line"] [200 (cond-> (:single @state)
                                       (:misplace? @state) (assoc-in [:notes 0 :position :new_line] 25))]
       [:get "/discussions"] [200 (cond-> (:published @state) (:single @state) (conj (:single @state)))]
-      [:get "/draft_notes"] [200 (:pending @state)]
+      [:get "/draft_notes"] (let [pending (:pending @state)]
+                              (cond
+                                (re-find #"(?:^|&)page=2(?:&|$)" (or query "")) [200 (vec (drop 20 pending))]
+                                (> (count pending) 20) [200 (vec (take 20 pending)) {"X-Next-Page" "2"}]
+                                :else [200 pending]))
       [:post "/draft_notes"] (if (and (:fail-stage? @state) (seq (:pending @state)))
                               [422 {}]
                               (let [draft (assoc json :id (+ 40 (count (:pending @state))) :author_id 1
@@ -44,13 +49,15 @@
                                                              :author {:id 1} :position position}]})
                                                  pending))))
           [204 ""])
-      [404 {}])))
+      (if (and (= uri "/api/graphql") (str/includes? (:query json "") "__type"))
+        [200 {:data {:__type nil}}]
+        [404 {}]))))
 
 (defn- github-inline-server
   "Model PR diffs and record the single comment or review accepted by GitHub."
   [state {:keys [uri method json]}]
   (case [method (str/replace uri "/api/v3/repos/owner/repo/pulls" "")]
-    [:get "/12"] [200 {:head {:sha "head"} :html_url "https://example.com/owner/repo/pull/12"}]
+    [:get "/12"] [200 {:head {:sha (get @state :head "head")} :html_url "https://example.com/owner/repo/pull/12"}]
     [:get "/12/files"] [200 [{:previous_filename "old.clj" :filename "new.clj" :patch line-patch}]]
     [:post "/12/comments"] (do (swap! state assoc :single (assoc json :id 101)) [201 {:id 101}])
     [:get "/comments/101"] [200 (cond-> (:single @state) (:misplace? @state) (assoc :side "LEFT"))]
@@ -81,14 +88,29 @@
                 (is (= 0 (:exit draft)))
                 (is (str/includes? (:out draft) "new.clj:new 21, old 11"))
                 (is (str/includes? (:out draft) "Check context")))
-              (is (= 0 (:exit (apply cli "draft" "review" ref review))))
-              (is (= 1 (:exit (apply cli "note" ref pin))))
-              (is (= 3 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "old" pin))))
-              (let [bad (cli "note" ref "--approved" "post it" "--file" "new.clj" "--line" "24" "--text" "Gap")]
-                (is (= 1 (:exit bad)))
-                (is (str/includes? (:err bad) "outside the available diff")))
-              (is (not-any? #(= :post (:method %)) @(:requests srv)))
-              (is (= 0 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "head" pin))))
+               (is (= 0 (:exit (apply cli "draft" "review" ref review))))
+               (testing "a write requires the head from its draft"
+                 (doseq [[op args] [["note" pin] ["review" review]]]
+                   (let [missing (apply cli op ref "--approved" "post it" args)]
+                     (is (= 1 (:exit missing)))
+                     (is (str/includes? (:err missing) (str "head shown by mr draft " op)))))
+                 (swap! state assoc :head "new-head")
+                 (doseq [[op args] [["note" pin] ["review" review]]]
+                   (let [stale (apply cli op ref "--approved" "post it" "--sha" "head" args)]
+                     (is (= 3 (:exit stale)))
+                     (is (str/includes? (:err stale) "the merge request head changed"))))
+                 (swap! state dissoc :head))
+               (let [bad (cli "note" ref "--approved" "post it" "--sha" "head"
+                              "--file" "new.clj" "--line" "24" "--text" "Gap")
+                     context (cli "draft" "note" ref "--file" "old.clj" "--old-line" "11" "--text" "Context")]
+                 (is (= 1 (:exit bad)))
+                 (is (str/includes? (:err bad) "outside the available diff"))
+                 (is (= 1 (:exit context)))
+                 (is (str/includes? (:err context) "context line; use --line 21 with --file new.clj")))
+               (is (not-any? #(= :post (:method %)) @(:requests srv)))
+               (is (= 1 (:exit (apply cli "note" ref "--sha" "head" pin))))
+               (is (= 1 (:exit (apply cli "review" ref "--sha" "head" review))))
+               (is (= 0 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "head" pin))))
               (if gitlab?
                 (is (= {:base_sha "base" :start_sha "start" :head_sha "head" :position_type "text"
                         :new_path "new.clj" :old_path "old.clj" :new_line 21 :old_line 11}
@@ -96,17 +118,22 @@
                 (is (= {:id 101 :commit_id "head" :path "new.clj" :line 21 :side "RIGHT" :body "Check context"}
                        (:single @state))))
               (swap! state assoc :misplace? true)
-              (is (= 4 (:exit (apply cli "note" ref "--approved" "post it" pin))))
-              (swap! state dissoc :misplace?)
-              (when gitlab?
-                (swap! state assoc :pending [{:id 99}])
-                (is (= 1 (:exit (apply cli "review" ref "--approved" "post review" review))))
-                (is (= [{:id 99}] (:pending @state)))
-                (swap! state assoc :pending [] :fail-stage? true)
-                (is (= 1 (:exit (apply cli "review" ref "--approved" "post review" review))))
-                (is (empty? (:pending @state)))
-                (swap! state dissoc :fail-stage?))
-              (is (= 0 (:exit (apply cli "review" ref "--approved" "post review" review))))
+               (is (= 4 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "head" pin))))
+               (swap! state dissoc :misplace?)
+               (when gitlab?
+                 (swap! state assoc :pending [{:id 99}])
+                 (is (= 1 (:exit (apply cli "review" ref "--approved" "post review" "--sha" "head" review))))
+                 (is (= [{:id 99}] (:pending @state)))
+                 (swap! state assoc :pending [] :fail-stage? true)
+                 (let [failed (apply cli "review" ref "--approved" "post review" "--sha" "head" review)]
+                   (is (= 1 (:exit failed)))
+                   (is (str/includes? (:err failed) "Review was not submitted")))
+                 (is (some #(and (= :delete (:method %)) (str/ends-with? (:uri %) "/draft_notes/40"))
+                           @(:requests srv)))
+                 (is (empty? (:pending @state)))
+                 (is (empty? (:published @state)))
+                 (swap! state dissoc :fail-stage?))
+               (is (= 0 (:exit (apply cli "review" ref "--approved" "post review" "--sha" "head" review))))
               (if gitlab?
                 (do
                   (is (= 1 (count (filter #(str/ends-with? (:uri %) "/bulk_publish") @(:requests srv)))))
@@ -117,7 +144,31 @@
                 (is (= {:event "COMMENT" :commit_id "head" :body "Review summary"
                         :comments [{:path "new.clj" :line 10 :side "LEFT" :body "Keep the old case"}
                                    {:path "new.clj" :line 51 :side "RIGHT" :body "Check the added line"}]}
-                       (:review @state)))))))))))
+                        (:review @state)))))))))))
+
+(deftest gitlab-inline-review-with-paged-drafts-and-no-request-changes
+  (tu/with-isolated-config
+    (let [state (atom {:pending [] :published []})]
+      (tu/with-fake-server [srv (partial gitlab-inline-server state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+              batch (str (fs/path root "review.json"))
+              comments (mapv #(hash-map :file "new.clj" :line 51 :text (str "Comment " %)) (range 20))
+              args ["group/project!12" "--request-changes" "--text" "Review summary" "--comments-file" batch]]
+          (spit batch (json/generate-string comments))
+          (let [draft (apply cli "draft" "review" args)]
+            (is (= 0 (:exit draft)))
+            (is (str/includes? (:out draft) "request changes unavailable; submit a comment review")))
+          (let [review (apply cli "review" "--approved" "post review" "--sha" "head" args)]
+            (is (= 0 (:exit review)))
+            (is (str/includes? (:out review) "20 line comments (request changes unavailable)")))
+          (is (some #(and (str/ends-with? (:uri %) "/draft_notes")
+                          (re-find #"(?:^|&)page=2(?:&|$)" (or (:query %) "")))
+                    @(:requests srv)))
+          (is (not-any? #(str/includes? (get-in % [:json :query] "") "mergeRequestRequestChanges")
+                        @(:requests srv)))
+          (is (= (conj (mapv :text comments) "Review summary")
+                 (mapv #(get-in % [:notes 0 :body]) (:published @state)))))))))
 
 (deftest approval-handoff
   (tu/with-isolated-config

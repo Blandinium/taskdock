@@ -383,7 +383,7 @@
   "Publish the staged comments and summary in one GitLab review."
   [c path {:keys [comments diff-refs text] :as plan}]
   (let [draft-path (str path "/draft_notes")
-        pending #(http/json! c {:path draft-path :omit-error-detail? true})
+        pending #(tg/paged c draft-path {} {:omit-error-detail? true})
         before (into #{} (map :id) (discussion-notes c path))
         notes (conj (mapv #(hash-map :body (:text %) :position (position diff-refs %)) comments)
                     {:body text})]
@@ -533,10 +533,10 @@
      :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
-      :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
-      :line-plan (fn [ref sha comments] (fetch cfg ref #(line-plan @c % sha comments)))
-      :verify-inline (fn [{:keys [ref] :as plan} receipt]
-                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
+     :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
+     :line-plan (fn [ref sha comments] (fetch cfg ref #(line-plan @c % sha comments)))
+     :verify-inline (fn [{:keys [ref] :as plan} receipt]
+                      (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
      :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
@@ -561,11 +561,11 @@
      :apply-write (fn [{:keys [op ref unapprove sha] :as plan}]
                     (case op
                       (:open :edit) (apply-fields! @c cfg plan)
-                       :merge (merge! @c (mr-path (parse-ref cfg ref)) plan)
-                       :note (let [path (mr-path (parse-ref cfg ref))]
-                               (if (seq (:comments plan))
-                                 (write-inline-note! @c path plan)
-                                 (apply-write! @c path plan)))
+                      :merge (merge! @c (mr-path (parse-ref cfg ref)) plan)
+                      :note (let [path (mr-path (parse-ref cfg ref))]
+                              (if (seq (:comments plan))
+                                (write-inline-note! @c path plan)
+                                (apply-write! @c path plan)))
                       :review (review! @c (parse-ref cfg ref) plan)
                       :approve (do (http/json! @c (cond-> {:method :post :omit-error-detail? true
                                                           :path (str (mr-path (parse-ref cfg ref))
