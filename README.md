@@ -2178,17 +2178,20 @@ taskdock mr draft edit 'group/project!12' --text-file description.md --ready --r
 
 On both hosts, use `--assignee USER` and `--reviewer USER` to set the corresponding list.
 Both flags take usernames, accept comma lists, and may be repeated. Omit a flag to leave
-that list alone. Drafts show the usernames to be set. An unknown username exits 1 before
-any write. On GitHub, `--reviewer` sets pending requests for individual users and leaves
-team requests alone. GitHub sets assignees and reviewers in separate calls after opening
+that list alone. These flags cannot clear a list. Drafts show the usernames to be set.
+An unknown username exits 1 before any write. On GitHub, `--reviewer` sets pending requests
+for individual users and leaves team requests alone. Naming someone who already reviewed can
+request another review. GitHub sets assignees and reviewers in separate calls after opening
 the pull request. If one fails, use the reported ref with `mr edit` to finish the change.
 
 `mr edit` sends only changed fields. Use `--draft` or `--ready` to change review status
 and `--text ""` to clear the description. If the requested values are already set,
 the command exits 0 without writing. Both commands need the `open-mr` gate to write. Pass the user's approval with `--approved WORDS` or use a grant on a claimed item
 with `--item ID` when the workspace makes that gate grantable. For edits, the item must name
-the merge request. Taskdock reads back changed fields; a mismatch exits 4. GitLab
-requires an `api` token, and GitHub fine-grained tokens need Pull requests (write).
+the merge request. Taskdock reads back changed fields; a mismatch exits 4. For example,
+GitHub can silently drop an assignee who cannot be assigned in that repository. Check
+the current lists before retrying. GitLab requires an `api` token, and GitHub fine-grained
+tokens need Pull requests (write).
 
 #### Commenting on merge requests
 

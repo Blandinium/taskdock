@@ -627,17 +627,20 @@
         project (if gitlab? "/api/v4/projects/group%2Fproject" "/api/v3/repos/owner/repo")
         list-path (str project (if gitlab? "/merge_requests" "/pulls"))
         detail-path (str list-path "/12")]
-     (cond
-       (= [uri method] ["/api/v4/users" :get])
-       [200 (into [] (keep (fn [[id username]]
-                             (when (= (str "username=" username) (str/lower-case query))
-                               {:id id :username username}))) mr-users)]
+    (cond
+      (= [uri method] ["/api/v4/users" :get])
+      [200 (into [] (keep (fn [[id username]]
+                           (when (= (str "username=" username) (str/lower-case query))
+                             {:id id :username username}))) mr-users)]
 
-       (and (str/starts-with? uri "/api/v3/users/") (= method :get))
-       (let [name (str/lower-case (last (str/split uri #"/")))]
-         (if-let [id (some (fn [[id username]] (when (= name username) id)) mr-users)]
-           [200 {:id id :login name}]
-           [404 {}]))
+      (= [uri method] ["/api/v3/users/some-org" :get])
+      [200 {:id 31 :login "some-org" :type "Organization"}]
+
+      (and (str/starts-with? uri "/api/v3/users/") (= method :get))
+      (let [name (str/lower-case (last (str/split uri #"/")))]
+        (if-let [id (some (fn [[id username]] (when (= name username) id)) mr-users)]
+          [200 {:id id :login name :type "User"}]
+          [404 {}]))
 
       (= [uri method] [project :get])
       [200 {:id 6 :default_branch "main"}]
@@ -652,7 +655,7 @@
       (let [mr (if gitlab?
                  (merge {:iid 12 :source_project_id 6 :target_project_id 6 :state "opened"
                          :web_url "https://example.com/group/project/-/merge_requests/12"
-                          :draft (str/starts-with? (:title json) "Draft: ")} (gitlab-people json))
+                         :draft (str/starts-with? (:title json) "Draft: ")} (gitlab-people json))
                  {:number 12 :node_id "PR_12" :state "open" :title (:title json) :body (:body json)
                   :html_url "https://example.com/owner/repo/pull/12" :draft (:draft json)
                   :head {:ref (:head json)} :base {:ref (:base json) :repo {:full_name "owner/repo"}}})]
@@ -663,26 +666,28 @@
       (if-let [mr @state] [200 mr] [404 {}])
 
       (= [uri method] [detail-path (if gitlab? :put :patch)])
-       [200 (swap! state merge
-                   (cond-> (if gitlab? (gitlab-people json) json)
-                     (and gitlab? (:ignore-reviewers @state)) (dissoc :reviewers)
-                     (and gitlab? (:title json))
-                     (assoc :draft (str/starts-with? (:title json) "Draft: "))))]
+      [200 (swap! state merge
+                  (cond-> (if gitlab? (gitlab-people json) json)
+                    (and gitlab? (:ignore-reviewers @state)) (dissoc :reviewers)
+                    (and gitlab? (:title json))
+                    (assoc :draft (str/starts-with? (:title json) "Draft: "))))]
 
-       (= [uri method] [(str project "/issues/12") :patch])
-       [200 (swap! state assoc :assignees (mapv #(hash-map :login %) (:assignees json)))]
+      (= [uri method] [(str project "/issues/12") :patch])
+      (if (:reject-assignees @state)
+        [422 {}]
+        [200 (swap! state assoc :assignees (mapv #(hash-map :login %) (:assignees json)))])
 
-       (and (= uri (str detail-path "/requested_reviewers")) (#{:post :delete} method))
-       (if (:reject-reviewers @state)
-         [422 {}]
-         (do
-           (when-not (:ignore-reviewers @state)
-             (swap! state update :requested_reviewers
-                    (fn [users]
-                      (if (= method :post)
-                        (vec (distinct (into users (map #(hash-map :login %)) (:reviewers json))))
-                        (filterv #(not (contains? (set (:reviewers json)) (:login %))) users)))))
-           [200 @state]))
+      (and (= uri (str detail-path "/requested_reviewers")) (#{:post :delete} method))
+      (if (or (:reject-reviewers @state) (and (= method :delete) (:reject-reviewer-removal @state)))
+        [422 {}]
+        (do
+          (when-not (:ignore-reviewers @state)
+            (swap! state update :requested_reviewers
+                   (fn [users]
+                     (if (= method :post)
+                       (vec (distinct (into users (map #(hash-map :login %)) (:reviewers json))))
+                       (filterv #(not (contains? (set (:reviewers json)) (:login %))) users)))))
+          [200 @state]))
 
       (= [uri method] ["/api/graphql" :post])
       (let [mutation (if (str/includes? (:query json) "ConvertPullRequestToDraftInput!")
@@ -771,9 +776,13 @@
               (is (not (str/includes? log "New description"))))
             (when (= adapter :github)
               (swap! state assoc :reject-draft-change true)
-              (let [partial (mr "edit" ref "--title" "Edited title" "--ready" "--item" item)]
+              (let [n (count (writes))
+                    partial (mr "edit" ref "--title" "Edited title" "--ready" "--item" item
+                                "--assignee" "alice" "--reviewer" "bob")]
                 (is (= 1 (:exit partial)))
                 (is (str/includes? (:err partial) "fields updated, but draft status change failed"))
+                (is (str/includes? (:err partial) "skipped assignees and reviewers"))
+                (is (= [:patch :post] (mapv :method (drop n (writes)))))
                 (is (= "Edited title" (:title @state)))
                 (is (true? (:draft @state)))
                 (is (= ["title"] (-> (slurp (str audit)) str/split-lines last
@@ -781,7 +790,7 @@
               (swap! state dissoc :reject-draft-change)
               (let [n (count (writes))]
                 (is (zero? (:exit (mr "edit" ref "--title" "Edited title" "--ready" "--item" item))))
-                 (is (= [:post] (mapv :method (drop n (writes)))))))))))))
+                (is (= [:post] (mapv :method (drop n (writes)))))))))))))
 
 (deftest mr-assignees-and-reviewers
   (doseq [[adapter repo ref]
@@ -799,6 +808,7 @@
           (tu/with-fake-server [srv handler]
             (let [cfg {:adapter adapter :base-url (str (:url srv) (when (= adapter :github) "/api/v3"))}
                   root (tu/make-ws {:config {:git-host cfg}})
+                  audit (fs/path root "writes.log")
                   mr #(apply run-cli "--root" root "--by" "alice" "mr" %&)
                   open-args ["--repo" repo "--source" "export" "--title" "Export"
                              "--assignee" "alice, Bob" "--assignee" "alice,carol" "--reviewer" "dana"]
@@ -812,7 +822,14 @@
                 (is (str/includes? (:out draft) "Assignees: alice, bob, carol"))
                 (is (str/includes? (:out draft) "Reviewers: dana")))
               (is (= 1 (:exit (apply mr "open" open-args))))
+              (when (= adapter :github)
+                (doseq [flag ["--assignee" "--reviewer"]]
+                  (let [r (apply mr "open" "--approved" "Open with those users"
+                                 (into open-args [flag "some-org"]))]
+                    (is (= 1 (:exit r)))
+                    (is (str/includes? (:err r) "unknown github user: some-org")))))
               (is (empty? (writes)))
+              (is (not (fs/exists? audit)))
               (let [r (apply mr "open" "--approved" "Open with those users" open-args)]
                 (is (= 0 (:exit r)) (pr-str r)))
               (is (= (if (= adapter :gitlab)
@@ -835,17 +852,31 @@
                        (mapv (juxt :method :json) (drop n (writes))))))
               (when (= adapter :github)
                 (is (= [{:slug "qa"}] (:requested_teams @state)))
-                (swap! state assoc :reject-reviewers true)
+                (let [log (slurp (str audit))]
+                  (swap! state assoc :reject-assignees true :reject-reviewers true)
+                  (doseq [flag ["--assignee" "--reviewer"]]
+                    (let [r (mr "edit" ref flag "dana" "--approved" "Edit users")]
+                      (is (= 1 (:exit r)))
+                      (is (str/includes? (:err r) "422"))))
+                  (is (= log (slurp (str audit))))
+                  (swap! state dissoc :reject-assignees))
                 (let [r (mr "edit" ref "--assignee" "alice" "--reviewer" "dana" "--approved" "Edit users")]
                   (is (= 1 (:exit r)))
                   (is (str/includes? (:err r) (str ref ": setting reviewers failed"))))
-                (let [entry (-> (slurp (str (fs/path root "writes.log"))) str/split-lines last (json/parse-string true))]
+                (let [entry (-> (slurp (str audit)) str/split-lines last (json/parse-string true))]
                   (is (true? (get-in entry [:change :partial])))
                   (is (= ["assignees"] (get-in entry [:change :fields]))))
                 (swap! state dissoc :reject-reviewers)
                 (let [n (count (writes))]
                   (is (= 0 (:exit (mr "edit" ref "--assignee" "alice" "--reviewer" "dana" "--approved" "Retry users"))))
-                  (is (= [:post :delete] (mapv :method (drop n (writes)))))))
+                  (is (= [:post :delete] (mapv :method (drop n (writes))))))
+                (swap! state assoc :reject-reviewer-removal true)
+                (let [r (mr "edit" ref "--reviewer" "bob" "--approved" "Replace reviewer")
+                      entry (-> (slurp (str audit)) str/split-lines last (json/parse-string true))]
+                  (is (= 1 (:exit r)))
+                  (is (= #{"bob" "dana"} (set (map :login (:requested_reviewers @state)))))
+                  (is (true? (get-in entry [:change :partial]))))
+                (swap! state dissoc :reject-reviewer-removal))
               (swap! state assoc :ignore-reviewers true)
               (let [r (mr "edit" ref "--reviewer" "alice" "--approved" "Edit reviewer")]
                 (is (= 4 (:exit r)))

@@ -215,51 +215,51 @@
   "Look up an exact GitHub login and distinguish a missing user from other request errors."
   [c username]
   (try
-    (let [{:keys [login id]} (http/json! c {:path (str "/users/" (http/enc username))})]
-      (when (and login (= (str/lower-case username) (str/lower-case login)))
+    (let [{:keys [login id type]} (http/json! c {:path (str "/users/" (http/enc username))})]
+      (when (and (= "User" type) login (= (str/lower-case username) (str/lower-case login)))
         {:username login :id id}))
     (catch Exception e
       (when-not (http/not-found? e) (throw e)))))
 
-(defn- update-reviewers!
-  "Replace individual review requests while leaving team requests in place."
-  [c path current desired]
+(defn- reviewer-requests
+  "Build the writes that replace individual review requests without changing team requests."
+  [path current desired]
   (let [missing (fn [names present]
                   (let [present (into #{} (map str/lower-case) present)]
                     (into [] (remove #(contains? present (str/lower-case %))) names)))
         add (missing desired current)
         remove-users (missing current desired)]
     ;; Request new reviews first so a rejected request does not remove any existing requests.
-    (doseq [[method names] [[:post add] [:delete remove-users]] :when (seq names)]
-      (http/json! c {:method method :path path :body {:reviewers names} :omit-error-detail? true}))))
+    (for [[method names] [[:post add] [:delete remove-users]] :when (seq names)]
+      [:reviewers {:method method :path path :body {:reviewers names}}])))
 
 (defn- apply-people!
   "Apply the separately routed people fields and retain the receipt if a later call fails."
-  [c repo num fields current receipt]
-  (let [{:keys [assignees reviewers]} fields
-        assignee-error (when assignees
-                         (try
-                           (http/json! c {:method :patch :path (str "/repos/" repo "/issues/" num)
-                                          :body {:assignees assignees} :omit-error-detail? true})
-                           nil
-                           (catch Exception e (ex-message e))))]
-    (if assignee-error
-      (assoc receipt :people-error (str "setting assignees failed: " assignee-error)
-             :incomplete-fields [:assignees :reviewers])
-      (if reviewers
-        (try
-          (update-reviewers! c (str (pull-path repo num) "/requested_reviewers")
-                             (:reviewers current) reviewers)
-          receipt
-          (catch Exception e
-            (assoc receipt :people-error (str "setting reviewers failed: " (ex-message e))
-                   :incomplete-fields [:reviewers])))
+  [c {:keys [repo num]} {:keys [assignees reviewers]} current receipt wrote?]
+  (let [requests (concat
+                  (when assignees
+                    [[:assignees {:method :patch :path (str "/repos/" repo "/issues/" num)
+                                  :body {:assignees assignees}}]])
+                  (when reviewers
+                    (reviewer-requests (str (pull-path repo num) "/requested_reviewers")
+                                       (:reviewers current) reviewers)))]
+    (loop [pending (seq requests), wrote? wrote?]
+      (if-let [[field request] (first pending)]
+        (let [error (try
+                      (http/json! c (assoc request :omit-error-detail? true))
+                      nil
+                      (catch Exception e
+                        (if wrote? (ex-message e) (throw e))))]
+          (if error
+            (assoc receipt :people-error (str "setting " (name field) " failed: " error)
+                   :incomplete-fields (mapv first pending))
+            (recur (next pending) true)))
         receipt))))
 
 (defn- edit-pull!
   "Patch changed text fields and switch draft status through GraphQL when requested."
   [c {:keys [ref fields current]}]
-  (let [{:keys [repo num]} (parse-ref ref)
+  (let [{:keys [repo num] :as parsed} (parse-ref ref)
         patch (cond-> (select-keys fields [:title])
                 (contains? fields :text) (assoc :body (:text fields)))
         receipt {:ref ref :url (:url current)}
@@ -286,19 +286,20 @@
                     receipt)]
       (if (:status-error receipt)
         receipt
-        (apply-people! c repo num fields current receipt)))))
+        (apply-people! c parsed fields current receipt (or (seq patch) status?))))))
 
 (defn- open-pull!
   "Create a pull request and return its canonical ref and web URL."
   [c {:keys [repo source target fields]}]
   (let [body (cond-> (assoc (select-keys fields [:title :draft]) :head source :base target)
                (contains? fields :text) (assoc :body (:text fields)))
-         pr (http/json! c {:method :post :path (pull-path repo nil)
-                          :body body :omit-error-detail? true})
-         repo (get-in pr [:base :repo :full_name] repo)
-         num (:number pr)
-         receipt {:ref (str repo "/pull/" num) :url (:html_url pr)}]
-     (apply-people! c repo num fields {:reviewers (mapv :login (:requested_reviewers pr))} receipt)))
+        pr (http/json! c {:method :post :path (pull-path repo nil)
+                         :body body :omit-error-detail? true})
+        repo (get-in pr [:base :repo :full_name] repo)
+        num (:number pr)
+        receipt {:ref (str repo "/pull/" num) :url (:html_url pr)}
+        current {:reviewers (mapv :login (:requested_reviewers pr))}]
+    (apply-people! c {:repo repo :num num} fields current receipt true)))
 
 (defn- review-path
   "The REST reviews collection for this pull request."
@@ -414,7 +415,7 @@
                                         :target (get-in pr [:base :ref])
                                         :assignees (mapv :login (:assignees pr))
                                         :reviewers (mapv :login (:requested_reviewers pr))))))
-      :lookup-user (fn [username] (lookup-user @c username))
+     :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :own-approval (fn [ref sha]

@@ -334,7 +334,11 @@
                                    (ex-message e)))))
     (when status-error
       (writes/verify! (partial verified? host) verified-plan receipt ref)
-      (u/fail! u/exit-error (str ref " fields updated, but draft status change failed: " status-error)))
+      (let [skipped (filter (:people plan) [:assignees :reviewers])]
+        (u/fail! u/exit-error
+                 (str ref " fields updated, but draft status change failed: " status-error
+                      (when (seq skipped)
+                        (str "; skipped " (str/join " and " (map name skipped))))))))
     (when (and review-error (= :approve op))
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
     (let [read-back (writes/verify! (partial verified? host) verified-plan receipt ref)]

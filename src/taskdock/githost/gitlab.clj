@@ -190,9 +190,9 @@
   "Read editable fields, treating GitLab's title prefix as draft state."
   [mr]
   (assoc (->mr mr) :title (str/replace-first (:title mr) draft-prefix "")
-          :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)
-          :assignees (mapv :username (or (:assignees mr) (some-> (:assignee mr) vector)))
-          :reviewers (mapv :username (:reviewers mr))))
+         :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)
+         :assignees (mapv :username (or (:assignees mr) (some-> (:assignee mr) vector)))
+         :reviewers (mapv :username (:reviewers mr))))
 
 (defn- lookup-user
   "Match only an exact GitLab username and keep the ID needed for writes."
@@ -231,11 +231,11 @@
   (let [opening? (= :open op)
         path (if opening? (str "/projects/" (http/enc repo) "/merge_requests")
                  (mr-path (parse-ref cfg ref)))
-         body (cond-> (merge (when opening? {:source_branch source :target_branch target})
-                             (title-body fields current))
-                (contains? fields :text) (assoc :description (:text fields))
-                (:assignees people) (assoc :assignee_ids (mapv :id (:assignees people)))
-                (:reviewers people) (assoc :reviewer_ids (mapv :id (:reviewers people))))
+        body (cond-> (merge (when opening? {:source_branch source :target_branch target})
+                            (title-body fields current))
+               (contains? fields :text) (assoc :description (:text fields))
+               (:assignees people) (assoc :assignee_ids (mapv :id (:assignees people)))
+               (:reviewers people) (assoc :reviewer_ids (mapv :id (:reviewers people))))
         mr (http/json! c {:method (if opening? :post :put) :path path
                           :body body :omit-error-detail? true})]
     {:ref (or ref (get-in mr [:references :full]) (str repo "!" (:iid mr))) :url (:web_url mr)}))
@@ -335,8 +335,8 @@
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
      :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
-      :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
-      :lookup-user (fn [username] (lookup-user @c username))
+     :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
+     :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
      :validate-title (fn [title]
                        (when (re-find draft-prefix title)
