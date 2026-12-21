@@ -145,6 +145,9 @@ does not know. `--related-item ID` adds an item id, `--related TEXT` any other t
 quote); `add` takes the same four flags. `link` skips an entry that is already there, with a message. `taskdock tickets` and `taskdock mrs` are overviews for the user. These commands
 only read.
 
+Before starting work, read the item's tickets in full with `taskdock ticket show REF`.
+Read every note; a later note may change what the ticket asks for.
+
 An item may name several tickets, and a ticket several items, so each `ticket` command names
 one ticket. Each write has two commands with the same arguments. First `taskdock ticket draft
 VERB ...` prints the draft and writes nothing: show it to the user. Then `taskdock ticket VERB

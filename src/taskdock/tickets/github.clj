@@ -97,6 +97,17 @@
 (defn- issue-path [{:keys [repo num]}]
   (str "/repos/" repo "/issues/" num))
 
+(defn paged
+  "Read every page of a REST collection on the configured API host."
+  [c path]
+  (loop [page 1 acc []]
+    (let [r (http/request! c {:path path :query {:per_page 100 :page page}})
+          acc (into acc (:body r))]
+      ;; Use Link to detect more pages and keep requests on the configured API host.
+      (if (str/includes? (get-in r [:headers "link"] "") "rel=\"next\"")
+        (recur (inc page) acc)
+        acc))))
+
 (defn- login [c]
   (:login (http/json! c {:path "/user"})))
 
@@ -207,6 +218,41 @@
           acc (into acc (map :id) items)]
       (if (< (count items) 100) acc (recur (inc page) acc)))))
 
+(defn- issue-relations [c path issue]
+  (let [parent (try
+                 (http/json! c {:path (str path "/parent")})
+                 (catch Exception e
+                   ;; GitHub returns 404 when an issue has no parent.
+                   (when-not (http/not-found? e) (throw e))))
+        child-count (get-in issue [:sub_issues_summary :total])
+        {:keys [total_blocked_by total_blocking]} (:issue_dependencies_summary issue)]
+    (vec (concat
+          (when parent [{:ref (:id (->ticket parent)) :type "parent"}])
+          (for [[total endpoint type] [[child-count "/sub_issues" "child"]
+                                       [total_blocked_by "/dependencies/blocked_by" "blocked by"]
+                                       [total_blocking "/dependencies/blocking" "blocks"]]
+                :when (pos? (or total 0))
+                related (paged c (str path endpoint))]
+            {:ref (:id (->ticket related)) :type type})))))
+
+(defn- show-issue [cfg c ref]
+  (let [{:keys [num] :as parsed} (parse-ref (:repo cfg) ref)
+        _ (when-not num (u/fail! u/exit-error (str "invalid GitHub issue ref: " ref)))
+        path (issue-path parsed)
+        issue (http/json! c {:path path})
+        ticket (->ticket issue)]
+    (when (:pull-request ticket)
+      (u/fail! u/exit-error (str ref " is a pull request; use mr show")))
+    (assoc ticket
+           :description (:body issue)
+           :assignees (or (not-empty (assignees issue)) (vec (keep identity [(:assignee ticket)])))
+           :versions (vec (keep identity [(:version ticket)]))
+           :custom-fields [] :attachments []
+           :related (issue-relations c path issue)
+           :notes (mapv (fn [{:keys [id body user created_at]}]
+                          {:id id :text body :at created_at :author (:login user)})
+                        (paged c (str path "/comments"))))))
+
 (defn- plan-write [cfg c {:keys [op ref project type labels target] :as req}]
   (if (= :create op)
     (let [repo (or project (get-in cfg [:create :project]) (:repo cfg))]
@@ -287,6 +333,7 @@
     {:kind :github
      :ops #{:create :note :edit :status :assign}
      :create-opts #{:parent}
+     :show (fn [ref] (show-issue cfg @c ref))
      :search (fn [q _opts] (mapv ->ticket (search-issues @c (str q))))
      :mine (fn [_opts] (mapv ->ticket (search-issues @c "is:issue is:open assignee:@me")))
      :get-tickets (fn [ids]

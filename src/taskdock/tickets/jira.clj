@@ -452,14 +452,48 @@
 
 (defn- raw-issue!
   "One raw issue with the fields fs, failing with exit 1 if Jira says it does not exist."
-  [cfg c k fs]
+  [cfg c k fs & [query]]
   (try
     (http/json! c {:path (str (api cfg) "/issue/" (http/enc k))
-                   :query {:fields (str/join "," fs)}})
+                   :query (assoc query :fields (str/join "," fs))})
     (catch Exception e
       (if (http/not-found? e)
         (u/fail! u/exit-error (str "Jira ticket not found: " k))
         (throw e)))))
+
+(defn- issue-comments [c path]
+  (loop [comments []]
+    (let [{page :comments :keys [total]} (http/json! c {:path (str path "/comment")
+                                                        :query {:startAt (count comments)
+                                                                :maxResults 100 :orderBy "created"}})
+          all (into comments page)]
+      (if (and (seq page) (< (count all) (or total 0)))
+        (recur all)
+        all))))
+
+(defn- show-issue [cfg c ref]
+  (let [{:keys [fields names] :as issue} (raw-issue! cfg c ref ["*all" "-comment"] {:expand "names"})
+        ticket (->ticket cfg issue)
+        path (str (api cfg) "/issue/" (http/enc (:key issue)))]
+    (assoc (dissoc ticket :last-note)
+           :description (:description fields)
+           :assignees (vec (keep identity [(:assignee ticket)]))
+           :versions (mapv :name (:fixVersions fields))
+           :custom-fields (vec (for [[id value] (sort-by key fields)
+                                     :when (str/starts-with? (name id) "customfield_")]
+                                 {:id (name id) :name (get names id (name id)) :value value}))
+           :attachments (mapv :filename (:attachment fields))
+           :related (vec (concat
+                          (when-let [parent (get-in fields [:parent :key])]
+                            [{:ref parent :type "parent"}])
+                          (for [child (:subtasks fields)] {:ref (:key child) :type "child"})
+                          (for [{:keys [inwardIssue outwardIssue type]} (:issuelinks fields)]
+                            (if inwardIssue
+                              {:ref (:key inwardIssue) :type (:inward type)}
+                              {:ref (:key outwardIssue) :type (:outward type)}))))
+           :notes (mapv (fn [{:keys [id body author created]}]
+                          {:id id :text body :at created :author (or (:displayName author) (:name author))})
+                        (issue-comments c path)))))
 
 (defn- epic-link-field
   "The id of the Epic Link custom field on Data Center (e.g. customfield_10008), or nil."
@@ -857,6 +891,7 @@
     {:kind :jira
      :ops #{:create :note :edit :status :assign :set :link}
      :create-opts #{:parent :links :priority :assignee :components}
+     :show (fn [ref] (show-issue cfg @c ref))
      :search (fn [jql _opts] (search* cfg @c jql))
      :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
      :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))

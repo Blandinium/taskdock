@@ -15,6 +15,7 @@
             [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
             [taskdock.move :as move]
+            [taskdock.tickets.read :as ticket-read]
             [taskdock.tickets.write :as ticket-write]
             [taskdock.util :as u]
             [taskdock.views :as views]
@@ -318,7 +319,11 @@
       :spec {:timeout (s "give up after 90, 90s, 30m or 2h (exit 2); default: wait until the checks are final")
              :interval (s "ask the host again after this long: 30s by default, at least 10s")}}]
     mr-write-commands
-  ;; ticket drafts, then ticket writes
+    [{:cmd ["ticket" "show"] :max-args 1 :group "Tickets" :usage "ticket show REF [--json] [--notes N]"
+      :desc "show one ticket's description, details and notes from the server"
+      :run ticket-read/show
+      :spec {:notes {:coerce :long :desc "show only the latest N notes (0 hides notes; default: all)"}}}]
+   ;; ticket drafts, then ticket writes
     ticket-commands
     [;; resources and locks
      {:cmd ["lock" "take"] :max-args :many :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"

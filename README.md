@@ -478,6 +478,17 @@ A ref is a ticket key (`PROJ-123`, `#123`, `owner/repo#123`) or a merge-request 
 loosely: taskdock reads their live state (`refs`, `tickets`, `mrs`) but a ticket never owns an
 item. See [Linking tickets](#linking-tickets).
 
+`taskdock ticket show REF` reads one ticket from Redmine, Jira, GitHub or GitLab. It shows
+the description, status, assignees, versions, and any custom fields, attachment names and
+related tickets exposed by the tracker. On GitHub and GitLab, uploaded files linked in
+the description or notes stay inline. Notes are shown oldest first. Use `--notes N` to
+show only the latest N, or `--notes 0` to hide them. Redmine journal field changes appear
+with their note, even if the journal entry has no text. GitLab system notes are marked.
+
+Use `--json` for structured output. Jira Cloud rich text is shown as Markdown-like text
+in the terminal and kept as Jira's ADF in JSON. The command always reads from the server;
+full tickets are unavailable with `-q`.
+
 ### States
 
 The folder an item is in is its state: `open/`, `in-progress/`, `blocked/`, `done/YYYY-MM/` or
@@ -1350,6 +1361,20 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 | `--keep-threads` | leave unresolved threads open |
 | `--sha` | reviewed head SHA from the draft, required to approve |
 | `--unapprove` | withdraw your approval |
+
+### Tickets
+
+#### `ticket show`
+
+Show one ticket's description, details and notes from the server.
+
+```text
+taskdock ticket show REF [--json] [--notes N]
+```
+
+| Flag | What it does |
+|---|---|
+| `--notes` | show only the latest N notes (0 hides notes; default: all) |
 
 ### Ticket drafts
 
