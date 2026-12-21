@@ -793,7 +793,7 @@
             (is (true? (:draft @state)))
             (let [n (count (writes))]
               (is (true? (:no-op (as-json (mr "edit" ref "--draft" "--title" "Export"
-                                             "--text" "New description\n" "--json")))))
+                                              "--text" "New description\n" "--json")))))
               (is (= n (count (writes)))))
             (let [log (slurp (str audit))
                   entries (map #(json/parse-string % true) (str/split-lines log))]
