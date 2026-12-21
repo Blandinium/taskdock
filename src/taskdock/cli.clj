@@ -323,7 +323,6 @@
       :desc "show one ticket's description, details and notes from the server"
       :run ticket-read/show
       :spec {:notes {:coerce :long :desc "show only the latest N notes (0 hides notes; default: all)"}}}]
-   ;; ticket drafts, then ticket writes
     ticket-commands
     [;; resources and locks
      {:cmd ["lock" "take"] :max-args :many :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"

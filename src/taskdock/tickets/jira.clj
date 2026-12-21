@@ -480,7 +480,9 @@
            :assignees (vec (keep identity [(:assignee ticket)]))
            :versions (mapv :name (:fixVersions fields))
            :custom-fields (vec (for [[id value] (sort-by key fields)
-                                     :when (str/starts-with? (name id) "customfield_")]
+                                     :when (and (str/starts-with? (name id) "customfield_")
+                                                (some? value)
+                                                (not (and (coll? value) (empty? value))))]
                                  {:id (name id) :name (get names id (name id)) :value value}))
            :attachments (mapv :filename (:attachment fields))
            :related (vec (concat

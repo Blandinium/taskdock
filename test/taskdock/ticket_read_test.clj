@@ -22,7 +22,9 @@
                [200 {:issue {:id 12 :subject "Export fails" :description "<p>Export\nagain</p>"
                              :status {:name "New" :is_closed false}
                              :assigned_to {:name "Alice"} :fixed_version {:name "2.0"}
-                             :custom_fields [{:id 7 :name "Area" :value "Docs"}]
+                             :custom_fields [{:id 7 :name "Area" :value "Docs"}
+                                             {:id 8 :name "Empty field" :value ""}
+                                             {:id 9 :name "Empty choices" :value []}]
                              :attachments [{:filename "sample.txt"}]
                              :parent {:id 11} :children [{:id 13}]
                              :relations [{:issue_id 14 :issue_to_id 12 :relation_type "blocks"}]
@@ -49,6 +51,7 @@
         (is (= [2 3] (mapv :id (:notes latest))))
         (is (= "Area" (get-in latest [:notes 0 :changes 0 :field])))
         (is (str/includes? out "Area: \"Export\" → \"Docs\"\nstatus_id: \"1\" → \"2\""))
+        (is (not (str/includes? out "Empty field")))
         (is (not (str/includes? out "First note")))
         (is (empty? (:notes (show-json root "12" "--notes" 0))))
         (testing "usage and offline mode make no requests"
@@ -70,8 +73,12 @@
             [srv (fn [{:keys [uri query]}]
                    (cond
                      (= path uri)
-                     [200 {:key "PROJ-12" :names {:customfield_10012 "Team"}
+                     [200 {:key "PROJ-12" :names {:customfield_10012 "Team" :customfield_10013 "Unset field"
+                                                  :customfield_10014 "Empty choices" :customfield_10015 "Enabled"
+                                                  :customfield_10016 "Count"}
                            :fields {:summary "A ticket" :description body :customfield_10012 "Docs"
+                                    :customfield_10013 nil :customfield_10014 []
+                                    :customfield_10015 false :customfield_10016 0
                                     :fixVersions [{:name "1.0"} {:name "2.0"}]
                                     :attachment [{:filename "sample.txt"}]
                                     :issuelinks [{:type {:inward "is blocked by"} :inwardIssue {:key "PROJ-13"}}]}}]
@@ -86,7 +93,12 @@
               (is (= body (:description ticket)))
               (is (= ["1.0" "2.0"] (:versions ticket)))
               (is (= ["sample.txt"] (:attachments ticket)))
-              (is (= [{:id "customfield_10012" :name "Team" :value "Docs"}] (:custom-fields ticket)))
+              (is (= [{:id "customfield_10012" :name "Team" :value "Docs"}
+                      {:id "customfield_10015" :name "Enabled" :value false}
+                      {:id "customfield_10016" :name "Count" :value 0}]
+                     (:custom-fields ticket)))
+              (is (not (str/includes? (:out text) "Unset field")))
+              (is (not (str/includes? (:out text) "Empty choices")))
               (is (= [{:ref "PROJ-13" :type "is blocked by"}] (:related ticket)))
               (is (= ["1" "2"] (mapv :id (:notes ticket))))
               (is (= [body body] (mapv :text (:notes ticket))))

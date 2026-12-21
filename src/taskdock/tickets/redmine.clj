@@ -86,6 +86,9 @@
   (:issue (http/json! c (cond-> {:path (issue-path ref)}
                           journals? (assoc :query {"include" "journals"})))))
 
+(defn- blank-field? [value]
+  (every? #(str/blank? (str %)) (if (sequential? value) value [value])))
+
 (defn- journal-change [{:keys [property name old_value new_value]} field-names]
   {:field (case property
             "cf" (get field-names (str name) (str "custom field " name))
@@ -104,7 +107,9 @@
            :description (:description issue)
            :assignees (vec (keep :name [(:assigned_to issue)]))
            :versions (vec (keep :name [(:fixed_version issue)]))
-           :custom-fields (mapv #(select-keys % [:id :name :value]) custom-fields)
+           :custom-fields (into [] (comp (remove (comp blank-field? :value))
+                                         (map #(select-keys % [:id :name :value])))
+                                custom-fields)
            :attachments (mapv :filename (:attachments issue))
            :related (vec (concat
                           (when-let [parent (get-in issue [:parent :id])]
@@ -185,9 +190,6 @@
                         (or (not-empty (vec (distinct (remove empty? requested-values)))) [""])
                         (first requested-values))}))
           (distinct (map first requests)))))
-
-(defn- blank-field? [value]
-  (every? #(str/blank? (str %)) (if (sequential? value) value [value])))
 
 (defn- retry-field [name]
   (str "--field '" (str/replace name "'" "'\\''") "=VALUE'"))
