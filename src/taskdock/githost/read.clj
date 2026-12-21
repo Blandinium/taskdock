@@ -1,12 +1,15 @@
 (ns taskdock.githost.read
-  "The mr find, mr show, mr threads and mr wait commands. Adapters normalize host data for text and
+  "Read merge requests by branch, ticket, or ref. Adapters normalize host data for text and
   JSON. mr wait is the one place where taskdock polls: a host sends no event that a local
   file watcher could see, so it asks the host again at a fixed interval."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.githost.core :as host]
             [taskdock.http :as http]
-            [taskdock.util :as u]))
+            [taskdock.lookups :as lookups]
+            [taskdock.tickets.core :as tickets]
+            [taskdock.util :as u])
+  (:import [java.util.regex Pattern]))
 
 (defn- adapter!
   "Get the workspace's git-host adapter, or report a configuration error."
@@ -44,6 +47,12 @@
   [v]
   (if (nil? v) "-" (str/replace (if (keyword? v) (name v) (str v)) #"\s+" " ")))
 
+(defn- mr-table [rows]
+  {:data rows
+   :text (str/join "\n"
+                   (for [{:keys [ref state target title]} rows]
+                     (str/join "  " (map display [ref state target title]))))})
+
 (defn find-mrs
   "List a repository's merge requests for the exact source branch name."
   [{:keys [opts] :as ctx}]
@@ -54,11 +63,70 @@
       (u/fail! u/exit-error "--state must be opened, merged, closed or all"))
     (when (:q opts)
       (u/fail! u/exit-error "merge request search is unavailable with -q"))
-    (let [rows ((:mr-find (adapter! ctx)) repo source (keyword state))]
-      {:data rows
-       :text (str/join "\n"
-                       (for [{:keys [ref state target title]} rows]
-                         (str/join "  " (map display [ref state target title]))))})))
+    (mr-table ((:mr-find (adapter! ctx)) repo source (keyword state)))))
+
+(defn- ticket-pattern
+  "Match whole ticket keys or numbers. Do not treat other/repo#N as a bare N."
+  [ref]
+  (let [before (cond
+                 (str/includes? ref "/") "(?<![\\w/.-])"
+                 (str/starts-with? ref "#") "(?<![\\p{L}\\p{N}/])"
+                 :else "(?<![\\p{L}\\p{N}])")]
+    (re-pattern
+     (str "(?iu)" before (Pattern/quote ref) "(?![\\p{L}\\p{N}])"
+          (when-let [[_ n] (re-matches #"(?:[\w./-]+)?#(\d+)" ref)]
+            (str "|(?<![\\p{L}\\p{N}/])#" n "(?![\\p{L}\\p{N}])"
+                 "|(?<![\\p{L}\\p{N}#])" n "(?![\\p{L}\\p{N}])"))))))
+
+(defn- search-repos
+  "Resolve the explicit repositories or use the defaults for this git host."
+  [hcfg tcfg ref repos]
+  (let [aliases (:project-aliases hcfg)
+        gitlab? (= :gitlab (:adapter hcfg))
+        repo (or (second (re-matches #"([\w.-]+/[\w.-]+)#\d+" ref))
+                 (when (and (= :github (:adapter tcfg)) (re-matches #"#\d+" ref))
+                   (tickets/default-project tcfg)))
+        selected (or (seq (u/split-lists repos))
+                     (if gitlab? (vals aliases) (when repo [repo])))]
+    (when-not (seq selected)
+      (u/fail! u/exit-error "no repositories to search; give --repo"))
+    (->> selected
+         (map #(if gitlab? (get aliases % %) (str/lower-case %)))
+         distinct sort vec)))
+
+(defn ticket-mrs
+  "Find MRs that mention a ticket, whether or not a taskdock item names them."
+  [{:keys [opts] :as ctx}]
+  (let [raw-ref (cmd/arg! ctx 0 "ticket ref")
+        state (get opts :state "opened")
+        {:keys [config] :as ws} (cmd/ws! ctx)
+        hcfg (:git-host config)
+        tcfg (:tickets config)
+        ref (tickets/check-ref! tcfg (str/trim raw-ref))
+        adapter (adapter! ctx)]
+    (when-not (#{"opened" "all"} state)
+      (u/fail! u/exit-error "--state must be opened or all"))
+    (let [repos (search-repos hcfg tcfg ref (:repo opts))
+          pattern (ticket-pattern ref)
+          key [(:kind adapter) (:base-url hcfg) repos ref state]
+          {:keys [rows uncached error]}
+          (lookups/ticket-mrs!
+           ws (:q opts) key
+           (fn []
+             ;; The list endpoints include source branches. Host text search can miss branch-only
+             ;; matches, so read the selected repositories in order and check all three fields.
+             (->> repos
+                  (mapcat #((:mr-list adapter) % (keyword state)))
+                  (filter (fn [mr]
+                            (some #(when % (re-find pattern %))
+                                  ((juxt :title :description :source) mr))))
+                  (map #(select-keys % [:ref :state :target :title]))
+                  (distinct)
+                  vec)))]
+      (cond
+        uncached (u/fail! u/exit-unavailable "no cached merge request search for this ticket")
+        error (u/fail! u/exit-error error)
+        :else (mr-table rows)))))
 
 (defn show
   "Show one merge request and its review and merge status."

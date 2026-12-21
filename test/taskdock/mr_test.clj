@@ -72,6 +72,93 @@
                 (is (= 1 (:exit (cli))))
                 (is (= n (count @calls)))))))))))
 
+(deftest ticket-mrs-search
+  (doseq [kind [:gitlab :github]]
+    (testing (name kind)
+      (tu/with-isolated-config
+        (let [gitlab? (= kind :gitlab)
+              calls (atom [])
+              record (fn [num state title body branch]
+                       (if gitlab?
+                         {:iid num :state state :title title :description body
+                          :source_branch branch :target_branch "main"}
+                         {:number num :state (if (= state "opened") "open" "closed")
+                          :merged_at (when (= state "merged") date)
+                          :title title :body body :head {:ref branch}
+                          :base {:ref "main"}}))
+              title-hit (record 1 "opened" "Fix #123" nil "fix")
+              description-hit (record 2 "opened" "Add docs" "See #123." "docs")
+              branch-hit (record 3 "opened" "Change defaults" nil "fix/123-defaults")
+              closed-hit (record 4 "merged" "Finish #123" nil "done")
+              miss (record 5 "opened" "Fix #1234" "other/repo#123 or other-owner/repo#123" "fix/9123")]
+          (tu/with-fake-server
+            [srv (fn [{:keys [method uri query]}]
+                   (let [{:strs [state page] :as params} (tu/query-params query)
+                         next-header (if gitlab?
+                                       {"X-Next-Page" "2"}
+                                       {"Link" "<https://example.com/next>; rel=\"next\""})]
+                     (swap! calls conj [method uri params])
+                     (cond
+                       (str/includes? uri "unreadable") [403 {}]
+                       (str/includes? uri "extra") [200 []]
+                       (= page "1") [200 [title-hit miss] next-header]
+                       :else [200 (cond-> [description-hit branch-hit]
+                                    (= state "all") (conj closed-hit))])))]
+            (let [root (tu/make-ws
+                        {:config {:tickets (if gitlab? {:adapter :redmine :base-url (:url srv)}
+                                               {:adapter :github :repo "owner/repo"})
+                                  :git-host {:adapter kind :base-url (:url srv)
+                                             :project-aliases {"docs" "owner/repo"
+                                                               "duplicate" "owner/repo"
+                                                               "extra" "owner/extra"}}}})
+                  cli #(apply run-cli "--root" root "ticket" "mrs" %&)
+                  ref (if gitlab? "123" "#123")
+                  mr-ref #(str "owner/repo" (if gitlab? "!" "/pull/") %)
+                  open-rows (mapv (fn [num title]
+                                    {:ref (mr-ref num) :state "opened" :target "main" :title title})
+                                  [1 2 3] ["Fix #123" "Add docs" "Change defaults"])
+                  parse-rows #(json/parse-string (:out %) true)]
+              (is (= 2 (:exit (cli ref "-q"))))
+              (is (empty? @calls))
+              (is (= open-rows (parse-rows (cli ref "--json"))))
+              (is (= (if gitlab? 3 2) (count @calls)))
+              (let [n (count @calls)]
+                (is (= open-rows (parse-rows (cli ref "--json" "-q"))))
+                (is (= open-rows (parse-rows (cli ref "--json"))))
+                (is (= n (count @calls))))
+              (let [rows (parse-rows (cli ref "--json" "--state" "all"
+                                          "--repo" (if gitlab? "docs,owner/repo" "owner/repo")
+                                          "--repo" "owner/extra"))]
+                (is (= (conj open-rows {:ref (mr-ref 4) :state "merged" :target "main" :title "Finish #123"})
+                       rows)))
+              (is (= [] (parse-rows (cli (if gitlab? "#77" "owner/repo#77") "--json"))))
+              (when-not gitlab?
+                (is (= open-rows (parse-rows (cli "owner/repo#123" "--json")))))
+              (is (= 1 (:exit (cli ref "--repo" "owner/unreadable"))))
+              (is (= 2 (:exit (cli ref "--repo" "owner/unreadable" "-q"))))
+              (is (= 1 (:exit (cli ref "--state" "merged"))))
+              (is (every? (fn [[method uri params]]
+                            (and (= :get method) (= "100" (get params "per_page"))
+                                 (if gitlab?
+                                   (and (str/ends-with? uri "/merge_requests")
+                                        (= "all" (get params "scope")))
+                                   (and (str/ends-with? uri "/pulls")
+                                        (#{"open" "all"} (get params "state"))))))
+                          @calls)))))))))
+
+(deftest ticket-mrs-jira-key-in-branch
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [200 [{:number 1 :state "open" :title "Update docs"
+                              :head {:ref "fix/proj-123-docs"}}
+                             {:number 2 :state "open" :title "Update defaults"
+                              :head {:ref "fix/PROJ-1234-defaults"}}]])]
+      (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)}
+                                       :git-host {:adapter :github :base-url (:url srv)}}})]
+        (is (= 1 (:exit (run-cli "--root" root "ticket" "mrs" "PROJ-123"))))
+        (is (= {:exit 0 :out "owner/repo/pull/1  opened  -  Update docs" :err ""}
+               (run-cli "--root" root "ticket" "mrs" "PROJ-123" "--repo" "owner/repo")))))))
+
 (def ^:private line-patch
   "@@ -10,3 +20,3 @@\n-old\n+new\n context\n tail\n\\ No newline at end of file\n@@ -40 +50,2 @@\n next\n+added")
 
