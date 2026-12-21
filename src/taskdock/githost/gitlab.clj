@@ -6,6 +6,7 @@
   with no alias cannot be resolved; its lookup says so."
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
+            [taskdock.githost.diff :as diff]
             [taskdock.http :as http]
             [taskdock.tickets.gitlab :as tg]
             [taskdock.util :as u]))
@@ -285,6 +286,145 @@
         result (http/json! c (assoc request :omit-error-detail? true))]
     {:id (:id result)}))
 
+(def ^:private diff-shas [:base_sha :start_sha :head_sha])
+
+(defn- current-diff-refs
+  "Read all three refs used by a GitLab text position, requiring them to match the MR head."
+  [c path sha]
+  (let [mr (http/json! c {:path path :omit-error-detail? true})
+        refs (select-keys (:diff_refs mr) diff-shas)]
+    (when-not (= sha (:sha mr))
+      (u/fail! u/exit-conflict "the merge request head changed; review the new head before commenting"))
+    (when-not (and (= sha (:head_sha refs))
+                   (every? #(not (str/blank? (refs %))) diff-shas))
+      (u/fail! u/exit-error "GitLab's diff refs are not ready for the current head; retry shortly"))
+    refs))
+
+(defn- check-diff-refs!
+  "Reject a changed diff even when the head SHA stayed the same."
+  [c path {:keys [sha diff-refs]}]
+  (when-not (= diff-refs (current-diff-refs c path sha))
+    (u/fail! u/exit-conflict "the merge request diff changed; review the new diff before commenting")))
+
+(defn- line-plan
+  "Resolve pins against GitLab's paged diff and confirm it was stable during the read."
+  [c path sha comments]
+  (let [refs (current-diff-refs c path sha)
+        files (tg/paged c (str path "/diffs") {})
+        plan {:sha sha :diff-refs refs}]
+    (check-diff-refs! c path plan)
+    (assoc plan :comments
+           (diff/resolve-lines (map (fn [{:keys [old_path new_path collapsed too_large diff]}]
+                                      {:old-path old_path :new-path new_path
+                                       :patch (when-not (or collapsed too_large) diff)})
+                                    files)
+                               comments))))
+
+(defn- position
+  "Build the host position; absent coordinates stay absent on added and deleted lines."
+  [refs {:keys [old-path new-path line old-line]}]
+  (cond-> (assoc refs :position_type "text" :old_path old-path :new_path new-path)
+    line (assoc :new_line line)
+    old-line (assoc :old_line old-line)))
+
+(defn- note-signature
+  "Compare text and all position coordinates, treating omitted and null coordinates alike."
+  [{:keys [body position]}]
+  [(some-> body normalize-text)
+   ;; Draft Notes serializes unpositioned notes with a default text type and null coordinates.
+   (when (some #(get position %) [:old_path :new_path :old_line :new_line :head_sha])
+     (into {} (remove (comp nil? val))
+           (select-keys position (into diff-shas [:position_type :old_path :new_path
+                                                 :old_line :new_line :line_range]))))])
+
+(defn- discussion-notes
+  "Read raw note positions across all pages, including the review summary."
+  [c path]
+  (mapcat :notes (tg/paged c (str path "/discussions") {})))
+
+(defn- write-inline-note!
+  "Create one text discussion and retain both IDs for read-back."
+  [c path {:keys [comments diff-refs] :as plan}]
+  (check-diff-refs! c path plan)
+  (let [comment (first comments)
+        result (http/json! c {:method :post :path (str path "/discussions")
+                              :body {:body (:text comment) :position (position diff-refs comment)}
+                              :omit-error-detail? true})]
+    {:id (get-in result [:notes 0 :id]) :discussion (:id result)}))
+
+(defn- stage-review!
+  "Stage and check only this command's drafts; delete known drafts if staging fails."
+  [c draft-path notes check!]
+  (let [created (volatile! [])]
+    (try
+      (doseq [{:keys [body position] :as note} notes]
+        (let [draft (http/json! c {:method :post :path draft-path
+                                   :body (cond-> {:note body} position (assoc :position position))
+                                   :omit-error-detail? true})]
+          (when (:id draft) (vswap! created conj draft))
+          (when-not (and (:id draft) (:author_id draft)
+                         (= (note-signature note)
+                            (note-signature (assoc draft :body (:note draft)))))
+            (u/fail! u/exit-error "GitLab did not confirm the draft note and its position"))))
+      (check! (set (map :id @created)))
+      @created
+      (catch Exception e
+        (let [remaining (filterv (fn [id]
+                                   (try (http/json! c {:method :delete :path (str draft-path "/" id)
+                                                       :omit-error-detail? true})
+                                        false
+                                        (catch Exception e (not (http/not-found? e)))))
+                                 (map :id @created))]
+          (u/fail! (or (u/exit-code e) u/exit-error)
+                   (str (ex-message e) ". Review was not submitted; check pending drafts before retrying"
+                        (when (seq remaining) (str " (cleanup failed for " (str/join ", " remaining) ")")))))))))
+
+(defn- publish-inline-review!
+  "Publish the staged comments and summary in one GitLab review."
+  [c path {:keys [comments diff-refs text] :as plan}]
+  (let [draft-path (str path "/draft_notes")
+        pending #(http/json! c {:path draft-path :omit-error-detail? true})
+        before (into #{} (map :id) (discussion-notes c path))
+        notes (conj (mapv #(hash-map :body (:text %) :position (position diff-refs %)) comments)
+                    {:body text})]
+    (check-diff-refs! c path plan)
+    ;; Older GitLab releases ignore ids and publish all drafts for the current user.
+    (when (seq (pending))
+      (u/fail! u/exit-error "GitLab has pending draft notes on this MR; submit or remove them first"))
+    (let [drafts (stage-review! c draft-path notes
+                                (fn [ids]
+                                  (check-diff-refs! c path plan)
+                                  (when-not (= ids (set (map :id (pending))))
+                                    (u/fail! u/exit-conflict "GitLab's pending draft notes changed"))))
+          ids (mapv :id drafts)]
+      (try
+        (http/json! c {:method :post :path (str draft-path "/bulk_publish")
+                       :body {:ids ids} :omit-error-detail? true})
+        (catch Exception e
+          (u/fail! u/exit-manual
+                   (str "GitLab did not confirm review publication: " (ex-message e)
+                        ". Check the discussions and draft notes before retrying (draft IDs: "
+                        (str/join ", " ids) ")"))))
+      {:verification {:before before :author (:author_id (first drafts))}})))
+
+(defn- verify-inline
+  "Read back newly published notes and check each pin, including identical repeated comments."
+  [c path {:keys [op comments diff-refs text]} {:keys [id discussion verification]}]
+  (let [expected (mapv #(note-signature {:body (:text %) :position (position diff-refs %)}) comments)]
+    (if (= :note op)
+      (when (and id discussion)
+        (let [actual (http/json! c {:path (str path "/discussions/" (http/enc discussion))
+                                    :omit-error-detail? true})]
+          (and (= discussion (:id actual))
+               (some #(and (= id (:id %)) (= (first expected) (note-signature %))) (:notes actual)))))
+      (let [{:keys [before author]} verification
+            actual (frequencies (for [note (discussion-notes c path)
+                                      :when (and (:id note) (not (before (:id note)))
+                                                 (= author (get-in note [:author :id])))]
+                                  (note-signature note)))]
+        (every? (fn [[signature n]] (<= n (get actual signature 0)))
+                (frequencies (conj expected (note-signature {:body text}))))))))
+
 (defn- graphql
   "Use the same credentials for GitLab's GraphQL API and suppress server error bodies."
   [c query variables]
@@ -351,8 +491,11 @@
 
 (defn- review!
   "Post the text once, retaining its receipt if setting the status fails."
-  [c parsed {:keys [event note-only] :as plan}]
-  (let [receipt (apply-write! c (mr-path parsed) (assoc plan :op :note))]
+  [c parsed {:keys [event note-only comments] :as plan}]
+  (let [path (mr-path parsed)
+        receipt (if (seq comments)
+                  (publish-inline-review! c path plan)
+                  (apply-write! c path (assoc plan :op :note)))]
     (if (and (= event "REQUEST_CHANGES") (not note-only))
       (try
         (merge receipt (request-changes! c parsed))
@@ -390,7 +533,10 @@
      :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
-     :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
+      :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
+      :line-plan (fn [ref sha comments] (fetch cfg ref #(line-plan @c % sha comments)))
+      :verify-inline (fn [{:keys [ref] :as plan} receipt]
+                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
      :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
@@ -415,7 +561,11 @@
      :apply-write (fn [{:keys [op ref unapprove sha] :as plan}]
                     (case op
                       (:open :edit) (apply-fields! @c cfg plan)
-                      :merge (merge! @c (mr-path (parse-ref cfg ref)) plan)
+                       :merge (merge! @c (mr-path (parse-ref cfg ref)) plan)
+                       :note (let [path (mr-path (parse-ref cfg ref))]
+                               (if (seq (:comments plan))
+                                 (write-inline-note! @c path plan)
+                                 (apply-write! @c path plan)))
                       :review (review! @c (parse-ref cfg ref) plan)
                       :approve (do (http/json! @c (cond-> {:method :post :omit-error-detail? true
                                                           :path (str (mr-path (parse-ref cfg ref))

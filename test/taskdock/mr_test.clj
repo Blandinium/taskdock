@@ -9,6 +9,116 @@
 
 (def ^:private date "2026-12-11T12:00:00Z")
 
+(def ^:private line-patch
+  "@@ -10,3 +20,3 @@\n-old\n+new\n context\n tail\n\\ No newline at end of file\n@@ -40 +50,2 @@\n next\n+added")
+
+(defn- gitlab-inline-server
+  "Model renamed-file diffs, staged draft notes and the new IDs assigned on publication."
+  [state {:keys [uri method json]}]
+  (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)
+        refs {:base_sha "base" :start_sha "start" :head_sha "head"}]
+    (case [method suffix]
+      [:get ""] [200 {:sha "head" :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"}]
+      [:get "/diffs"] [200 [{:old_path "old.clj" :new_path "new.clj" :diff line-patch}]]
+      [:post "/discussions"] (let [note (assoc json :id 101 :author {:id 1})]
+                              (swap! state assoc :single {:id "line" :notes [note]})
+                              [201 (:single @state)])
+      [:get "/discussions/line"] [200 (cond-> (:single @state)
+                                      (:misplace? @state) (assoc-in [:notes 0 :position :new_line] 25))]
+      [:get "/discussions"] [200 (cond-> (:published @state) (:single @state) (conj (:single @state)))]
+      [:get "/draft_notes"] [200 (:pending @state)]
+      [:post "/draft_notes"] (if (and (:fail-stage? @state) (seq (:pending @state)))
+                              [422 {}]
+                              (let [draft (assoc json :id (+ 40 (count (:pending @state))) :author_id 1
+                                                 :position (or (:position json) {:position_type "text" :new_line nil}))]
+                                (swap! state update :pending conj draft)
+                                [201 draft]))
+      [:delete "/draft_notes/40"] (do (swap! state update :pending #(filterv (fn [d] (not= 40 (:id d))) %))
+                                      [204 ""])
+      [:post "/draft_notes/bulk_publish"]
+      (do (swap! state (fn [{:keys [pending] :as s}]
+                         (assoc s :pending []
+                                :published (mapv (fn [{:keys [id note position]}]
+                                                   {:id (str "d" id)
+                                                    :notes [{:id (+ 100 id) :body note
+                                                             :author {:id 1} :position position}]})
+                                                 pending))))
+          [204 ""])
+      [404 {}])))
+
+(defn- github-inline-server
+  "Model PR diffs and record the single comment or review accepted by GitHub."
+  [state {:keys [uri method json]}]
+  (case [method (str/replace uri "/api/v3/repos/owner/repo/pulls" "")]
+    [:get "/12"] [200 {:head {:sha "head"} :html_url "https://example.com/owner/repo/pull/12"}]
+    [:get "/12/files"] [200 [{:previous_filename "old.clj" :filename "new.clj" :patch line-patch}]]
+    [:post "/12/comments"] (do (swap! state assoc :single (assoc json :id 101)) [201 {:id 101}])
+    [:get "/comments/101"] [200 (cond-> (:single @state) (:misplace? @state) (assoc :side "LEFT"))]
+    [:post "/12/reviews"] (do (swap! state assoc :review json) [200 {:id 42}])
+    [:get "/12/reviews/42"] [200 {:id 42 :commit_id "head" :state "COMMENTED" :body (get-in @state [:review :body])}]
+    [:get "/12/reviews/42/comments"]
+    [200 (mapv #(assoc % :original_commit_id "head" :original_line (:line %) :pull_request_review_id 42)
+               (get-in @state [:review :comments]))]
+    [404 {}]))
+
+(deftest inline-comments
+  (doseq [[adapter ref handler] [[:gitlab "group/project!12" gitlab-inline-server]
+                                 [:github "owner/repo/pull/12" github-inline-server]]]
+    (testing (name adapter)
+      (tu/with-isolated-config
+        (let [state (atom {:pending [] :published []})]
+          (tu/with-fake-server [srv (partial handler state)]
+            (let [gitlab? (= :gitlab adapter)
+                  cfg {:adapter adapter :base-url (if gitlab? (:url srv) (str (:url srv) "/api/v3"))}
+                  root (tu/make-ws {:config {:git-host cfg}})
+                  cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                  batch (str (fs/path root "review.json"))
+                  pin ["--file" "new.clj" "--line" "21" "--text" "Check context"]
+                  review ["--comment" "--text" "Review summary" "--comments-file" batch]]
+              (spit batch (json/generate-string [{:file "old.clj" :old-line 10 :text "Keep the old case"}
+                                                {:file "new.clj" :line 51 :text "Check the added line"}]))
+              (let [draft (apply cli "draft" "note" ref pin)]
+                (is (= 0 (:exit draft)))
+                (is (str/includes? (:out draft) "new.clj:new 21, old 11"))
+                (is (str/includes? (:out draft) "Check context")))
+              (is (= 0 (:exit (apply cli "draft" "review" ref review))))
+              (is (= 1 (:exit (apply cli "note" ref pin))))
+              (is (= 3 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "old" pin))))
+              (let [bad (cli "note" ref "--approved" "post it" "--file" "new.clj" "--line" "24" "--text" "Gap")]
+                (is (= 1 (:exit bad)))
+                (is (str/includes? (:err bad) "outside the available diff")))
+              (is (not-any? #(= :post (:method %)) @(:requests srv)))
+              (is (= 0 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "head" pin))))
+              (if gitlab?
+                (is (= {:base_sha "base" :start_sha "start" :head_sha "head" :position_type "text"
+                        :new_path "new.clj" :old_path "old.clj" :new_line 21 :old_line 11}
+                       (get-in @state [:single :notes 0 :position])))
+                (is (= {:id 101 :commit_id "head" :path "new.clj" :line 21 :side "RIGHT" :body "Check context"}
+                       (:single @state))))
+              (swap! state assoc :misplace? true)
+              (is (= 4 (:exit (apply cli "note" ref "--approved" "post it" pin))))
+              (swap! state dissoc :misplace?)
+              (when gitlab?
+                (swap! state assoc :pending [{:id 99}])
+                (is (= 1 (:exit (apply cli "review" ref "--approved" "post review" review))))
+                (is (= [{:id 99}] (:pending @state)))
+                (swap! state assoc :pending [] :fail-stage? true)
+                (is (= 1 (:exit (apply cli "review" ref "--approved" "post review" review))))
+                (is (empty? (:pending @state)))
+                (swap! state dissoc :fail-stage?))
+              (is (= 0 (:exit (apply cli "review" ref "--approved" "post review" review))))
+              (if gitlab?
+                (do
+                  (is (= 1 (count (filter #(str/ends-with? (:uri %) "/bulk_publish") @(:requests srv)))))
+                  (is (= [{:old_path "old.clj" :new_path "new.clj" :old_line 10}
+                          {:old_path "old.clj" :new_path "new.clj" :new_line 51}]
+                         (mapv #(select-keys (get-in % [:notes 0 :position]) [:old_path :new_path :old_line :new_line])
+                               (take 2 (:published @state))))))
+                (is (= {:event "COMMENT" :commit_id "head" :body "Review summary"
+                        :comments [{:path "new.clj" :line 10 :side "LEFT" :body "Keep the old case"}
+                                   {:path "new.clj" :line 51 :side "RIGHT" :body "Check the added line"}]}
+                       (:review @state)))))))))))
+
 (deftest approval-handoff
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:user {:by "alice"}}})

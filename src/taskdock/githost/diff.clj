@@ -1,0 +1,46 @@
+(ns taskdock.githost.diff
+  "Resolve old and new file coordinates against the lines in a unified diff."
+  (:require [clojure.string :as str]
+            [taskdock.util :as u]))
+
+(defn- hunk-lines
+  "Index text lines by their old and new coordinates, ignoring file headers and EOF markers."
+  [patch]
+  (loop [[row & more] (str/split-lines (or patch "")), old nil, new nil, lines []]
+    (if row
+      (if-let [[_ a b] (re-find #"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@" row)]
+        (recur more (parse-long a) (parse-long b) lines)
+        (if (and old new)
+          (case (first row)
+            \+ (recur more old (inc new) (conj lines {:line new}))
+            \- (recur more (inc old) new (conj lines {:old-line old}))
+            \space (recur more (inc old) (inc new) (conj lines {:old-line old :line new}))
+            \\ (recur more old new lines)
+            (recur more nil nil lines))
+          (recur more nil nil lines)))
+      lines)))
+
+(defn location
+  "Describe the input path and side(s) for drafts and errors."
+  [{:keys [file line old-line]}]
+  (str file ":" (when line (str "new " line))
+       (when (and line old-line) ", ") (when old-line (str "old " old-line))))
+
+(defn resolve-lines
+  "Find each pin in the changed files, filling in the old coordinate for context lines."
+  [files comments]
+  (let [lines (memoize hunk-lines)]
+    (mapv (fn [{:keys [file line old-line] :as comment}]
+            (or (some (fn [{:keys [old-path new-path patch]}]
+                        (when (= file (if line new-path old-path))
+                          (when-let [pin (some (fn [pin]
+                                                (when (if line
+                                                        (and (= line (:line pin))
+                                                             (or (nil? old-line) (= old-line (:old-line pin))))
+                                                        (and (= old-line (:old-line pin)) (nil? (:line pin))))
+                                                  pin))
+                                               (lines patch))]
+                            (merge comment pin {:old-path old-path :new-path new-path}))))
+                      files)
+                (u/fail! u/exit-error (str (location comment) " is outside the available diff"))))
+          comments)))

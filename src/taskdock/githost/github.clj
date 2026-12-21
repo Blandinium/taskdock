@@ -9,6 +9,7 @@
   expose. Plain PR conversation comments come from the REST issue comments endpoint."
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
+            [taskdock.githost.diff :as diff]
             [taskdock.http :as http]
             [taskdock.tickets.github :as tg]
             [taskdock.util :as u]))
@@ -437,12 +438,64 @@
 
 (defn- submit-review!
   "Submit a review immediately using GitHub's review event."
-  [c parsed event text sha]
+  [c parsed event text sha comments]
   (select-keys (http/json! c {:method :post :path (review-path parsed)
                             :body (cond-> {:event event}
                                     text (assoc :body text)
-                                    sha (assoc :commit_id sha))
-                            :omit-error-detail? true}) [:id]))
+                                    sha (assoc :commit_id sha)
+                                    (seq comments) (assoc :comments comments))
+                             :omit-error-detail? true}) [:id]))
+
+(defn- check-head!
+  "Reject a changed head before showing or posting pins."
+  [c parsed sha]
+  (when-not (= sha (get-in (rest-pull c parsed) [:head :sha]))
+    (u/fail! u/exit-conflict "the merge request head changed; review the new head before commenting")))
+
+(defn- line-plan
+  "Fetch changed files, using the previous name to resolve deletions in renames."
+  [c {:keys [repo num] :as parsed} sha comments]
+  (let [files (paged c (str (pull-path repo num) "/files"))]
+    (check-head! c parsed sha)
+    {:comments (diff/resolve-lines
+                (map (fn [{:keys [filename previous_filename patch]}]
+                       {:old-path (or previous_filename filename) :new-path filename :patch patch})
+                     files)
+                comments)}))
+
+(defn- inline-body
+  "Build a GitHub review comment using the path in the PR and a side-specific line."
+  [{:keys [new-path line old-line text]}]
+  {:path new-path :line (or line old-line) :side (if line "RIGHT" "LEFT") :body text})
+
+(defn- write-inline!
+  "Check the live head and pin the write to it, including when a push races the check."
+  [c {:keys [repo num] :as parsed} {:keys [op sha event text comments]}]
+  (check-head! c parsed sha)
+  (let [comments (mapv inline-body comments)]
+    (if (= :review op)
+      (submit-review! c parsed event text sha comments)
+      (select-keys (http/json! c {:method :post :path (str (pull-path repo num) "/comments")
+                                 :body (assoc (first comments) :commit_id sha)
+                                 :omit-error-detail? true}) [:id]))))
+
+(defn- verify-inline
+  "Compare the submitted pins, using original coordinates if a push moved the diff."
+  [c {:keys [repo] :as parsed} {:keys [op sha comments]} id]
+  (when id
+    (let [actual (if (= :review op)
+                   (paged c (str (review-path parsed) "/" id "/comments"))
+                   [(http/json! c {:path (str (pull-path repo nil) "/comments/" id)
+                                   :omit-error-detail? true})])
+          signature (fn [comment] (update comment :body #(some-> % (str/replace #"\r\n?" "\n"))))]
+      (and (every? #(= sha (or (:original_commit_id %) (:commit_id %))) actual)
+           (if (= :review op)
+             (every? #(= id (:pull_request_review_id %)) actual)
+             (= id (:id (first actual))))
+           (= (frequencies (map (comp signature inline-body) comments))
+              (frequencies (map #(signature (assoc (select-keys % [:path :side :body])
+                                                   :line (or (:original_line %) (:line %))))
+                                actual)))))))
 
 (defn- merge-options
   "Account for repository auto-deletion and identify the source even for a fork."
@@ -478,17 +531,21 @@
 
 (defn- apply-write!
   "Use the issues API for a conversation note and GraphQL for review threads."
-  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove sha] :as plan}]
+  [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove sha comments] :as plan}]
   (case op
     :merge (merge! c repo num plan)
-    :note (select-keys (http/json! c {:method :post
-                                     :path (str "/repos/" repo "/issues/" num "/comments")
-                                     :body {:body text} :omit-error-detail? true})
-                       [:id])
+     :note (if (seq comments)
+             (write-inline! c parsed plan)
+             (select-keys (http/json! c {:method :post
+                                      :path (str "/repos/" repo "/issues/" num "/comments")
+                                      :body {:body text} :omit-error-detail? true})
+                          [:id]))
     :reply (mutation-id! c "addPullRequestReviewThreadReply"
                              "AddPullRequestReviewThreadReplyInput" :comment
                              {:pullRequestReviewThreadId thread :body text})
-    :review (submit-review! c parsed event text nil)
+     :review (if (seq comments)
+               (write-inline! c parsed plan)
+               (submit-review! c parsed event text nil nil))
     :approve (if unapprove
                (loop [[review & more] (own-approvals c parsed) dismissed []]
                  (if review
@@ -509,7 +566,7 @@
                  ;; after planning, and keep the request pinned if a push races the check.
                  (when-not (= sha (get-in (rest-pull c parsed) [:head :sha]))
                    (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
-                 (submit-review! c parsed "APPROVE" nil sha)))
+                  (submit-review! c parsed "APPROVE" nil sha nil)))
     :resolve (let [[mutation input] (if after
                                      ["resolveReviewThread" "ResolveReviewThreadInput"]
                                      ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
@@ -522,7 +579,10 @@
     {:kind :github
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
-     :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
+      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
+      :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
+      :verify-inline (fn [{:keys [ref] :as plan} {:keys [id]}]
+                       (verify-inline @c (parse-ref ref) plan id))
      :mr-fields (fn [ref]
                   (fetch ref #(when-let [pr (rest-pull @c %)]
                                  (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
