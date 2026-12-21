@@ -7,6 +7,10 @@
     opts `{:notes? true}` asks for each ticket's last note where that costs extra requests.
   - `(:get-tickets a) refs`: one ticket per ref, in the same order; `{:id :missing true}` for a
     ref the system does not know.
+  - `(:show a) ref`: a fresh ticket with :description, :assignees and :versions (lists of names),
+    :custom-fields (maps with :id, :name, :value), :attachments (filenames),
+    :related (maps with :ref and :type), and :notes (oldest first: :id, :author, :at, :text,
+    plus optional :system and :changes). Jira Cloud keeps ADF descriptions and notes as maps.
   - `(:url a) ref`, `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref, so two
     spellings of one ticket match), `(:whoami a)`.
   An adapter supporting writes also supplies:

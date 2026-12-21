@@ -86,6 +86,45 @@
   (:issue (http/json! c (cond-> {:path (issue-path ref)}
                           journals? (assoc :query {"include" "journals"})))))
 
+(defn- blank-field? [value]
+  (every? #(str/blank? (str %)) (if (sequential? value) value [value])))
+
+(defn- journal-change [{:keys [property name old_value new_value]} field-names]
+  {:field (case property
+            "cf" (get field-names (str name) (str "custom field " name))
+            "attr" name
+            (str property " " name))
+   :from old_value :to new_value})
+
+(defn- show-issue [cfg c closed ref]
+  (let [issue (:issue (http/json! c {:path (issue-path ref)
+                                     :query {:include "journals,attachments,relations,children"}}))
+        id (:id issue)
+        custom-fields (:custom_fields issue)
+        field-names (into {} (map (juxt (comp str :id) :name)) custom-fields)]
+    (assoc (dissoc (->ticket cfg (when-not (contains? (:status issue) :is_closed) @closed) issue)
+                   :last-note)
+           :description (:description issue)
+           :assignees (vec (keep :name [(:assigned_to issue)]))
+           :versions (vec (keep :name [(:fixed_version issue)]))
+           :custom-fields (into [] (comp (remove (comp blank-field? :value))
+                                         (map #(select-keys % [:id :name :value])))
+                                custom-fields)
+           :attachments (mapv :filename (:attachments issue))
+           :related (vec (concat
+                          (when-let [parent (get-in issue [:parent :id])]
+                            [{:ref (str "#" parent) :type "parent"}])
+                          (for [child (:children issue)]
+                            {:ref (str "#" (:id child)) :type "child"})
+                          (for [{:keys [issue_id issue_to_id relation_type]} (:relations issue)]
+                            (if (= id issue_id)
+                              {:ref (str "#" issue_to_id) :type relation_type}
+                              {:ref (str "#" issue_id) :type relation_type :direction "incoming"}))))
+           :notes (vec (for [{:keys [id user created_on notes details]} (:journals issue)
+                             :when (or (seq details) (not (str/blank? notes)))]
+                         {:id id :author (:name user) :at created_on :text notes
+                          :changes (mapv #(journal-change % field-names) details)})))))
+
 (defn- current-user [c]
   (:user (http/json! c {:path "/users/current.json"})))
 
@@ -151,9 +190,6 @@
                         (or (not-empty (vec (distinct (remove empty? requested-values)))) [""])
                         (first requested-values))}))
           (distinct (map first requests)))))
-
-(defn- blank-field? [value]
-  (every? #(str/blank? (str %)) (if (sequential? value) value [value])))
 
 (defn- retry-field [name]
   (str "--field '" (str/replace name "'" "'\\''") "=VALUE'"))
@@ -482,6 +518,7 @@
     {:kind :redmine
      :ops #{:create :note :edit :status :assign :set}
      :create-opts #{:parent}
+     :show (fn [ref] (show-issue cfg @c closed ref))
      :search (fn [q opts]
                (let [q (core/query-map q)]
                  (tickets (cond->> (all-issues @c (into {} (map (fn [[k v]] [(name k) v]) q)))

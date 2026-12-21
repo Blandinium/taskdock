@@ -78,6 +78,36 @@
     (catch Exception e
       (if (http/not-found? e) {:id (str project "#" num) :missing true} (throw e)))))
 
+(defn- related-ref [cfg {:keys [references iid web_url]}]
+  ;; The links endpoint can omit references, even for an issue in a different project.
+  (or (:full references)
+      (when (str/starts-with? (str web_url) (str (web-base cfg) "/"))
+        (when-let [[_ project] (re-matches #"(.+?)/(?:-/)?issues/\d+"
+                                           (subs web_url (inc (count (web-base cfg)))))]
+          (str project "#" iid)))
+      web_url))
+
+(defn- show-issue [cfg c ref]
+  (let [{:keys [num] :as parsed} (parse-ref (:project cfg) ref)
+        _ (when-not num (u/fail! u/exit-error (str "invalid GitLab issue ref: " ref)))
+        path (issue-path parsed)
+        issue (http/json! c {:path path})
+        ticket (->ticket issue)]
+    (assoc ticket
+           :description (:description issue)
+           :assignees (if (seq (:assignees issue))
+                        (mapv :username (:assignees issue))
+                        (vec (keep identity [(:assignee ticket)])))
+           :versions (vec (keep identity [(:version ticket)]))
+           :custom-fields [] :attachments []
+           :related (mapv (fn [related]
+                            {:ref (related-ref cfg related) :type (:link_type related)})
+                          (paged c (str path "/links") {}))
+           :notes (mapv (fn [{:keys [id body author created_at system]}]
+                          {:id id :text body :at created_at :author (:username author)
+                           :system (boolean system)})
+                        (paged c (str path "/notes") {"order_by" "created_at" "sort" "asc"})))))
+
 (defn search*
   "Issues for a query map (see the ns docstring)."
   [c q]
@@ -249,6 +279,7 @@
         dp (:project cfg)]
     {:kind :gitlab
      :ops #{:create :note :edit :status :assign}
+     :show (fn [ref] (show-issue cfg @c ref))
      :plan-write (fn [req] (plan-write cfg @c req))
      :apply-write (fn [plan] (apply-write cfg @c plan))
      :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))

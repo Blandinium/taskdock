@@ -243,17 +243,6 @@
      :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :login])
                            :date (:createdAt n) :text (:body n)}) notes)}))
 
-(defn- paged
-  "Read every page of a REST collection on the configured API host."
-  [c path]
-  (loop [page 1 acc []]
-    (let [r (http/request! c {:path path :query {:per_page 100 :page page}})
-          acc (into acc (:body r))]
-      ;; Use Link to detect more pages and keep requests on the configured API host.
-      (if (str/includes? (get-in r [:headers "link"] "") "rel=\"next\"")
-        (recur (inc page) acc)
-        acc))))
-
 (defn- threads
   "Read review threads and append the plain conversation comments."
   [c parsed]
@@ -266,7 +255,7 @@
             (map (fn [n] {:id (or (:node_id n) (:id n)) :resolved nil :file nil :line nil
                           :notes [{:id (:id n) :author (get-in n [:user :login])
                                    :date (:created_at n) :text (:body n)}]}))
-            (paged c (str "/repos/" (:repo parsed) "/issues/" (:num parsed) "/comments"))))))
+            (tg/paged c (str "/repos/" (:repo parsed) "/issues/" (:num parsed) "/comments"))))))
 
 (defn- fetch
   "Resolve a PR ref before making the request and handle an absent PR."
@@ -421,7 +410,7 @@
 (defn- user-reviews
   "Read all reviews by a user, oldest first as returned by GitHub."
   [c parsed id]
-  (filterv #(= id (get-in % [:user :id])) (paged c (review-path parsed))))
+  (filterv #(= id (get-in % [:user :id])) (tg/paged c (review-path parsed))))
 
 (defn- own-reviews
   "Find the authenticated account's reviews."
@@ -482,7 +471,7 @@
 (defn- line-plan
   "Fetch changed files, using the previous name to resolve deletions in renames."
   [c {:keys [repo num] :as parsed} sha comments]
-  (let [files (paged c (str (pull-path repo num) "/files"))]
+  (let [files (tg/paged c (str (pull-path repo num) "/files"))]
     ;; Check the head after the paged read, so a push during the read is caught.
     (check-head! c parsed sha)
     {:comments (diff/resolve-lines
@@ -514,7 +503,7 @@
   [c {:keys [repo] :as parsed} {:keys [op sha comments]} id]
   (when id
     (let [actual (if (= :review op)
-                   (paged c (str (review-path parsed) "/" id "/comments"))
+                   (tg/paged c (str (review-path parsed) "/" id "/comments"))
                    [(http/json! c {:path (str (pull-path repo nil) "/comments/" id)
                                    :omit-error-detail? true})])
           signature (fn [comment] (update comment :body #(some-> % (str/replace #"\r\n?" "\n"))))]

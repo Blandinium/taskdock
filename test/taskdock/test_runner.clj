@@ -15,6 +15,7 @@
     taskdock.ticket-write-test
     taskdock.jira-fields-test
     taskdock.redmine-write-test
+    taskdock.ticket-read-test
     taskdock.views-test
     taskdock.mr-test
     taskdock.smoke-test
