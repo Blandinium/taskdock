@@ -225,6 +225,37 @@
             (is (= ["default"] (get-in (first (writes events)) [2 :labels])))
             (is (= {:op "create" :title "Example"} (:change (first (audit root)))))))))))
 
+(deftest follow-up-ticket-for-done-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config cfg})
+          events (atom [])
+          id (claim root "#1")
+          args ["create" "--title" "Follow-up" "--text" "Description"]
+          with-item (into args ["--item" id])]
+      (is (zero? (:exit (td root "start" id))))
+      (let [{:keys [exit out]} (td root "done" id "--result" "Check complete")
+            done-path (str/trim out)]
+        (is (zero? exit))
+        (with-redefs [tickets/adapter
+                      (constantly (assoc (stub events {})
+                                         :get-tickets (partial mapv #(hash-map :ref %))))]
+          (let [{:keys [exit err]} (apply ticket root with-item)]
+            (is (= 1 exit))
+            (is (str/includes? err (str id " is done. Rerun without --item.")))
+            (is (str/includes? err (str "taskdock link " id " --ticket REF")))
+            (is (empty? @events)))
+          (let [{:keys [exit out err]} (apply ticket root args)]
+            (is (zero? exit) err)
+            (is (str/includes? out "ticket-create: not granted")))
+          (is (= 1 (:exit (apply ticket root (conj args :write)))))
+          (is (empty? (writes events)))
+          (let [created (apply ticket root (into args [:write "--approved" "Yes, create Follow-up"]))]
+            (is (zero? (:exit created)) (:err created)))
+          (let [{:keys [exit out err]} (td root "link" id "--ticket" "alice/project#42")]
+            (is (zero? exit) err)
+            (is (= done-path (str/trim out)))
+            (is (str/includes? (slurp done-path) "Related:** #1, alice/project#42"))))))))
+
 (deftest forbidden-no-op-and-failures
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config cfg})

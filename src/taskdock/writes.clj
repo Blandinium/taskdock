@@ -27,9 +27,13 @@
 (defn claimed-item!
   "Load the in-progress item owned by the acting session."
   [ws by id]
-  (let [it (files/get-item! ws (cmd/canon! ws id))]
-    (when-not (and (= :in-progress (:state it)) (= by (:claimed-by it)))
-      (u/fail! u/exit-error (str (:id it) " must be in progress and claimed by " by)))
+  (let [{:keys [id state claimed-by] :as it} (files/get-item! ws (cmd/canon! ws id))]
+    (when (= :done state)
+      (u/fail! u/exit-error
+               (str id " is done. Rerun without --item. To record a follow-up, run "
+                    "`taskdock link " id " --ticket REF` or `taskdock link " id " --mr REF`.")))
+    (when-not (and (= :in-progress state) (= by claimed-by))
+      (u/fail! u/exit-error (str id " must be in progress and claimed by " by)))
     it))
 
 (defn- item-grants [it]
