@@ -1,5 +1,5 @@
 (ns taskdock.githost.read
-  "The mr show, mr threads and mr wait commands. Adapters normalize host data for text and
+  "The mr find, mr show, mr threads and mr wait commands. Adapters normalize host data for text and
   JSON. mr wait is the one place where taskdock polls: a host sends no event that a local
   file watcher could see, so it asks the host again at a fixed interval."
   (:require [clojure.string :as str]
@@ -8,17 +8,21 @@
             [taskdock.http :as http]
             [taskdock.util :as u]))
 
+(defn- adapter!
+  "Get the workspace's git-host adapter, or report a configuration error."
+  [ctx]
+  (or (host/adapter (get-in (cmd/ws! ctx) [:config :git-host]))
+      (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn")))
+
 (defn- target!
   "The ref and the adapter of a command, or a usage error."
   [{:keys [args opts] :as ctx}]
-  (let [ref (cmd/arg! ctx 0 "merge request ref")
-        ws (cmd/ws! ctx)]
+  (let [ref (cmd/arg! ctx 0 "merge request ref")]
     (when (> (count args) 1)
       (u/fail! u/exit-error "expected one merge request ref"))
     (when (:q opts)
       (u/fail! u/exit-error "merge request details, threads and checks are unavailable with -q"))
-    [ref (or (host/adapter (get-in ws [:config :git-host]))
-             (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))]))
+    [ref (adapter! ctx)]))
 
 (defn- lookup!
   "Run an adapter operation for ref, or report a lookup error."
@@ -39,6 +43,22 @@
   "One value on a labeled line, using a dash for unavailable data."
   [v]
   (if (nil? v) "-" (str/replace (if (keyword? v) (name v) (str v)) #"\s+" " ")))
+
+(defn find-mrs
+  "List a repository's merge requests for the exact source branch name."
+  [{:keys [opts] :as ctx}]
+  (let [repo (cmd/opt! ctx :repo)
+        source (cmd/opt! ctx :source)
+        state (get opts :state "all")]
+    (when-not (#{"opened" "merged" "closed" "all"} state)
+      (u/fail! u/exit-error "--state must be opened, merged, closed or all"))
+    (when (:q opts)
+      (u/fail! u/exit-error "merge request search is unavailable with -q"))
+    (let [rows ((:mr-find (adapter! ctx)) repo source (keyword state))]
+      {:data rows
+       :text (str/join "\n"
+                       (for [{:keys [ref state target title]} rows]
+                         (str/join "  " (map display [ref state target title]))))})))
 
 (defn show
   "Show one merge request and its review and merge status."

@@ -259,6 +259,18 @@
                      (tg/paged c (str path "/merge_requests")
                                {:scope "all" :state "opened" :source_branch source :target_branch target}))}))
 
+(defn- find-mrs
+  "Read all pages for a source branch in a GitLab project."
+  [c cfg repo source state]
+  (let [project (or (project-path cfg repo)
+                    (u/fail! u/exit-error "give --repo as a GitLab project path or configured alias"))
+        path (str "/projects/" (http/enc project) "/merge_requests")]
+    (mapv (fn [mr]
+            (assoc (select-keys (->mr mr) [:state :title])
+                   :ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
+                   :target (:target_branch mr)))
+          (tg/paged c path {:scope "all" :state (name state) :source_branch source}))))
+
 (defn- title-body
   "Encode GitLab draft state only when the title or draft state changes."
   [fields {:keys [title draft]}]
@@ -567,6 +579,7 @@
      :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
+     :mr-find (fn [repo source state] (find-mrs @c cfg repo source state))
      :validate-title (fn [title]
                        (when (re-find draft-prefix title)
                          (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))

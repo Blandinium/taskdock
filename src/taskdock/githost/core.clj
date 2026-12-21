@@ -7,6 +7,8 @@
   `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
   `(:my-open-mrs a)`. `(:my-review-mrs a)` lists open MRs for the token's reviewer account,
   adding :review-state (:requested, :reviewed, :re-check or :unknown).
+  `(:mr-find a) repo source state` returns a vector of {:ref :state :title :target}
+  for the given source branch, with :all for any state.
   `(:mr-detail a) ref` returns the status and merge fields used by `mr wait` and `mr merge`.
   `(:mr-show a) ref` adds :assignees (usernames) and :reviewers ({:username :state} maps),
   or nil for a list the host cannot provide.

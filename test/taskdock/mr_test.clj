@@ -9,6 +9,69 @@
 
 (def ^:private date "2026-12-11T12:00:00Z")
 
+(deftest find-by-source-branch
+  (doseq [kind [:gitlab :github]]
+    (testing (name kind)
+      (tu/with-isolated-config
+        (let [gitlab? (= kind :gitlab)
+              calls (atom [])
+              branch "feature/docs+format"
+              states [["opened" "OPEN"] ["merged" "MERGED"] ["closed" "CLOSED"]]
+              rows (mapv (fn [num [gitlab-state github-state]]
+                           (if gitlab?
+                             {:iid num :state gitlab-state :title "Docs update" :target_branch "main"}
+                             {:number num :state github-state :title "Docs update" :baseRefName "main"}))
+                         [1 2 3] states)]
+          (tu/with-fake-server
+            [srv (fn [{:keys [method uri query json]}]
+                   (let [params (tu/query-params query)
+                         {:keys [source after] :as vars} (:variables json)
+                         second-page? (if gitlab? (= "2" (get params "page")) (= "next" after))
+                         selected (if gitlab? (get params "state") (first (:states vars)))
+                         rows (cond
+                                (not= branch (if gitlab? (get params "source_branch") source)) []
+                                (or (nil? selected) (= "all" selected)) rows
+                                :else (filterv #(= selected (:state %)) rows))
+                         more? (and (not second-page?) (> (count rows) 1))
+                         slice (cond second-page? (subvec rows 1) more? (subvec rows 0 1) :else rows)]
+                     (swap! calls conj [method uri (if gitlab? params vars)])
+                     (if gitlab?
+                       [200 slice (when more? {"X-Next-Page" "2"})]
+                       [200 {:data {:repository {:nameWithOwner "owner/repo"
+                                                 :pullRequests {:nodes slice
+                                                                :pageInfo {:hasNextPage more?
+                                                                           :endCursor "next"}}}}}])))]
+            (let [cfg {:adapter kind
+                       :base-url (str (:url srv) (when-not gitlab? "/api/v3"))
+                       :token-env "PATH"
+                       :project-aliases {"docs" "owner/repo"}}
+                  root (tu/make-ws {:config {:git-host cfg}})
+                  cli #(apply run-cli "--root" root "mr" "find" "--repo" (if gitlab? "docs" "owner/repo") %&)
+                  ref #(str "owner/repo" (if gitlab? "!" "/pull/") %)
+                  expected (mapv (fn [num [state _]]
+                                   {:ref (ref num) :state state :target "main" :title "Docs update"})
+                                 [1 2 3] states)]
+              (is (= {:exit 0 :out "" :err ""} (cli "--source" "no-match")))
+              (is (= {:exit 0 :out "[]" :err ""} (cli "--source" "no-match" "--json")))
+              (let [all (cli "--source" branch "--json")]
+                (is (= 0 (:exit all)))
+                (is (= expected (json/parse-string (:out all) true))))
+              (doseq [[num [state _]] (map vector [1 2 3] states)]
+                (is (= {:exit 0 :out (str (ref num) "  " state "  main  Docs update") :err ""}
+                       (cli "--source" branch "--state" state))))
+              (is (every? (fn [[method uri params]]
+                            (if gitlab?
+                              (and (= :get method) (= "/api/v4/projects/owner%2Frepo/merge_requests" uri)
+                                   (= "all" (get params "scope")))
+                              (and (= :post method) (= "/api/graphql" uri)
+                                   (= ["owner" "repo"] ((juxt :owner :repo) params)))))
+                          @calls))
+              (let [n (count @calls)]
+                (is (= 1 (:exit (cli "--source" branch "--state" "open"))))
+                (is (= 1 (:exit (cli "--source" branch "-q"))))
+                (is (= 1 (:exit (cli))))
+                (is (= n (count @calls)))))))))))
+
 (def ^:private line-patch
   "@@ -10,3 +20,3 @@\n-old\n+new\n context\n tail\n\\ No newline at end of file\n@@ -40 +50,2 @@\n next\n+added")
 

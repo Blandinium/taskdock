@@ -59,7 +59,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `tickets.write` | ticket write commands: drafts, gates, the write, audit log, verify |
 | `tickets.{jira,redmine,github,gitlab}` | ticket adapters: reads and writes |
 | `tickets.adf` | Jira's rich text (ADF): Markdown to ADF and back (pure) |
-| `githost.read` | `mr show`, `mr threads`, `mr wait` |
+| `githost.read` | `mr find`, `mr show`, `mr threads`, `mr wait` |
 | `githost.write` | merge-request write commands: drafts, gates, the write, audit log, verify |
 | `githost.diff` | line coordinates in a unified diff, for line comments |
 | `githost.{gitlab,github}` | merge-request adapters: reads and writes |

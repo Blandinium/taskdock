@@ -300,6 +300,13 @@
      {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing] [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
       :spec {:reviewing (b "show open merge requests you review instead of the ones you opened")
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
+     {:cmd ["mr" "find"] :group "Merge requests"
+      :usage "mr find --repo R --source BRANCH [--state opened|merged|closed|all]"
+      :desc "list merge requests by source branch: ref, state, target and title"
+      :run mr-read/find-mrs
+      :spec {:repo (s "repository path or GitLab project alias")
+             :source (s "exact source branch name")
+             :state (s "opened, merged, closed or all (default: all)")}}
      {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
       :desc "show a merge request with its assignees, reviewer states, checks, approvals and mergeability" :run mr-read/show :spec {}}
      {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"

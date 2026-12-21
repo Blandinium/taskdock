@@ -573,7 +573,7 @@ before the write.
   posts it when its gates pass. A rule can allow `taskdock ticket draft` and ask before any
   other `taskdock ticket` command.
 - Merge request writes: `taskdock mr draft note ...` shows the draft, `taskdock mr note ...`
-  posts it when its gates pass. A rule can allow `taskdock mr draft`, `mr show`,
+  posts it when its gates pass. A rule can allow `taskdock mr draft`, `mr find`, `mr show`,
   `mr threads` and `mr wait`, and ask before any other `taskdock mr` command.
 - `taskdock move draft ID --to W` shows what a move does; `taskdock move ID --to W` moves the
   item. It changes only your own machine, but it is the gate `move-item`: agents show you the
@@ -1025,6 +1025,20 @@ taskdock mrs [--reviewing] [--all-workspaces]
 | `--reviewing` | show open merge requests you review instead of the ones you opened |
 
 ### Merge requests
+
+#### `mr find`
+
+List merge requests by source branch: ref, state, target and title.
+
+```text
+taskdock mr find --repo R --source BRANCH [--state opened|merged|closed|all]
+```
+
+| Flag | What it does |
+|---|---|
+| `--repo` | repository path or GitLab project alias |
+| `--source` | exact source branch name |
+| `--state` | opened, merged, closed or all (default: all) |
 
 #### `mr show`
 
@@ -2244,6 +2258,9 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   commit in your latest submitted review. The view links each request to the live items
   that mention it.
 - A merge request is opened, merged or closed, and may be a draft.
+- `taskdock mr find --repo R --source BRANCH` lists the repository's merge requests
+  for that exact branch name, including requests from forks. It searches all states
+  by default. If none match, it exits 0 with no text output (`[]` with `--json`).
 - `taskdock mr show REF` shows branches, checks, approvals and mergeability.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
   `--unresolved` for unresolved review threads only. Both commands support `--json`.
