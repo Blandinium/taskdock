@@ -482,6 +482,7 @@
            :custom-fields (vec (for [[id value] (sort-by key fields)
                                      :when (and (str/starts-with? (name id) "customfield_")
                                                 (some? value)
+                                                (not (and (string? value) (str/blank? value)))
                                                 (not (and (coll? value) (empty? value))))]
                                  {:id (name id) :name (get names id (name id)) :value value}))
            :attachments (mapv :filename (:attachment fields))

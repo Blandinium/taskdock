@@ -75,10 +75,11 @@
                      (= path uri)
                      [200 {:key "PROJ-12" :names {:customfield_10012 "Team" :customfield_10013 "Unset field"
                                                   :customfield_10014 "Empty choices" :customfield_10015 "Enabled"
-                                                  :customfield_10016 "Count"}
+                                                  :customfield_10016 "Count"
+                                                  :customfield_10017 "Blank text"}
                            :fields {:summary "A ticket" :description body :customfield_10012 "Docs"
                                     :customfield_10013 nil :customfield_10014 []
-                                    :customfield_10015 false :customfield_10016 0
+                                    :customfield_10015 false :customfield_10016 0 :customfield_10017 " "
                                     :fixVersions [{:name "1.0"} {:name "2.0"}]
                                     :attachment [{:filename "sample.txt"}]
                                     :issuelinks [{:type {:inward "is blocked by"} :inwardIssue {:key "PROJ-13"}}]}}]
@@ -99,6 +100,7 @@
                      (:custom-fields ticket)))
               (is (not (str/includes? (:out text) "Unset field")))
               (is (not (str/includes? (:out text) "Empty choices")))
+              (is (not (str/includes? (:out text) "Blank text")))
               (is (= [{:ref "PROJ-13" :type "is blocked by"}] (:related ticket)))
               (is (= ["1" "2"] (mapv :id (:notes ticket))))
               (is (= [body body] (mapv :text (:notes ticket))))
