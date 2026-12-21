@@ -43,10 +43,15 @@
 (defn show
   "Show one merge request and its review and merge status."
   [ctx]
-  (let [{:keys [title state source target author checks approvals mergeability url description]
-         :as mr} (fetch! ctx :mr-detail)
+  (let [{:keys [title state source target author assignees reviewers
+                checks approvals mergeability url description]
+         :as mr} (fetch! ctx :mr-show)
+        reviewer-names (for [{:keys [username state]} reviewers]
+                         (str username " (" (name state) ")"))
         lines [["Title" title] ["State" state] ["Source" source] ["Target" target]
-               ["Author" author] ["Checks" checks]
+               ["Author" author] ["Assignees" (if (nil? assignees) "unknown" (not-empty (str/join ", " assignees)))]
+               ["Reviewers" (if (nil? reviewers) "unknown" (not-empty (str/join ", " reviewer-names)))]
+               ["Checks" checks]
                ["Approvals" (str (display (:given approvals)) " / " (display (:required approvals)))]
                ["Mergeability" mergeability] ["URL" url]]]
     {:data mr

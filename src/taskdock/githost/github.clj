@@ -57,7 +57,9 @@
       (empty? errors) (:data result)
       (every? #(= "NOT_FOUND" (:type %)) errors) nil
       ;; GraphQL can return errors in HTTP 200. Keep request text out of diagnostics.
-      :else (u/fail! u/exit-error "GitHub GraphQL query failed (check the token rights and server API version)"))))
+      :else (u/fail! u/exit-error
+                     "GitHub GraphQL query failed (check the token rights and server API version)"
+                     {:github/graphql-error true}))))
 
 (defn- pr-page
   "Fetch a pull request and the requested fields using cursor variables."
@@ -83,6 +85,80 @@
      nodes { state } pageInfo { hasNextPage endCursor }
    }")
 
+(def ^:private assignee-fields
+  "assignees(first:100,after:$after) {
+     nodes { login } pageInfo { hasNextPage endCursor }
+   }")
+
+(def ^:private latest-reviews-fields
+  "latestReviews(first:100,after:$after) {
+     nodes { state author { login } } pageInfo { hasNextPage endCursor }
+   }")
+
+(def ^:private opinionated-reviewers-fields
+  "latestOpinionatedReviews(first:100,after:$after) {
+     nodes { state author { login } } pageInfo { hasNextPage endCursor }
+   }")
+
+(def ^:private review-request-fields
+  "reviewRequests(first:100,after:$after) {
+     nodes { requestedReviewer {
+       ... on User { login }
+       ... on Bot { login }
+       ... on Mannequin { login }
+       ... on Team { slug organization { login } }
+     } }
+     pageInfo { hasNextPage endCursor }
+   }")
+
+(defn- detail-people
+  "On GitHub, a submitted review clears the pending request. List submitted reviews
+  as well as current requests; the review alone does not say who requested it."
+  [pages]
+  (let [assignees (pages :assignees assignee-fields)
+        latest (pages :latestReviews latest-reviews-fields)
+        opinionated (pages :latestOpinionatedReviews opinionated-reviewers-fields)
+        requests (pages :reviewRequests review-request-fields)
+        ;; A comment does not supersede an approval or a request for changes.
+        reviews (into {} (keep (fn [{:keys [author state]}]
+                                 (when-let [login (:login author)]
+                                   [login (case state
+                                            "APPROVED" :approved
+                                            "CHANGES_REQUESTED" :requested-changes
+                                            ("COMMENTED" "DISMISSED") :reviewed
+                                            :unknown)])))
+                      (concat latest opinionated))
+        ;; A fresh request calls for another review even if the reviewer already submitted one.
+        states (into reviews (keep (fn [{:keys [requestedReviewer]}]
+                                     (let [{:keys [login slug organization]} requestedReviewer
+                                           username (or login (when slug (str (:login organization) "/" slug)))]
+                                       (when username [username :unreviewed]))))
+                     requests)]
+    {:assignees (mapv :login assignees)
+     :reviewers (mapv (fn [[username state]] {:username username :state state})
+                      (sort-by key states))}))
+
+(defn- show-people
+  "Keep display-only lookups separate from the PR details and merge checks."
+  [c parsed]
+  (let [unknown {:assignees nil :reviewers nil}]
+    (try
+      (let [fields (str assignee-fields latest-reviews-fields
+                        opinionated-reviewers-fields review-request-fields)]
+        (if-let [pr (pr-page c parsed fields nil)]
+          (detail-people
+           (fn [connection selection]
+             (collect-pages (connection pr)
+                            #(or (connection (pr-page c parsed selection %))
+                                 (u/fail! u/exit-error "GitHub did not return the next page of PR people"
+                                          {:github/graphql-error true})))))
+          unknown))
+      (catch clojure.lang.ExceptionInfo e
+        ;; Some GitHub tokens cannot read teams; older servers may lack reviewer types.
+        (if (or (:github/graphql-error (ex-data e)) (http/status-of e))
+          unknown
+          (throw e))))))
+
 (defn- detail
   "Normalize PR detail with the check rollup and latest opinionated review per reviewer."
   [c {:keys [repo num] :as parsed}]
@@ -92,7 +168,7 @@
                      baseRepository { deleteBranchOnMerge }
                      reviewDecision mergeStateStatus
                      baseRef { refUpdateRule { requiredApprovingReviewCount } } "
-                    reviews-fields)]
+                     reviews-fields)]
     (when-let [pr (pr-page c parsed fields nil)]
       (let [reviews (collect-pages (:latestOpinionatedReviews pr)
                                    #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))
@@ -457,6 +533,8 @@
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
+     :mr-show (fn [ref] (fetch ref #(when-let [pr (detail @c %)]
+                                    (into pr (show-people @c %)))))
      :own-approval (fn [ref sha]
                      (fetch ref #(let [reviews (own-reviews @c %)
                                        latest (->> reviews

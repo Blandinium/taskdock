@@ -27,7 +27,7 @@
              (:err result))))))
 
 (defn- gitlab
-  "GitLab detail, approvals and two pages of discussions."
+  "GitLab detail, approvals, reviewers and two pages of discussions."
   [{:keys [uri query]}]
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)
         note {:id 90 :author {:username "alice"} :body "Update this line" :created_at date}]
@@ -35,8 +35,16 @@
       "" [200 {:references {:full "group/project!12"} :state "opened" :draft true
                :title "Update export" :description "Export details" :web_url "https://example.com/mr/12"
                :source_branch "export" :target_branch "main" :author {:username "alice"}
-               :head_pipeline {:status "running"} :detailed_merge_status "conflict"}]
-      "/approvals" [200 {:approved_by [{}] :approvals_required 2}]
+                :head_pipeline {:status "running"} :detailed_merge_status "conflict"
+                :assignee {:username "alice"}
+                :reviewers [{:id 2 :username "bob"} {:id 3 :username "carol"}
+                            {:id 4 :username "dana"} {:id 5 :username "erin"}]}]
+      "/approvals" [200 {:approved_by [{:user {:id 2}}] :approvals_required 2}]
+      "/reviewers" (if (re-find #"(?:^|&)page=2(?:&|$)" query)
+                     [200 [{:user {:id 4} :state "reviewed"}]]
+                     [200 [{:user {:id 2} :state "approved"}
+                           {:user {:id 3} :state "requested_changes"}]
+                      {"X-Next-Page" "2"}])
       "/discussions" (if (re-find #"(?:^|&)page=2(?:&|$)" query)
                        [200 [{:id "note" :notes [note]}]]
                        [200 [{:id "open" :notes [(assoc note :resolvable true :resolved false
@@ -58,13 +66,26 @@
 
       (= uri "/api/graphql")
       (cond
+        (= (:after variables) "requests")
+        (pr {:reviewRequests {:nodes [{:requestedReviewer {:login "frank"}}]}})
+
+        (= (:after variables) "reviews")
+        (pr {:latestOpinionatedReviews {:nodes [{:author {:login "carol"} :state "CHANGES_REQUESTED"}]}})
+
         (str/includes? query "latestOpinionatedReviews")
         (pr {:title "Update export" :state "OPEN" :isDraft false
              :headRefName "export" :baseRefName "main" :author {:login "alice"}
              :statusCheckRollup {:state "SUCCESS"} :mergeable "MERGEABLE"
              :baseRef {:refUpdateRule {:requiredApprovingReviewCount 2}}
              :url "https://example.com/owner/repo/pull/12" :body "Export details"
-             :latestOpinionatedReviews {:nodes [{:state "APPROVED"} {:state "CHANGES_REQUESTED"}]}})
+             :assignees {:nodes [{:login "alice"}]}
+             :latestReviews {:nodes [{:author {:login "bob"} :state "COMMENTED"}
+                                     {:author {:login "dana"} :state "COMMENTED"}]}
+             :latestOpinionatedReviews {:nodes [{:author {:login "bob"} :state "APPROVED"}]
+                                        :pageInfo {:hasNextPage true :endCursor "reviews"}}
+             :reviewRequests {:nodes [{:requestedReviewer {:login "carol"}}
+                                      {:requestedReviewer {:slug "qa" :organization {:login "owner"}}}]
+                              :pageInfo {:hasNextPage true :endCursor "requests"}}})
 
         (= (:after variables) "reply")
         [200 {:data {:node {:comments {:nodes [(assoc note :id "PRRC_b" :body "Done")]}}}}]
@@ -92,12 +113,20 @@
                                                  :project-aliases {"project" "group/project"}}}})
             cli #(apply run-cli "--root" root "mr" %&)
             detail (as-json (cli "show" "project!12" "--json"))
+            text (:out (cli "show" "project!12"))
             all (as-json (cli "threads" "group/project!12" "--json"))
             open (cli "threads" "project!12" "--unresolved")]
         (is (= ["draft" "export" "main" "alice" "running" "conflicts"]
                ((juxt :state :source :target :author :checks :mergeability) detail)))
         (is (= {:given 1 :required 2} (:approvals detail)))
-        (is (str/ends-with? (:out (cli "show" "project!12")) "\n\nExport details"))
+        (is (= ["alice"] (:assignees detail)))
+        (is (= [{:username "bob" :state "approved"}
+                {:username "carol" :state "requested-changes"}
+                {:username "dana" :state "reviewed"}
+                {:username "erin" :state "unknown"}]
+               (:reviewers detail)))
+        (is (str/includes? text "Assignees: alice\nReviewers: bob (approved), carol (requested-changes), dana (reviewed), erin (unknown)"))
+        (is (str/ends-with? text "\n\nExport details"))
         (is (= ["open" "resolved" "note"] (mapv :id all)))
         (is (= ["old.clj" 3] ((juxt :file :line) (first all))))
         (is (= (str "open  unresolved  old.clj:3\nalice  " date "\nUpdate this line") (:out open)))
@@ -115,15 +144,51 @@
                                                  :token-env "PATH"}}})
             cli #(apply run-cli "--root" root "pr" %&)
             detail (as-json (cli "show" "owner/repo/pull/12" "--json"))
+            text (:out (cli "show" "owner/repo/pull/12"))
             all (as-json (cli "threads" "owner/repo#12" "--json"))
             open (as-json (cli "threads" "owner/repo#12" "--json" "--unresolved"))]
         (is (= ["opened" "export" "main" "alice" "success" "mergeable"]
                ((juxt :state :source :target :author :checks :mergeability) detail)))
         (is (= {:given 1 :required 2} (:approvals detail)))
+        (is (= ["alice"] (:assignees detail)))
+        (is (= [{:username "bob" :state "approved"}
+                {:username "carol" :state "unreviewed"}
+                {:username "dana" :state "reviewed"}
+                {:username "frank" :state "unreviewed"}
+                {:username "owner/qa" :state "unreviewed"}]
+               (:reviewers detail)))
+        (is (str/includes? text "Assignees: alice\nReviewers: bob (approved), carol (unreviewed), dana (reviewed), frank (unreviewed), owner/qa (unreviewed)"))
         (is (= ["PRRT_a" "PRRT_b" "IC_a"] (mapv :id all)))
         (is (= ["PRRT_a"] (mapv :id open)))
         (is (= ["Update this line" "Done"] (mapv :text (:notes (first open)))))
         (is (= 3 (:line (first open))))))))
+
+(deftest github-pr-show-without-people
+  (tu/with-isolated-config
+    (doseq [[scenario response]
+            [["team data forbidden"
+              [200 {:data {:repository {:pullRequest {:reviewRequests nil}}}
+                    :errors [{:type "FORBIDDEN"
+                              :path ["repository" "pullRequest" "reviewRequests"]}]}]]
+             ["older GraphQL schema"
+              [200 {:errors [{:message "No such type Mannequin"}]}]]]]
+      (testing scenario
+        (tu/with-fake-server [srv (fn [request]
+                                   (if (str/includes? (get-in request [:json :query] "") "reviewRequests")
+                                     response
+                                     (github request)))]
+          (let [root (tu/make-ws {:config {:git-host {:adapter :github
+                                                     :base-url (str (:url srv) "/api/v3")
+                                                     :token-env "PATH"}}})
+                args ["--root" root "mr" "show" "owner/repo/pull/12"]
+                detail (as-json (apply run-cli (conj args "--json")))
+                text (apply run-cli args)]
+            (is (= "Update export" (:title detail)))
+            (is (= "success" (:checks detail)))
+            (is (= {:given 1 :required 2} (:approvals detail)))
+            (is (= {:assignees nil :reviewers nil} (select-keys detail [:assignees :reviewers])))
+            (is (zero? (:exit text)) (:err text))
+            (is (str/includes? (:out text) "Assignees: unknown\nReviewers: unknown"))))))))
 
 (deftest alias-dispatch
   (is (= (run-cli "mr" "threads" "-h") (run-cli "pr" "threads" "-h")))
