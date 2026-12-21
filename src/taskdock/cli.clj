@@ -313,6 +313,13 @@
      {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
       :desc "show a merge request's review threads and notes" :run mr-read/threads
       :spec {:unresolved (b "show only unresolved review threads")}}
+     {:cmd ["mr" "checks"] :max-args 1 :group "Merge requests"
+      :usage "mr checks REF [--failed] [--log JOB] [--tail N]"
+      :desc "list checks on a merge request or show one check's log"
+      :run mr-read/checks
+      :spec {:failed (b "show only unsuccessful checks")
+             :log (s "show the log for this check ID or exact name")
+             :tail (s "with --log, show the last N lines (default: 100)")}}
      {:cmd ["mr" "wait"] :max-args 1 :group "Merge requests" :usage "mr wait REF [--timeout D] [--interval D]"
       :desc "wait until a merge request's checks are final: exit 0 passed, 1 failed or closed, 2 timeout; no checks yet counts as pending"
       :run mr-read/wait

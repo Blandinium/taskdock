@@ -98,11 +98,12 @@
   (str "/repos/" repo "/issues/" num))
 
 (defn paged
-  "Read every page of a REST collection on the configured API host, with optional query params."
-  [c path & [params]]
+  "Read every page of a REST collection on the configured API host. `rows` extracts the
+  collection from a wrapped response; by default the body is the collection."
+  [c path & [params rows]]
   (loop [page 1 acc []]
     (let [r (http/request! c {:path path :query (assoc params :per_page 100 :page page)})
-          acc (into acc (:body r))]
+          acc (into acc ((or rows identity) (:body r)))]
       ;; Use Link to detect more pages and keep requests on the configured API host.
       (if (str/includes? (get-in r [:headers "link"] "") "rel=\"next\"")
         (recur (inc page) acc)

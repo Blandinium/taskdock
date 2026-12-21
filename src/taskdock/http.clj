@@ -13,7 +13,7 @@
             [clojure.string :as str]
             [taskdock.fsx :as fsx]
             [taskdock.util :as u])
-  (:import [java.net URLEncoder]
+  (:import [java.net URI URLEncoder]
            [java.util.concurrent Executors TimeUnit]))
 
 ;; ------------------------------------------------------------- secrets
@@ -92,6 +92,11 @@
 (def ^:dynamic *max-retry-wait-ms* 60000)
 (def ^:dynamic *max-retries* 3)
 
+(def ^:private no-redirects
+  (delay (http/client (assoc http/default-client-opts :follow-redirects :never))))
+
+(def ^:private redirect-statuses #{301 302 303 307 308})
+
 (defn- retry-after-ms
   "How long a 429 (or 503) asks us to wait: Retry-After in seconds, else 2 s, capped."
   [resp]
@@ -120,26 +125,30 @@
   :query (map), :body (encoded as JSON), :headers, :omit-error-detail? (for endpoints that
   might echo submitted text), :error-hint (fn of status and parsed error body, returning
   extra guidance or nil). Returns {:status :headers :body} with the body
-  parsed as JSON (keyword keys) when it is JSON. A 429, or a 503 for a non-POST request, with
-  Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw with :http/status."
-  [c {:keys [method path url query body headers omit-error-detail? error-hint] :or {method :get}}]
+  parsed as JSON (keyword keys) when it is JSON. With :raw-log?, keep the text body, skip
+  recording, and return redirects without following them. A 429, or a 503 for a non-POST request,
+  with Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw with :http/status."
+  [c {:keys [method path url query body headers omit-error-detail? error-hint raw-log?]
+      :or {method :get}}]
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
       (let [resp (try
-                   (http/request {:method method :uri url
-                                  :headers (cond-> (merge (:headers c) headers)
-                                             body (assoc "Content-Type" "application/json"))
-                                  :query-params (some->> query (remove (comp nil? val))
-                                                         (map (fn [[k v]] [(name k) (str v)])) (into {}))
-                                  :body (some-> body json/generate-string)
-                                  :throw false
-                                  :timeout 30000})
+                   (http/request (cond-> {:method method :uri url
+                                          :headers (cond-> (merge (:headers c) headers)
+                                                     body (assoc "Content-Type" "application/json"))
+                                          :query-params (some->> query (remove (comp nil? val))
+                                                                 (map (fn [[k v]] [(name k) (str v)])) (into {}))
+                                          :body (some-> body json/generate-string)
+                                          :throw false
+                                          :timeout 30000}
+                                   raw-log? (merge @no-redirects)))
                    (catch Exception e
-                     ;; A connection error: host down, DNS, TLS. The JVM message may hold the
-                     ;; URL, which holds no secret, but scrub anyway.
+                     ;; A log download URL can be signed. Omit it and the JVM message.
                      (u/fail! u/exit-error
-                              (scrub c (str (:name c) ": cannot reach " (short-url url) ": "
-                                            (or (ex-message e) (.getName (class e)))))
+                              (if raw-log?
+                                (str (:name c) ": cannot reach job log")
+                                (scrub c (str (:name c) ": cannot reach " (short-url url) ": "
+                                              (or (ex-message e) (.getName (class e))))))
                               {:http/status :unreachable})))
             status (:status resp)]
         (cond
@@ -148,6 +157,12 @@
           (and (or (= 429 status) (and (= 503 status) (not= :post method)))
                (get-in resp [:headers "retry-after"]) (< attempt *max-retries*))
           (do (Thread/sleep (long (retry-after-ms resp))) (recur (inc attempt)))
+
+          raw-log?
+          (if (or (<= 200 status 299) (redirect-statuses status))
+            (select-keys resp [:status :headers :body])
+            (u/fail! u/exit-error (str (:name c) ": cannot read job log (HTTP " status ")")
+                     {:http/status status}))
 
           (<= 200 status 299)
           (let [ct (str (get-in resp [:headers "content-type"]))
@@ -188,6 +203,45 @@
   (:http/status (ex-data e)))
 
 (defn not-found? [e] (= 404 (status-of e)))
+
+(defn clean-log
+  "Scrub the client's known secrets and remove terminal control sequences from log text."
+  [c text]
+  (when text
+    (let [plain (-> (scrub c text)
+                    ;; Strip control strings (such as hyperlinks) and color/cursor codes.
+                    (str/replace #"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)" "")
+                    (str/replace #"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]" "")
+                    (str/replace #"\r\n?" "\n")
+                    (str/replace #"[\p{Cntrl}\x80-\x9f&&[^\t\n]]" ""))]
+      (scrub c plain))))
+
+(defn- log-download!
+  "Follow one signed download redirect without credentials."
+  [c path location]
+  (let [source (URI/create (str (:base c) path))
+        target (try (some->> location (.resolve source))
+                    (catch IllegalArgumentException _ nil))]
+    (when-not (and target (.getHost target) (nil? (.getUserInfo target))
+                   (or (= "https" (.getScheme target))
+                       (and (= "http" (.getScheme source) (.getScheme target))
+                            (= (.getAuthority source) (.getAuthority target)))))
+      (u/fail! u/exit-error (str (:name c) ": invalid job log download URL")))
+    (let [{:keys [status body]} (request! (assoc c :headers {}) {:url (str target) :raw-log? true})]
+      (when (redirect-statuses status)
+        (u/fail! u/exit-error (str (:name c) ": job log download redirected again")))
+      body)))
+
+(defn log-text!
+  "Read and scrub a job log. Return nil when it is unavailable to this account."
+  [c path]
+  (try
+    (let [{:keys [status headers body]} (request! c {:path path :raw-log? true})]
+      (clean-log c (if (redirect-statuses status)
+                     (log-download! c path (get headers "location"))
+                     body)))
+    (catch Exception e
+      (when-not (#{403 404 410} (status-of e)) (throw e)))))
 
 ;; ------------------------------------------------------------- parallel
 

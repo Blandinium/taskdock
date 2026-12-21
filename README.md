@@ -585,7 +585,7 @@ before the write.
   other `taskdock ticket` command.
 - Merge request writes: `taskdock mr draft note ...` shows the draft, `taskdock mr note ...`
   posts it when its gates pass. A rule can allow `taskdock mr draft`, `mr find`, `mr show`,
-  `mr threads` and `mr wait`, and ask before any other `taskdock mr` command.
+  `mr threads`, `mr checks` and `mr wait`, and ask before any other `taskdock mr` command.
 - `taskdock move draft ID --to W` shows what a move does; `taskdock move ID --to W` moves the
   item. It changes only your own machine, but it is the gate `move-item`: agents show you the
   draft first.
@@ -1070,6 +1070,20 @@ taskdock mr threads REF [--unresolved]
 | Flag | What it does |
 |---|---|
 | `--unresolved` | show only unresolved review threads |
+
+#### `mr checks`
+
+List checks on a merge request or show one check's log.
+
+```text
+taskdock mr checks REF [--failed] [--log JOB] [--tail N]
+```
+
+| Flag | What it does |
+|---|---|
+| `--failed` | show only unsuccessful checks |
+| `--log` | show the log for this check ID or exact name |
+| `--tail` | with --log, show the last N lines (default: 100) |
 
 #### `mr wait`
 
@@ -2312,6 +2326,14 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - `taskdock mr show REF` shows branches, checks, approvals and mergeability.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
   `--unresolved` for unresolved review threads only. Both commands support `--json`.
+- `taskdock mr checks REF [--failed] [--log JOB] [--tail N]` lists check IDs, names, states
+  and URLs for the current head. Use `--failed` to show unsuccessful checks, including
+  canceled and timed-out jobs. Use `--log` with an ID or exact name to show the last 100
+  lines, or set `--tail N`. If names repeat, use the displayed ID. GitLab shows job traces;
+  GitHub shows Actions job logs or check-run output. A fine-grained GitHub token needs
+  checks, commit statuses and (for job logs) Actions read access. For external commit
+  statuses, follow the URL: the git host has no log. Logs have the configured token
+  scrubbed. `--json` returns rows, or the selected check with a `log` field when using `--log`.
 - `taskdock mr wait REF [--timeout D] [--interval D]` waits until the checks are final: exit 0
   when they pass, 1 when they fail or the merge request closes first, 2 when `--timeout` runs
   out. No checks yet counts as pending, because CI often reports its first status a minute
