@@ -52,8 +52,8 @@
         i1 (issue "Login fails" :fixed_version_id (v "9.0") :assigned_to_id 1)
         i2 (issue "Old bug" :fixed_version_id (v "9.0"))
         i3 (issue "Export slow" :fixed_version_id (v "9.10"))
-        i4 (issue "Docs" :fixed_version_id (v "9.9"))
-        i5 (issue "No version yet" :assigned_to_id 1)]
+         i4 (issue "Docs" :fixed_version_id (v "9.9"))
+         i5 (issue "No version yet" :assigned_to_id 1)]
     ;; Redmine ignores status_id on create (the workflow starts every issue in its default
     ;; status), so statuses are set by an update.
     (put (str "/issues/" i1 ".json") {:issue {:status_id 2}})
@@ -63,6 +63,10 @@
     ;; A change without a note: the last *note* stays bob's.
     (put (str "/issues/" i1 ".json") {:issue {:done_ratio 50}})
     (post (str "/issues/" i3 "/relations.json") {:relation {:issue_to_id i4 :relation_type "blocks"}})
+    ;; Redmine has no API to create field definitions. Seed one in the disposable container.
+    (ct/exec! cname (str "cd /usr/src/redmine && bundle exec rails runner '"
+                         "IssueCustomField.create!(name: %q(Release channel), field_format: %q(list), "
+                         "possible_values: [%q(preview), %q(stable)], is_for_all: true, tracker_ids: [1])'"))
     {:i1 i1 :i2 i2 :i3 i3 :i4 i4 :i5 i5}))
 
 (defn- run-cli
@@ -170,7 +174,8 @@
       (binding [http/*recorder* (when dir record!)]
         (when-let [ref
                    (check! "ticket create"
-                           #(let [out (run! "create" "--title" "Write check" "--text" "First\n\n*Second*")
+                            #(let [out (run! "create" "--title" "Write check" "--text" "First\n\n*Second*"
+                                             "--field" "Release channel=preview")
                                   ref (re-find #"#\d+" out)]
                               (expect! ref out)
                               (println "      created" (str url "/issues/" (subs ref 1)))
@@ -188,8 +193,11 @@
                             "not a no-op"))
           (check! "ticket assign me" #(run! "assign" ref "me"))
           (check! "ticket assign none" #(run! "assign" ref "none"))
-          (doseq [status ["In Progress" "Resolved" "Closed"]]
-            (check! (str "ticket status " status) #(run! "status" ref status)))))
+           (check! "ticket status with a custom field"
+                   #(run! "status" ref "In Progress" "--field" "Release channel=stable"))
+           (check! "ticket set custom field" #(run! "set" ref "Release channel" "preview"))
+           (doseq [status ["Resolved" "Closed"]]
+             (check! (str "ticket status " status) #(run! "status" ref status)))))
       (when dir
         (spit (str (fs/path dir "write-responses.json"))
               (json/generate-string @responses {:pretty true})))

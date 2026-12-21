@@ -4,6 +4,13 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.test-util :as tu]))
 
+(def ^:private custom-fields
+  [{:id 11 :name "Release channel" :multiple false
+    :trackers [{:id 4 :name "Bug"}]
+    :possible_values [{:value "stable" :label "Stable"} {:value "preview" :label "Preview"}]}
+   {:id 12 :name "Build notes" :multiple false :trackers [{:id 6 :name "Feature"}]}
+   {:id 13 :name "Platforms" :multiple true :trackers [{:id 4 :name "Bug"} {:id 6 :name "Feature"}]}])
+
 (defn- handler [state {:keys [uri method json query]}]
   (let [statuses [{:id 1 :name "New"} {:id 2 :name "In Progress"}
                   {:id 5 :name "Closed" :is_closed true}]
@@ -11,14 +18,21 @@
                2 {:id 2 :name "Bob Example" :login "bob"}
                3 {:id 3 :name "Bob Exampleton" :login "bobby"}}]
     (cond
-      (= uri "/projects/proj.json")
-      [200 {:project {:id 7 :identifier "proj" :trackers [{:id 4 :name "Bug"}]}}]
+      (#{"/projects/proj.json" "/projects/7.json"} uri)
+      [200 {:project (cond-> {:id 7 :identifier "proj"
+                             :trackers [{:id 4 :name "Bug"} {:id 6 :name "Feature"}]}
+                       (str/includes? (get (tu/query-params query) "include" "") "issue_custom_fields")
+                       (assoc :issue_custom_fields (mapv #(select-keys % [:id :name]) custom-fields)))}]
+
+      (= uri "/custom_fields.json")
+      (if (:non-admin? @state) [403 nil] [200 {:custom_fields custom-fields}])
 
       (and (= uri "/issues.json") (= method :post))
       (do (swap! state assoc :created (:issue json)) [201 {:issue {:id 43}}])
 
       (= uri "/issues/43.json")
-      [200 {:issue (assoc (:created @state) :id 43)}]
+      [200 {:issue (cond-> (assoc (:created @state) :id 43)
+                       (:ignore-fields? @state) (dissoc :custom_fields))}]
 
       (= uri "/issue_statuses.json")
       [200 {:issue_statuses statuses}]
@@ -41,8 +55,13 @@
         (let [{:keys [notes status_id assigned_to_id] :as fields} (:issue json)]
           (when (and notes (not (:ignore-note? @state)))
             (swap! state update :journals conj {:id 101 :notes notes}))
-          (when (= 2 status_id)
+          (when (or (= 2 status_id)
+                    ;; This transition requires the field in the same request.
+                    (and (= 5 status_id) (some #(= {:id 11 :value "stable"} %) (:custom_fields fields))))
             (swap! state assoc :status-id status_id))
+          (when-not (:ignore-fields? @state)
+            (doseq [{:keys [id value]} (:custom_fields fields)]
+              (swap! state assoc-in [:field-values id] value)))
           (when (contains? fields :assigned_to_id)
             (swap! state assoc :assignee-id assigned_to_id))
           (when (or (contains? fields :subject) (contains? fields :description))
@@ -55,6 +74,12 @@
         [200 {:issue {:id 42 :project {:id 7} :subject (:subject @state "Example issue")
                       :description (:description @state)
                       :status (some #(when (= (:status-id @state) (:id %)) %) statuses)
+                      :custom_fields (mapv (fn [{:keys [id] :as field}]
+                                             (assoc (select-keys field [:id :name :multiple])
+                                                    :value (get-in @state [:field-values id])))
+                                           (filter #(some (fn [t] (= (:tracker-id @state 4) (:id t)))
+                                                          (:trackers %))
+                                                   custom-fields))
                       :assigned_to (some-> (users (:assignee-id @state)) (dissoc :login))
                       :journals (when (= "journals" ((tu/query-params query) "include"))
                                   (:journals @state))}}])
@@ -146,4 +171,85 @@
               (is (= 1 (count (:edits @state))))))
           (testing "edit: a title alone leaves the description"
             (is (= 0 (:exit (apply! "edit" "#42" "--title" "Third"))))
-            (is (= {:subject "Third"} (last (:edits @state))))))))))
+           (is (= {:subject "Third"} (last (:edits @state))))))))))
+
+(deftest redmine-custom-field-writes
+  (tu/with-isolated-config
+    (let [state (atom {:status-id 1 :field-values {11 "preview"}})]
+      (tu/with-fake-server [srv #(handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                  :create {:project "proj" :type "Bug"}}}})
+              draft (fn [op & args] (run-ticket root ["draft" op] args))
+              apply! (fn [op & args]
+                       (run-ticket root [op] args "--approved" "write to the test project"))
+              puts #(filterv (comp #{:put} :method) @(:requests srv))]
+          (testing "create accepts repeated fields and preserves commas and equals signs"
+            (let [args ["--title" "Example" "--text" "Description"
+                        "--field" "release channel=preview"
+                        "--field" "Platforms=a,b=c"
+                        "--field" "Platforms=linux" "--field" "13=macos"]
+                  r (apply draft "create" args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "Platforms (13): [\"a,b=c\" \"linux\" \"macos\"]"))
+              (is (nil? (:created @state)))
+              (is (= 0 (:exit (apply apply! "create" args))))
+              (is (= [{:id 11 :value "preview"} {:id 13 :value ["a,b=c" "linux" "macos"]}]
+                     (:custom_fields (:created @state))))))
+          (testing "drafts validate field names and list choices without writing"
+            (let [unknown (draft "set" "#42" "missing" "value")
+                  invalid (draft "status" "#42" "Closed" "--field" "11=typo")]
+              (is (= 1 (:exit unknown)))
+              (is (str/includes? (:err unknown) "Platforms (13)"))
+              (is (= 1 (:exit invalid)))
+              (is (str/includes? (:err invalid) "valid values: preview, stable"))
+              (is (= 1 (:exit (draft "status" "#42" "Closed" "--field" "11"))))
+              (is (empty? (puts)))))
+          (testing "a project field on a different tracker cannot pass draft or write checks"
+            (swap! state assoc :tracker-id 6 :non-admin? true)
+            (let [args ["#42" "Closed" "--field" "Release channel=stable"]]
+              (is (= 1 (:exit (apply draft "status" args))))
+              (is (= 1 (:exit (apply apply! "status" args))))
+              (is (= 1 (:exit (apply! "set" "#42" "11" "stable"))))
+              (is (empty? (puts)))
+              (is (= 1 (:status-id @state))))
+            ;; An empty field listed on the issue is still available.
+            (is (= 0 (:exit (draft "set" "#42" "Build notes" "ready"))))
+            (swap! state dissoc :tracker-id))
+          (testing "create rejects a field excluded by the tracker, or warns if scope is unknown"
+            (let [args ["--title" "Feature" "--text" "Description" "--type" "Feature"
+                        "--field" "11=stable"]
+                  created (:created @state)
+                  r (apply draft "create" args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "tracker Feature uses these fields: Release channel"))
+              (swap! state dissoc :non-admin?)
+              (is (= 1 (:exit (apply draft "create" args))))
+              (is (= 1 (:exit (apply apply! "create" args))))
+              (is (= created (:created @state)))))
+          (testing "a non-admin can draft and send a status and required field in one PUT"
+            (swap! state assoc :non-admin? true)
+            (let [args ["#42" "Closed" "--field" "11=stable"]
+                  r (apply draft "status" args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "Status: New -> Closed"))
+              (is (str/includes? (:out r) "Release channel (11): \"preview\" -> \"stable\""))
+              (is (= 0 (:exit (apply apply! "status" args))))
+              (is (= [{:issue {:status_id 5 :custom_fields [{:id 11 :value "stable"}]}}]
+                     (mapv :json (puts))))
+              (is (= 0 (:exit (apply apply! "status" args))))
+              (is (= 1 (count (puts))))))
+          (testing "an unchanged status can still update fields, and set can skip a no-op"
+            (is (= 0 (:exit (apply! "status" "#42" "Closed" "--field" "11=preview"))))
+            (is (= {:issue {:custom_fields [{:id 11 :value "preview"}]}} (:json (last (puts)))))
+            (is (= 0 (:exit (apply! "set" "#42" "Release Channel" "stable"))))
+            (is (= 0 (:exit (apply! "set" "#42" "11" "stable"))))
+            (is (= 3 (count (puts)))))
+          (testing "read-back rejects an ignored field even when the status changed"
+            (swap! state assoc :ignore-fields? true)
+            (let [r (apply! "status" "#42" "In Progress" "--field" "11=preview")]
+              (is (= 2 (:status-id @state)))
+              (is (= 4 (:exit r)))
+              (is (str/includes? (:err r) "read-back did not show the status write")))
+            (is (= 4 (:exit (apply! "set" "#42" "11" ""))))
+            (is (= 4 (:exit (apply! "create" "--title" "Ignored field" "--text" "Description"
+                                     "--field" "11=stable"))))))))))
