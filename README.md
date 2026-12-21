@@ -1950,6 +1950,13 @@ Projects without a map entry use their own name or key. Tickets with no project 
 **No project**. Several projects can share one line. `taskdock tickets --versions 1.0,2.0`
 matches the line names exactly. Grouping does not change which tickets the query fetches.
 
+Cached results from before project grouping was added have no project data. They appear under
+**No project** until `tickets` refreshes the query. Once the cache expires (two minutes by
+default), run `taskdock tickets` without `-q` to refresh it.
+
+The `--json` keys stay the same: in project mode, each entry in `versions` has its line name
+in `version`. The `not-shown` list also holds line names.
+
 ### Statuses, aliases and labels
 
 `taskdock ticket status REF STATUS` takes a status name in any letter case, or an alias:
