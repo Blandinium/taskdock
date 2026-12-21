@@ -58,7 +58,12 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `tickets.core`, `githost.core` | ref patterns, query parsing, `adapter` from config |
 | `tickets.write` | ticket write commands: drafts, gates, the write, audit log, verify |
 | `tickets.{jira,redmine,github,gitlab}` | ticket adapters: reads and writes |
-| `githost.{gitlab,github}` | merge-request adapters (read only) |
+| `tickets.adf` | Jira's rich text (ADF): Markdown to ADF and back (pure) |
+| `githost.read` | `mr show`, `mr threads`, `mr wait` |
+| `githost.write` | merge-request write commands: drafts, gates, the write, audit log, verify |
+| `githost.diff` | line coordinates in a unified diff, for line comments |
+| `githost.{gitlab,github}` | merge-request adapters: reads and writes |
+| `writes` | shared by ticket and MR writes: text input, item grants, gate checks, audit |
 | `http` | JSON requests, tokens, 429 retries, the parallel pool; secrets scrubbed from errors |
 | `lookups` | live ticket and MR state for items: canonical refs, the cache, `-q` |
 | `views` | `refs`, `tickets`, `mrs`, MR states in `status` |

@@ -456,6 +456,7 @@
   "Fetch changed files, using the previous name to resolve deletions in renames."
   [c {:keys [repo num] :as parsed} sha comments]
   (let [files (paged c (str (pull-path repo num) "/files"))]
+    ;; Check the head after the paged read, so a push during the read is caught.
     (check-head! c parsed sha)
     {:comments (diff/resolve-lines
                 (map (fn [{:keys [filename previous_filename patch]}]
@@ -472,6 +473,8 @@
   "Check the live head and pin the write to it, including when a push races the check."
   [c {:keys [repo num] :as parsed} {:keys [op sha event text comments]}]
   (check-head! c parsed sha)
+  ;; A push can still land between the check and the post. commit_id makes GitHub place the
+  ;; comments on the head they were planned against, not on the new one.
   (let [comments (mapv inline-body comments)]
     (if (= :review op)
       (submit-review! c parsed event text sha comments)
@@ -488,6 +491,9 @@
                    [(http/json! c {:path (str (pull-path repo nil) "/comments/" id)
                                    :omit-error-detail? true})])
           signature (fn [comment] (update comment :body #(some-> % (str/replace #"\r\n?" "\n"))))]
+      ;; When a later push moves a comment, GitHub updates commit_id and line but keeps what
+      ;; was posted in original_commit_id and original_line, so compare those when present.
+      ;; Counting with frequencies means two identical comments need two matches.
       (and (every? #(= sha (or (:original_commit_id %) (:commit_id %))) actual)
            (if (= :review op)
              (every? #(= id (:pull_request_review_id %)) actual)

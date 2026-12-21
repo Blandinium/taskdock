@@ -295,6 +295,8 @@
         refs (select-keys (:diff_refs mr) diff-shas)]
     (when-not (= sha (:sha mr))
       (u/fail! u/exit-conflict "the merge request head changed; review the new head before commenting"))
+    ;; GitLab computes diff_refs in the background after a push, so for a moment they can
+    ;; still describe the previous head, or be missing.
     (when-not (and (= sha (:head_sha refs))
                    (every? #(not (str/blank? (refs %))) diff-shas))
       (u/fail! u/exit-error "GitLab's diff refs are not ready for the current head; retry shortly"))
@@ -303,6 +305,8 @@
 (defn- check-diff-refs!
   "Reject a changed diff even when the head SHA stayed the same."
   [c path {:keys [sha diff-refs]}]
+  ;; A moved target branch changes base_sha and start_sha, and with them the line numbers,
+  ;; without a push to the MR's own branch.
   (when-not (= diff-refs (current-diff-refs c path sha))
     (u/fail! u/exit-conflict "the merge request diff changed; review the new diff before commenting")))
 
@@ -312,8 +316,12 @@
   (let [refs (current-diff-refs c path sha)
         files (tg/paged c (str path "/diffs") {})
         plan {:sha sha :diff-refs refs}]
+    ;; The diff comes in pages. Reading the refs again afterwards catches a push between
+    ;; pages, which would mix two diffs.
     (check-diff-refs! c path plan)
     (assoc plan :comments
+           ;; GitLab leaves out the text of collapsed and very large files; a pin there is
+           ;; refused as outside the available diff.
            (diff/resolve-lines (map (fn [{:keys [old_path new_path collapsed too_large diff]}]
                                       {:old-path old_path :new-path new_path
                                        :patch (when-not (or collapsed too_large) diff)})
@@ -361,6 +369,8 @@
         (let [draft (http/json! c {:method :post :path draft-path
                                    :body (cond-> {:note body} position (assoc :position position))
                                    :omit-error-detail? true})]
+          ;; Record the draft before checking it, so a draft that fails the check is still
+          ;; deleted below.
           (when (:id draft) (vswap! created conj draft))
           (when-not (and (:id draft) (:author_id draft)
                          (= (note-signature note)
@@ -369,6 +379,9 @@
       (check! (set (map :id @created)))
       @created
       (catch Exception e
+        ;; Delete only the drafts this command made; never touch drafts the user had. A 404
+        ;; means the draft is already gone. Keep the original exit code, so a conflict is
+        ;; still reported as a conflict.
         (let [remaining (filterv (fn [id]
                                    (try (http/json! c {:method :delete :path (str draft-path "/" id)
                                                        :omit-error-detail? true})
@@ -384,6 +397,8 @@
   [c path {:keys [comments diff-refs text] :as plan}]
   (let [draft-path (str path "/draft_notes")
         pending #(tg/paged c draft-path {} {:omit-error-detail? true})
+        ;; The ids of the notes already there, so verify-inline can tell the notes this review
+        ;; adds from older ones.
         before (into #{} (map :id) (discussion-notes c path))
         notes (conj (mapv #(hash-map :body (:text %) :position (position diff-refs %)) comments)
                     {:body text})]
@@ -391,6 +406,8 @@
     ;; Older GitLab releases ignore ids and publish all drafts for the current user.
     (when (seq (pending))
       (u/fail! u/exit-error "GitLab has pending draft notes on this MR; submit or remove them first"))
+    ;; After staging, the pending drafts must be exactly ours: anything else (another session
+    ;; with the same token) would be published with them on older releases.
     (let [drafts (stage-review! c draft-path notes
                                 (fn [ids]
                                   (check-diff-refs! c path plan)
@@ -400,6 +417,8 @@
       (try
         (http/json! c {:method :post :path (str draft-path "/bulk_publish")
                        :body {:ids ids} :omit-error-detail? true})
+        ;; The request may have published some or all drafts before it failed. A retry could
+        ;; post the review twice, so hand it to a person (exit-manual).
         (catch Exception e
           (u/fail! u/exit-manual
                    (str "GitLab did not confirm review publication: " (ex-message e)
@@ -417,6 +436,9 @@
                                     :omit-error-detail? true})]
           (and (= discussion (:id actual))
                (some #(and (= id (:id %)) (= (first expected) (note-signature %))) (:notes actual)))))
+      ;; Count signatures, so two identical comments need two notes. Compare with <=, not =:
+      ;; the same account may post other notes between publish and read-back. The summary is
+      ;; a note without a position.
       (let [{:keys [before author]} verification
             actual (frequencies (for [note (discussion-notes c path)
                                       :when (and (:id note) (not (before (:id note)))
