@@ -2137,9 +2137,10 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   field if Redmine allows it. For existing issues, Taskdock accepts only fields listed
   on the issue. For new issues, it checks the selected tracker when Redmine exposes the
   field definitions. The create draft warns when Taskdock cannot check tracker support.
-  Drafts for create, status and set show the values and name required fields left blank
-  when the API exposes that information. Create stops if a known required field is blank.
-  For status and set, these checks are warnings: a workflow can make the field read-only.
+  Create checks for blank required fields when the API exposes that information and stops
+  if a known required field is blank. When a status or set draft changes custom fields,
+  it warns about blank required fields if it can read the field definitions. A workflow
+  can make a field read-only.
   If Redmine reports a known custom field as blank, Taskdock shows the `--field` flag
   to retry with. It reads each changed field back and exits 4 if Redmine did not save it.
 - **Custom field defaults.** In the workspace's `:tickets` map, set defaults by project

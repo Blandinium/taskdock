@@ -170,11 +170,11 @@
                   [(resolve-field fields target) value])))
         (sort-by key defaults)))
 
-(defn- with-field-definitions [c fields]
-  (let [definitions (into {} (map (juxt :id identity)) (field-definitions c))]
-    (map #(merge (definitions (:id %)) %) fields)))
+(defn- with-field-definitions [fields definitions]
+  (let [by-id (into {} (map (juxt :id identity)) definitions)]
+    (map #(merge (by-id (:id %)) %) fields)))
 
-(defn- field-plan [fields requested defaults-by-field create?]
+(defn- field-plan [fields requested defaults-by-field {:keys [create? check-required?]}]
   (let [fields (sort-by (juxt :name :id) fields)
         explicit (mapv (fn [[target value]] [(resolve-field fields target) value]) requested)
         explicit-ids (set (map first explicit))
@@ -189,7 +189,10 @@
         ;; Redmine supplies its own defaults on create for fields we don't send.
         effective (merge (into {} (map (juxt :id (if create? :default_value :value))) fields)
                          (into {} (map (juxt :id :value)) planned))
-        missing (mapv :name (filter #(and (:is_required %) (blank-field? (effective (:id %)))) fields))]
+        missing (when check-required?
+                  (mapv :name (filter #(and (:is_required %) (blank-field? (effective (:id %)))) fields)))
+        ;; A plain create still checks known requirements, but has no field choices to preview.
+        warn-unknown? (and check-required? (or (not create?) (seq planned)))]
     {:custom-fields planned
      :field-names (mapv :name fields)
      :missing-fields missing
@@ -199,13 +202,16 @@
                          (missing-field-message missing)
                          (str "Blank custom fields marked required: " (str/join ", " missing)
                               ". Redmine checks whether your workflow requires them for this update.")))
-                 (some #(not (contains? % :is_required)) fields)
+                 (and warn-unknown? (some #(not (contains? % :is_required)) fields))
                  (conj "Redmine did not report which custom fields are required for all issues on this tracker.")
-                 (some #(and (not (:is_required %)) (blank-field? (effective (:id %)))) fields)
+                 (and warn-unknown?
+                      (some #(and (not (:is_required %)) (blank-field? (effective (:id %)))) fields))
                  (conj "Redmine checks workflow rules for other blank custom fields on save."))}))
 
 (defn- plan-create-fields [cfg c project tracker requested]
-  (let [fields (with-field-definitions c (:issue_custom_fields project))
+  (let [project-fields (:issue_custom_fields project)
+        ;; An empty project field list needs no metadata lookup.
+        fields (with-field-definitions project-fields (when (seq project-fields) (field-definitions c)))
         on-tracker? #(some (fn [t] (= (:id tracker) (:id t))) (:trackers %))
         available (filter #(or (on-tracker? %) (not (contains? % :trackers))) fields)
         project-defaults (get-in cfg [:ticket-defaults (:identifier project)])
@@ -216,7 +222,7 @@
         ;; Redmine can create an issue while silently dropping fields from other trackers.
         ;; Only send automatic values when the definitions confirm tracker membership.
         confirmed (select-keys defaults (map :id (filter on-tracker? fields)))
-        plan (field-plan available requested confirmed true)
+        plan (field-plan available requested confirmed {:create? true :check-required? true})
         planned-ids (set (map :id (:custom-fields plan)))
         omitted (keep #(when (and (contains? defaults (:id %)) (not (planned-ids (:id %))))
                          (:name %))
@@ -371,11 +377,11 @@
           current (:custom_fields issue)
           req (cond-> (assoc req :ref (str "#" (:id issue)) :title (:subject issue))
                 (#{:status :set} op)
-                (merge (field-plan
-                        ;; The issue already lists fields in scope. Only look up definitions
-                        ;; when validating choices for fields the caller explicitly changes.
-                        (if (seq custom-fields) (with-field-definitions c current) current)
-                        custom-fields {} false)))]
+                (merge (let [;; An issue lists the fields in scope, not which ones are required.
+                             ;; Fetch definitions only for a requested field change.
+                             definitions (when (seq custom-fields) (field-definitions c))]
+                         (field-plan (with-field-definitions current definitions)
+                                     custom-fields {} {:check-required? (seq definitions)}))))]
       (case op
         :note req
         :edit (plan-edit req issue)

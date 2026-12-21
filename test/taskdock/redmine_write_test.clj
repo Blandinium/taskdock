@@ -27,7 +27,10 @@
       [200 {:project (cond-> {:id 7 :identifier "proj"
                               :trackers trackers}
                        (str/includes? (get (tu/query-params query) "include" "") "issue_custom_fields")
-                       (assoc :issue_custom_fields (mapv #(select-keys % [:id :name]) custom-fields)))}]
+                       (assoc :issue_custom_fields
+                              (if (:no-project-fields? @state)
+                                []
+                                (mapv #(select-keys % [:id :name]) custom-fields))))}]
 
       (= uri "/custom_fields.json")
       (if (:non-admin? @state)
@@ -87,10 +90,8 @@
                       :description (:description @state)
                       :status (some #(when (= (:status-id @state) (:id %)) %) statuses)
                       :custom_fields (mapv (fn [{:keys [id] :as field}]
-                                             (cond-> (assoc (select-keys field [:id :name :multiple])
-                                                            :value (get-in @state [:field-values id]))
-                                               (:issue-field-metadata? @state)
-                                               (merge (get-in @state [:field-definitions id]))))
+                                             (assoc (select-keys field [:id :name :multiple])
+                                                    :value (get-in @state [:field-values id])))
                                            (filter #(some (fn [t] (= (:tracker-id @state 4) (:id t)))
                                                           (:trackers %))
                                                    custom-fields))
@@ -122,13 +123,22 @@
             (let [args ["--title" "Example issue" "--text" text]]
               (let [r (apply draft "create" args)]
                 (is (= 0 (:exit r)) (:err r))
-                (is (not (str/includes? (:out r) "Labels"))))
+                (is (not (str/includes? (:out r) "Labels")))
+                (is (not (str/includes? (:out r) "Warning:"))))
               (is (= 1 (:exit (apply draft "create" "--type" "Task" args))))
               (is (= 1 (:exit (apply draft "create" "--project" "missing" args))))
               (is (zero? (write-count)))
               (is (= 0 (:exit (apply apply! "create" "--type" "bug" args))))
               (is (= {:project_id 7 :tracker_id 4 :subject "Example issue" :description text}
                      (:created @state)))))
+          (testing "a project with no fields needs no field definitions lookup"
+            (swap! state assoc :no-project-fields? true)
+            (let [n (count @(:requests srv))
+                  r (draft "create" "--title" "Example issue" "--text" text)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (not (str/includes? (:out r) "Warning:")))
+              (is (not-any? #(= "/custom_fields.json" (:uri %)) (drop n @(:requests srv)))))
+            (swap! state dissoc :no-project-fields?))
           (testing "note requires a new journal even if an earlier note has the same text"
             (let [r (draft "note" "42" "--text" text)]
               (is (= 0 (:exit r)) (:err r))
@@ -314,6 +324,9 @@
               (is (str/includes? (:out r) "--field 'Release channel=VALUE'"))))
           (testing "create skips unconfirmed defaults without producing a read-back failure"
             (swap! state assoc :non-admin? true)
+            (let [r (draft root "create" create-args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (not (str/includes? (:out r) "Warning:"))))
             (let [r (draft with-defaults "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
               (is (str/includes? (:out r) "Skipped workspace defaults"))
@@ -321,12 +334,12 @@
             (is (= 0 (:exit (apply! with-defaults "create" create-args))))
             (is (not (contains? (:created @state) :custom_fields)))
             (swap! state dissoc :non-admin?))
-          (testing "status warnings do not prevent writes or require a project or definitions read"
-            (swap! state assoc :field-values {13 ["existing"]} :issue-field-metadata? true
-                   :project-forbidden? true)
+          (testing "plain status drafts do not warn or look up a project or definitions"
+            (swap! state assoc :field-values {13 ["existing"]} :project-forbidden? true)
             (let [request-count (count @(:requests srv))
                   r (draft with-defaults "status" ["#42" "In Progress"])]
-              (is (str/includes? (:out r) "Blank custom fields marked required: Release channel"))
+              (is (= 0 (:exit r)) (:err r))
+              (is (not (str/includes? (:out r) "Warning:")))
               (is (not-any? #{"/projects/7.json" "/custom_fields.json"}
                             (map :uri (drop request-count @(:requests srv))))))
             (is (= 0 (:exit (apply! with-defaults "status" ["#42" "In Progress"]))))
@@ -336,6 +349,16 @@
               (is (= 0 (:exit r)) (:err r))
               (is (str/includes? (:out r) "Nothing to do"))
               (is (= n (count (writes))))))
+          (testing "status with explicit fields warns only when definitions are available"
+            (let [args ["#42" "New" "--field" "Platforms=linux"]
+                  r (draft root "status" args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "Blank custom fields marked required: Release channel"))
+              (swap! state assoc :non-admin? true)
+              (let [r (draft root "status" args)]
+                (is (= 0 (:exit r)) (:err r))
+                (is (not (str/includes? (:out r) "Warning:"))))
+              (swap! state dissoc :non-admin?)))
           (testing "set warns about blank required fields and sends only requested changes"
             (let [r (draft with-defaults "set" ["#42" "Platforms" "new"])]
               (is (str/includes? (:out r) "Blank custom fields marked required: Release channel")))
