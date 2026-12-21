@@ -10,11 +10,14 @@ from `templates/AGENTS.md`.) `README.md` describes what users see: commands, con
 bb test                      # all tests; localhost only
 bb test taskdock.ids-test    # one namespace
 bb lint                      # clj-kondo as a pod, downloaded on first use
+bb fmt                       # reformat with cljfmt, downloaded on first use
 bb docs                      # rewrite the README command reference from the command table
 bin/taskdock -h              # or: bb taskdock -h
 bb it redmine                # live test in a container (docker or podman); also: bb it gitlab
 bb smoke jira                # read-only checks against your own server; see it/README.md
 ```
+
+Run `bb fmt` before you commit; `bb lint` does not check indentation.
 
 After changing a command, its flags or its help text in `cli.clj`, run `bb docs`: a test in
 `taskdock.cli-test` fails while the README differs.

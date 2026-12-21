@@ -16,6 +16,13 @@
                 (kondo/print! r)
                 (cond (pos? (:error summary)) (throw (ex-info "lint: errors" {:babashka/exit 3}))
                       (pos? (:warning summary)) (throw (ex-info "lint: warnings" {:babashka/exit 2}))))}
+  fmt {:doc "Reformat src, test, it and bb.edn with cljfmt (downloaded on first use)"
+       ;; Added to the classpath only while this task runs, so taskdock never depends on it.
+       ;; cljfmt's babashka build has no `check`, so this task only fixes.
+       :requires ([babashka.deps :as deps])
+       :task (do (deps/add-deps '{:deps {dev.weavejester/cljfmt {:mvn/version "0.13.1"}}})
+                 (require 'cljfmt.main)
+                 ((resolve 'cljfmt.main/-main) "fix" "src" "test" "it" "bb.edn"))}
   it {:doc "Live adapter test in a container: bb it redmine|gitlab [--record] [--keep]"
       :extra-paths ["it"]
       :task (let [[adapter & more] *command-line-args*
