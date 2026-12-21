@@ -1426,11 +1426,12 @@ taskdock ticket draft assign REF USER [--note T] [--item ID]
 Show the draft of a field change (Jira fields or a Redmine custom field by name or ID); writes nothing.
 
 ```text
-taskdock ticket draft set REF FIELD VALUE [--item ID]
+taskdock ticket draft set REF FIELD VALUE [--field NAME=VALUE]... [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--field` | additional custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item whose grants the draft checks |
 
 #### `ticket draft link`
@@ -1539,12 +1540,13 @@ taskdock ticket assign REF USER [--note T] [--item ID] [--approved WORDS]
 Change a Redmine custom field by name or ID, or a Jira ticket's parent, priority, labels, fix-versions or component; labels, fix-versions and component take +x,-y (start with + or put -- before a first -y); checks the gates first.
 
 ```text
-taskdock ticket set REF FIELD VALUE [--item ID] [--approved WORDS]
+taskdock ticket set REF FIELD VALUE [--field NAME=VALUE]... [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--field` | additional custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item for grants and audit |
 
 #### `ticket link`
@@ -1849,6 +1851,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:project` | GitLab: the `group/project` a short ref (`#12` or command argument `12`) points to |
 | `:in-progress-statuses` | Redmine: the statuses that count as in progress |
 | `:create` | defaults for `ticket create`: `{:project "PROJ" :type "Task" :labels ["from-taskdock"]}`; Jira also `:components ["Backend"]` |
+| `:create :fields` | Redmine only: custom field defaults by project and optional tracker override |
 | `:statuses` | short names for `ticket status`: `{"wip" "In Progress"}` |
 | `:resolutions` | Jira: the resolution to set per target status, `{"Done" "Done"}` |
 | `:status-labels` | GitHub, GitLab: labels that stand for statuses, `["in progress" "blocked"]` |
@@ -2129,14 +2132,32 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
 - **Custom fields.** Pass `--field 'Release channel=stable'` to `ticket create` or
   `ticket status` to set a custom field in the same request. Repeat `--field` for other
   fields or to replace a multiselect with several values. Each value keeps its commas.
-  To change one field on its own, use `ticket set '#123' 'Release channel' stable`.
+  To change one field, use `ticket set '#123' 'Release channel' stable`. Add `--field`
+  to `ticket set` to change more fields in the same request.
   Field names ignore case. A numeric field ID also works. Use an empty value to clear a
   field if Redmine allows it. For existing issues, Taskdock accepts only fields listed
   on the issue. For new issues, it checks the selected tracker when Redmine exposes the
   field definitions. The create draft warns when Taskdock cannot check tracker support.
-  Drafts show the values. Taskdock checks list choices when
-  the API exposes them; otherwise Redmine checks them on save. Taskdock reads each field
-  back and exits 4 if Redmine did not save it.
+  Create drafts warn about blank required fields when the API exposes that information.
+  Status and set drafts with custom field changes use the same check when they can read
+  the field definitions. Redmine decides whether the workflow requires a field on save.
+  If Redmine reports a known custom field as blank, Taskdock shows the `--field` flag
+  to retry with when Redmine returns the validation message in English. Taskdock reads
+  each explicit field change back and exits 4 if Redmine did not save it.
+- **Custom field defaults.** Under `:tickets :create :fields`, set defaults by project
+  identifier and optionally override them by exact tracker name:
+
+  ```clojure
+  :create {:fields {"proj" {"Release channel" "stable"
+                            :trackers {"Bug" {"Release channel" "preview"}}}}}
+  ```
+
+  Keys are field names or IDs as strings. Use a vector of strings for a multiselect.
+  Create drafts show the defaults that will be sent. Taskdock skips fields that Redmine
+  identifies as belonging to other trackers. When tracker scope is unknown, Redmine can
+  ignore defaults for fields that do not apply. If the new issue lists a field but Redmine
+  did not save its default, Taskdock warns and still reports the created issue. An
+  explicit value (even an empty one) takes precedence.
 - **Edit.** `ticket edit REF` replaces the subject (`--title`), the description (`--text` or
   `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
   conversion. A field that already has that value is not sent; with nothing to change the

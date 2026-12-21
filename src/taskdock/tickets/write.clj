@@ -55,21 +55,6 @@
                                  (pr-str value))))
     changes))
 
-(defn- set-request [ctx tcfg]
-  (let [field-name (cmd/arg! ctx 1 "FIELD")
-        field (get set-fields (str/lower-case field-name))
-        value (cmd/arg! ctx 2 "VALUE")]
-    (if (= :redmine (:adapter tcfg))
-      {:custom-fields [[(str/trim field-name) value]]}
-      (do
-        (when-not field
-          (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions, component; got: "
-                                     field-name)))
-        (cond-> {:field field}
-          (#{:labels :fix-versions :components} field) (assoc :changes (parse-changes value))
-          (= :parent field) (assoc :value (tickets/check-ref! tcfg (str/trim value)))
-          (= :priority field) (assoc :value (str/trim value)))))))
-
 (defn- custom-field-args [tcfg fields]
   (when (seq fields)
     (when-not (= :redmine (:adapter tcfg))
@@ -81,6 +66,22 @@
                  (u/fail! u/exit-error "give --field NAME=VALUE"))
                [(str/trim field) value]))
            fields)}))
+
+(defn- set-request [ctx tcfg]
+  (let [field-name (cmd/arg! ctx 1 "FIELD")
+        field (get set-fields (str/lower-case field-name))
+        value (cmd/arg! ctx 2 "VALUE")
+        extra-fields (:custom-fields (custom-field-args tcfg (get-in ctx [:opts :field])))]
+    (if (= :redmine (:adapter tcfg))
+      {:custom-fields (into [[(str/trim field-name) value]] extra-fields)}
+      (do
+        (when-not field
+          (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions, component; got: "
+                                     field-name)))
+        (cond-> {:field field}
+          (#{:labels :fix-versions :components} field) (assoc :changes (parse-changes value))
+          (= :parent field) (assoc :value (tickets/check-ref! tcfg (str/trim value)))
+          (= :priority field) (assoc :value (str/trim value)))))))
 
 (defn- mention-ref [tcfg project raw-ref]
   (let [ref (tickets/check-ref! tcfg raw-ref)
@@ -199,10 +200,10 @@
   (str kind " " ref (when title (str " " title))))
 
 (defn- custom-field-lines [{:keys [op custom-fields]}]
-  (apply str (for [{:keys [id name before value]} custom-fields]
+  (apply str (for [{:keys [id name before value source]} custom-fields]
                (str "\n" name " (" id "): "
                     (when-not (= :create op) (str (pr-str before) " -> "))
-                    (pr-str value)))))
+                    (pr-str value) (when (= :default source) " (workspace default)")))))
 
 (defn- create-details
   "The draft of a new ticket: each field it sets, then the description."
@@ -264,18 +265,19 @@
             (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display
-                                   :links :duplicates :field :custom-fields :warnings])
+                                   :links :duplicates :field :custom-fields :missing-fields :warnings])
                   plans)
             :gates checks}}))
 
-(defn- result-text [op {:keys [ref url status assignee field value links]}]
+(defn- result-text [op {:keys [ref url status assignee field value fields links]}]
   (case op
     :create (str ref " " url)
     :note (str "Comment: " url)
     :edit (str ref " edited: " url)
     :status (str ref " status: " (display status))
     :assign (str ref " assignee: " (display assignee))
-    :set (str ref " " (name field) ": " (display value))
+    :set (str/join "\n" (for [{:keys [field value]} (or fields [{:field field :value value}])]
+                          (str ref " " (name field) ": " (display value))))
     :link (str ref " links: " (str/join ", " (map link-line links)))))
 
 (defn- apply-ticket! [{:keys [ws item] :as env} checks [plan follow-up]]
@@ -296,6 +298,7 @@
                                                  " (change was made), but the comment failed: "
                                                  (ex-message e))))))]
     {:text (str (result-text op result)
+                (apply str (map #(str "\nWarning: " %) (:warnings result)))
                 (when comment (str "\n" (result-text :note comment)))
                 (when linked (str "\n" (:path linked))))
      :data (cond-> result comment (assoc :comment comment) linked (assoc :path (:path linked)))}))

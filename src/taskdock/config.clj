@@ -117,6 +117,25 @@
 (defn- opt-str? [x] (or (nil? x) (string? x)))
 (defn- regex-ok? [s] (try (some? (re-pattern s)) (catch Exception _ false)))
 
+(defn- field-defaults? [m]
+  (and (map? m)
+       (every? (fn [[field value]]
+                 (and (string? field) (not (str/blank? field))
+                      (or (string? value) (and (str-vec? value) (seq value)))))
+               m)))
+
+(defn- redmine-defaults? [m]
+  (or (nil? m)
+      (and (map? m)
+           (every? (fn [[project defaults]]
+                     (and (string? project) (map? defaults)
+                          (field-defaults? (dissoc defaults :trackers))
+                          (or (not (contains? defaults :trackers))
+                              (let [trackers (:trackers defaults)]
+                                (and (map? trackers) (every? string? (keys trackers))
+                                     (every? field-defaults? (vals trackers)))))))
+                   m))))
+
 (def ^:private checks
   "[key-path predicate what-it-must-be]. Each check runs on the merged config, so a missing
   key is checked against its default (see `check`)."
@@ -155,6 +174,8 @@
    [[:tickets :repo] opt-str? "owner/repo (GitHub)"]
    [[:tickets :project] opt-str? "group/project (GitLab)"]
    [[:tickets :in-progress-statuses] #(or (nil? %) (str-vec? %)) "a vector of status names (Redmine)"]
+   [[:tickets :create :fields] redmine-defaults?
+    "a map of project identifiers to custom field defaults, with optional :trackers overrides (Redmine only)"]
    [[:git-host] map? "a map"]
    [[:git-host :adapter] #{:none :gitlab :github} ":none, :gitlab or :github"]
    [[:git-host :base-url] opt-str? "a URL string"]

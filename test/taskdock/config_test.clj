@@ -14,6 +14,20 @@
   (is (re-find #"clashes with a built-in" (first (:errors (config/check {:fields [{:name "Waits on"}]})))))
   (is (re-find #"fairness" (first (:errors (config/check {:fairness :random}))))))
 
+(deftest redmine-ticket-defaults
+  (let [errors #(:errors (config/check {:tickets {:adapter :redmine :create {:fields %}}}))]
+    (is (empty? (errors {"proj" {"Release channel" "stable"
+                                 :trackers {"Bug" {"12" ["linux" "macos"]}}}})))
+    (doseq [invalid [[:not-a-map]
+                     {:proj {"Field" "value"}}
+                     {"proj" {"Field" 1}}
+                     {"proj" {"Field" ["valid" 2]}}
+                     {"proj" {"Field" []}}
+                     {"proj" {:trackers "Bug"}}
+                     {"proj" {:trackers {"Bug" {"Field" :invalid}}}}]]
+      (is (some #(re-find #"tickets :create :fields.*Redmine only" %) (errors invalid))
+          (pr-str invalid)))))
+
 (deftest find-workspace-rules
   (tu/with-isolated-config
     (let [a (tu/make-ws) b (tu/make-ws {:prefix "OPS"})

@@ -102,17 +102,21 @@
                            :query {"include" includes}})))
 
 (defn- field-definitions [c]
-  ;; Standard Redmine exposes choices only to admins. Other users can still write:
-  ;; Redmine checks the value when it saves the issue.
+  ;; Standard Redmine restricts field definitions to admins. Project and issue data
+  ;; still give ordinary users field IDs and names.
   (try
     (:custom_fields (http/json! c {:path "/custom_fields.json"}))
     (catch Exception e
-      (when-not (#{403 404} (:http/status (ex-data e)))
+      (when-not (#{403 404} (http/status-of e))
         (throw e)))))
 
-(defn- resolve-field [fields target]
+(defn- matching-fields [fields target]
   (let [id (parse-long target)
-        matches (filterv #(if id (= id (:id %)) (= (ci target) (ci (:name %)))) fields)]
+        target (ci target)]
+    (filterv #(if id (= id (:id %)) (= target (ci (:name %)))) fields)))
+
+(defn- resolve-field [fields target]
+  (let [matches (matching-fields fields target)]
     (when-not (= 1 (count matches))
       (u/fail! u/exit-error
                (str (if (seq matches) "ambiguous" "unknown") " Redmine custom field: " target
@@ -127,14 +131,8 @@
   (into #{} (comp (map #(str/replace (str %) #"\r\n?" "\n")) (remove empty?))
         (if (sequential? value) value [value])))
 
-(defn- with-field-definitions [c fields]
-  (let [definitions (into {} (map (juxt :id identity)) (field-definitions c))]
-    (mapv #(merge (definitions (:id %)) %) fields)))
-
-(defn- plan-fields [fields requested]
+(defn- plan-fields [fields requests]
   (let [by-id (into {} (map (juxt :id identity)) fields)
-        available (sort-by (juxt :name :id) fields)
-        requests (mapv (fn [[target value]] [(resolve-field available target) value]) requested)
         values (group-by first requests)]
     (mapv (fn [id]
             (let [{:keys [name value multiple possible_values]}
@@ -154,21 +152,89 @@
                         (first requested-values))}))
           (distinct (map first requests)))))
 
-(defn- plan-create-fields [c project tracker requested]
-  (let [fields (with-field-definitions c (:issue_custom_fields project))
-        ;; The project lists fields for all its trackers. Only the definitions show which
-        ;; trackers use a field. Keep fields with unknown scope so non-admins can use them.
-        available (remove #(and (contains? % :trackers)
-                                (not-any? (fn [t] (= (:id tracker) (:id t))) (:trackers %)))
-                          fields)
-        planned (plan-fields available requested)
-        unverified (into #{} (comp (remove #(contains? % :trackers)) (map :id)) available)
-        names (map :name (filter #(unverified (:id %)) planned))]
-    (cond-> {:custom-fields planned}
-      (seq names) (assoc :warnings
-                         [(str "Redmine did not report whether tracker " (:name tracker)
-                               " uses these fields: " (str/join ", " names)
-                               ". Redmine may create the ticket without them.")]))))
+(defn- blank-field? [value]
+  (every? #(str/blank? (str %)) (if (sequential? value) value [value])))
+
+(defn- retry-field [name]
+  (str "--field '" (str/replace name "'" "'\\''") "=VALUE'"))
+
+(defn- missing-field-message [fields]
+  (str "Required Redmine custom fields are blank: " (str/join ", " fields)
+       ". Add " (str/join " " (map retry-field fields)) "."))
+
+(defn- defaults-by-id [fields defaults]
+  (into {}
+        (keep (fn [[target value]]
+                ;; A shared project default may name a field on a different tracker.
+                (when (seq (matching-fields fields target))
+                  [(resolve-field fields target) value])))
+        (sort-by key defaults)))
+
+(defn- with-field-definitions [fields definitions]
+  (let [by-id (into {} (map (juxt :id identity)) definitions)]
+    (map #(merge (by-id (:id %)) %) fields)))
+
+(defn- field-plan [fields requested defaults-by-field {:keys [create? check-required?]}]
+  (let [fields (sort-by (juxt :name :id) fields)
+        explicit (mapv (fn [[target value]] [(resolve-field fields target) value]) requested)
+        explicit-ids (set (map first explicit))
+        defaults (for [{:keys [id]} fields
+                       :let [v (defaults-by-field id)]
+                       :when (and (some? v) (not (explicit-ids id)))
+                       value (if (vector? v) v [v])]
+                   [id value])
+        default-ids (set (map first defaults))
+        planned (mapv #(cond-> % (default-ids (:id %)) (assoc :source :default))
+                      (plan-fields fields (into explicit defaults)))
+        ;; Redmine supplies its own defaults on create for fields we don't send.
+        effective (merge (into {} (map (juxt :id (if create? :default_value :value))) fields)
+                         (into {} (map (juxt :id :value)) planned))
+        missing (when check-required?
+                  (mapv :name (filter #(and (:is_required %) (blank-field? (effective (:id %)))) fields)))
+        ;; A create still checks known requirements. Only flag uncertainty about fields
+        ;; the caller chose; defaults with unknown scope are best effort.
+        warn-unknown? (and check-required? (or (not create?) (seq explicit)))]
+    {:custom-fields planned
+     :field-names (mapv :name fields)
+     :missing-fields missing
+     :warnings (cond-> []
+                 (seq missing)
+                 (conj (str "Blank custom fields marked required: " (str/join ", " missing)
+                            ". Redmine checks whether your workflow requires them on save."
+                            ;; A create draft is where the caller fills in the ticket, so it
+                            ;; shows the flags to add. An update leaves other fields alone.
+                            (when create?
+                              (str " To set them, add " (str/join " " (map retry-field missing)) "."))))
+                 (and warn-unknown? (some #(not (contains? % :is_required)) fields))
+                 (conj "Redmine did not report which custom fields are required for all issues on this tracker.")
+                 (and warn-unknown?
+                      (some #(and (not (:is_required %)) (blank-field? (effective (:id %)))) fields))
+                 (conj "Redmine checks workflow rules for other blank custom fields on save."))}))
+
+(defn- plan-create-fields [cfg c project tracker requested]
+  (let [project-fields (:issue_custom_fields project)
+        ;; An empty project field list needs no metadata lookup.
+        fields (with-field-definitions project-fields (when (seq project-fields) (field-definitions c)))
+        on-tracker? #(some (fn [t] (= (:id tracker) (:id t))) (:trackers %))
+        available (filter #(or (on-tracker? %) (not (contains? % :trackers))) fields)
+        project-defaults (get-in cfg [:create :fields (:identifier project)])
+        shared (dissoc project-defaults :trackers)
+        overrides (get-in project-defaults [:trackers (:name tracker)])
+        ;; Resolve both layers by ID so an override can use a name or an ID.
+        defaults (merge (defaults-by-id available shared) (defaults-by-id available overrides))
+        plan (field-plan available requested defaults {:create? true :check-required? true})
+        unlisted (sort (remove #(seq (matching-fields fields %)) (keys (merge shared overrides))))
+        unknown-scope (set (keep #(when-not (contains? % :trackers) (:id %)) available))
+        unverified (filter #(and (not= :default (:source %)) (unknown-scope (:id %)))
+                           (:custom-fields plan))]
+    (cond-> plan
+      (seq unlisted)
+      (update :warnings conj (str "Skipped workspace defaults for fields Redmine did not list in project "
+                                  (:identifier project) ": " (str/join ", " unlisted) "."))
+      (seq unverified)
+      (update :warnings conj (str "Redmine did not report whether tracker " (:name tracker)
+                                  " uses these fields: " (str/join ", " (map :name unverified))
+                                  ". Redmine may create the ticket without them.")))))
 
 (defn- fields-unchanged? [fields current]
   (let [by-id (into {} (map (juxt :id :value)) current)]
@@ -176,10 +242,12 @@
               (and (contains? by-id id) (= (field-values value) (field-values (by-id id)))))
             fields)))
 
-(defn- plan-create [c {:keys [project type labels custom-fields] :as req}]
+(def ^:private project-field-includes "trackers,issue_custom_fields")
+
+(defn- plan-create [cfg c {:keys [project type labels custom-fields] :as req}]
   (when (seq labels)
     (u/fail! u/exit-error "Redmine does not support issue labels"))
-  (let [live (project! c project (if (seq custom-fields) "trackers,issue_custom_fields" "trackers"))
+  (let [live (project! c project project-field-includes)
         trackers (:trackers live)
         tracker (some #(when (= (ci type) (ci (:name %))) %) trackers)]
     (when-not (= project (:identifier live))
@@ -190,8 +258,8 @@
                     "; valid trackers: " (str/join ", " (map :name trackers)))))
     ;; Redmine has no labels: drop the key so the draft leaves out its Labels line.
     (cond-> (-> (dissoc req :labels)
-                (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker)))
-      (seq custom-fields) (merge (plan-create-fields c live tracker custom-fields))
+                (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker))
+                (merge (plan-create-fields cfg c live tracker custom-fields)))
       (:parent req) (merge (let [p (try (issue! c (:parent req) false)
                                         (catch Exception e
                                           (if (http/not-found? e)
@@ -299,14 +367,16 @@
 
 (defn- plan-write [cfg c {:keys [op ref custom-fields] :as req}]
   (if (= :create op)
-    (plan-create c req)
+    (plan-create cfg c req)
     (let [issue (issue! c ref false)
           current (:custom_fields issue)
-          ;; The issue lists only fields visible on its own tracker, including blank values.
           req (cond-> (assoc req :ref (str "#" (:id issue)) :title (:subject issue))
-                (seq custom-fields)
-                (assoc :custom-fields
-                       (plan-fields (with-field-definitions c current) custom-fields)))]
+                (#{:status :set} op)
+                (merge (let [;; An issue lists the fields in scope, not which ones are required.
+                             ;; Fetch definitions only for a requested field change.
+                             definitions (when (seq custom-fields) (field-definitions c))]
+                         (field-plan (with-field-definitions current definitions)
+                                     custom-fields {} {:check-required? (seq definitions)}))))]
       (case op
         :note req
         :edit (plan-edit req issue)
@@ -315,15 +385,31 @@
                     :noop? (fields-unchanged? (:custom-fields req) current))
         :assign (plan-assign cfg c req issue)))))
 
+(defn- blank-field-hint [fields status body]
+  ;; The REST API omits role- and status-specific workflow rules. A failed save can
+  ;; report their field names in its validation messages. Match English messages only;
+  ;; Redmine localizes the text and does not send a separate error code for a blank field.
+  (when (and (= 422 status) (sequential? (:errors body)))
+    (let [by-name (into {} (map (juxt ci identity)) fields)
+          missing (->> (:errors body)
+                       (keep #(when (string? %)
+                                (second (re-matches #"(?i)^(.+?) (?:cannot|can't) be blank\.?$" %))))
+                       (keep #(by-name (ci %)))
+                       distinct
+                       seq)]
+      (when missing (missing-field-message missing)))))
+
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id
-                              after-title after-text parent-id same-status? custom-fields] :as plan}]
+                              after-title after-text parent-id same-status? custom-fields
+                              field-names] :as plan}]
   (let [custom (when (seq custom-fields)
-                 {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})]
+                 {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})
+        hint (partial blank-field-hint field-names)]
     (if (= :create op)
       (let [fields (cond-> {:project_id project-id :tracker_id tracker-id
                             :subject title :description text}
                      parent-id (assoc :parent_issue_id parent-id))
-            id (get-in (http/json! c {:method :post :path "/issues.json"
+            id (get-in (http/json! c {:method :post :path "/issues.json" :error-hint hint
                                       :body {:issue (merge fields custom)}})
                        [:issue :id])]
         {:ref (when id (str "#" id))})
@@ -339,8 +425,18 @@
                      :status (when-not same-status? {:status_id status-id})
                      :set nil
                      :assign {:assigned_to_id assignee-id})]
-        (http/json! c {:method :put :path (issue-path ref) :body {:issue (merge fields custom)}})
+        (http/json! c {:method :put :path (issue-path ref) :error-hint hint
+                       :body {:issue (merge fields custom)}})
         {:ref ref :journal-ids journal-ids}))))
+
+(defn- unsaved-defaults [defaults current]
+  ;; The created issue lists the fields in scope and visible to the caller. A default
+  ;; for an absent field is harmless. Redmine can also ignore defaults on read-only fields.
+  (let [by-id (into {} (map (juxt :id :value)) current)]
+    (keep (fn [{:keys [id name value]}]
+            (when (and (contains? by-id id) (not= (field-values value) (field-values (by-id id))))
+              name))
+          defaults)))
 
 (defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id custom-fields]
                             :as plan}
@@ -348,12 +444,18 @@
   (when ref
     (let [issue (issue! c ref (= op :note))
           url (issue-url cfg ref)
+          current (:custom_fields issue)
+          {defaults true explicit false} (group-by #(= :default (:source %)) custom-fields)
           result {:ref ref :url url}]
-      (when (fields-unchanged? custom-fields (:custom_fields issue))
+      (when (fields-unchanged? explicit current)
         (case op
           :create (when (and (= (num-of ref) (:id issue))
                              (or (nil? parent-id) (= parent-id (get-in issue [:parent :id]))))
-                    result)
+                    (let [unsaved (seq (unsaved-defaults defaults current))]
+                      (cond-> result
+                        unsaved (assoc :warnings
+                                       [(str "Redmine did not save workspace defaults for: "
+                                             (str/join ", " unsaved) ".")]))))
           :note (when-let [journal (some #(when (and (:id %) (not (journal-ids (:id %)))
                                                      (= text (:notes %))) %)
                                          (:journals issue))]
@@ -365,8 +467,9 @@
           ;; Redmine may accept a PUT and silently ignore a disallowed workflow transition.
           :status (when (= status-id (get-in issue [:status :id]))
                     (assoc result :status (get-in issue [:status :name])))
-          :set (let [{:keys [name value]} (first custom-fields)]
-                 (assoc result :field name :value value))
+          :set (let [fields (mapv (fn [{:keys [name value]}] {:field name :value value}) custom-fields)]
+                 (cond-> (merge result (first fields))
+                   (< 1 (count fields)) (assoc :fields fields)))
           :assign (when (= assignee-id (get-in issue [:assigned_to :id]))
                     (assoc result :assignee (get-in issue [:assigned_to :name]))))))))
 
