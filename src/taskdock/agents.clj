@@ -148,7 +148,8 @@
            (str "- " (if ws (str (:name ws) ": " (:root ws)) "(none registered yet: taskdock init DIR --name NAME)")))
          "\n\n"
          "When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace "
-         "first and follow it. An id picks its workspace (`taskdock show OPS7`); otherwise pass "
+         "first and follow it. Also read RULES.md in that workspace if it exists. "
+         "An id picks its workspace (`taskdock show OPS7`); otherwise pass "
          "`--workspace NAME`.\n"
          "- Your --by: " (by-text k) ". Never use another session's id.\n"
          "- Wait for locks: " (if a (wait-text k a) "see the table in the workspace AGENTS.md") ".\n"
