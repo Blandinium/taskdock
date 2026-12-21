@@ -310,6 +310,7 @@
             (let [r (draft root "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
               (is (str/includes? (:out r) "Blank custom fields marked required: Platforms, Release channel"))
+              (is (str/includes? (:out r) "To set them, add --field 'Platforms=VALUE' --field 'Release channel=VALUE'."))
               (is (not (str/includes? (:out r) "Build notes"))))
             (is (empty? (writes)))
             (is (= 0 (:exit (apply! root "create" create-args))))
@@ -380,6 +381,7 @@
                   r (draft root "status" args)]
               (is (= 0 (:exit r)) (:err r))
               (is (str/includes? (:out r) "Blank custom fields marked required: Release channel"))
+              (is (not (str/includes? (:out r) "To set them")))
               (swap! state assoc :non-admin? true)
               (let [r (draft root "status" args)]
                 (is (= 0 (:exit r)) (:err r))

@@ -191,8 +191,8 @@
                          (into {} (map (juxt :id :value)) planned))
         missing (when check-required?
                   (mapv :name (filter #(and (:is_required %) (blank-field? (effective (:id %)))) fields)))
-         ;; A create still checks known requirements. Only flag uncertainty about fields
-         ;; the caller chose; defaults with unknown scope are best effort.
+        ;; A create still checks known requirements. Only flag uncertainty about fields
+        ;; the caller chose; defaults with unknown scope are best effort.
         warn-unknown? (and check-required? (or (not create?) (seq explicit)))]
     {:custom-fields planned
      :field-names (mapv :name fields)
@@ -200,7 +200,11 @@
      :warnings (cond-> []
                  (seq missing)
                  (conj (str "Blank custom fields marked required: " (str/join ", " missing)
-                            ". Redmine checks whether your workflow requires them on save."))
+                            ". Redmine checks whether your workflow requires them on save."
+                            ;; A create draft is where the caller fills in the ticket, so it
+                            ;; shows the flags to add. An update leaves other fields alone.
+                            (when create?
+                              (str " To set them, add " (str/join " " (map retry-field missing)) "."))))
                  (and warn-unknown? (some #(not (contains? % :is_required)) fields))
                  (conj "Redmine did not report which custom fields are required for all issues on this tracker.")
                  (and warn-unknown?
