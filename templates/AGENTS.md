@@ -184,14 +184,13 @@ in place of `gh pr checks` or `glab ci trace`. It lists checks and their URLs. U
 for unsuccessful checks and `--log JOB` with a check ID or exact name for its log. If an
 external CI service owns the log, follow the check URL.
 
-To wait for CI, run `taskdock mr wait REF [--timeout D]`
-the way you run `start --wait` (see "Per agent"): exit 0 when the checks pass, 1 when they
-fail or the merge request closes, 2 on timeout. "No checks yet" counts as pending. Use it in
-place of `gh pr checks --watch`, `glab ci status` or a loop of your own. The `mr` writes work
-like the ticket writes: `taskdock mr draft VERB ...` reads the live merge request and prints
-the draft and its gate; `taskdock mr VERB ...` writes, under the same rules: a grant
-(`--item ITEM`) covers only merge requests the item names (`link` them first);
-`mr open --item` adds the new one to the item.
+To wait for CI, run `taskdock mr wait REF [--timeout D]` the way you run `start --wait` (see
+"Per agent"): exit 0 when the checks pass, 1 when they fail or the merge request closes, 2
+on timeout. "No checks yet" counts as pending. Use it in place of `gh pr checks --watch`,
+`glab ci status` or a loop of your own. The `mr` writes work like the ticket writes:
+`taskdock mr draft VERB ...` reads the live merge request and prints the draft and its gate;
+`taskdock mr VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
+requests the item names (`link` them first); `mr open --item` adds the new one to the item.
 
 ```sh
 taskdock mr draft open --repo R --source BRANCH --title T --text-file F --item ITEM   # open-mr

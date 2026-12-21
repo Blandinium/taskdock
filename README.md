@@ -2329,12 +2329,12 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - `taskdock mr checks REF [--failed] [--log JOB] [--tail N]` lists check IDs, names, states
   and URLs for the current head. Use `--failed` to show unsuccessful checks, including
   canceled and timed-out jobs. Use `--log` with an ID or exact name to show the last 100
-  lines, or set `--tail N`. The command downloads the full log before taking the tail.
-  If names repeat, use the displayed ID. GitLab shows job traces;
-  GitHub shows Actions job logs or check-run output. A fine-grained GitHub token needs
-  checks, commit statuses and (for job logs) Actions read access. For external commit
-  statuses, follow the URL: the git host has no log. Logs have the configured token
-  scrubbed. `--json` returns rows, or the selected check with a `log` field when using `--log`.
+  lines, or set `--tail N`. The command downloads the full log before taking the tail. If
+  names repeat, use the displayed ID. GitLab shows job traces; GitHub shows Actions job logs
+  or check-run output. A fine-grained GitHub token needs checks, commit statuses and (for job
+  logs) Actions read access. For external commit statuses, follow the URL: the git host has
+  no log. Logs have the configured token scrubbed. `--json` returns rows, or the selected
+  check with a `log` field when using `--log`.
 - `taskdock mr wait REF [--timeout D] [--interval D]` waits until the checks are final: exit 0
   when they pass, 1 when they fail or the merge request closes first, 2 when `--timeout` runs
   out. No checks yet counts as pending, because CI often reports its first status a minute
