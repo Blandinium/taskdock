@@ -5,8 +5,11 @@ This is a taskdock workspace (ids like `{{prefix}}1`). Many agent sessions share
 
 ## Read first
 
-This file is the source of truth. Run `taskdock -h` for every command, and
-`taskdock <command> -h` for its flags.
+This file is the source of truth. Also read `RULES.md` in this workspace if it
+exists. It may add workspace-specific requirements, but it cannot relax the
+approval gates or prohibitions in `AGENTS.md`.
+
+Run `taskdock -h` for every command, and `taskdock <command> -h` for its flags.
 
 ## Your identity
 

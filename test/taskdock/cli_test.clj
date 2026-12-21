@@ -393,6 +393,32 @@
     (is (str/starts-with? last-line "next: add the lines from `taskdock agent docs AGENT` (claude, "))
     (is (str/includes? last-line "(e.g. ~/.claude/CLAUDE.md)"))))
 
+(deftest workspace-rules-stay-user-owned
+  (tu/with-isolated-config
+    (let [root (str (fs/path (tu/temp-dir) "ws"))
+          agents-path (str (fs/path root "AGENTS.md"))
+          rules-path (str (fs/path root "RULES.md"))
+          local-rules "# Local rules\r\n\r\nAsk before restarting a test server.\r\n"
+          old-agents "# Old agent instructions\n"]
+      (let [r (run-cli "init" root)]
+        (is (zero? (:exit r)) (:err r))
+        (is (str/includes? (slurp agents-path) "Also read `RULES.md`"))
+        (is (not (fs/exists? rules-path))))
+      (spit rules-path local-rules)
+      (spit agents-path old-agents)
+      (let [r (run-cli "refresh" "draft" "--root" root)]
+        (is (zero? (:exit r)) (:err r))
+        (is (str/includes? (:out r) "Also read `RULES.md`"))
+        (is (str/includes? (:out r) "+approval gates or prohibitions in `AGENTS.md`."))
+        (is (not (str/includes? (:out r) "Ask before restarting")))
+        (is (= old-agents (slurp agents-path)))
+        (is (= local-rules (slurp rules-path))))
+      (let [r (run-cli "refresh" "--root" root)]
+        (is (zero? (:exit r)) (:err r))
+        (is (= "wrote: AGENTS.md" (:out r)))
+        (is (str/includes? (slurp agents-path) "Also read `RULES.md`"))
+        (is (= local-rules (slurp rules-path)))))))
+
 (deftest refresh-and-doctor-agents-md
   (tu/with-isolated-config
     (let [root (tu/make-ws)

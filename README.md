@@ -438,6 +438,10 @@ workspace from `--root DIR`, `--workspace NAME`, the environment variables `TASK
 `TASKDOCK_WORKSPACE`, a `.taskdock.edn` file in the current folder or a parent, or
 `:default-workspace` in your user config, in that order. `taskdock config` shows which one won.
 
+For workspace-specific rules, create `RULES.md` next to the generated `AGENTS.md`. Taskdock
+does not create or rewrite `RULES.md`. It may add requirements, but it cannot relax the
+approval gates or prohibitions in `AGENTS.md`.
+
 ### Items
 
 An item is one piece of work for one agent session: a Markdown file with a title, a few fields
@@ -2255,6 +2259,9 @@ also writes two pointer files, `CLAUDE.md` (`@AGENTS.md`) and
 the config (`:user`, `:gates`, `:agents`, `:fields`, `:done-at`), `taskdock refresh draft` shows how these files would
 change and `taskdock refresh` rewrites them.
 
+The generated `AGENTS.md` tells agents to also read the workspace's optional `RULES.md`.
+For an existing workspace, run `taskdock refresh` to add this reminder. It leaves `RULES.md` alone.
+
 An agent reads those files only when it starts in the workspace folder. Usually it starts in
 a project repo instead, so tell it once, in its global instructions, where your workspaces
 are. `taskdock agent docs AGENT` prints the lines to add, with your registered workspaces
@@ -2270,7 +2277,7 @@ I use taskdock, a todo queue shared by parallel agent sessions. My workspaces:
 
 - demo: /home/alice/todo (ids like T12)
 
-When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace first and follow it. An id picks its workspace (`taskdock show OPS7`); otherwise pass `--workspace NAME`.
+When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace first and follow it. Also read RULES.md in that workspace if it exists. An id picks its workspace (`taskdock show OPS7`); otherwise pass `--workspace NAME`.
 - Your --by: `--by "claude-$CLAUDE_CODE_SESSION_ID"` on every command (the variable is set in each Bash call). Never use another session's id.
 - Wait for locks: `taskdock start ITEM --wait` as a background command; you are told when it exits (Bash `run_in_background`).
 - When you have nothing in progress, and after an error: `taskdock session end --by <id>`. Waiting for an answer or an approval is not stopping.

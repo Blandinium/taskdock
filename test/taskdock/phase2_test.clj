@@ -457,6 +457,7 @@
         (is (zero? (:exit r)))
         (is (str/includes? (:out r) "~/.codex/AGENTS.md"))
         (is (str/includes? (:out r) (str "- me: " root)))
+        (is (str/includes? (:out r) "Also read RULES.md in that workspace if it exists."))
         (is (str/includes? (:out r) "--timeout 4m"))
         (is (str/includes? (:out r) "writable_roots = [\"~/.local/state/taskdock\"]")))
       (is (str/includes? md "Codex CLI: In the workspace-write sandbox"))
