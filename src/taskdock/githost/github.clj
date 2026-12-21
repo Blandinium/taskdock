@@ -44,6 +44,20 @@
      :updated (:updated_at pr)}
     {:sha (get-in pr [:head :sha])}))
 
+(defn- list-mrs
+  "Read the PR titles, bodies and branches from the paged pulls endpoint."
+  [c repo state]
+  (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
+    (u/fail! u/exit-error "give --repo as owner/repo"))
+  (mapv (fn [pr]
+          (assoc (select-keys (->mr pr) [:state :title])
+                 :ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
+                 :target (get-in pr [:base :ref])
+                 :source (get-in pr [:head :ref])
+                 :description (:body pr)))
+        (tg/paged c (str "/repos/" repo "/pulls")
+                  {:state (if (= state :opened) "open" "all")})))
+
 (defn- graphql!
   "Run GraphQL against GitHub or GitHub Enterprise, keeping variables out of errors."
   [c query variables]
@@ -615,6 +629,7 @@
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-find (fn [repo source state] (find-mrs @c repo source state))
+     :mr-list (fn [repo state] (list-mrs @c repo state))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :mr-show (fn [ref] (fetch ref #(when-let [pr (detail @c %)]
                                       (into pr (show-people @c %)))))

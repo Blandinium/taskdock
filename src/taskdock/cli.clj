@@ -322,7 +322,13 @@
     [{:cmd ["ticket" "show"] :max-args 1 :group "Tickets" :usage "ticket show REF [--json] [--notes N]"
       :desc "show one ticket's description, details and notes from the server"
       :run ticket-read/show
-      :spec {:notes {:coerce :long :desc "show only the latest N notes (0 hides notes; default: all)"}}}]
+      :spec {:notes {:coerce :long :desc "show only the latest N notes (0 hides notes; default: all)"}}}
+     {:cmd ["ticket" "mrs"] :max-args 1 :group "Tickets"
+      :usage "ticket mrs REF [--repo R]... [--state opened|all]"
+      :desc "find merge requests that mention a ticket in the title, description or source branch"
+      :run mr-read/ticket-mrs
+      :spec {:repo (many "repository paths or GitLab project aliases, comma list; repeatable")
+             :state (s "opened or all (default: opened)")}}]
     ;; ticket drafts, then ticket writes
     ticket-commands
     [;; resources and locks

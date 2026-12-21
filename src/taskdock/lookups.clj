@@ -152,7 +152,15 @@
   "Drop the MR's cached state and any cached lists that might include it."
   [env ref]
   (update-cache! env :mrs #(dissoc % (mr-key env ref)))
-  (update-cache! env :queries #(apply dissoc % (vals mr-query-keys))))
+  (update-cache! env :queries #(apply dissoc % (vals mr-query-keys)))
+  (update-cache! env :ticket-mrs (constantly {})))
+
+(defn ticket-mrs!
+  "Cache the matching MR rows for one search. A failed search is never cached."
+  [ws offline? key search]
+  (let [env {:ws ws :offline? offline?
+             :max-age-ms (or (u/parse-duration-ms (get-in ws [:config :cache :max-age])) 120000)}]
+    (get (cached env :ticket-mrs [key] (fn [_] {key {:rows (search)}})) key)))
 
 (defn tickets!
   "Live state of ticket refs: {canonical-key ticket}. A ticket is the adapter's map, or
