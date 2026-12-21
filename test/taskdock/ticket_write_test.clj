@@ -118,6 +118,43 @@
         (is (empty? (writes events)))
         (is (nil? (audit root)))))))
 
+(deftest bare-ticket-refs
+  (tu/with-isolated-config
+    (testing "the workspace default repo or project scopes the number"
+      (doseq [config [{:adapter :github :repo "alice/project"}
+                      {:adapter :gitlab :project "team/project"}]]
+        (let [root (tu/make-ws {:config {:tickets config}})
+              events (atom [])
+              item (claim root "#42" ["ticket-note" "Post the comment"])]
+          (with-redefs [tickets/adapter (constantly (stub events {}))]
+            (let [r (ticket root "note" "42" "--text" "hello" "--item" item :write)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (= "#42" (:ref (first (audit root))))))))))
+    (testing "without a default target, errors give forms for the configured adapter"
+      (doseq [[config forms] [[{:adapter :github} "owner/repo#123"]
+                              [{:adapter :gitlab} "group/project#123"]
+                              [{:adapter :jira} "PROJ-123"]
+                              [{:adapter :none} "#123 or PROJ-123"]
+                              [{:adapter :redmine :ref-regex "#[1-9]\\d{3}"} "#[1-9]"]]]
+        (let [root (tu/make-ws {:config {:tickets config}})]
+          (doseq [mode [[] [:write]]]
+            (let [{:keys [exit err]} (apply ticket root "note" "42" "--text" "hello" mode)]
+              (is (= 1 exit))
+              (is (str/includes? err "not a ticket ref: 42; use "))
+              (is (str/includes? err forms)))))))))
+
+(deftest mentions-in-another-project
+  (tu/with-isolated-config
+    (doseq [[adapter project-key] [[:github :repo] [:gitlab :project]]]
+      (let [root (tu/make-ws {:config {:tickets {:adapter adapter project-key "alice/project"}}})]
+        (with-redefs [tickets/adapter (constantly (stub (atom []) {}))]
+          (doseq [[project related] [["alice/project" "#42, #43, bob/tools#44"]
+                                     ["bob/other" "alice/project#42, alice/project#43, bob/tools#44"]]]
+            (let [{:keys [exit out err]} (ticket root "create" "--project" project "--title" "Example"
+                                                 "--text" "Description" "--mention" "42,#43,bob/tools#44")]
+              (is (zero? exit) err)
+              (is (str/includes? out (str "\nRelated: " related "\n"))))))))))
+
 (deftest approval-and-grants
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config cfg})
