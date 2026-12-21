@@ -5,9 +5,110 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.githost.read :as mr-read]
+            [taskdock.http :as http]
             [taskdock.test-util :as tu :refer [run-cli]]))
 
 (def ^:private date "2026-12-11T12:00:00Z")
+
+(deftest gitlab-checks
+  (tu/with-isolated-config
+    (let [head (atom "current")
+          status-code (atom 200)]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri query method]}]
+               (if (not= :get method)
+                 [405 {}]
+                 (case uri
+                   "/api/v4/projects/group%2Frepo/merge_requests/12"
+                   [200 {:sha @head :source_branch "feature" :source_project_id 8 :target_project_id 9
+                         :head_pipeline {:id 90 :project_id 9 :sha "current"}}]
+                   "/api/v4/projects/9/pipelines/90/jobs"
+                   (if (= "1" (get (tu/query-params query) "page"))
+                     [200 [{:id 21 :name "build" :status "success"}] {"X-Next-Page" "2"}]
+                     [200 [{:id 22 :name "test suite" :status "failed"
+                            :web_url "https://example.com/jobs/22"}]])
+                   "/api/v4/projects/9/jobs/22/trace"
+                   [200 "start\r\n\u001b[31mfailed\u001b[0m\r\nfake-ci-token\r\n"
+                    {"Content-Type" "text/plain"}]
+                   "/api/v4/projects/8/repository/commits/current/statuses"
+                   (cond
+                     (not= "external" (get (tu/query-params query) "stage")) [400 {}]
+                     (= 200 @status-code) [200 [{:id 23 :name "external" :status "failed"
+                                                 :target_url "https://ci.example.com/23"}]]
+                     :else [@status-code {}])
+                   "/api/v4/projects/8/repository/commits/new/statuses" [200 []]
+                   [404 {}])))]
+        (let [token-file (str (fs/path (tu/temp-dir) "token"))
+              _ (spit token-file "fake-ci-token\n")
+              root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
+                                                    :project-aliases {"repo" "group/repo"}
+                                                    :token-file token-file}}})
+              cli #(apply run-cli "--root" root "mr" "checks" "repo!12" %&)]
+          (is (= "21  build  success  -\n22  test suite  failed  https://example.com/jobs/22\n23  external  failed  https://ci.example.com/23"
+                 (:out (cli))))
+          (is (= ["22" "23"] (mapv :id (json/parse-string (:out (cli "--failed" "--json")) true))))
+          (is (= {:exit 0 :out "22  test suite  failed  https://example.com/jobs/22\nfailed\n***" :err ""}
+                 (cli "--log" "test suite" "--tail" "2")))
+          (is (= "23  external  failed  https://ci.example.com/23\nNo log available from the git host."
+                 (:out (cli "--log" "23"))))
+          (doseq [status [403 404]]
+            (reset! status-code status)
+            (is (= {:exit 0 :out "22  test suite  failed  https://example.com/jobs/22" :err ""}
+                   (cli "--failed"))))
+          (reset! status-code 429)
+          (is (str/includes? (:err (cli)) "HTTP 429"))
+          (let [n (count @(:requests srv))]
+            (doseq [args [["-q"] ["--tail" "3"] ["--log" "22" "--tail" "0"] ["--log" "22" "--tail" "bad"]]]
+              (is (= 1 (:exit (apply cli args)))))
+            (is (= n (count @(:requests srv)))))
+          (reset! head "new")
+          (is (= {:exit 0 :out "[]" :err ""} (cli "--json"))))))))
+
+(deftest github-checks
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri query headers method]}]
+             (if (not= :get method)
+               [405 {}]
+               (case uri
+                 "/api/v3/repos/owner/repo/pulls/12" [200 {:head {:sha "current"}}]
+                 "/api/v3/repos/owner/repo/commits/current/check-runs"
+                 (if (= "1" (get (tu/query-params query) "page"))
+                   [200 {:check_runs [{:id 30 :name "test" :conclusion "failure" :app {:slug "github-actions"}
+                                       :details_url "https://example.com/owner/repo/actions/runs/90/job/91"}]}
+                    {"Link" "<https://example.com/next>; rel=\"next\""}]
+                   [200 {:check_runs [{:id 31 :name "test" :conclusion "timed_out"
+                                       :details_url "https://ci.example.com/test"
+                                       :output {:title "Test" :summary "Timed out" :text "fake-ci-token"}}
+                                      {:id 32 :name "lint" :status "in_progress"}]}])
+                 "/api/v3/repos/owner/repo/commits/current/status"
+                 [200 {:statuses [{:id 30 :context "external" :state "error"
+                                   :target_url "https://ci.example.com/30"}]}]
+                 "/api/v3/repos/owner/repo/actions/jobs/91/logs"
+                 (if (= "Bearer fake-ci-token" (get headers "authorization"))
+                   [302 "" {"Location" "/signed-logs?sig=fake-signature"}]
+                   [401 {}])
+                 "/signed-logs"
+                 (if (get headers "authorization")
+                   [400 "unexpected authorization"]
+                   [200 "build\nfake-ci-token failed\n" {"Content-Type" "text/plain"}])
+                 [404 {}])))]
+      (let [token-file (str (fs/path (tu/temp-dir) "token"))
+            _ (spit token-file "fake-ci-token\n")
+            root (tu/make-ws {:config {:git-host {:adapter :github :base-url (str (:url srv) "/api/v3")
+                                                  :token-file token-file}}})
+            cli #(apply run-cli "--root" root "mr" "checks" "owner/repo/pull/12" %&)]
+        (is (= ["check:30" "check:31" "status:30"]
+               (mapv :id (json/parse-string (:out (cli "--failed" "--json")) true))))
+        (is (str/includes? (:err (cli "--log" "test")) "use an ID: check:30, check:31"))
+        (is (= "*** failed" (:log (json/parse-string (:out (cli "--log" "check:30" "--tail" "1" "--json")) true))))
+        (let [fixtures (atom [])]
+          (binding [http/*recorder* #(swap! fixtures conj %)]
+            (is (= "Test\nTimed out\n***" (:log (json/parse-string (:out (cli "--log" "check:31" "--json")) true)))))
+          (is (not-any? #(str/includes? (:url %) "/check-runs") @fixtures)))
+        (is (str/includes? (:out (cli "--log" "status:30")) "https://ci.example.com/30"))
+        (is (= "sig=fake-signature" (:query (first (filter #(= "/signed-logs" (:uri %)) @(:requests srv))))))
+        (is (= 1 (:exit (cli "--failed" "--log" "lint"))))))))
 
 (deftest find-by-source-branch
   (doseq [kind [:gitlab :github]]

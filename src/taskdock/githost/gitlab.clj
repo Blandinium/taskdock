@@ -165,6 +165,49 @@
           (catch Exception e
             (when-not (http/not-found? e) (throw e)))))))
 
+(defn- external-statuses
+  "Read external statuses from the source project, if the source commit is visible."
+  [c project-path {:keys [sha source_branch source_project_id target_project_id project_id]}]
+  (when sha
+    (let [path (if source_project_id (str "/projects/" source_project_id) project-path)
+          fork? (and source_project_id (not= source_project_id (or target_project_id project_id)))]
+      (try
+        (tg/paged c (str path "/repository/commits/" (http/enc sha) "/statuses")
+                  {"stage" "external" "ref" source_branch})
+        (catch Exception e
+          ;; The target project can expose the merge request even if the fork is private or gone.
+          (when-not (and fork? (#{403 404} (http/status-of e)))
+            (throw e)))))))
+
+(defn- checks
+  "List jobs in the current head pipeline and external statuses on the source commit."
+  [c cfg ref]
+  (let [{:keys [project num]} (parse-ref cfg ref)
+        {:keys [sha head_pipeline] :as mr}
+        (fetch cfg ref #(http/json! c {:path %}))]
+    (if (or (:error mr) (:missing mr))
+      mr
+      (let [project-path (str "/projects/" (http/enc project))
+            pipeline-path (str "/projects/" (or (:project_id head_pipeline) (http/enc project)))
+            pipeline (when (and sha (:id head_pipeline)
+                                (pipeline-at-head? c pipeline-path num sha head_pipeline))
+                       head_pipeline)
+            jobs (when pipeline
+                   (tg/paged c (str pipeline-path "/pipelines/" (:id pipeline) "/jobs") {}))
+            statuses (external-statuses c project-path mr)
+            job-ids (into #{} (map :id) jobs)
+            rows (into (mapv (fn [{:keys [id name status web_url]}]
+                               (with-meta {:id (str id) :name name :state status :url web_url}
+                                 {:trace (str pipeline-path "/jobs/" id "/trace")}))
+                             jobs)
+                       (for [{:keys [id name status target_url]} statuses
+                             :when (not (job-ids id))]
+                         {:id (str id) :name name :state status :url target_url}))]
+        (if (and pipeline (empty? rows))
+          [{:id (str "pipeline:" (:id pipeline)) :name "pipeline"
+            :state (:status pipeline) :url (:web_url pipeline)}]
+          rows)))))
+
 (defn- merge-options
   "Resolve project policy so the draft and request describe the same merge."
   [c cfg ref detail opts]
@@ -594,6 +637,9 @@
                          (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))
      :mr-detail (fn [ref] (fetch cfg ref #(detail @c % false)))
      :mr-show (fn [ref] (fetch cfg ref #(detail @c % true)))
+     :mr-checks (fn [ref] (checks @c cfg ref))
+     :check-log (fn [check]
+                  (when-let [trace (:trace (meta check))] (http/log-text! @c trace)))
      :own-approval (fn [ref _sha]
                      (fetch cfg ref #(let [approved (own-approval @c %)]
                                        {:approved? approved :approved-head? approved})))

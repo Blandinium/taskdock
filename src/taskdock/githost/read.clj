@@ -169,6 +169,45 @@
                             (apply str (for [{:keys [author date text]} notes]
                                          (str "\n" (display author) "  " (display date) "\n" text))))))}))
 
+(def ^:private failed-check-states
+  #{"failure" "failed" "error" "timed_out" "cancelled" "canceled" "stale"
+    "action_required" "startup_failure"})
+
+(defn- selected-check
+  "Resolve the displayed ID first, then an exact name. Refuse ambiguous names."
+  [rows job]
+  (or (some #(when (= job (:id %)) %) rows)
+      (let [matches (filter #(= job (:name %)) rows)]
+        (case (count matches)
+          0 (u/fail! u/exit-error (str "no check matches " job))
+          1 (first matches)
+          (u/fail! u/exit-error (str "more than one check named " job "; use an ID: "
+                                     (str/join ", " (map :id matches))))))))
+
+(defn- check-line
+  "One line per check, with an ID that can select it for --log."
+  [{:keys [id name state url]}]
+  (str/join "  " (map display [id name state url])))
+
+(defn checks
+  "List a merge request's checks, or show the tail of a selected check's log."
+  [{:keys [opts] :as ctx}]
+  (let [{:keys [failed log tail]} opts
+        n (if tail (parse-long tail) 100)]
+    (when (and tail (or (nil? log) (not (and n (pos? n)))))
+      (u/fail! u/exit-error "--tail needs --log and a positive line count"))
+    (let [[ref adapter] (target! ctx)
+          rows (lookup! adapter :mr-checks ref)
+          rows (if failed (filterv #(failed-check-states (:state %)) rows) rows)]
+      (if (nil? log)
+        {:data rows :text (str/join "\n" (map check-line rows))}
+        (let [check (selected-check rows log)
+              text ((:check-log adapter) check)
+              lines (when-not (str/blank? text)
+                      (str/join "\n" (take-last n (str/split-lines text))))]
+          {:data (assoc check :log lines)
+           :text (str (check-line check) "\n" (or lines "No log available from the git host."))})))))
+
 ;; ------------------------------------------------------------------ mr wait
 
 (def default-interval-ms

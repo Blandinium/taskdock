@@ -179,14 +179,18 @@ to filter to `opened`, `merged` or `closed`.
 
 `taskdock mr show REF` shows a merge request's branches, checks, approvals and mergeability;
 `taskdock mr threads REF [--unresolved]` its review threads, with the thread ids that `reply`
-and `resolve` take. Both only read. To wait for CI, run `taskdock mr wait REF [--timeout D]`
-the way you run `start --wait` (see "Per agent"): exit 0 when the checks pass, 1 when they
-fail or the merge request closes, 2 on timeout. "No checks yet" counts as pending. Use it in
-place of `gh pr checks --watch`, `glab ci status` or a loop of your own. The `mr` writes work
-like the ticket writes: `taskdock mr draft VERB ...` reads the live merge request and prints
-the draft and its gate; `taskdock mr VERB ...` writes, under the same rules: a grant
-(`--item ITEM`) covers only merge requests the item names (`link` them first);
-`mr open --item` adds the new one to the item.
+and `resolve` take. Both only read. Use `taskdock mr checks REF [--failed] [--log JOB] [--tail N]`
+in place of `gh pr checks` or `glab ci trace`. It lists checks and their URLs. Use `--failed`
+for unsuccessful checks and `--log JOB` with a check ID or exact name for its log. If an
+external CI service owns the log, follow the check URL.
+
+To wait for CI, run `taskdock mr wait REF [--timeout D]` the way you run `start --wait` (see
+"Per agent"): exit 0 when the checks pass, 1 when they fail or the merge request closes, 2
+on timeout. "No checks yet" counts as pending. Use it in place of `gh pr checks --watch`,
+`glab ci status` or a loop of your own. The `mr` writes work like the ticket writes:
+`taskdock mr draft VERB ...` reads the live merge request and prints the draft and its gate;
+`taskdock mr VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
+requests the item names (`link` them first); `mr open --item` adds the new one to the item.
 
 ```sh
 taskdock mr draft open --repo R --source BRANCH --title T --text-file F --item ITEM   # open-mr
@@ -284,6 +288,7 @@ taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE
 taskdock ticket VERB ... (same arguments as the draft) [--approved W]
 taskdock mr find --repo R --source BRANCH [--state opened|merged|closed|all]
 taskdock mr show REF    taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
+taskdock mr checks REF [--failed] [--log JOB] [--tail N]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F

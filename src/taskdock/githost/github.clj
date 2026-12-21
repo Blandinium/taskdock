@@ -301,6 +301,41 @@
        (catch Exception e
          (when-not (http/not-found? e) (throw e)))))
 
+(defn- check-run
+  "Normalize a GitHub check run. Only the GitHub Actions app can supply an Actions job."
+  [repo {:keys [id name status conclusion html_url details_url app output]}]
+  (let [job (when (= "github-actions" (:slug app))
+              (second (re-find #"/actions/runs/\d+/job/(\d+)(?:[?#].*)?$" (str details_url))))]
+    (with-meta {:id (str "check:" id) :name name :state (or conclusion status)
+                :url (or details_url html_url)}
+      {:output output
+       :job (when job (str "/repos/" repo "/actions/jobs/" job "/logs"))})))
+
+(defn- checks
+  "List check runs and the latest commit status per context on the PR head."
+  [c {:keys [repo] :as parsed}]
+  (when-let [pr (rest-pull c parsed)]
+    (if-let [sha (get-in pr [:head :sha])]
+      (let [commit (str "/repos/" repo "/commits/" (http/enc sha))
+            ;; Check runs include free-form output. Keep it out of recorded fixtures.
+            runs (binding [http/*recorder* nil]
+                   (tg/paged c (str commit "/check-runs") {:filter "latest"} :check_runs))
+            statuses (tg/paged c (str commit "/status") {} :statuses)]
+        (into (mapv #(check-run repo %) runs)
+              (for [{:keys [id context state target_url]} statuses]
+                {:id (str "status:" id) :name context :state state :url target_url})))
+      [])))
+
+(defn- check-log
+  "Read an Actions job log if available, or the check run's own output."
+  [c check]
+  (let [{:keys [job output]} (meta check)
+        {:keys [title summary text]} output
+        log (when job (http/log-text! c job))]
+    (or (when-not (str/blank? log) log)
+        (when output
+          (http/clean-log c (str/join "\n" (remove str/blank? [title summary text])))))))
+
 (defn- open-target
   "Resolve the default branch and look for an open PR with the same head and base."
   [c repo source target]
@@ -633,6 +668,8 @@
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :mr-show (fn [ref] (fetch ref #(when-let [pr (detail @c %)]
                                       (into pr (show-people @c %)))))
+     :mr-checks (fn [ref] (fetch ref #(checks @c %)))
+     :check-log (fn [check] (check-log @c check))
      :own-approval (fn [ref sha]
                      (fetch ref #(let [reviews (own-reviews @c %)
                                        latest (->> reviews
