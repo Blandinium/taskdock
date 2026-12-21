@@ -7,8 +7,9 @@
   `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
   `(:my-open-mrs a)`. `(:my-review-mrs a)` lists open MRs for the token's reviewer account,
   adding :review-state (:requested, :reviewed, :re-check or :unknown).
-   `(:mr-detail a) ref` returns the status and merge fields used by `mr wait` and `mr merge`.
-   `(:mr-show a) ref` adds :assignees (usernames) and :reviewers ({:username :state} maps).
+  `(:mr-detail a) ref` returns the status and merge fields used by `mr wait` and `mr merge`.
+  `(:mr-show a) ref` adds :assignees (usernames) and :reviewers ({:username :state} maps),
+  or nil for a list the host cannot provide.
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   A plain note has nil :resolved. Both lookups use the same error and missing maps as
   :mr-info. `:mr-fields` reads editable fields for planning and verification.

@@ -293,7 +293,7 @@
     :spec {:reviewing (b "show open merge requests you review instead of the ones you opened")
            :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
    {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
-     :desc "show a merge request with its assignees, reviewer states, checks, approvals and mergeability" :run mr-read/show :spec {}}
+    :desc "show a merge request with its assignees, reviewer states, checks, approvals and mergeability" :run mr-read/show :spec {}}
    {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
     :desc "show a merge request's review threads and notes" :run mr-read/threads
     :spec {:unresolved (b "show only unresolved review threads")}}

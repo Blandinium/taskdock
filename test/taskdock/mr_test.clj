@@ -163,6 +163,33 @@
         (is (= ["Update this line" "Done"] (mapv :text (:notes (first open)))))
         (is (= 3 (:line (first open))))))))
 
+(deftest github-pr-show-without-people
+  (tu/with-isolated-config
+    (doseq [[scenario response]
+            [["team data forbidden"
+              [200 {:data {:repository {:pullRequest {:reviewRequests nil}}}
+                    :errors [{:type "FORBIDDEN"
+                              :path ["repository" "pullRequest" "reviewRequests"]}]}]]
+             ["older GraphQL schema"
+              [200 {:errors [{:message "No such type Mannequin"}]}]]]]
+      (testing scenario
+        (tu/with-fake-server [srv (fn [request]
+                                   (if (str/includes? (get-in request [:json :query] "") "reviewRequests")
+                                     response
+                                     (github request)))]
+          (let [root (tu/make-ws {:config {:git-host {:adapter :github
+                                                     :base-url (str (:url srv) "/api/v3")
+                                                     :token-env "PATH"}}})
+                args ["--root" root "mr" "show" "owner/repo/pull/12"]
+                detail (as-json (apply run-cli (conj args "--json")))
+                text (apply run-cli args)]
+            (is (= "Update export" (:title detail)))
+            (is (= "success" (:checks detail)))
+            (is (= {:given 1 :required 2} (:approvals detail)))
+            (is (= {:assignees nil :reviewers nil} (select-keys detail [:assignees :reviewers])))
+            (is (zero? (:exit text)) (:err text))
+            (is (str/includes? (:out text) "Assignees: unknown\nReviewers: unknown"))))))))
+
 (deftest alias-dispatch
   (is (= (run-cli "mr" "threads" "-h") (run-cli "pr" "threads" "-h")))
   (is (= (run-cli "mr" "-h") (run-cli "pr" "-h")))

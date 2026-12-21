@@ -46,12 +46,12 @@
   (let [{:keys [title state source target author assignees reviewers
                 checks approvals mergeability url description]
          :as mr} (fetch! ctx :mr-show)
-         lines [["Title" title] ["State" state] ["Source" source] ["Target" target]
-                ["Author" author] ["Assignees" (when (seq assignees) (str/join ", " assignees))]
-                ["Reviewers" (when (seq reviewers)
-                               (str/join ", " (for [{:keys [username state]} reviewers]
-                                                (str username " (" (name state) ")"))))]
-                ["Checks" checks]
+        reviewer-names (for [{:keys [username state]} reviewers]
+                         (str username " (" (name state) ")"))
+        lines [["Title" title] ["State" state] ["Source" source] ["Target" target]
+               ["Author" author] ["Assignees" (if (nil? assignees) "unknown" (not-empty (str/join ", " assignees)))]
+               ["Reviewers" (if (nil? reviewers) "unknown" (not-empty (str/join ", " reviewer-names)))]
+               ["Checks" checks]
                ["Approvals" (str (display (:given approvals)) " / " (display (:required approvals)))]
                ["Mergeability" mergeability] ["URL" url]]]
     {:data mr

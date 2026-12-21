@@ -225,7 +225,7 @@
   [mr]
   (assoc (->mr mr) :title (str/replace-first (:title mr) draft-prefix "")
          :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)
-          :assignees (assignees mr)
+         :assignees (assignees mr)
          :reviewers (mapv :username (:reviewers mr))))
 
 (defn- lookup-user
