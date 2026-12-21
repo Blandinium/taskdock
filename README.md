@@ -998,7 +998,7 @@ taskdock mrs [--reviewing] [--all-workspaces]
 
 #### `mr show`
 
-Show a merge request with its checks, approvals and mergeability.
+Show a merge request with its assignees, reviewer states, checks, approvals and mergeability.
 
 ```text
 taskdock mr show REF

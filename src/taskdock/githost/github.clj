@@ -80,37 +80,87 @@
 
 (def ^:private reviews-fields
   "latestOpinionatedReviews(first:100,after:$after) {
-     nodes { state } pageInfo { hasNextPage endCursor }
+     nodes { state author { login } } pageInfo { hasNextPage endCursor }
    }")
+
+(def ^:private assignee-fields
+  "assignees(first:100,after:$after) {
+     nodes { login } pageInfo { hasNextPage endCursor }
+   }")
+
+(def ^:private latest-reviews-fields
+  "latestReviews(first:100,after:$after) {
+     nodes { state author { login } } pageInfo { hasNextPage endCursor }
+   }")
+
+(def ^:private review-request-fields
+  "reviewRequests(first:100,after:$after) {
+     nodes { requestedReviewer {
+       ... on User { login }
+       ... on Bot { login }
+       ... on Mannequin { login }
+       ... on Team { slug organization { login } }
+     } }
+     pageInfo { hasNextPage endCursor }
+   }")
+
+(defn- detail-people
+  "Read all assignees and reviewers, including requests that have no review yet."
+  [pages opinionated]
+  (let [assignees (pages :assignees assignee-fields)
+        latest (pages :latestReviews latest-reviews-fields)
+        requests (pages :reviewRequests review-request-fields)
+        ;; A comment does not supersede an approval or a request for changes.
+        reviews (into {} (keep (fn [{:keys [author state]}]
+                                 (when-let [login (:login author)]
+                                   [login (case state
+                                            "APPROVED" :approved
+                                            "CHANGES_REQUESTED" :requested-changes
+                                            ("COMMENTED" "DISMISSED") :reviewed
+                                            :unknown)])))
+                      (concat latest opinionated))
+        ;; A fresh request calls for another review even if the reviewer already submitted one.
+        states (into reviews (keep (fn [{:keys [requestedReviewer]}]
+                                     (let [{:keys [login slug organization]} requestedReviewer
+                                           username (or login (when slug (str (:login organization) "/" slug)))]
+                                       (when username [username :unreviewed]))))
+                     requests)]
+    {:assignees (mapv :login assignees)
+     :reviewers (mapv (fn [[username state]] {:username username :state state})
+                      (sort-by key states))}))
 
 (defn- detail
   "Normalize PR detail with the check rollup and latest opinionated review per reviewer."
-  [c {:keys [repo num] :as parsed}]
+  [c {:keys [repo num] :as parsed} people?]
   (let [fields (str "title state isDraft headRefName baseRefName author { login }
                      statusCheckRollup { state } mergeable url body
                      headRefOid headRepository { id } isCrossRepository
                      baseRepository { deleteBranchOnMerge }
                      reviewDecision mergeStateStatus
                      baseRef { refUpdateRule { requiredApprovingReviewCount } } "
-                    reviews-fields)]
+                     reviews-fields
+                     (when people? (str assignee-fields latest-reviews-fields review-request-fields)))]
     (when-let [pr (pr-page c parsed fields nil)]
-      (let [reviews (collect-pages (:latestOpinionatedReviews pr)
-                                   #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))
+      (let [pages (fn [connection selection]
+                    (collect-pages (connection pr)
+                                   #(connection (pr-page c parsed selection %))))
+            reviews (pages :latestOpinionatedReviews reviews-fields)
             required (get-in pr [:baseRef :refUpdateRule :requiredApprovingReviewCount])]
         (with-meta
-          {:ref (str repo "#" num)
-           :title (:title pr)
-           :state (case (:state pr)
-                    "OPEN" (if (:isDraft pr) :draft :opened)
-                    "CLOSED" :closed
-                    "MERGED" :merged
-                    :unknown)
-           :source (:headRefName pr) :target (:baseRefName pr) :author (get-in pr [:author :login])
-           :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
-           :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
-                       :required required}
-           :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
-           :url (:url pr) :description (:body pr)}
+          (into {:ref (str repo "#" num)
+                 :title (:title pr)
+                 :state (case (:state pr)
+                          "OPEN" (if (:isDraft pr) :draft :opened)
+                          "CLOSED" :closed
+                          "MERGED" :merged
+                          :unknown)
+                 :source (:headRefName pr) :target (:baseRefName pr) :author (get-in pr [:author :login])
+                 :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
+                 :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
+                             :required required}
+                 :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
+                 :url (:url pr) :description (:body pr)}
+                (when people? (detail-people pages reviews)))
           {:merge {:sha (:headRefOid pr)
                    ;; Counts alone cannot establish code-owner or ruleset approval.
                    :approved? (or (= "APPROVED" (:reviewDecision pr))
@@ -456,7 +506,8 @@
                                         :reviewers (mapv :login (:requested_reviewers pr))))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
-     :mr-detail (fn [ref] (fetch ref #(detail @c %)))
+     :mr-detail (fn [ref] (fetch ref #(detail @c % false)))
+     :mr-show (fn [ref] (fetch ref #(detail @c % true)))
      :own-approval (fn [ref sha]
                      (fetch ref #(let [reviews (own-reviews @c %)
                                        latest (->> reviews

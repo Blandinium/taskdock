@@ -79,9 +79,36 @@
       (u/fail! u/exit-error "GitLab did not report the authenticated user's approval"))
     approved))
 
+(defn- assignees
+  "Read assignee usernames, including the single-assignee field on older hosts."
+  [mr]
+  (mapv :username (or (:assignees mr) (some-> (:assignee mr) vector))))
+
+(defn- reviewer-rows
+  "Read review states when the host exposes them."
+  [c path]
+  (try
+    (tg/paged c (str path "/reviewers") {})
+    (catch Exception e
+      (when-not (#{403 404} (http/status-of e)) (throw e)))))
+
+(defn- reviewers
+  "List assigned reviewers with their states. Approval data can fill in missing states."
+  [c path mr approval]
+  (if (seq (:reviewers mr))
+    (let [states (into {} (map (juxt (comp :id :user) :state)) (reviewer-rows c path))
+          approved (into #{} (keep (comp :id :user)) (:approved_by approval))]
+      (mapv (fn [{:keys [id username]}]
+              {:username username
+               :state (if-let [state (get states id)]
+                        (keyword (str/replace state "_" "-"))
+                        (if (contains? approved id) :approved :unknown))})
+            (:reviewers mr)))
+    []))
+
 (defn- detail
   "Normalize the detailed MR response and its approvals."
-  [c path]
+  [c path people?]
   (let [mr (http/json! c {:path path})
         m (->mr mr)
         status (:detailed_merge_status mr)
@@ -96,24 +123,26 @@
         ;; Without rule counts, name what confirmed the approval.
         approval-basis (when (and approved? (not (number? approvals_left))
                                   (not (number? approvals_required)))
-                         (if (true? approved) "approved flag" (str "merge status " status)))]
+                         (if (true? approved) "approved flag" (str "merge status " status)))
+        fields (assoc m
+                      :state (case (:state mr)
+                               "opened" (if (:draft m) :draft :opened)
+                               "closed" :closed
+                               "merged" :merged
+                               :unknown)
+                      :source (:source_branch mr) :target (:target_branch mr)
+                      :author (get-in mr [:author :username])
+                      :checks (get-in mr [:head_pipeline :status])
+                      :approvals (when approval
+                                   {:given (some-> (:approved_by approval) count) :required approvals_required})
+                      :mergeability (cond
+                                      (or (:has_conflicts mr) (= "conflict" status)) "conflicts"
+                                      status status
+                                      (= "can_be_merged" (:merge_status mr)) "mergeable")
+                      :description (:description mr))]
     (with-meta
-      (assoc m
-             :state (case (:state mr)
-                      "opened" (if (:draft m) :draft :opened)
-                      "closed" :closed
-                      "merged" :merged
-                      :unknown)
-             :source (:source_branch mr) :target (:target_branch mr)
-             :author (get-in mr [:author :username])
-             :checks (get-in mr [:head_pipeline :status])
-             :approvals (when approval
-                          {:given (some-> (:approved_by approval) count) :required approvals_required})
-             :mergeability (cond
-                             (or (:has_conflicts mr) (= "conflict" status)) "conflicts"
-                             status status
-                             (= "can_be_merged" (:merge_status mr)) "mergeable")
-             :description (:description mr))
+      (cond-> fields
+        people? (assoc :assignees (assignees mr) :reviewers (reviewers c path mr approval)))
       {:merge {:sha (:sha mr) :approved? approved? :approval-basis approval-basis
                :pipeline (:head_pipeline mr)
                :ready? (or (= "mergeable" status)
@@ -196,7 +225,7 @@
   [mr]
   (assoc (->mr mr) :title (str/replace-first (:title mr) draft-prefix "")
          :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)
-         :assignees (mapv :username (or (:assignees mr) (some-> (:assignee mr) vector)))
+          :assignees (assignees mr)
          :reviewers (mapv :username (:reviewers mr))))
 
 (defn- lookup-user
@@ -334,15 +363,12 @@
 (defn- reviewer-state
   "Read the assigned user's review state when the host exposes it."
   [c id {:keys [project_id iid]}]
-  (try
-    (let [reviewers (tg/paged c (str (mr-path {:project project_id :num iid}) "/reviewers") {})
-          reviewer (some #(when (= id (get-in % [:user :id])) %) reviewers)]
-      (case (:state reviewer)
-        ("unreviewed" "review_started") :requested
-        ("reviewed" "requested_changes" "approved" "unapproved") :reviewed
-        :unknown))
-    (catch Exception e
-      (if (#{403 404} (http/status-of e)) :unknown (throw e)))))
+  (let [rows (reviewer-rows c (mr-path {:project project_id :num iid}))
+        reviewer (some #(when (= id (get-in % [:user :id])) %) rows)]
+    (case (:state reviewer)
+      ("unreviewed" "review_started") :requested
+      ("reviewed" "requested_changes" "approved" "unapproved") :reviewed
+      :unknown)))
 
 (defn- my-review-mrs
   "List open MRs assigned for review to the authenticated user."
@@ -371,7 +397,8 @@
      :validate-title (fn [title]
                        (when (re-find draft-prefix title)
                          (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))
-     :mr-detail (fn [ref] (fetch cfg ref #(detail @c %)))
+     :mr-detail (fn [ref] (fetch cfg ref #(detail @c % false)))
+     :mr-show (fn [ref] (fetch cfg ref #(detail @c % true)))
      :own-approval (fn [ref _sha]
                      (fetch cfg ref #(let [approved (own-approval @c %)]
                                        {:approved? approved :approved-head? approved})))
