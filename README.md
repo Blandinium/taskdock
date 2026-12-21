@@ -1803,8 +1803,8 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:ref-regex` | the pattern for ticket refs in item text; default: the adapter's own (`PROJ-123`, `#12`) |
 | `:email`, `:email-cmd` | Jira Cloud: the account email, or a command that prints it |
 | `:deployment` | Jira: `:cloud` or `:datacenter`. Without it, an email or an `*.atlassian.net` URL means Cloud. |
-| `:repo` | GitHub: the `owner/repo` a bare `#12` points to |
-| `:project` | GitLab: the `group/project` a bare `#12` points to |
+| `:repo` | GitHub: the `owner/repo` a short ref (`#12` or command argument `12`) points to |
+| `:project` | GitLab: the `group/project` a short ref (`#12` or command argument `12`) points to |
 | `:in-progress-statuses` | Redmine: the statuses that count as in progress |
 | `:create` | defaults for `ticket create`: `{:project "PROJ" :type "Task" :labels ["from-taskdock"]}`; Jira also `:components ["Backend"]` |
 | `:statuses` | short names for `ticket status`: `{"wip" "In Progress"}` |
@@ -1912,6 +1912,9 @@ with a warning. With `-q` it asks no server.
 | GitHub | `owner/repo#123`; `#123` in the repo `:repo` names | `owner/repo/pull/12`, a pull request URL |
 | GitLab | `group/project#12`, `group/sub/project#12`; `#12` in the project `:project` names | `group/project!12`, `server!12` (with `:project-aliases`), a merge request URL |
 
+`ticket` commands and `add` and `link` with `--ticket` also accept `123` for Redmine, or for
+GitHub or GitLab with a default repo or project. Use `#123` in item text.
+
 Two spellings of one ticket or merge request count as the same one, so `server!12` and the merge
 request's URL match. To change the ticket pattern, set `:tickets :ref-regex` to a regex string.
 With `:adapter :none`, any system's pattern is accepted.
@@ -1997,7 +2000,9 @@ A project, and on Jira and Redmine a type. They come from config, and flags over
 `--project` comes first, then `:create :project`, then `:repo` (GitHub) or `:project` (GitLab).
 Without a project anywhere the command exits 1. An unknown type exits 1 and lists the valid ones.
 The text goes in as it is, in the system's own markup. `--mention PROJ-12` ends the text with a
-line `Related: PROJ-12`.
+line `Related: PROJ-12`. When creating a GitHub or GitLab ticket in another project, a short
+mention such as `42` or `#42` is written as `owner/repo#42` to keep it pointing to the default
+repo or project.
 
 ### Jira
 

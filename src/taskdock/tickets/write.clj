@@ -17,33 +17,6 @@
   {:create :ticket-create :note :ticket-note :edit :ticket-update :status :ticket-update
    :assign :ticket-update :set :ticket-update :link :ticket-update})
 
-(defn- short-ref? [{:keys [adapter repo project]}]
-  (case adapter
-    :redmine true
-    :github (not (str/blank? repo))
-    :gitlab (not (str/blank? project))
-    false))
-
-(defn- ref-forms [{:keys [adapter ref-regex] :as tcfg}]
-  (if ref-regex
-    (str "a ref matching :tickets :ref-regex " (pr-str ref-regex))
-    (let [qualified (case adapter
-                      :github ["owner/repo#123"]
-                      :gitlab ["group/project#123"]
-                      :jira ["PROJ-123"]
-                      :redmine []
-                      ["#123" "PROJ-123" "owner/repo#123" "group/project#123"])]
-      (str/join " or " (if (short-ref? tcfg) (into ["123" "#123"] qualified) qualified)))))
-
-(defn- check-ref! [tcfg ref]
-  ;; Only normalize command arguments. Numbers in item text are not ticket refs.
-  (let [number (re-matches #"\d+" (str/trim ref))
-        short-ref (when (and number (short-ref? tcfg)) (str "#" number))]
-    (cond
-      (and short-ref (tickets/valid-ref? tcfg short-ref)) short-ref
-      (tickets/valid-ref? tcfg ref) ref
-      :else (u/fail! u/exit-error (str "not a ticket ref: " ref "; use " (ref-forms tcfg))))))
-
 (def link-kinds
   "The link types `--link TYPE:REF` and `ticket link` take. The adapter maps each to its own
   link type and direction."
@@ -57,7 +30,7 @@
     (when-not (some #{kind} link-kinds)
       (u/fail! u/exit-error (str "a link is TYPE:REF with TYPE one of " (str/join ", " link-kinds)
                                  "; got: " s)))
-    {:kind kind :ref (check-ref! tcfg (str/trim ref))}))
+    {:kind kind :ref (tickets/check-ref! tcfg (str/trim ref))}))
 
 (def set-fields
   "The fields `ticket set` changes, by the names it takes (case is ignored)."
@@ -94,7 +67,7 @@
                                      field-name)))
         (cond-> {:field field}
           (#{:labels :fix-versions :components} field) (assoc :changes (parse-changes value))
-          (= :parent field) (assoc :value (check-ref! tcfg (str/trim value)))
+          (= :parent field) (assoc :value (tickets/check-ref! tcfg (str/trim value)))
           (= :priority field) (assoc :value (str/trim value)))))))
 
 (defn- custom-field-args [tcfg fields]
@@ -109,13 +82,21 @@
                [(str/trim field) value]))
            fields)}))
 
+(defn- mention-ref [tcfg project raw-ref]
+  (let [ref (tickets/check-ref! tcfg raw-ref)
+        default-project (tickets/default-project tcfg)]
+    ;; The tracker interprets #N in a description relative to the new ticket's project.
+    (if (and default-project (not= default-project project) (re-matches #"#\d+" ref))
+      (str default-project ref)
+      ref)))
+
 (defn- request [ctx tcfg op]
   (if (= :create op)
     (let [{:keys [project type labels components]} (:create tcfg)
           opts (:opts ctx)
           project (or (:project opts) project (:repo tcfg) (:project tcfg))
           type (or (:type opts) type)
-          mentions (mapv #(check-ref! tcfg %) (u/split-lists (:mention opts)))
+          mentions (mapv #(mention-ref tcfg project %) (u/split-lists (:mention opts)))
           components (or (not-empty (u/split-lists (:component opts))) (not-empty (vec components)))
           text (writes/text-input! ctx)]
       (when (str/blank? project)
@@ -129,11 +110,11 @@
                        text)}
          (seq (:field opts)) (merge (custom-field-args tcfg (:field opts)))
          components (assoc :components components)
-        (contains? opts :parent) (assoc :parent (check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
+        (contains? opts :parent) (assoc :parent (tickets/check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
         (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (u/split-lists (:link opts))))
         (contains? opts :priority) (assoc :priority (str/trim (cmd/opt! ctx :priority)))
         (contains? opts :assignee) (assoc :assignee (str/trim (cmd/opt! ctx :assignee)))))
-    (cond-> {:op op :ref (check-ref! tcfg (cmd/arg! ctx 0 "REF"))}
+    (cond-> {:op op :ref (tickets/check-ref! tcfg (cmd/arg! ctx 0 "REF"))}
       (= :note op) (assoc :text (writes/text-input! ctx))
       (= :edit op) (merge (let [{:keys [title text text-file]} (:opts ctx)]
                             (when-not (or title text text-file)

@@ -229,11 +229,10 @@
   [ctx ws lk opts]
   (let [tcfg (get-in ws [:config :tickets])
         hcfg (get-in ws [:config :git-host])
-        ts (u/split-lists (one-line-values! opts :ticket))
+        ts (mapv #(tickets/check-ref! tcfg %) (u/split-lists (one-line-values! opts :ticket)))
         ms (u/split-lists (one-line-values! opts :mr))
         raw-items (u/split-lists (one-line-values! opts :related-item))
         texts (one-line-values! opts :related)]
-    (doseq [t ts] (when-not (tickets/valid-ref? tcfg t) (u/fail! u/exit-error (str "not a ticket ref: " t))))
     (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
     (doseq [t texts] (when (str/includes? t "\"") (u/fail! u/exit-error (str "--related text cannot hold a double quote: " t))))
     (let [items (map (fn [r] [r (ids/canonical (config/prefix ws) r)]) raw-items)]

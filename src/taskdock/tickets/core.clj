@@ -30,7 +30,8 @@
   or key as a string, when known. The adapters live in
   taskdock.tickets.{jira,redmine,github,gitlab}; they are loaded only when a workspace uses one."
   (:require [clojure.edn :as edn]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [taskdock.util :as u]))
 
 ;; How each tracker's refs look in free text. The lookbehind `(?<![\w/])` keeps `#12` from
 ;; matching inside `owner/repo#12` or `abc#12`.
@@ -60,6 +61,37 @@
   "true when all of s (trimmed) is one ticket ref."
   [tickets-cfg s]
   (boolean (re-matches (ref-regex tickets-cfg) (str/trim (str s)))))
+
+(defn default-project
+  "The repo or project in which GitHub or GitLab resolves a short ticket ref, if set."
+  [{:keys [adapter repo project]}]
+  (let [scope (case adapter :github repo :gitlab project nil)]
+    (when-not (str/blank? scope) scope)))
+
+(defn- short-ref? [tcfg]
+  (or (= :redmine (:adapter tcfg)) (some? (default-project tcfg))))
+
+(defn- ref-forms [{:keys [adapter ref-regex] :as tcfg}]
+  (if ref-regex
+    (str "a ref matching :tickets :ref-regex " (pr-str ref-regex))
+    (let [qualified (case adapter
+                      :github ["owner/repo#123"]
+                      :gitlab ["group/project#123"]
+                      :jira ["PROJ-123"]
+                      :redmine []
+                      ["#123" "PROJ-123" "owner/repo#123" "group/project#123"])]
+      (str/join " or " (if (short-ref? tcfg) (into ["123" "#123"] qualified) qualified)))))
+
+(defn check-ref!
+  "Validate a command argument as a ticket ref, or exit 1. Accept a bare number as `#N`
+  when the workspace defines where short refs point. Use `refs` for free-text detection."
+  [tcfg ref]
+  (let [number (re-matches #"\d+" (str/trim ref))
+        short-ref (when (and number (short-ref? tcfg)) (str "#" number))]
+    (cond
+      (and short-ref (valid-ref? tcfg short-ref)) short-ref
+      (valid-ref? tcfg ref) ref
+      :else (u/fail! u/exit-error (str "not a ticket ref: " ref "; use " (ref-forms tcfg))))))
 
 (defn query-map
   "A query for the map-based adapters (Redmine, GitLab): a map as is; text as EDN when it starts

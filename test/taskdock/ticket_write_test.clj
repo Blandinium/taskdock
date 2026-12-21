@@ -143,6 +143,18 @@
               (is (str/includes? err "not a ticket ref: 42; use "))
               (is (str/includes? err forms)))))))))
 
+(deftest mentions-in-another-project
+  (tu/with-isolated-config
+    (doseq [[adapter project-key] [[:github :repo] [:gitlab :project]]]
+      (let [root (tu/make-ws {:config {:tickets {:adapter adapter project-key "alice/project"}}})]
+        (with-redefs [tickets/adapter (constantly (stub (atom []) {}))]
+          (doseq [[project related] [["alice/project" "#42, #43, bob/tools#44"]
+                                     ["bob/other" "alice/project#42, alice/project#43, bob/tools#44"]]]
+            (let [{:keys [exit out err]} (ticket root "create" "--project" project "--title" "Example"
+                                                 "--text" "Description" "--mention" "42,#43,bob/tools#44")]
+              (is (zero? exit) err)
+              (is (str/includes? out (str "\nRelated: " related "\n"))))))))))
+
 (deftest approval-and-grants
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config cfg})

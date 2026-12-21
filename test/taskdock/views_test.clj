@@ -284,6 +284,25 @@
   (some #(when (str/starts-with? % "- **Related:**") %)
         (str/split-lines (:out (run-cli "show" "--root" root id)))))
 
+(deftest add-and-link-accept-bare-ticket-refs
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri query]}]
+             (case uri
+               "/issues.json" (if (= "42" (get (tu/query-params query) "issue_id"))
+                                [200 {:issues [{:id 42}]}]
+                                [200 {:issues []}])
+               "/issues/42.json" [200 {:issue {:id 42}}]
+               "/issue_statuses.json" [200 {:issue_statuses []}]
+               [404 nil]))]
+      (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)}}})
+            added (add! root "Track ticket" "--ticket" "42,#42")
+            target (add! root "Link ticket")
+            r (run-cli "link" "--root" root target "--ticket" "42")]
+        (is (= ["#42"] (related-of root added)))
+        (is (zero? (:exit r)) (:err r))
+        (is (= ["#42"] (related-of root target)))))))
+
 (deftest add-and-link-check-related
   (doseq [cmd [:add :link]]
     (tu/with-isolated-config
@@ -314,6 +333,7 @@
               (is (= before (requests)) "no server call")))
           (testing (str cmd ": --ticket and --mr are checked")
             (fails "not a ticket ref: not a ref" "--ticket" "not a ref")
+            (fails "not a ticket ref: 42; use PROJ-123" "--ticket" "42")
             (fails "not a merge request ref: not a ref" "--mr" "not a ref")
             (fails "PROJ-77: no such ticket" "--ticket" "PROJ-77")
             (fails "server!99: no such merge request" "--mr" "server!99")
