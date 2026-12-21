@@ -268,8 +268,8 @@ PROJ-123  ticket  In Progress  Login times out after 30 s  https://example.atlas
 
 ### See your tickets
 
-`tickets` runs the query and groups the tickets by version (the Jira fix version), each with the
-items that mention it:
+By default, `tickets` groups the query results by version (the Jira fix version). Each ticket
+lists the items that mention it:
 
 ```sh
 $ taskdock tickets
@@ -604,7 +604,7 @@ share their locks, so a test server is one resource for all of them. `Waits on` 
 in other workspaces. `status`, `list`, `next`, `tickets`, `mrs`, `lock list`, `resources`,
 `session list` and `doctor` take `--all-workspaces`, and `move` moves an open or blocked item
 to another workspace. `lock list` and `resources` show one block per locks folder, so the locks
-of a shared folder show once. `tickets` shows one block per ticket system and query, and `mrs`
+of a shared folder show once. `tickets` shows one block per ticket config and query, and `mrs`
 one per git host: each block lists the items of every workspace that uses it. Workspaces
 without a ticket system or git host are left out of those two views.
 
@@ -969,7 +969,7 @@ taskdock refs ID
 
 #### `tickets`
 
-Tickets by version, with the items that cover them.
+Tickets by target version or project line, with the items that cover them.
 
 ```text
 taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
@@ -977,9 +977,9 @@ taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 
 | Flag | What it does |
 |---|---|
-| `--all-workspaces` | every registered workspace that has a ticket system: one block per ticket system and query |
+| `--all-workspaces` | every registered workspace that has a ticket system: one block per ticket config and query |
 | `--query` | a native query, instead of :tickets :query |
-| `--versions` | versions to show: whole version names as the ticket system has them, comma list; repeatable |
+| `--versions` | whole version or project line names to show, comma list; repeatable |
 
 #### `mrs`
 
@@ -1798,6 +1798,8 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:token-cmd` | or: a command that prints the token, `["gh" "auth" "token"]` |
 | `:text-format` | Jira Cloud: `:plain` (default) or `:markdown`, how `ticket create`, `edit` and `note` text becomes ADF |
 | `:query` | the tickets `taskdock tickets` shows: JQL (Jira), a search string (GitHub), or a map of query parameters (Redmine, GitLab) |
+| `:group-by` | group `tickets` by `:version` (default) or `:project` |
+| `:project-lines` | in project mode, map project names or keys to release line names |
 | `:ref-regex` | the pattern for ticket refs in item text; default: the adapter's own (`PROJ-123`, `#12`) |
 | `:email`, `:email-cmd` | Jira Cloud: the account email, or a command that prints it |
 | `:deployment` | Jira: `:cloud` or `:datacenter`. Without it, an email or an `*.atlassian.net` URL means Cloud. |
@@ -1932,6 +1934,28 @@ language:
 
 `refs`, `tickets`, `mrs` and `status` reuse an answer for `:cache {:max-age "2m"}`. With `-q`
 they use the cached answer whatever its age, and never touch the network.
+
+### Group tickets by project
+
+If each release line has its own project, add these keys to `:tickets`:
+
+```clojure
+:group-by :project
+:project-lines {"proj-a" "1.0" "proj-b" "2.0"}
+```
+
+Use the project display name for Redmine, the project key for Jira, `owner/repo` for GitHub,
+or the full project path for GitLab (the project ID as a string if the issue has no full ref).
+Projects without a map entry use their own name or key. Tickets with no project go under
+**No project**. Several projects can share one line. `taskdock tickets --versions 1.0,2.0`
+matches the line names exactly. Grouping does not change which tickets the query fetches.
+
+Cached results from before project grouping was added have no project data. They appear under
+**No project** until `tickets` refreshes the query. Once the cache expires (two minutes by
+default), run `taskdock tickets` without `-q` to refresh it.
+
+The `--json` keys stay the same: in project mode, each entry in `versions` has its line name
+in `version`. The `not-shown` list also holds line names.
 
 ### Statuses, aliases and labels
 
@@ -2277,9 +2301,9 @@ If that deletion fails, taskdock reports the partial result after verifying the 
 
 ### Versions in `taskdock tickets`
 
-`taskdock tickets` groups tickets by version, lowest first, with no version last. It takes
-version names as the ticket system has them and does not read a release number out of a longer
-name. This is a known limit:
+By default, `taskdock tickets` groups tickets by version, lowest first, with no version last.
+It takes version names as the ticket system has them and does not read a release number out of
+a longer name. This is a known limit:
 
 - `--versions` matches whole names only, and case matters. With Jira versions named like
   `Product version 6.3.1`, `--versions 6.3.1` matches nothing: give the full name.

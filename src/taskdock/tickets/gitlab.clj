@@ -44,14 +44,16 @@
 (defn ->ticket
   "One GitLab issue as a ticket map (see taskdock.tickets.core)."
   [issue]
-  {:id (or (get-in issue [:references :full]) (str "#" (:iid issue)))
-   :title (:title issue)
-   :status (:state issue)
-   :status-category (if (= "closed" (:state issue)) :done :todo)
-   :assignee (or (some-> issue :assignees first :username) (get-in issue [:assignee :username]))
-   :version (get-in issue [:milestone :title])
-   :updated (:updated_at issue)
-   :url (:web_url issue)})
+  (let [ref (get-in issue [:references :full])]
+    {:id (or ref (str "#" (:iid issue)))
+     :title (:title issue)
+     :status (:state issue)
+     :status-category (if (= "closed" (:state issue)) :done :todo)
+     :assignee (or (some-> issue :assignees first :username) (get-in issue [:assignee :username]))
+     :version (get-in issue [:milestone :title])
+     :project (or (:project (parse-ref nil ref)) (some-> (:project_id issue) str))
+     :updated (:updated_at issue)
+     :url (:web_url issue)}))
 
 (defn- issues-path [project]
   (str "/projects/" (http/enc project) "/issues"))

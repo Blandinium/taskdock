@@ -36,7 +36,7 @@
           ts ((:search a) "project = PROJ ORDER BY Rank" {})]
       (is (= ["PROJ-9" "PROJ-10"] (map :id ts)) "query order, both pages")
       (is (= {:id "PROJ-9" :title "Fix login timeout" :status "In Progress" :status-category :in-progress
-              :assignee "Alice Example" :version "9.0" :updated "2026-12-05T10:15:00.000+0100"
+              :assignee "Alice Example" :version "9.0" :project "PROJ" :updated "2026-12-05T10:15:00.000+0100"
               :url (str (:url srv) "/browse/PROJ-9")
               :last-note {:author "Alice Example" :at "2026-12-04T14:30:00.000+0100"}}
              (first ts)))
@@ -47,6 +47,7 @@
             auth (get-in (first reqs) [:headers "authorization"])]
         (is (= (http/basic-auth "alice@example.com" "jira-tok-123") auth) "Cloud: Basic email:token")
         (is (= "page-2-token" (get-in (second reqs) [:json :nextPageToken])))
+        (is (some #{"project"} (get-in (first reqs) [:json :fields])))
         (is (= "project = PROJ ORDER BY Rank" (get-in (first reqs) [:json :jql])))))))
 
 (deftest jira-datacenter-uses-v2-startat-and-bearer
@@ -146,6 +147,7 @@
                                 "/issues.json" (let [q (tu/query-params (:query r))]
                                                  (if (= "0" (q "offset"))
                                                    [200 {:issues [{:id 12 :subject "A" :status {:id 2 :name "In Progress"}
+                                                                   :project {:id 1 :name "Project A"}
                                                                    :fixed_version {:name "9.0"} :updated_on "2026-12-01T10:00:00Z"}]
                                                          :total_count 2 :offset 0 :limit 1}]
                                                    [200 {:issues [{:id 13 :subject "B" :status {:id 5 :name "Closed"}}]
@@ -157,6 +159,7 @@
       (is (= ["#12" "#13"] (map :id ts)))
       (is (= [:in-progress :done] (map :status-category ts)))
       (is (= "9.0" (:version (first ts))))
+      (is (= "Project A" (:project (first ts))))
       (is (= (str (:url srv) "/issues/12") (:url (first ts))))
       (is (= 7 ((:whoami a))))
       (is (= "rm-key" (get-in (first @(:requests srv)) [:headers "x-redmine-api-key"]))))))
@@ -181,6 +184,7 @@
           a (tickets/adapter cfg)
           [i5 i6 i7] ((:get-tickets a) ["#5" "acme/app#6" "acme/app#7"])]
       (is (= "acme/app#5" (:id i5)))
+      (is (= "acme/app" (:project i5)))
       (is (= {:author "bob" :at "2026-12-02T10:00:00Z"} (:last-note i5)))
       (is (= "page 2 of size 1" (let [q (tu/query-params (:query (some #(when (str/ends-with? (:uri %) "/comments") %) @(:requests srv))))]
                                   (str "page " (q "page") " of size " (q "per_page")))))
@@ -279,7 +283,9 @@
                :project-aliases {"server" "grp/server"}}
           a (tickets/adapter cfg)
           h (githost/adapter cfg)]
-      (is (= ["grp/app#1" "grp/app#2"] (map :id ((:search a) {"project_id" "grp/app"} {}))))
+      (let [ts ((:search a) {"project_id" "grp/app"} {})]
+        (is (= ["grp/app#1" "grp/app#2"] (map :id ts)))
+        (is (= ["grp/app" "grp/app"] (map :project ts))))
       (is (= "gl-tok" (get-in (first @(:requests srv)) [:headers "private-token"])))
       (is (= :merged (:state ((:mr-info h) "server!12"))))
       (is (= "grp/server!12" ((:ref-key h) (str (:url srv) "/grp/server/-/merge_requests/12"))))

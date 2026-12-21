@@ -4,6 +4,7 @@
               "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate", "name": "In Progress"}},
               "assignee": {"accountId": "5b10a2844c20165700ede21g", "displayName": "Alice Example"},
               "fixVersions": [{"name": "9.0"}],
+              "project": {"key": "PROJ"},
               "updated": "2026-12-05T10:15:00.000+0100",
               "comment": {"comments": [
                  {"author": {"displayName": "Bob Example"}, "created": "2026-12-01T09:00:00.000+0100", "updated": "2026-12-01T09:00:00.000+0100"},

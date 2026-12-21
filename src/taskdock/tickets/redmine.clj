@@ -46,6 +46,7 @@
                             :else :todo)
      :assignee (get-in issue [:assigned_to :name])
      :version (get-in issue [:fixed_version :name])
+     :project (get-in issue [:project :name])
      :updated (:updated_on issue)
      :url (str (str/replace (str (:base-url cfg)) #"/+$" "") "/issues/" (:id issue))
      :last-note (when last-j {:author (get-in last-j [:user :name]) :at (:created_on last-j)})}))
