@@ -181,8 +181,8 @@
                    :note (when (seq position) [(inline-input! (assoc position :text text))])
                    :review (review-comments! ctx)
                    nil)
-         expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
-         sha (:sha (meta plan))]
+        expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
+        sha (:sha (meta plan))]
     (when (and expected (empty? comments))
       (u/fail! u/exit-error "--sha requires a line comment or --comments-file"))
     (if (seq comments)
