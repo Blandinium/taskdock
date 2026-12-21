@@ -209,8 +209,7 @@
                                :let [ew (env ctx w)]
                                it (live-items w)]
                            [it (:mrs (item-refs ew it))]))
-        ment (reduce (fn [acc [it rs]]
-                       (reduce #(update %1 %2 (fnil conj []) (:id it)) acc (distinct (map :key rs))))
+        ment (reduce (fn [acc [it rs]] (reduce #(update %1 (:key %2) (fnil conj []) (:id it)) acc rs))
                      {} refs-of)
         rows (mapv (fn [m] (assoc (dissoc m :cached-at) :items (get ment (lk/mr-key e (:ref m)) []))) ms)
         closed (vec (for [[it rs] refs-of

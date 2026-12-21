@@ -349,7 +349,7 @@
     (when (str/blank? login)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
     (let [refs (distinct (map (comp :id tg/->ticket)
-                              (concat (tg/search-issues c (str "is:pr is:open review-requested:" login))
+                              (concat (tg/search-issues c "is:pr is:open user-review-requested:@me")
                                       (tg/search-issues c (str "is:pr is:open reviewed-by:" login)))))]
       (into [] (keep (fn [m] (if (http/failed? m) (throw (:ex m)) m)))
             (http/pmap-pool #(review-mr c id %) refs)))))

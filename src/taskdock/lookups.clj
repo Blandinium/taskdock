@@ -207,7 +207,8 @@
     {:tickets (:tickets v) :cached-at (:cached-at v)}))
 
 (defn my-mrs!
-  "The user's open merge requests (authored or reviewed), as {:mrs [...] :cached-at}."
+  "The user's open merge requests, as {:mrs [...] :cached-at}. When reviewing? is true,
+  list requests the user reviews instead of requests the user authored."
   [{:keys [host] :as env} reviewing?]
   (when-not host
     (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))

@@ -193,7 +193,7 @@
                  (= "/user" uri) [200 {:id 45 :login "alice"}]
                  (= "/search/issues" uri)
                  (case (get (tu/query-params query) "q")
-                   "is:pr is:open review-requested:alice" [200 {:items (mapv hit [1 2 4])}]
+                   "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4])}]
                    "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3])}]
                    [400 {:message "wrong search"}])
                  :else
