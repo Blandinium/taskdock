@@ -17,10 +17,32 @@
   {:create :ticket-create :note :ticket-note :edit :ticket-update :status :ticket-update
    :assign :ticket-update :set :ticket-update :link :ticket-update})
 
+(defn- short-ref? [{:keys [adapter repo project]}]
+  (case adapter
+    :redmine true
+    :github (not (str/blank? repo))
+    :gitlab (not (str/blank? project))
+    false))
+
+(defn- ref-forms [{:keys [adapter ref-regex] :as tcfg}]
+  (if ref-regex
+    (str "a ref matching :tickets :ref-regex " (pr-str ref-regex))
+    (let [qualified (case adapter
+                      :github ["owner/repo#123"]
+                      :gitlab ["group/project#123"]
+                      :jira ["PROJ-123"]
+                      :redmine []
+                      ["#123" "PROJ-123" "owner/repo#123" "group/project#123"])]
+      (str/join " or " (if (short-ref? tcfg) (into ["123" "#123"] qualified) qualified)))))
+
 (defn- check-ref! [tcfg ref]
-  (when-not (tickets/valid-ref? tcfg ref)
-    (u/fail! u/exit-error (str "not a ticket ref: " ref)))
-  ref)
+  ;; Only normalize command arguments. Numbers in item text are not ticket refs.
+  (let [number (re-matches #"\d+" (str/trim ref))
+        short-ref (when (and number (short-ref? tcfg)) (str "#" number))]
+    (cond
+      (and short-ref (tickets/valid-ref? tcfg short-ref)) short-ref
+      (tickets/valid-ref? tcfg ref) ref
+      :else (u/fail! u/exit-error (str "not a ticket ref: " ref "; use " (ref-forms tcfg))))))
 
 (def link-kinds
   "The link types `--link TYPE:REF` and `ticket link` take. The adapter maps each to its own

@@ -116,15 +116,18 @@
               (is (= {:project_id 7 :tracker_id 4 :subject "Example issue" :description text}
                      (:created @state)))))
           (testing "note requires a new journal even if an earlier note has the same text"
+            (let [r (draft "note" "42" "--text" text)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "#42 — Example issue")))
             (swap! state assoc :ignore-note? true)
             (is (= 4 (:exit (apply! "note" "#42" "--text" text))))
             (swap! state dissoc :ignore-note?)
-            (let [r (apply! "note" "#42" "--text" text)]
+            (let [r (apply! "note" "42" "--text" text)]
               (is (= 0 (:exit r)) (:err r))
               (is (str/includes? (:out r) "/issues/42#change-101"))
               (is (= text (-> @state :journals last :notes)))))
           (testing "status aliases, no-ops, and silently ignored changes"
-            (is (= 0 (:exit (apply! "status" "#42" "WIP"))))
+            (is (= 0 (:exit (apply! "status" "42" "WIP"))))
             (let [before (write-count)]
               (is (= 0 (:exit (apply! "status" "#42" "in progress" "--note" "no change"))))
               (is (= before (write-count))))
