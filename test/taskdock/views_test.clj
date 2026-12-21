@@ -145,6 +145,36 @@
         (is (= 2 (:exit (run-cli "tickets" "--root" root "-q"))))
         (is (empty? @(:requests srv)))))))
 
+(deftest tickets-group-by-project-lines
+  (tu/with-isolated-config
+    (let [issues (mapv (fn [id project]
+                         (cond-> {:id id :subject (str "Ticket " id)
+                                  :status {:name "New" :is_closed false}}
+                           project (assoc :project {:name project})))
+                       (range 1 6) ["proj-a" "proj-b" "proj-c" "proj-d" nil])]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri]}]
+               (case uri
+                 "/issues.json" [200 {:issues issues :total_count (count issues)}]
+                 "/issue_statuses.json" [200 {:issue_statuses []}]
+                 [404 {:errors ["not found"]}]))]
+        (let [cfg {:adapter :redmine :base-url (:url srv)
+                   :group-by :project :project-lines {"proj-a" "1.0" "proj-b" "2.0" "proj-c" "1.0"}}
+              root (tu/make-ws {:config {:tickets cfg}})
+              r (run-cli "tickets" "--root" root "--versions" "1.0,2.0")
+              out (:out r)]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/includes? out "## 1.0: 2 open") out)
+          (is (str/includes? out "## 2.0: 1 open") out)
+          (is (str/includes? out "Not shown: proj-d 1, no project 1") out)
+          (let [before (count @(:requests srv))
+                cached (run-cli "tickets" "--root" root "-q" "--json")
+                data (json/parse-string (:out cached) true)]
+            (is (zero? (:exit cached)) (:err cached))
+            (is (= ["1.0" "2.0" "proj-d" ""] (mapv :version (:versions data))))
+            (is (= ["proj-a" "proj-c"] (mapv :project (get-in data [:versions 0 :tickets]))))
+            (is (= before (count @(:requests srv))))))))))
+
 (deftest gitlab-review-list
   (tu/with-isolated-config
     (let [review-mr {:iid 7 :project_id 42 :state "opened" :title "Review docs"

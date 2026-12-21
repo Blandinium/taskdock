@@ -26,7 +26,8 @@
   The CLI owns gates, follow-up notes, output and auditing.
 
   A ticket is `{:id :title :status :status-category (:todo :in-progress :done) :assignee
-  :version :updated :url :last-note {:author :at}}`. The adapters live in
+   :version :project :updated :url :last-note {:author :at}}`. `:project` is the project name
+   or key as a string, when known. The adapters live in
   taskdock.tickets.{jira,redmine,github,gitlab}; they are loaded only when a workspace uses one."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]))

@@ -53,7 +53,7 @@
 
 ;; The fields every read asks for. `comment` gives the last note; Jira returns the comments
 ;; oldest first.
-(def fields ["summary" "status" "assignee" "fixVersions" "updated" "comment" "issuetype"])
+(def fields ["summary" "status" "assignee" "fixVersions" "project" "updated" "comment" "issuetype"])
 
 (def ^:private category
   {"new" :todo "indeterminate" :in-progress "done" :done})
@@ -69,6 +69,7 @@
      :status-category (get category (get-in f [:status :statusCategory :key]) :todo)
      :assignee (or (get-in f [:assignee :displayName]) (get-in f [:assignee :name]))
      :version (some-> f :fixVersions first :name)
+     :project (get-in f [:project :key])
      :updated (:updated f)
      :url (str (str/replace (str (:base-url cfg)) #"/+$" "") "/browse/" (:key issue))
      :last-note (when last-c

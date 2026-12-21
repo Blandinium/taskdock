@@ -145,6 +145,12 @@
    [[:tickets :email-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
    [[:tickets :deployment] #(contains? #{nil :cloud :datacenter} %) ":cloud or :datacenter (Jira)"]
    [[:tickets :query] #(or (nil? %) (string? %) (map? %)) "a string (Jira, GitHub) or a map (Redmine, GitLab)"]
+   [[:tickets :group-by] #(contains? #{nil :version :project} %) ":version or :project"]
+   [[:tickets :project-lines] #(or (nil? %)
+                                  (and (map? %)
+                                       (every? string? (keys %))
+                                       (every? (fn [line] (and (string? line) (not (str/blank? line)))) (vals %))))
+     "a map of project strings to non-blank line names"]
    [[:tickets :ref-regex] #(or (nil? %) (and (string? %) (regex-ok? %))) "a regex string"]
    [[:tickets :repo] opt-str? "owner/repo (GitHub)"]
    [[:tickets :project] opt-str? "group/project (GitLab)"]

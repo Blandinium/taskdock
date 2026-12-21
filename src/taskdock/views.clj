@@ -128,9 +128,17 @@
   [ctx ws]
   (or (get-in ctx [:opts :query]) (get-in ws [:config :tickets :query])))
 
+(defn- ticket-line
+  "Use the mapped release line or the project name in project mode, else the target version."
+  [{:keys [group-by project-lines]} ticket]
+  (if (= :project group-by)
+    (let [project (:project ticket)]
+      (get project-lines project (or project "")))
+    (or (:version ticket) "")))
+
 (defn- tickets-of
-  "The tickets view of workspaces that share one ticket system and query: the query runs once,
-  and each ticket lists the items of every one of them that cover it."
+  "The tickets view of workspaces that share a ticket config and query: the query runs once,
+   and each ticket lists the items of every workspace that covers it."
   [ctx group]
   (let [ws (first group)
         e (env ctx ws)
@@ -141,7 +149,9 @@
         per-ws (mapv (fn [w] [(env ctx w) (live-items w)]) group)
         ment (apply merge-with into (map (fn [[ew items]] (mentions ew items)) per-ws))
         wanted (not-empty (u/split-lists (:versions opts)))
-        by-v (group-by #(or (:version %) "") ts)
+        tcfg (:tcfg e)
+        missing-label (if (= :project (:group-by tcfg)) "no project" "no version")
+        by-v (group-by #(ticket-line tcfg %) ts)
         shown (if wanted (distinct wanted) (sort-by version-key (keys by-v)))
         hidden (when wanted (sort-by version-key (remove (set wanted) (keys by-v))))
         part1 (for [v shown
@@ -163,7 +173,7 @@
               (concat
                (when-let [h (cache-header cached-at)] [h])
                (for [{:keys [version tickets]} part1]
-                 (str "## " (if (= "" version) "No version" version) ": " (count tickets) " open"
+                  (str "## " (if (= "" version) (str/capitalize missing-label) version) ": " (count tickets) " open"
                       (when (seq tickets)
                         (str "\n\n"
                              (md-table ["Ticket" "Status" "Last note" "Items" "Subject"]
@@ -173,7 +183,7 @@
                                           (if (seq (:items t)) (str/join ", " (:items t)) "-")
                                           (u/truncate (:title t) 90)]))))))
                (when (seq hidden)
-                 [(str "Not shown: " (str/join ", " (map #(str (if (= "" %) "no version" %) " " (count (get by-v %))) hidden)))])
+                  [(str "Not shown: " (str/join ", " (map #(str (if (= "" %) missing-label %) " " (count (get by-v %))) hidden)))])
                [(str "## Items whose tickets are all done or closed: " (count done-items)
                      (when (seq done-items)
                        (str "\n\n" (md-table ["Item" "Tickets" "Title"]
@@ -184,11 +194,10 @@
 
 (defn tickets
   "`taskdock tickets [--versions 8.1,9.0] [--query Q] [--all-workspaces]`: the query's tickets
-  (or yours) by version with the items that cover them, then the items whose tickets are all
-  done. Versions are whole names as the ticket system has them: `--versions` matches them
-  exactly and a ticket counts under its first version only. A documented limit, kept on purpose
-  (README, Limits). --all-workspaces: one block per ticket system and query, shared by the
-  workspaces that have the same; workspaces without a ticket system are left out."
+   (or yours) by target version or project line, with the items that cover them, then the items
+   whose tickets are all done. `--versions` matches whole group names. In version mode a ticket
+   counts under its first version only (README, Limits). --all-workspaces: one block per ticket
+   config and query; workspaces without a ticket system are left out."
   [ctx]
   (let [tkey (fn [w] (let [c (get-in w [:config :tickets])]
                        (when (not= :none (:adapter c :none)) (assoc c :query (tickets-query ctx w)))))]

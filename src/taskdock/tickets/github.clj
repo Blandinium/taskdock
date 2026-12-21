@@ -52,15 +52,17 @@
 (defn ->ticket
   "One GitHub issue (or pull request, as the issues API returns them) as a ticket map."
   [issue]
-  {:id (str (repo-of issue) "#" (:number issue))
-   :title (:title issue)
-   :status (:state issue)
-   :status-category (if (= "closed" (:state issue)) :done :todo)
-   :assignee (get-in issue [:assignee :login])
-   :version (get-in issue [:milestone :title])
-   :updated (:updated_at issue)
-   :url (:html_url issue)
-   :pull-request (boolean (:pull_request issue))})
+  (let [repo (repo-of issue)]
+    {:id (str repo "#" (:number issue))
+     :title (:title issue)
+     :status (:state issue)
+     :status-category (if (= "closed" (:state issue)) :done :todo)
+     :assignee (get-in issue [:assignee :login])
+     :version (get-in issue [:milestone :title])
+     :project repo
+     :updated (:updated_at issue)
+     :url (:html_url issue)
+     :pull-request (boolean (:pull_request issue))}))
 
 (defn search-issues
   "Every issue the search q finds, in its order. GitHub's search returns at most 1000 results,
