@@ -145,6 +145,80 @@
         (is (= 2 (:exit (run-cli "tickets" "--root" root "-q"))))
         (is (empty? @(:requests srv)))))))
 
+(deftest gitlab-review-list
+  (tu/with-isolated-config
+    (let [review-mr {:iid 7 :project_id 42 :state "opened" :title "Review docs"
+                     :references {:full "grp/lib!7"}}]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri query] :as r}]
+               (case uri
+                 "/api/v4/user" [200 {:id 45 :username "alice"}]
+                 "/api/v4/merge_requests"
+                 (case (select-keys (tu/query-params query) ["scope" "state" "reviewer_id" "page"])
+                   {"scope" "all" "state" "opened" "reviewer_id" "45" "page" "1"}
+                   [200 [review-mr] {"X-Next-Page" "2"}]
+                   {"scope" "all" "state" "opened" "reviewer_id" "45" "page" "2"}
+                   [200 [(assoc (get mrs "grp/server!13") :project_id 43)]]
+                   {"scope" "created_by_me" "state" "opened" "page" "1"} [200 []]
+                   [400 {:message "wrong list filters"}])
+                 "/api/v4/projects/42/merge_requests/7/reviewers"
+                 [200 [{:user {:id 45} :state "unreviewed"}]]
+                 "/api/v4/projects/43/merge_requests/13/reviewers"
+                 [200 [{:user {:id 46} :state "unreviewed"} {:user {:id 45} :state "approved"}]]
+                 (handler r)))]
+        (let [root (ws-with (:url srv))
+              item (add! root "Track review" "--mr" "server!13")]
+          (is (str/includes? (:out (run-cli "mrs" "--root" root)) "OPEN MERGE REQUESTS (0)"))
+          (is (= 2 (:exit (run-cli "mrs" "--reviewing" "--root" root "-q"))))
+          (let [r (run-cli "mrs" "--reviewing" "--root" root)]
+            (is (zero? (:exit r)) (:err r))
+            (is (re-find #"grp/lib!7\s+opened\s+requested\s+-\s+Review docs" (:out r)))
+            (is (re-find #"grp/server!13\s+draft\s+reviewed\s+T1\s+Speed up" (:out r))))
+          (let [before (count @(:requests srv))
+                r (run-cli "mrs" "--reviewing" "--root" root "-q" "--json")
+                rows (:mrs (json/parse-string (:out r) true))]
+            (is (zero? (:exit r)) (:err r))
+            (is (= [["grp/lib!7" "requested" []] ["grp/server!13" "reviewed" [item]]]
+                   (mapv (juxt :ref :review-state :items) rows)))
+            (is (= before (count @(:requests srv))))))))))
+
+(deftest github-review-list
+  (tu/with-isolated-config
+    (let [hit (fn [n] {:number n :repository_url "https://api.example.com/repos/org/app"})
+          review (fn [sha] {:user {:id 45} :state "COMMENTED" :commit_id sha
+                            :submitted_at "2026-12-01T10:00:00Z"})]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri query]}]
+               (cond
+                 (= "/user" uri) [200 {:id 45 :login "alice"}]
+                 (= "/search/issues" uri)
+                 (case (get (tu/query-params query) "q")
+                   "is:pr is:open review-requested:alice" [200 {:items (mapv hit [1 2 4])}]
+                   "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3])}]
+                   [400 {:message "wrong search"}])
+                 :else
+                 (let [[_ n reviews] (re-matches #"/repos/org/app/pulls/(\d+)(/reviews)?" uri)
+                       n (some-> n parse-long)]
+                   (cond
+                     (nil? n) [404 {:message "no route"}]
+                     reviews [200 (case n
+                                    1 [{:user {:id 45} :state "PENDING" :commit_id "head"}]
+                                    2 [(review "old") (assoc (review "head") :user {:id 46})]
+                                    3 [(review "head")])]
+                     :else [200 {:number n :state (if (= n 4) "closed" "open")
+                                 :head {:sha "head"} :base {:repo {:full_name "org/app"}}
+                                 :title "Review changes"
+                                 :requested_reviewers (if (#{1 2} n) [{:id 45}] [])}]))))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv)}}})
+              item (add! root "Track review" "--mr" "org/app/pull/2")
+              r (run-cli "mrs" "--reviewing" "--root" root "--json")
+              rows (:mrs (json/parse-string (:out r) true))]
+          (is (zero? (:exit r)) (:err r))
+          (is (= [["org/app#1" "requested" []]
+                  ["org/app#2" "re-check" [item]]
+                  ["org/app#3" "reviewed" []]]
+                 (mapv (juxt :ref :review-state :items) rows))))))))
+
 (deftest link-checks-refs-exist
   (tu/with-isolated-config
     (tu/with-fake-server [srv handler]

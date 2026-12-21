@@ -199,17 +199,18 @@
 ;; ------------------------------------------------------------- mrs
 
 (defn- mrs-of
-  "The mrs view of workspaces that share one git host: your open merge requests, read once,
-  with the items of every one of them that mention each."
+  "Open merge requests authored or reviewed by the user, with covering items from the group."
   [ctx group]
   (let [e (env ctx (first group))
-        {ms :mrs cached-at :cached-at} (lk/my-mrs! e)
+        reviewing? (boolean (get-in ctx [:opts :reviewing]))
+        {ms :mrs cached-at :cached-at} (lk/my-mrs! e reviewing?)
         ;; Each workspace reads its items' refs with its own config, as `refs` would.
         refs-of (into {} (for [w group
                                :let [ew (env ctx w)]
                                it (live-items w)]
                            [it (:mrs (item-refs ew it))]))
-        ment (reduce (fn [acc [it rs]] (reduce #(update %1 (:key %2) (fnil conj []) (:id it)) acc rs))
+        ment (reduce (fn [acc [it rs]]
+                       (reduce #(update %1 %2 (fnil conj []) (:id it)) acc (distinct (map :key rs))))
                      {} refs-of)
         rows (mapv (fn [m] (assoc (dissoc m :cached-at) :items (get ment (lk/mr-key e (:ref m)) []))) ms)
         closed (vec (for [[it rs] refs-of
@@ -220,11 +221,14 @@
     {:text (str/join "\n"
                      (concat
                       (when-let [h (cache-header cached-at)] [h])
-                      [(str "OPEN MERGE REQUESTS (" (count rows) ")")]
-                      (report/table (mapv (fn [m] [(:ref m) (if (:draft m) "draft" "opened")
-                                                   (if (seq (:items m)) (str/join "," (:items m)) "-")
-                                                   (u/truncate (:title m) 80)])
-                                          rows)
+                      [(str (if reviewing? "OPEN MERGE REQUESTS FOR REVIEW (" "OPEN MERGE REQUESTS (")
+                            (count rows) ")")]
+                      (report/table (mapv (fn [m]
+                                           (cond-> [(:ref m) (if (:draft m) "draft" "opened")]
+                                             reviewing? (conj (name (:review-state m)))
+                                             true (conj (if (seq (:items m)) (str/join "," (:items m)) "-")
+                                                        (u/truncate (:title m) 80))))
+                                           rows)
                                     "  ")
                       [(str "ITEMS WHOSE MRS ARE ALL MERGED OR CLOSED (" (count closed) ")")]
                       (report/table (mapv (fn [c] [(:id c) (u/truncate (:title c) 60)
@@ -234,9 +238,9 @@
      :data {:mrs rows :all-closed closed :cached-at cached-at}}))
 
 (defn mrs
-  "`taskdock mrs [--all-workspaces]`: your open merge requests with the items that mention
-  them, then the live items whose MR refs are all merged or closed. --all-workspaces: one block
-  per git host, shared by the workspaces that use the same; workspaces without one are left out."
+  "`taskdock mrs [--reviewing] [--all-workspaces]`: open merge requests you authored or review,
+  with the items that mention them, then the live items whose MR refs are all merged or closed.
+  --all-workspaces groups workspaces by git host and skips those without one."
   [ctx]
   (let [hkey (fn [w] (let [c (get-in w [:config :git-host])]
                        (when (not= :none (:adapter c :none)) c)))]

@@ -136,6 +136,9 @@
 
 ;; ------------------------------------------------------------- lookups
 
+(def ^:private mr-query-keys
+  {false "my-open-mrs" true "my-review-mrs"})
+
 (defn forget-ticket!
   "Drop what the cache knows about ticket ref, after a write to it: its own entry, and every
   cached ticket query (a query answer may list the ticket with its old state). The next view
@@ -143,13 +146,13 @@
   Cached merge requests are kept. env needs only :ws, :tcfg and :tickets."
   [env ref]
   (update-cache! env :tickets #(dissoc % (ticket-key env ref)))
-  (update-cache! env :queries #(select-keys % ["my-open-mrs"])))
+  (update-cache! env :queries #(select-keys % (vals mr-query-keys))))
 
 (defn forget-mr!
-  "Drop the MR's cached state and the cached list that might include it."
+  "Drop the MR's cached state and any cached lists that might include it."
   [env ref]
   (update-cache! env :mrs #(dissoc % (mr-key env ref)))
-  (update-cache! env :queries #(dissoc % "my-open-mrs")))
+  (update-cache! env :queries #(apply dissoc % (vals mr-query-keys))))
 
 (defn tickets!
   "Live state of ticket refs: {canonical-key ticket}. A ticket is the adapter's map, or
@@ -204,12 +207,13 @@
     {:tickets (:tickets v) :cached-at (:cached-at v)}))
 
 (defn my-mrs!
-  "The user's open merge requests, as query! returns them: {:mrs [...] :cached-at}."
-  [{:keys [host] :as env}]
+  "The user's open merge requests (authored or reviewed), as {:mrs [...] :cached-at}."
+  [{:keys [host] :as env} reviewing?]
   (when-not host
     (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))
-  (let [v (unpack (get (cached env :queries ["my-open-mrs"] (fn [_] {"my-open-mrs" {:mrs ((:my-open-mrs host))}}))
-                       "my-open-mrs"))]
+  (let [k (mr-query-keys reviewing?)
+        fetch (if reviewing? (:my-review-mrs host) (:my-open-mrs host))
+        v (unpack (get (cached env :queries [k] (fn [_] {k {:mrs (fetch)}})) k))]
     {:mrs (:mrs v) :cached-at (:cached-at v)}))
 
 ;; ------------------------------------------------------------- display

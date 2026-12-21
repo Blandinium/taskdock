@@ -326,6 +326,30 @@
           (assoc receipt :review-error (ex-message e))))
       (assoc receipt :note-only note-only))))
 
+(defn- reviewer-state
+  "Read the assigned user's review state when the host exposes it."
+  [c id {:keys [project_id iid]}]
+  (try
+    (let [reviewers (tg/paged c (str (mr-path {:project project_id :num iid}) "/reviewers") {})
+          reviewer (some #(when (= id (get-in % [:user :id])) %) reviewers)]
+      (case (:state reviewer)
+        ("unreviewed" "review_started") :requested
+        ("reviewed" "requested_changes" "approved" "unapproved") :reviewed
+        :unknown))
+    (catch Exception e
+      (if (#{403 404} (http/status-of e)) :unknown (throw e)))))
+
+(defn- my-review-mrs
+  "List open MRs assigned for review to the authenticated user."
+  [c]
+  (let [id (:id (http/json! c {:path "/user"}))]
+    (when-not id
+      (u/fail! u/exit-error "GitLab did not identify the authenticated user"))
+    (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
+      (mapv (fn [m]
+              (if (http/failed? m) (throw (:ex m)) m))
+            (http/pmap-pool #(assoc (->mr %) :review-state (reviewer-state c id %)) mrs)))))
+
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
@@ -375,4 +399,5 @@
                   (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
                                                             :omit-error-detail? true})]
                                     {:id (:id note) :text (:body note)})))
-     :my-open-mrs (fn [] (mapv ->mr (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))}))
+     :my-open-mrs (fn [] (mapv ->mr (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
+     :my-review-mrs (fn [] (my-review-mrs @c))}))

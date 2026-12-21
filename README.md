@@ -986,12 +986,13 @@ taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 Your open merge requests, with the items that mention them.
 
 ```text
-taskdock mrs [--all-workspaces]
+taskdock mrs [--reviewing] [--all-workspaces]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--all-workspaces` | every registered workspace that has a git host: one block per git host |
+| `--reviewing` | show open merge requests you review instead of the ones you opened |
 
 ### Merge requests
 
@@ -2144,6 +2145,12 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   `:project-aliases`; otherwise its lookup says so.
 - `taskdock mrs` lists your open merge requests: on GitLab the ones you created, on GitHub the
   pull requests you wrote.
+- `taskdock mrs --reviewing` uses the account behind the git-host token. On GitLab it lists
+  open merge requests assigned to you for review and shows the review state when the host
+  provides it. On GitHub it lists open pull requests that request your review or that you
+  already reviewed. GitHub marks a pull request `re-check` when its head differs from the
+  commit in your latest submitted review. The view links each request to the live items
+  that mention it.
 - A merge request is opened, merged or closed, and may be a draft.
 - `taskdock mr show REF` shows branches, checks, approvals and mergeability.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
