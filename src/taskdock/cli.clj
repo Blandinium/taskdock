@@ -80,7 +80,7 @@
 ;; :spec and the plan; only the write adds --approved. See taskdock.tickets.write for why a
 ;; draft has its own command rather than a flag.
 (def ^:private ticket-verbs
-  [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate]"
+  [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
     :write-desc "create a ticket"
     :spec (merge ticket-text-spec
@@ -91,7 +91,8 @@
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
                   :link (many "typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item")
                   :priority (s "priority, e.g. High (Jira)")
-                  :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
+                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
+                   :field (many "custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")
                   :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
    {:verb "note" :max-args 1 :args "REF (--text T | --text-file F)"
     :what "a ticket comment" :draft ticket-write/draft-note :write ticket-write/note
@@ -102,15 +103,18 @@
     :spec (merge ticket-text-spec
                  {:title (s "new ticket title") :text (s "the new description, in full")
                   :text-file (s "file with the new description, or - for stdin")})}
-   {:verb "status" :max-args 2 :args "REF STATUS [--note T]"
+   {:verb "status" :max-args 2 :args "REF STATUS [--field NAME=VALUE]... [--note T]"
     :what "a status change" :draft ticket-write/draft-status :write ticket-write/status
-    :write-desc "change a ticket's status" :spec {:note (s "comment to post after the change")}}
+    :write-desc "change a ticket's status"
+    :spec {:field (many "custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")
+           :note (s "comment to post after the change")}}
    {:verb "assign" :max-args 2 :args "REF USER [--note T]"
     :what "an assignee change" :draft ticket-write/draft-assign :write ticket-write/assign
     :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}
    {:verb "set" :max-args 3 :args "REF FIELD VALUE"
-    :what "a field change" :draft ticket-write/draft-set :write ticket-write/set-field
-    :write-desc (str "change a ticket's parent, priority, labels, fix-versions or component (Jira); "
+    :what "a field change (Jira fields or a Redmine custom field by name or ID)"
+    :draft ticket-write/draft-set :write ticket-write/set-field
+    :write-desc (str "change a Redmine custom field by name or ID, or a Jira ticket's parent, priority, labels, fix-versions or component; "
                      "labels, fix-versions and component take +x,-y (start with + or put -- before a first -y)")
     :spec {}}
    {:verb "link" :max-args 2 :args "REF TYPE:REF"

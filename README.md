@@ -1293,7 +1293,7 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID]
+taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID]
 ```
 
 | Flag | What it does |
@@ -1301,6 +1301,7 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--component` | components, comma list; repeatable (Jira) |
+| `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item whose grants the draft checks |
 | `--label` | labels, comma list; repeatable |
 | `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
@@ -1347,11 +1348,12 @@ taskdock ticket draft edit REF [--title T] [--text T | --text-file F] [--item ID
 Show the draft of a status change; writes nothing.
 
 ```text
-taskdock ticket draft status REF STATUS [--note T] [--item ID]
+taskdock ticket draft status REF STATUS [--field NAME=VALUE]... [--note T] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item whose grants the draft checks |
 | `--note` | comment to post after the change |
 
@@ -1370,7 +1372,7 @@ taskdock ticket draft assign REF USER [--note T] [--item ID]
 
 #### `ticket draft set`
 
-Show the draft of a field change; writes nothing.
+Show the draft of a field change (Jira fields or a Redmine custom field by name or ID); writes nothing.
 
 ```text
 taskdock ticket draft set REF FIELD VALUE [--item ID]
@@ -1399,7 +1401,7 @@ taskdock ticket draft link REF TYPE:REF [--item ID]
 Create a ticket; checks the gates first.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--allow-duplicate] [--item ID] [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1408,6 +1410,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--component` | components, comma list; repeatable (Jira) |
+| `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item for grants and audit |
 | `--label` | labels, comma list; repeatable |
 | `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
@@ -1456,12 +1459,13 @@ taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--a
 Change a ticket's status; checks the gates first.
 
 ```text
-taskdock ticket status REF STATUS [--note T] [--item ID] [--approved WORDS]
+taskdock ticket status REF STATUS [--field NAME=VALUE]... [--note T] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |
 
@@ -1481,7 +1485,7 @@ taskdock ticket assign REF USER [--note T] [--item ID] [--approved WORDS]
 
 #### `ticket set`
 
-Change a ticket's parent, priority, labels, fix-versions or component (Jira); labels, fix-versions and component take +x,-y (start with + or put -- before a first -y); checks the gates first.
+Change a Redmine custom field by name or ID, or a Jira ticket's parent, priority, labels, fix-versions or component; labels, fix-versions and component take +x,-y (start with + or put -- before a first -y); checks the gates first.
 
 ```text
 taskdock ticket set REF FIELD VALUE [--item ID] [--approved WORDS]
@@ -1930,8 +1934,8 @@ they use the cached answer whatever its age, and never touch the network.
           :status-labels ["in progress" "blocked"]}           ; GitHub, GitLab: statuses kept as labels
 ```
 
-A ticket that already has the status gets no write, and the command exits 0. How each system
-moves a ticket is under its own heading below.
+A ticket that already has the status gets no write unless a Redmine `--field` still needs an
+update. How each system moves a ticket is under its own heading below.
 
 For `tickets` and for the items whose tickets are all done, each status falls in one of three
 groups: to do, in progress, done. In-progress tickets are listed first.
@@ -2042,6 +2046,14 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   Listing all users would need admin rights.
 - **Create.** `--project` is the project identifier (`proj`), `--type` the tracker (`Bug`),
   required. Redmine has no labels: `--label` exits 1. `--parent #N` sets the parent issue.
+- **Custom fields.** Pass `--field 'Release channel=stable'` to `ticket create` or
+  `ticket status` to set a custom field in the same request. Repeat `--field` for other
+  fields or to replace a multiselect with several values. Each value keeps its commas.
+  To change one field on its own, use `ticket set '#123' 'Release channel' stable`.
+  Field names ignore case. A numeric field ID also works. Use an empty value to clear a
+  field if Redmine allows it. Drafts show the values. Taskdock checks list choices when
+  the API exposes them; otherwise Redmine checks them on save. Taskdock reads each field
+  back and exits 4 if Redmine did not save it.
 - **Edit.** `ticket edit REF` replaces the subject (`--title`), the description (`--text` or
   `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
   conversion. A field that already has that value is not sent; with nothing to change the

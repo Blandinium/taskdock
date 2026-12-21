@@ -1,6 +1,6 @@
 (ns taskdock.tickets.redmine
   "Redmine adapter: issue queries, journals, identity, and verified ticket writes (create, note,
-  edit, status, assign). Auth: the `X-Redmine-API-Key` header.
+  edit, status, assign, set). Auth: the `X-Redmine-API-Key` header.
 
   `:query` is a map of `/issues.json` parameters, such as
   `{\"project_id\" \"proj\" \"status_id\" \"open\" \"sort\" \"priority:desc,id\"}`, or
@@ -96,11 +96,71 @@
     (str/trim (str (or (some (fn [[k v]] (when (= (ci k) (ci target)) v)) aliases)
                        target)))))
 
-(defn- plan-create [c {:keys [project type labels] :as req}]
+(defn- project! [c project includes]
+  (:project (http/json! c {:path (str "/projects/" (http/enc project) ".json")
+                           :query {"include" includes}})))
+
+(defn- field-definitions [c]
+  ;; Standard Redmine exposes choices only to admins. Other users can still write:
+  ;; Redmine checks the value when it saves the issue.
+  (try
+    (:custom_fields (http/json! c {:path "/custom_fields.json"}))
+    (catch Exception e
+      (when-not (#{403 404} (:http/status (ex-data e)))
+        (throw e)))))
+
+(defn- resolve-field [fields target]
+  (let [id (parse-long target)
+        matches (filterv #(if id (= id (:id %)) (= (ci target) (ci (:name %)))) fields)]
+    (when-not (= 1 (count matches))
+      (u/fail! u/exit-error
+               (str (if (seq matches) "ambiguous" "unknown") " Redmine custom field: " target
+                    "; project fields: "
+                    (or (not-empty (str/join ", " (for [{:keys [id name]} fields]
+                                                    (str name " (" id ")"))))
+                        "none"))))
+    (:id (first matches))))
+
+(defn- field-values [value]
+  ;; Redmine can return nil for an empty field and can reorder a multiselect.
+  (into #{} (comp (map #(str/replace (str %) #"\r\n?" "\n")) (remove empty?))
+        (if (sequential? value) value [value])))
+
+(defn- plan-fields [c project-fields current requested]
+  (let [by-id (fn [fields] (into {} (map (juxt :id identity)) fields))
+        fields (merge-with merge (by-id project-fields) (by-id current))
+        available (sort-by (juxt :name :id) (vals fields))
+        requests (mapv (fn [[target value]] [(resolve-field available target) value]) requested)
+        definitions (by-id (field-definitions c))
+        values (group-by first requests)]
+    (mapv (fn [id]
+            (let [{:keys [name value multiple possible_values]}
+                  (merge (definitions id) (fields id))
+                  requested-values (mapv second (values id))
+                  allowed (set (map #(if (map? %) (str (:value %)) %) possible_values))]
+              (when (and (false? multiple) (< 1 (count requested-values)))
+                (u/fail! u/exit-error (str "Redmine custom field " name " takes one value")))
+              (when (and (seq allowed)
+                         (some #(and (not= "" %) (not (allowed %))) requested-values))
+                (u/fail! u/exit-error (str "invalid value for Redmine custom field " name
+                                          "; valid values: " (str/join ", " (sort allowed)))))
+              {:id id :name name :before value
+               :value (if (or multiple (< 1 (count requested-values)))
+                        ;; An explicit blank clears a multiselect even if Redmine drops empty arrays.
+                        (or (not-empty (vec (distinct (remove empty? requested-values)))) [""])
+                        (first requested-values))}))
+          (distinct (map first requests)))))
+
+(defn- fields-unchanged? [fields current]
+  (let [by-id (into {} (map (juxt :id :value)) current)]
+    (every? (fn [{:keys [id value]}]
+              (and (contains? by-id id) (= (field-values value) (field-values (by-id id)))))
+            fields)))
+
+(defn- plan-create [c {:keys [project type labels custom-fields] :as req}]
   (when (seq labels)
     (u/fail! u/exit-error "Redmine does not support issue labels"))
-  (let [live (:project (http/json! c {:path (str "/projects/" (http/enc project) ".json")
-                                    :query {"include" "trackers"}}))
+  (let [live (project! c project (if (seq custom-fields) "trackers,issue_custom_fields" "trackers"))
         trackers (:trackers live)
         tracker (some #(when (= (ci type) (ci (:name %))) %) trackers)]
     (when-not (= project (:identifier live))
@@ -112,6 +172,7 @@
     ;; Redmine has no labels: drop the key so the draft leaves out its Labels line.
     (cond-> (-> (dissoc req :labels)
                 (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker)))
+      (seq custom-fields) (assoc :custom-fields (plan-fields c (:issue_custom_fields live) nil custom-fields))
       (:parent req) (merge (let [p (try (issue! c (:parent req) false)
                                         (catch Exception e
                                           (if (http/not-found? e)
@@ -128,8 +189,10 @@
     (when-not status
       (u/fail! u/exit-error (str "unknown Redmine status: " target
                                 "; valid statuses: " (str/join ", " (map :name statuses)))))
-    (assoc req :before (get-in issue [:status :name]) :after (:name status)
-           :status-id (:id status) :noop? (= (:id status) (get-in issue [:status :id])))))
+    (let [same-status? (= (:id status) (get-in issue [:status :id]))]
+      (assoc req :before (get-in issue [:status :name]) :after (:name status)
+             :status-id (:id status) :same-status? same-status?
+             :noop? (and same-status? (fields-unchanged? (:custom-fields req) (:custom_fields issue)))))))
 
 (defn- project-members
   "Return the project's users, excluding group memberships and deduplicating by user ID."
@@ -215,73 +278,88 @@
       text? (assoc :after-text text)
       (not (or title? text?)) (assoc :noop? true))))
 
-(defn- plan-write [cfg c {:keys [op ref] :as req}]
+(defn- plan-write [cfg c {:keys [op ref custom-fields] :as req}]
   (if (= :create op)
     (plan-create c req)
     (let [issue (issue! c ref false)
-          req (assoc req :ref (str "#" (:id issue)) :title (:subject issue))]
+          current (:custom_fields issue)
+          req (cond-> (assoc req :ref (str "#" (:id issue)) :title (:subject issue))
+                (seq custom-fields)
+                (assoc :custom-fields
+                       (plan-fields c (:issue_custom_fields (project! c (get-in issue [:project :id])
+                                                                     "issue_custom_fields"))
+                                    current custom-fields)))]
       (case op
         :note req
         :edit (plan-edit req issue)
         :status (plan-status cfg c req issue)
+        :set (assoc req :after (get-in req [:custom-fields 0 :value])
+                        :noop? (fields-unchanged? (:custom-fields req) current))
         :assign (plan-assign cfg c req issue)))))
 
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id
-                              after-title after-text parent-id] :as plan}]
-  (if (= :create op)
-    (let [id (get-in (http/json! c {:method :post :path "/issues.json"
-                                   :body {:issue (cond-> {:project_id project-id :tracker_id tracker-id
-                                                          :subject title :description text}
-                                                   parent-id (assoc :parent_issue_id parent-id))}})
-                     [:issue :id])]
-      {:ref (when id (str "#" id))})
-    ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
-    ;; note with the same text cannot satisfy verification, even after a secondary write.
-    (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref true)))))
-          fields (case op
-                   :note {:notes text}
-                   ;; Only the fields that change, so an unchanged one is not rewritten.
-                   :edit (cond-> {}
-                           (contains? plan :after-title) (assoc :subject after-title)
-                           (contains? plan :after-text) (assoc :description after-text))
-                   :status {:status_id status-id}
-                   :assign {:assigned_to_id assignee-id})]
-      (http/json! c {:method :put :path (issue-path ref) :body {:issue fields}})
-      {:ref ref :journal-ids journal-ids})))
+                              after-title after-text parent-id same-status? custom-fields] :as plan}]
+  (let [custom (when (seq custom-fields)
+                 {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})]
+    (if (= :create op)
+      (let [fields (cond-> {:project_id project-id :tracker_id tracker-id
+                            :subject title :description text}
+                     parent-id (assoc :parent_issue_id parent-id))
+            id (get-in (http/json! c {:method :post :path "/issues.json"
+                                      :body {:issue (merge fields custom)}})
+                       [:issue :id])]
+        {:ref (when id (str "#" id))})
+      ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
+      ;; note with the same text cannot satisfy verification, even after a secondary write.
+      (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref true)))))
+            fields (case op
+                     :note {:notes text}
+                     ;; Only the fields that change, so an unchanged one is not rewritten.
+                     :edit (cond-> {}
+                             (contains? plan :after-title) (assoc :subject after-title)
+                             (contains? plan :after-text) (assoc :description after-text))
+                     :status (when-not same-status? {:status_id status-id})
+                     :set nil
+                     :assign {:assigned_to_id assignee-id})]
+        (http/json! c {:method :put :path (issue-path ref) :body {:issue (merge fields custom)}})
+        {:ref ref :journal-ids journal-ids}))))
 
-(defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id]
+(defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id custom-fields]
                             :as plan}
                      {:keys [ref journal-ids]}]
   (when ref
     (let [issue (issue! c ref (= op :note))
           url (issue-url cfg ref)
           result {:ref ref :url url}]
-      (case op
-        :create (when (and (= (num-of ref) (:id issue))
-                           (or (nil? parent-id) (= parent-id (get-in issue [:parent :id]))))
+      (when (fields-unchanged? custom-fields (:custom_fields issue))
+        (case op
+          :create (when (and (= (num-of ref) (:id issue))
+                             (or (nil? parent-id) (= parent-id (get-in issue [:parent :id]))))
+                    result)
+          :note (when-let [journal (some #(when (and (:id %) (not (journal-ids (:id %)))
+                                                     (= text (:notes %))) %)
+                                         (:journals issue))]
+                  (assoc result :comment-id (:id journal) :url (str url "#change-" (:id journal))))
+          :edit (when (and (or (not (contains? plan :after-title)) (= after-title (:subject issue)))
+                           (or (not (contains? plan :after-text))
+                               (same-text? after-text (:description issue))))
                   result)
-        :note (when-let [journal (some #(when (and (:id %) (not (journal-ids (:id %)))
-                                                   (= text (:notes %))) %)
-                                       (:journals issue))]
-                (assoc result :comment-id (:id journal) :url (str url "#change-" (:id journal))))
-        :edit (when (and (or (not (contains? plan :after-title)) (= after-title (:subject issue)))
-                         (or (not (contains? plan :after-text))
-                             (same-text? after-text (:description issue))))
-                result)
-        ;; Redmine may accept a PUT and silently ignore a disallowed workflow transition.
-        :status (when (= status-id (get-in issue [:status :id]))
-                  (assoc result :status (get-in issue [:status :name])))
-        :assign (when (= assignee-id (get-in issue [:assigned_to :id]))
-                  (assoc result :assignee (get-in issue [:assigned_to :name])))))))
+          ;; Redmine may accept a PUT and silently ignore a disallowed workflow transition.
+          :status (when (= status-id (get-in issue [:status :id]))
+                    (assoc result :status (get-in issue [:status :name])))
+          :set (let [{:keys [name value]} (first custom-fields)]
+                 (assoc result :field name :value value))
+          :assign (when (= assignee-id (get-in issue [:assigned_to :id]))
+                    (assoc result :assignee (get-in issue [:assigned_to :name]))))))))
 
 (defn adapter
-  "The Redmine adapter for cfg: read functions and create, note, edit, status, and assign writes."
+  "The Redmine adapter for cfg: read functions and create, note, edit, status, assign, and set writes."
   [cfg]
   (let [c (delay (client cfg))
         closed (delay (try (closed-status-ids @c) (catch Exception _ #{})))
         tickets (fn [issues] (mapv #(->ticket cfg @closed %) issues))]
     {:kind :redmine
-     :ops #{:create :note :edit :status :assign}
+     :ops #{:create :note :edit :status :assign :set}
      :create-opts #{:parent}
      :search (fn [q opts]
                (let [q (core/query-map q)]

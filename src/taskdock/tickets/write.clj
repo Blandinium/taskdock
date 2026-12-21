@@ -64,13 +64,28 @@
   (let [field-name (cmd/arg! ctx 1 "FIELD")
         field (get set-fields (str/lower-case field-name))
         value (cmd/arg! ctx 2 "VALUE")]
-    (when-not field
-      (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions, component; got: "
-                                 field-name)))
-    (cond-> {:field field}
-      (#{:labels :fix-versions :components} field) (assoc :changes (parse-changes value))
-      (= :parent field) (assoc :value (check-ref! tcfg (str/trim value)))
-      (= :priority field) (assoc :value (str/trim value)))))
+    (if (= :redmine (:adapter tcfg))
+      {:custom-fields [[(str/trim field-name) value]]}
+      (do
+        (when-not field
+          (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions, component; got: "
+                                     field-name)))
+        (cond-> {:field field}
+          (#{:labels :fix-versions :components} field) (assoc :changes (parse-changes value))
+          (= :parent field) (assoc :value (check-ref! tcfg (str/trim value)))
+          (= :priority field) (assoc :value (str/trim value)))))))
+
+(defn- custom-field-args [tcfg fields]
+  (when (seq fields)
+    (when-not (= :redmine (:adapter tcfg))
+      (u/fail! u/exit-error "--field is available only for Redmine tickets"))
+    {:custom-fields
+     (mapv (fn [entry]
+             (let [[field value] (str/split entry #"=" 2)]
+               (when (or (str/blank? field) (nil? value))
+                 (u/fail! u/exit-error "give --field NAME=VALUE"))
+               [(str/trim field) value]))
+           fields)}))
 
 (defn- request [ctx tcfg op]
   (if (= :create op)
@@ -85,12 +100,13 @@
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
       (when (and type (#{:github :gitlab} (:adapter tcfg)))
         (u/fail! u/exit-error "--type is unavailable for this ticket system"))
-      (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
+       (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
                :labels (or (not-empty (u/split-lists (:label opts))) (vec labels))
                :text (if (seq mentions)
                        (str text "\n\nRelated: " (str/join ", " mentions))
                        text)}
-        components (assoc :components components)
+         (seq (:field opts)) (merge (custom-field-args tcfg (:field opts)))
+         components (assoc :components components)
         (contains? opts :parent) (assoc :parent (check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
         (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (u/split-lists (:link opts))))
         (contains? opts :priority) (assoc :priority (str/trim (cmd/opt! ctx :priority)))
@@ -103,7 +119,8 @@
                             (cond-> {}
                               title (assoc :new-title (cmd/opt! ctx :title))
                               (or text text-file) (assoc :text (writes/text-input! ctx)))))
-      (= :status op) (assoc :target (cmd/arg! ctx 1 "STATUS"))
+       (= :status op) (merge {:target (cmd/arg! ctx 1 "STATUS")}
+                             (custom-field-args tcfg (get-in ctx [:opts :field])))
       (= :assign op) (assoc :target (cmd/arg! ctx 1 "USER"))
       (= :set op) (merge (set-request ctx tcfg))
       (= :link op) (assoc :links [(parse-link! tcfg (cmd/arg! ctx 1 "TYPE:REF"))]))))
@@ -157,7 +174,11 @@
     ;; Log the accepted write before read-back, which can fail or expose a workflow mismatch.
     (try
       (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id item) :ref ref
-                               :change (audit-change plan) :gate gate :basis basis
+                                :change (cond-> (audit-change plan)
+                                          (seq (:custom-fields plan))
+                                          (assoc :custom-fields (mapv #(select-keys % [:id :name])
+                                                                      (:custom-fields plan))))
+                                :gate gate :basis basis
                                :approval (when (= basis :approval) approved)})
       (catch Exception e
         (u/fail! u/exit-error (str "ticket write was made, but writes.log could not be updated: "
@@ -174,6 +195,12 @@
 (defn- link-line [{:keys [kind ref title]}]
   (str kind " " ref (when title (str " " title))))
 
+(defn- custom-field-lines [{:keys [op custom-fields]}]
+  (apply str (for [{:keys [id name before value]} custom-fields]
+               (str "\n" name " (" id "): "
+                    (when-not (= :create op) (str (pr-str before) " -> "))
+                    (pr-str value)))))
+
 (defn- create-details
   "The draft of a new ticket: each field it sets, then the description."
   [{:keys [title project type labels components parent parent-title priority assignee assignee-display links
@@ -187,7 +214,8 @@
        (when parent (str "\nParent: " parent (when parent-title (str " " parent-title))))
        (when priority (str "\nPriority: " priority))
        (when (contains? plan :assignee) (str "\nAssignee: " (display (or assignee-display assignee))))
-       (when (seq links) (str "\nLinks:\n" (str/join "\n" (map #(str "- " (link-line %)) links))))
+        (when (seq links) (str "\nLinks:\n" (str/join "\n" (map #(str "- " (link-line %)) links))))
+        (custom-field-lines plan)
        (when (seq duplicates)
          (str "\nOpen tickets with the same title (the write refuses unless --allow-duplicate):\n"
               (str/join "\n" (map (fn [{:keys [id title status]}]
@@ -210,12 +238,15 @@
                                       (str "\nCurrent description:\n" (display (not-empty (:before-text plan)))
                                            "\nNew description:\n" (:after-text plan))
                                       "\nDescription: unchanged"))
-                  (= op :set) (str target "\n" (field-label field) ": " (display before)
-                                   " -> " (display after))
+                   (= op :set) (if field
+                                 (str target "\n" (field-label field) ": " (display before)
+                                      " -> " (display after))
+                                 target)
                   (= op :link) (str target "\nLink: " (str/join "\nLink: " (map link-line links)))
                   :else (str target "\n" (if (= op :status) "Status" "Assignee")
                              ": " (display before) " -> " (display after)))]
-    {:text (str (when-not noop? "Draft\n") details
+     {:text (str (when-not noop? "Draft\n") details
+                 (when (and (not noop?) (not= op :create)) (custom-field-lines plan))
                 (when follow-up (str "\nComment:\n" (:text follow-up)))
                 (when (seq checks)
                   (str "\nGates:\n"
@@ -229,7 +260,7 @@
             (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display
-                                   :links :duplicates :field])
+                                    :links :duplicates :field :custom-fields])
                   plans)
             :gates checks}}))
 
@@ -315,7 +346,7 @@
 (defn assign "Change a ticket's assignee." [ctx]
   (run-write ctx :assign :write))
 
-(defn set-field "Change one field of a ticket: parent, priority, labels, fixVersions or components."
+(defn set-field "Change one standard Jira field or Redmine custom field."
   [ctx]
   (run-write ctx :set :write))
 
