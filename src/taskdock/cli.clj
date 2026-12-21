@@ -91,8 +91,8 @@
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
                   :link (many "typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item")
                   :priority (s "priority, e.g. High (Jira)")
-                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
-                   :field (many "custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")
+                  :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
+                  :field (many "custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")
                   :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
    {:verb "note" :max-args 1 :args "REF (--text T | --text-file F)"
     :what "a ticket comment" :draft ticket-write/draft-note :write ticket-write/note
@@ -208,149 +208,149 @@
 (def commands
   (vec
    (concat
-  [;; items: lifecycle
-   {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
-    :desc "new open item with a fresh id" :run cmd/add
-    :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
-                  :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
-                  :related-item (many "ids of items of this or a registered workspace, for Related, comma list; repeatable")
-                  :related (many "any text for Related, one entry per flag, no double quote; repeatable")
-                  :resources (many "resource names, comma list; repeatable")
-                  :waits-on (many "ids that must be done or dropped first, comma list or ranges; repeatable")
-                  :blocks (many "make these items wait on the new one, comma list or ranges; repeatable")
-                  :needs (many "input to ask the user for first; repeatable") :done (many "a check that tells the item is finished; repeatable")
-                  :field (many "extra field NAME=VALUE; repeatable")
-                  :prompt-file (s "file with the prompt, or - for stdin")
-                  :include (many "append blocks/<name>.md to the prompt, comma list; repeatable")})}
-   {:cmd ["claim"] :max-args 1 :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
-    :desc "claim the first ready item or name an open ID; prints its path" :run cmd/claim :id-arg true
-    :spec (merge filter-spec wait-spec
-                 {:start (b "also lock its resources (start) in the same call")
-                  :why (s "why, for the lock bodies")})}
-   {:cmd ["start"] :max-args 1 :group "Items: lifecycle" :usage "start ID [--wait] [--timeout D]"
-    :desc "check item dependencies, then lock every resource, all or nothing"
-    :run cmd/start :id-arg true
-    :spec (assoc wait-spec :wait (b "wait for unfinished dependencies, then for held resources"))}
-   {:cmd ["ask"] :max-args 1 :group "Items: lifecycle" :usage "ask ID --note T" :desc "phase asking; notify the user"
-    :run cmd/ask :id-arg true :spec {:note (s "what you ask")}}
-   {:cmd ["await-approval"] :max-args 1 :group "Items: lifecycle" :usage "await-approval ID --note T"
-    :desc "phase approval; notify the user" :run cmd/await-approval :id-arg true :spec {:note (s "what waits for a yes")}}
-   {:cmd ["done"] :max-args 1 :group "Items: lifecycle" :usage "done ID (--result T | --result-file F)"
-    :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true
-    :spec {:result (s "what changed, links, what is left; one line")
-           :result-file (s "file with the result on one line (to avoid shell quoting), or - for stdin")}}
-   {:cmd ["block"] :max-args 1 :group "Items: lifecycle" :usage "block ID (--reason T | --reason-file F)"
-    :desc "to blocked; release its locks" :run cmd/block :id-arg true
-    :spec {:reason (s "what it waits on; one line")
-           :reason-file (s "file with the reason on one line (to avoid shell quoting), or - for stdin")}}
-   {:cmd ["unblock"] :max-args 1 :group "Items: lifecycle" :usage "unblock ID" :desc "blocked to open"
-    :run cmd/unblock :id-arg true :spec {}}
-   {:cmd ["release"] :max-args 1 :group "Items: lifecycle" :usage "release ID"
-    :desc "give a claimed item back: to open; release its locks" :run cmd/release :id-arg true :spec {}}
-   {:cmd ["drop"] :max-args 1 :group "Items: lifecycle" :usage "drop ID (--result T | --result-file F)"
-    :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true
-    :spec {:result (s "why; one line")
-           :result-file (s "file with the reason on one line (to avoid shell quoting), or - for stdin")}}
-   {:cmd ["grant"] :max-args :many :group "Items: lifecycle" :usage "grant ID GATES|none... [--note T]"
-    :desc "record gates the user granted ahead for this item (none: nothing granted)" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
-   {:cmd ["answer"] :max-args 1 :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
-    :desc "append the user's answers to the item, dated" :run cmd/answer :id-arg true
-    :spec {:text (s "the answers") :text-file (s "file with the answers, or - for stdin")}}
-   {:cmd ["move" "draft"] :max-args 1 :group "Items: lifecycle" :usage "move draft ID --to WORKSPACE"
-    :desc "show the draft of a move to another workspace; writes nothing" :run move/draft :id-arg true
-    :spec {:to (s "target workspace")}}
-   {:cmd ["move"] :max-args 1 :group "Items: lifecycle" :usage "move ID --to WORKSPACE"
-    :desc "move an open or blocked item to another workspace (gate move-item: show move draft first)"
-    :run move/move :id-arg true :spec {:to (s "target workspace")}}
+    [;; items: lifecycle
+     {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+      :desc "new open item with a fresh id" :run cmd/add
+      :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
+                    :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
+                    :related-item (many "ids of items of this or a registered workspace, for Related, comma list; repeatable")
+                    :related (many "any text for Related, one entry per flag, no double quote; repeatable")
+                    :resources (many "resource names, comma list; repeatable")
+                    :waits-on (many "ids that must be done or dropped first, comma list or ranges; repeatable")
+                    :blocks (many "make these items wait on the new one, comma list or ranges; repeatable")
+                    :needs (many "input to ask the user for first; repeatable") :done (many "a check that tells the item is finished; repeatable")
+                    :field (many "extra field NAME=VALUE; repeatable")
+                    :prompt-file (s "file with the prompt, or - for stdin")
+                    :include (many "append blocks/<name>.md to the prompt, comma list; repeatable")})}
+     {:cmd ["claim"] :max-args 1 :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
+      :desc "claim the first ready item or name an open ID; prints its path" :run cmd/claim :id-arg true
+      :spec (merge filter-spec wait-spec
+                   {:start (b "also lock its resources (start) in the same call")
+                    :why (s "why, for the lock bodies")})}
+     {:cmd ["start"] :max-args 1 :group "Items: lifecycle" :usage "start ID [--wait] [--timeout D]"
+      :desc "check item dependencies, then lock every resource, all or nothing"
+      :run cmd/start :id-arg true
+      :spec (assoc wait-spec :wait (b "wait for unfinished dependencies, then for held resources"))}
+     {:cmd ["ask"] :max-args 1 :group "Items: lifecycle" :usage "ask ID --note T" :desc "phase asking; notify the user"
+      :run cmd/ask :id-arg true :spec {:note (s "what you ask")}}
+     {:cmd ["await-approval"] :max-args 1 :group "Items: lifecycle" :usage "await-approval ID --note T"
+      :desc "phase approval; notify the user" :run cmd/await-approval :id-arg true :spec {:note (s "what waits for a yes")}}
+     {:cmd ["done"] :max-args 1 :group "Items: lifecycle" :usage "done ID (--result T | --result-file F)"
+      :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true
+      :spec {:result (s "what changed, links, what is left; one line")
+             :result-file (s "file with the result on one line (to avoid shell quoting), or - for stdin")}}
+     {:cmd ["block"] :max-args 1 :group "Items: lifecycle" :usage "block ID (--reason T | --reason-file F)"
+      :desc "to blocked; release its locks" :run cmd/block :id-arg true
+      :spec {:reason (s "what it waits on; one line")
+             :reason-file (s "file with the reason on one line (to avoid shell quoting), or - for stdin")}}
+     {:cmd ["unblock"] :max-args 1 :group "Items: lifecycle" :usage "unblock ID" :desc "blocked to open"
+      :run cmd/unblock :id-arg true :spec {}}
+     {:cmd ["release"] :max-args 1 :group "Items: lifecycle" :usage "release ID"
+      :desc "give a claimed item back: to open; release its locks" :run cmd/release :id-arg true :spec {}}
+     {:cmd ["drop"] :max-args 1 :group "Items: lifecycle" :usage "drop ID (--result T | --result-file F)"
+      :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true
+      :spec {:result (s "why; one line")
+             :result-file (s "file with the reason on one line (to avoid shell quoting), or - for stdin")}}
+     {:cmd ["grant"] :max-args :many :group "Items: lifecycle" :usage "grant ID GATES|none... [--note T]"
+      :desc "record gates the user granted ahead for this item (none: nothing granted)" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
+     {:cmd ["answer"] :max-args 1 :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
+      :desc "append the user's answers to the item, dated" :run cmd/answer :id-arg true
+      :spec {:text (s "the answers") :text-file (s "file with the answers, or - for stdin")}}
+     {:cmd ["move" "draft"] :max-args 1 :group "Items: lifecycle" :usage "move draft ID --to WORKSPACE"
+      :desc "show the draft of a move to another workspace; writes nothing" :run move/draft :id-arg true
+      :spec {:to (s "target workspace")}}
+     {:cmd ["move"] :max-args 1 :group "Items: lifecycle" :usage "move ID --to WORKSPACE"
+      :desc "move an open or blocked item to another workspace (gate move-item: show move draft first)"
+      :run move/move :id-arg true :spec {:to (s "target workspace")}}
    ;; items: content
-   {:cmd ["show"] :max-args 1 :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
-   {:cmd ["path"] :max-args 1 :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
-   {:cmd ["edit"] :max-args 1 :group "Items: content" :usage "edit ID [--title T] [--prompt-file F]"
-    :desc "replace an open item's title, prompt or both (give at least one)" :run cmd/edit :id-arg true
-    :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")}}
-   {:cmd ["depend"] :max-args 1 :group "Items: content" :usage "depend ID --on IDS | --off IDS"
-    :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
-    :spec {:on (many "ids to wait on, comma list or ranges; repeatable") :off (many "ids to stop waiting on, comma list or ranges; repeatable")}}
-   {:cmd ["link"] :max-args 1 :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
-    :desc "add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket" :run cmd/link :id-arg true
-    :spec {:ticket (many "ticket refs, comma list, checked on the server unless -q; repeatable")
-           :mr (many "merge request refs, comma list, checked on the server unless -q; repeatable")
-           :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
-           :related (many "any text, one entry per flag, no double quote; repeatable")}}
-   {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
-    :run cmd/set-field :id-arg true :spec {}}
-   {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"
-    :run cmd/unset-field :id-arg true :spec {}}
+     {:cmd ["show"] :max-args 1 :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
+     {:cmd ["path"] :max-args 1 :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
+     {:cmd ["edit"] :max-args 1 :group "Items: content" :usage "edit ID [--title T] [--prompt-file F]"
+      :desc "replace an open item's title, prompt or both (give at least one)" :run cmd/edit :id-arg true
+      :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")}}
+     {:cmd ["depend"] :max-args 1 :group "Items: content" :usage "depend ID --on IDS | --off IDS"
+      :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
+      :spec {:on (many "ids to wait on, comma list or ranges; repeatable") :off (many "ids to stop waiting on, comma list or ranges; repeatable")}}
+     {:cmd ["link"] :max-args 1 :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
+      :desc "add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket" :run cmd/link :id-arg true
+      :spec {:ticket (many "ticket refs, comma list, checked on the server unless -q; repeatable")
+             :mr (many "merge request refs, comma list, checked on the server unless -q; repeatable")
+             :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
+             :related (many "any text, one entry per flag, no double quote; repeatable")}}
+     {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
+      :run cmd/set-field :id-arg true :spec {}}
+     {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"
+      :run cmd/unset-field :id-arg true :spec {}}
    ;; views
-   {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
-    :desc "the overview to read when you come back"
-    :run (fn [ctx] (cmd/status (assoc ctx :blocked-hook views/blocked-mrs)))
-    :spec {:section (s "only one section: needs-you, in-progress, ready, waiting, blocked, locks")
-           :all-workspaces (b "every registered workspace")}}
-   {:cmd ["list"] :group "Views" :usage "list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
-    :desc "one line per item" :run cmd/list-items
-    :spec (merge filter-spec {:state (many "only these states, comma list; repeatable") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
-   {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
-    :desc "the next N ready items, without claiming" :run cmd/next-items
-    :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
-   {:cmd ["refs"] :max-args 1 :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
-   {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by target version or project line, with the items that cover them"
-    :run views/tickets :spec {:versions (many "whole version or project line names to show, comma list; repeatable") :query (s "a native query, instead of :tickets :query")
-                              :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket config and query")}}
-   {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing] [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
-    :spec {:reviewing (b "show open merge requests you review instead of the ones you opened")
-           :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
-   {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
-    :desc "show a merge request with its assignees, reviewer states, checks, approvals and mergeability" :run mr-read/show :spec {}}
-   {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
-    :desc "show a merge request's review threads and notes" :run mr-read/threads
-    :spec {:unresolved (b "show only unresolved review threads")}}
-   {:cmd ["mr" "wait"] :max-args 1 :group "Merge requests" :usage "mr wait REF [--timeout D] [--interval D]"
-    :desc "wait until a merge request's checks are final: exit 0 passed, 1 failed or closed, 2 timeout; no checks yet counts as pending"
-    :run mr-read/wait
-    :spec {:timeout (s "give up after 90, 90s, 30m or 2h (exit 2); default: wait until the checks are final")
-           :interval (s "ask the host again after this long: 30s by default, at least 10s")}}]
-  mr-write-commands
+     {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
+      :desc "the overview to read when you come back"
+      :run (fn [ctx] (cmd/status (assoc ctx :blocked-hook views/blocked-mrs)))
+      :spec {:section (s "only one section: needs-you, in-progress, ready, waiting, blocked, locks")
+             :all-workspaces (b "every registered workspace")}}
+     {:cmd ["list"] :group "Views" :usage "list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
+      :desc "one line per item" :run cmd/list-items
+      :spec (merge filter-spec {:state (many "only these states, comma list; repeatable") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
+     {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
+      :desc "the next N ready items, without claiming" :run cmd/next-items
+      :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
+     {:cmd ["refs"] :max-args 1 :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
+     {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by target version or project line, with the items that cover them"
+      :run views/tickets :spec {:versions (many "whole version or project line names to show, comma list; repeatable") :query (s "a native query, instead of :tickets :query")
+                                :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket config and query")}}
+     {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing] [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
+      :spec {:reviewing (b "show open merge requests you review instead of the ones you opened")
+             :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
+     {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
+      :desc "show a merge request with its assignees, reviewer states, checks, approvals and mergeability" :run mr-read/show :spec {}}
+     {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
+      :desc "show a merge request's review threads and notes" :run mr-read/threads
+      :spec {:unresolved (b "show only unresolved review threads")}}
+     {:cmd ["mr" "wait"] :max-args 1 :group "Merge requests" :usage "mr wait REF [--timeout D] [--interval D]"
+      :desc "wait until a merge request's checks are final: exit 0 passed, 1 failed or closed, 2 timeout; no checks yet counts as pending"
+      :run mr-read/wait
+      :spec {:timeout (s "give up after 90, 90s, 30m or 2h (exit 2); default: wait until the checks are final")
+             :interval (s "ask the host again after this long: 30s by default, at least 10s")}}]
+    mr-write-commands
   ;; ticket drafts, then ticket writes
-  ticket-commands
-  [;; resources and locks
-   {:cmd ["lock" "take"] :max-args :many :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
-    :desc "lock by hand, all or nothing" :run cmd/lock-take
-    :spec (merge wait-spec {:item (s "the item the lock is for") :why (s "why")})}
-   {:cmd ["lock" "release"] :max-args :many :group "Resources and locks" :usage "lock release NAMES... [--all] [--force]"
-    :desc "release locks; --all = every lock this --by holds" :run cmd/lock-release
-    :spec {:all (b "every lock this --by holds") :force (b "the user only: break a lock a dead session left")}}
-   {:cmd ["lock" "list"] :group "Resources and locks" :usage "lock list [--all-workspaces]" :desc "each held lock" :run cmd/lock-list
-    :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
-   {:cmd ["resources"] :group "Resources and locks" :usage "resources [--all-workspaces]" :desc "every known resource: free or held" :run cmd/resources
-    :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
+    ticket-commands
+    [;; resources and locks
+     {:cmd ["lock" "take"] :max-args :many :group "Resources and locks" :usage "lock take NAMES... [--item ID] [--why T] [--wait] [--timeout D]"
+      :desc "lock by hand, all or nothing" :run cmd/lock-take
+      :spec (merge wait-spec {:item (s "the item the lock is for") :why (s "why")})}
+     {:cmd ["lock" "release"] :max-args :many :group "Resources and locks" :usage "lock release NAMES... [--all] [--force]"
+      :desc "release locks; --all = every lock this --by holds" :run cmd/lock-release
+      :spec {:all (b "every lock this --by holds") :force (b "the user only: break a lock a dead session left")}}
+     {:cmd ["lock" "list"] :group "Resources and locks" :usage "lock list [--all-workspaces]" :desc "each held lock" :run cmd/lock-list
+      :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
+     {:cmd ["resources"] :group "Resources and locks" :usage "resources [--all-workspaces]" :desc "every known resource: free or held" :run cmd/resources
+      :spec {:all-workspaces (b "every registered workspace: one block per locks folder, so a shared folder shows once")}}
    ;; sessions
-   {:cmd ["session" "new"] :group "Sessions" :usage "session new --agent A" :desc "print a fresh session id"
-    :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode, antigravity or other")}}
-   {:cmd ["session" "list"] :group "Sessions" :usage "session list [--all-workspaces]" :desc "live sessions"
-    :run cmd/session-list :spec {:all-workspaces (b "every registered workspace")}}
-   {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries; keep repo locks of items in progress"
-    :run cmd/session-end :spec {}}
+     {:cmd ["session" "new"] :group "Sessions" :usage "session new --agent A" :desc "print a fresh session id"
+      :run cmd/session-new :spec {:agent (s "claude, codex, copilot, opencode, antigravity or other")}}
+     {:cmd ["session" "list"] :group "Sessions" :usage "session list [--all-workspaces]" :desc "live sessions"
+      :run cmd/session-list :spec {:all-workspaces (b "every registered workspace")}}
+     {:cmd ["session" "end"] :group "Sessions" :usage "session end" :desc "release this session's locks and queue entries; keep repo locks of items in progress"
+      :run cmd/session-end :spec {}}
    ;; workspace and agents
-   {:cmd ["init"] :max-args 1 :group "Workspace and agents" :usage "init DIR [--prefix P] [--name N] [--force]"
-    :desc "create a workspace" :run admin/init :no-ws true
-    :spec {:prefix (s "id prefix, 1-8 letters (default T)") :name (s "register it under this name") :force (b "add the missing parts to a non-empty folder")}}
-   {:cmd ["config"] :group "Workspace and agents" :usage "config" :desc "the config in effect, and where each value came from"
-    :run admin/show-config :spec {}}
-   {:cmd ["doctor"] :group "Workspace and agents" :usage "doctor [--fix] [--all-workspaces]" :desc "consistency check"
-    :run admin/doctor :spec {:fix (b "remove stale queue entries, add missing id markers") :all-workspaces (b "every registered workspace")}}
-   {:cmd ["refresh" "draft"] :group "Workspace and agents" :usage "refresh draft"
-    :desc "diff workspace agent instructions against templates and config; writes nothing"
-    :run admin/refresh-draft :spec {}}
-   {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh"
-    :desc "rewrite the workspace agent instructions that differ" :run admin/refresh :spec {}}
-   {:cmd ["import"] :max-args 1 :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
-    :run admin/import-root :spec {}}
-   {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
-    :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
-   {:cmd ["agent" "spawn"] :max-args 1 :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
-    :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
-    :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])))
+     {:cmd ["init"] :max-args 1 :group "Workspace and agents" :usage "init DIR [--prefix P] [--name N] [--force]"
+      :desc "create a workspace" :run admin/init :no-ws true
+      :spec {:prefix (s "id prefix, 1-8 letters (default T)") :name (s "register it under this name") :force (b "add the missing parts to a non-empty folder")}}
+     {:cmd ["config"] :group "Workspace and agents" :usage "config" :desc "the config in effect, and where each value came from"
+      :run admin/show-config :spec {}}
+     {:cmd ["doctor"] :group "Workspace and agents" :usage "doctor [--fix] [--all-workspaces]" :desc "consistency check"
+      :run admin/doctor :spec {:fix (b "remove stale queue entries, add missing id markers") :all-workspaces (b "every registered workspace")}}
+     {:cmd ["refresh" "draft"] :group "Workspace and agents" :usage "refresh draft"
+      :desc "diff workspace agent instructions against templates and config; writes nothing"
+      :run admin/refresh-draft :spec {}}
+     {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh"
+      :desc "rewrite the workspace agent instructions that differ" :run admin/refresh :spec {}}
+     {:cmd ["import"] :max-args 1 :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
+      :run admin/import-root :spec {}}
+     {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
+      :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
+     {:cmd ["agent" "spawn"] :max-args 1 :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
+      :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
+      :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])))
 
 ;; Every exit code with its meaning. `taskdock -h` and the README command reference both print
 ;; this list.
@@ -626,7 +626,7 @@
     (let [g (str/join " " words)]
       (u/fail! u/exit-error (str g " needs a command: "
                                  (str/join ", " (distinct (map #(nth (:cmd %) (count words))
-                                                                 (group-commands words))))
+                                                               (group-commands words))))
                                  ". Run taskdock " g " -h")))
 
     :else

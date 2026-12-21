@@ -22,10 +22,10 @@
       [:get ""] [200 {:sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"}]
       [:get "/diffs"] [200 [{:old_path "old.clj" :new_path "new.clj" :diff line-patch}]]
       [:post "/discussions"] (let [note (assoc json :id 101 :author {:id 1})]
-                              (swap! state assoc :single {:id "line" :notes [note]})
-                              [201 (:single @state)])
+                               (swap! state assoc :single {:id "line" :notes [note]})
+                               [201 (:single @state)])
       [:get "/discussions/line"] [200 (cond-> (:single @state)
-                                      (:misplace? @state) (assoc-in [:notes 0 :position :new_line] 25))]
+                                        (:misplace? @state) (assoc-in [:notes 0 :position :new_line] 25))]
       [:get "/discussions"] [200 (cond-> (:published @state) (:single @state) (conj (:single @state)))]
       [:get "/draft_notes"] (let [pending (:pending @state)]
                               (cond
@@ -33,11 +33,11 @@
                                 (> (count pending) 20) [200 (vec (take 20 pending)) {"X-Next-Page" "2"}]
                                 :else [200 pending]))
       [:post "/draft_notes"] (if (and (:fail-stage? @state) (seq (:pending @state)))
-                              [422 {}]
-                              (let [draft (assoc json :id (+ 40 (count (:pending @state))) :author_id 1
-                                                 :position (or (:position json) {:position_type "text" :new_line nil}))]
-                                (swap! state update :pending conj draft)
-                                [201 draft]))
+                               [422 {}]
+                               (let [draft (assoc json :id (+ 40 (count (:pending @state))) :author_id 1
+                                                  :position (or (:position json) {:position_type "text" :new_line nil}))]
+                                 (swap! state update :pending conj draft)
+                                 [201 draft]))
       [:delete "/draft_notes/40"] (do (swap! state update :pending #(filterv (fn [d] (not= 40 (:id d))) %))
                                       [204 ""])
       [:post "/draft_notes/bulk_publish"]
@@ -83,7 +83,7 @@
                   pin ["--file" "new.clj" "--line" "21" "--text" "Check context"]
                   review ["--comment" "--text" "Review summary" "--comments-file" batch]]
               (spit batch (json/generate-string [{:file "old.clj" :old-line 10 :text "Keep the old case"}
-                                                {:file "new.clj" :line 51 :text "Check the added line"}]))
+                                                 {:file "new.clj" :line 51 :text "Check the added line"}]))
               (let [draft (apply cli "draft" "note" ref pin)]
                 (is (= 0 (:exit draft)))
                 (is (str/includes? (:out draft) "new.clj:new 21, old 11"))
@@ -196,10 +196,10 @@
       "" [200 {:references {:full "group/project!12"} :state "opened" :draft true
                :title "Update export" :description "Export details" :web_url "https://example.com/mr/12"
                :source_branch "export" :target_branch "main" :author {:username "alice"}
-                :head_pipeline {:status "running"} :detailed_merge_status "conflict"
-                :assignee {:username "alice"}
-                :reviewers [{:id 2 :username "bob"} {:id 3 :username "carol"}
-                            {:id 4 :username "dana"} {:id 5 :username "erin"}]}]
+               :head_pipeline {:status "running"} :detailed_merge_status "conflict"
+               :assignee {:username "alice"}
+               :reviewers [{:id 2 :username "bob"} {:id 3 :username "carol"}
+                           {:id 4 :username "dana"} {:id 5 :username "erin"}]}]
       "/approvals" [200 {:approved_by [{:user {:id 2}}] :approvals_required 2}]
       "/reviewers" (if (re-find #"(?:^|&)page=2(?:&|$)" query)
                      [200 [{:user {:id 4} :state "reviewed"}]]
@@ -271,7 +271,7 @@
   (tu/with-isolated-config
     (tu/with-fake-server [srv gitlab]
       (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
-                                                 :project-aliases {"project" "group/project"}}}})
+                                                  :project-aliases {"project" "group/project"}}}})
             cli #(apply run-cli "--root" root "mr" %&)
             detail (as-json (cli "show" "project!12" "--json"))
             text (:out (cli "show" "project!12"))
@@ -301,8 +301,8 @@
   (tu/with-isolated-config
     (tu/with-fake-server [srv github]
       (let [root (tu/make-ws {:config {:git-host {:adapter :github
-                                                 :base-url (str (:url srv) "/api/v3")
-                                                 :token-env "PATH"}}})
+                                                  :base-url (str (:url srv) "/api/v3")
+                                                  :token-env "PATH"}}})
             cli #(apply run-cli "--root" root "pr" %&)
             detail (as-json (cli "show" "owner/repo/pull/12" "--json"))
             text (:out (cli "show" "owner/repo/pull/12"))
@@ -335,12 +335,12 @@
               [200 {:errors [{:message "No such type Mannequin"}]}]]]]
       (testing scenario
         (tu/with-fake-server [srv (fn [request]
-                                   (if (str/includes? (get-in request [:json :query] "") "reviewRequests")
-                                     response
-                                     (github request)))]
+                                    (if (str/includes? (get-in request [:json :query] "") "reviewRequests")
+                                      response
+                                      (github request)))]
           (let [root (tu/make-ws {:config {:git-host {:adapter :github
-                                                     :base-url (str (:url srv) "/api/v3")
-                                                     :token-env "PATH"}}})
+                                                      :base-url (str (:url srv) "/api/v3")
+                                                      :token-env "PATH"}}})
                 args ["--root" root "mr" "show" "owner/repo/pull/12"]
                 detail (as-json (apply run-cli (conj args "--json")))
                 text (apply run-cli args)]
@@ -366,16 +366,16 @@
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)]
     (case [method suffix]
       [:get ""] [200 {:references {:full "group/project!12"} :state "opened"
-                       :sha (get @state :head merge-head)
-                       :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
+                      :sha (get @state :head merge-head)
+                      :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
       [:post "/notes"] (let [note {:id 55 :body (str/trimr (:body json))}]
                          (swap! state assoc :note note)
                          [201 note])
       [:get "/notes/55"] [200 (cond-> (:note @state)
-                               (:mismatch? @state) (update :body str/triml))]
+                                (:mismatch? @state) (update :body str/triml))]
       [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (str/trimr (:body json))}]
-                                               (swap! state assoc :reply reply)
-                                               [201 reply])
+                                                (swap! state assoc :reply reply)
+                                                [201 reply])
       [:put "/discussions/thread%2F1"] (let [resolved (get (tu/query-params query) "resolved")]
                                          (if (#{"true" "false"} resolved)
                                            (do (swap! state assoc :resolved (= resolved "true"))
@@ -418,9 +418,9 @@
             [200 {:data {:unresolveReviewThread {:thread {:id "PRRT_a"}}}}])
         (str/includes? query "query(")
         [200 {:data {:repository {:pullRequest {:reviewThreads
-                                               {:nodes [{:id "PRRT_a" :isResolved (:resolved @state)
-                                                         :comments {:nodes (if-let [reply (:reply @state)]
-                                                                             [reply] [])}}]}}}}}]
+                                                {:nodes [{:id "PRRT_a" :isResolved (:resolved @state)
+                                                          :comments {:nodes (if-let [reply (:reply @state)]
+                                                                              [reply] [])}}]}}}}}]
         :else [200 {:errors [{:message "Mutation failed"}]}])
       [404 {}])))
 
@@ -496,7 +496,7 @@
 
 (deftest mr-merge-checks-and-writes
   (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
-                                   [:github "owner/repo/pull/12" "/api/v3"]]]
+                                  [:github "owner/repo/pull/12" "/api/v3"]]]
     (tu/with-isolated-config
       (let [ready {:checks "success" :approvals true}
             state (atom ready)]
@@ -748,8 +748,8 @@
             (when (= :github adapter)
               (testing "a later change request on the same head requires a fresh approval"
                 (swap! state assoc :extra-reviews [{:id 89 :user {:id 1}
-                                                  :state "CHANGES_REQUESTED" :commit_id merge-head
-                                                  :submitted_at "2026-12-11T12:01:00Z"}])
+                                                    :state "CHANGES_REQUESTED" :commit_id merge-head
+                                                    :submitted_at "2026-12-11T12:01:00Z"}])
                 (let [start (count @(:requests srv))
                       result (approve "--keep-threads")
                       writes (filter remote-write? (drop start @(:requests srv)))]
@@ -857,8 +857,8 @@
     (cond
       (= [uri method] ["/api/v4/users" :get])
       [200 (into [] (keep (fn [[id username]]
-                           (when (= (str "username=" username) (str/lower-case query))
-                             {:id id :username username}))) mr-users)]
+                            (when (= (str "username=" username) (str/lower-case query))
+                              {:id id :username username}))) mr-users)]
 
       (= [uri method] ["/api/v3/users/some-org" :get])
       [200 {:id 31 :login "some-org" :type "Organization"}]
@@ -1176,7 +1176,7 @@
 
 (deftest mr-wait-for-checks
   (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
-                                   [:github "owner/repo/pull/12" "/api/v3"]]]
+                                  [:github "owner/repo/pull/12" "/api/v3"]]]
     (tu/with-isolated-config
       (let [rounds (atom [])
             clock (atom 0)

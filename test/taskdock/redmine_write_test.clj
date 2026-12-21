@@ -20,7 +20,7 @@
     (cond
       (#{"/projects/proj.json" "/projects/7.json"} uri)
       [200 {:project (cond-> {:id 7 :identifier "proj"
-                             :trackers [{:id 4 :name "Bug"} {:id 6 :name "Feature"}]}
+                              :trackers [{:id 4 :name "Bug"} {:id 6 :name "Feature"}]}
                        (str/includes? (get (tu/query-params query) "include" "") "issue_custom_fields")
                        (assoc :issue_custom_fields (mapv #(select-keys % [:id :name]) custom-fields)))}]
 
@@ -32,7 +32,7 @@
 
       (= uri "/issues/43.json")
       [200 {:issue (cond-> (assoc (:created @state) :id 43)
-                       (:ignore-fields? @state) (dissoc :custom_fields))}]
+                     (:ignore-fields? @state) (dissoc :custom_fields))}]
 
       (= uri "/issue_statuses.json")
       [200 {:issue_statuses statuses}]
@@ -98,9 +98,9 @@
           approval ["--approved" "write to the test project"]]
       (tu/with-fake-server [srv #(handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
-                                                 :create {:project "proj" :type "Bug"}
-                                                 :statuses {"wip" "In Progress"}
-                                                 :users {"reviewer" "bob"}}}})
+                                                   :create {:project "proj" :type "Bug"}
+                                                   :statuses {"wip" "In Progress"}
+                                                   :users {"reviewer" "bob"}}}})
               draft (fn [op & args] (run-ticket root ["draft" op] args))
               apply! (fn [op & args] (apply run-ticket root [op] args approval))
               write-count #(count (filter (comp #{:post :put} :method) @(:requests srv)))]
@@ -174,14 +174,14 @@
               (is (= 1 (count (:edits @state))))))
           (testing "edit: a title alone leaves the description"
             (is (= 0 (:exit (apply! "edit" "#42" "--title" "Third"))))
-           (is (= {:subject "Third"} (last (:edits @state))))))))))
+            (is (= {:subject "Third"} (last (:edits @state))))))))))
 
 (deftest redmine-custom-field-writes
   (tu/with-isolated-config
     (let [state (atom {:status-id 1 :field-values {11 "preview"}})]
       (tu/with-fake-server [srv #(handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
-                                                  :create {:project "proj" :type "Bug"}}}})
+                                                   :create {:project "proj" :type "Bug"}}}})
               draft (fn [op & args] (run-ticket root ["draft" op] args))
               apply! (fn [op & args]
                        (run-ticket root [op] args "--approved" "write to the test project"))
@@ -255,4 +255,4 @@
               (is (str/includes? (:err r) "read-back did not show the status write")))
             (is (= 4 (:exit (apply! "set" "#42" "11" ""))))
             (is (= 4 (:exit (apply! "create" "--title" "Ignored field" "--text" "Description"
-                                     "--field" "11=stable"))))))))))
+                                    "--field" "11=stable"))))))))))

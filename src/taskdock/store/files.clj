@@ -306,11 +306,11 @@
   disagree; `doctor` explains how."
   ([ws id text] (create-item! ws id text :open))
   ([ws id text state]
-  (let [p (fs/path (state-dir ws state) (str id ".md"))]
-    (fsx/ensure-dir! (fs/parent p))
-    (when (fs/exists? p) (u/fail! u/exit-manual (str p " exists; ids/" id " was missing. Run taskdock doctor.")))
-    (fsx/atomic-write! p text)
-    (load-entry ws {:path p :state state :file-id id}))))
+   (let [p (fs/path (state-dir ws state) (str id ".md"))]
+     (fsx/ensure-dir! (fs/parent p))
+     (when (fs/exists? p) (u/fail! u/exit-manual (str p " exists; ids/" id " was missing. Run taskdock doctor.")))
+     (fsx/atomic-write! p text)
+     (load-entry ws {:path p :state state :file-id id}))))
 
 (defn phase-value
   "A `Phase:` value: `phase, YYYY-MM-DD HH:MM[: note]`."

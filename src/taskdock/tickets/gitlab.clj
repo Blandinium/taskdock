@@ -106,7 +106,7 @@
         after (some #(when (= (ci %) (ci (resolve-alias (:statuses cfg) target))) %) targets)]
     (when-not after
       (u/fail! u/exit-error (str "unknown GitLab status: " target
-                                ". Available statuses: " (str/join ", " targets))))
+                                 ". Available statuses: " (str/join ", " targets))))
     (let [label? (not (#{"open" "closed"} after))
           state (if (= "closed" after) "closed" "opened")
           current-labels (status-labels cfg (:labels issue))
@@ -140,8 +140,8 @@
                           (paged c "/users" {"search" target})))]
     (when-not (= 1 (count matches))
       (u/fail! u/exit-error (str "expected one GitLab user for " target ". Matches: "
-                                (or (not-empty (str/join ", " (take 10 (map :username matches))))
-                                    "none"))))
+                                 (or (not-empty (str/join ", " (take 10 (map :username matches))))
+                                     "none"))))
     (first matches)))
 
 (defn- assignee-plan [cfg c issue target]

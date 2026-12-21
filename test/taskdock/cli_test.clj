@@ -440,7 +440,7 @@
         (let [cfile (str (fs/path root "config.edn"))
               before (slurp agents-path)]
           (spit cfile (pr-str (assoc (read-string (slurp cfile))
-                                   :done-at :mr-merged :user {:by "alice"})))
+                                     :done-at :mr-merged :user {:by "alice"})))
           (let [doc (run-cli "doctor" "--root" root)]
             (is (zero? (:exit doc)) "warning only, not error")
             (is (str/includes? (:out doc) "warn: AGENTS.md differs"))

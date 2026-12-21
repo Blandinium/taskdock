@@ -1046,7 +1046,7 @@
                    (let [;; Waiters show under the lock they want. A read-only view may
                          ;; delete stale queue entries.
                          locks (queue/with-waiters (lock/list-locks (locks-dir ws))
-                                                   (queue/live-entries! (locks-dir ws)))
+                                 (queue/live-entries! (locks-dir ws)))
                          ;; Several workspaces may share one locks folder: in a multi-workspace
                          ;; view each lock shows once, under the workspace that took it.
                          locks (if all? (filter #(or (nil? (:workspace %)) (= (:workspace %) (:name ws))) locks) locks)]
@@ -1156,8 +1156,8 @@
       (let [rows (second (first per))]
         {:text (str/join "\n" (lines-of rows)) :data rows})
       {:text (str/join "\n\n" (for [[g rows] per]
-                                  (str/join "\n" (cons (group-header (map (comp :name :ws) g) (str (locks-dir (:ws (first g)))))
-                                                        (lines-of rows)))))
+                                (str/join "\n" (cons (group-header (map (comp :name :ws) g) (str (locks-dir (:ws (first g)))))
+                                                     (lines-of rows)))))
        :data (vec (for [[g rows] per r rows] (assoc r :locks-dir (str (locks-dir (:ws (first g)))))))})))
 
 (defn lock-list
@@ -1172,7 +1172,7 @@
                                                          (:age %) (or (:holder %) "?") (or (:why %) "-")
                                                          (if (:stale %) "STALE?" ""))
                                                 rows)
-                                          (mapv :waiters rows))))))
+                         (mapv :waiters rows))))))
 
 (defn- resource-rows
   "Every resource the group's workspaces know (their own lists and the folder's shared one):
@@ -1326,7 +1326,7 @@
         locks (group-by :holder (mapcat lock/list-locks dirs))
         queued (group-by :by (mapcat queue/live-entries! dirs))
         items (group-by :claimed-by (mapcat (fn [w] (filter #(= :in-progress (:state %))
-                                                             (files/load-all w)))
+                                                            (files/load-all w)))
                                             wss))
         recorded (into {} (map (juxt :id identity) (session/all-sessions)))
         holds? #(or (seq (locks %)) (seq (queued %)) (seq (items %)))

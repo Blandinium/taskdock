@@ -169,7 +169,7 @@
                      baseRepository { deleteBranchOnMerge }
                      reviewDecision mergeStateStatus
                      baseRef { refUpdateRule { requiredApprovingReviewCount } } "
-                     reviews-fields)]
+                    reviews-fields)]
     (when-let [pr (pr-page c parsed fields nil)]
       (let [reviews (collect-pages (:latestOpinionatedReviews pr)
                                    #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))
@@ -371,7 +371,7 @@
   (let [body (cond-> (assoc (select-keys fields [:title :draft]) :head source :base target)
                (contains? fields :text) (assoc :body (:text fields)))
         pr (http/json! c {:method :post :path (pull-path repo nil)
-                         :body body :omit-error-detail? true})
+                          :body body :omit-error-detail? true})
         repo (get-in pr [:base :repo :full_name] repo)
         num (:number pr)
         receipt {:ref (str repo "/pull/" num) :url (:html_url pr)}
@@ -440,11 +440,11 @@
   "Submit a review immediately using GitHub's review event."
   [c parsed event text sha comments]
   (select-keys (http/json! c {:method :post :path (review-path parsed)
-                            :body (cond-> {:event event}
-                                    text (assoc :body text)
-                                    sha (assoc :commit_id sha)
-                                    (seq comments) (assoc :comments comments))
-                            :omit-error-detail? true}) [:id]))
+                              :body (cond-> {:event event}
+                                      text (assoc :body text)
+                                      sha (assoc :commit_id sha)
+                                      (seq comments) (assoc :comments comments))
+                              :omit-error-detail? true}) [:id]))
 
 (defn- check-head!
   "Reject a changed head before showing or posting pins."
@@ -476,8 +476,8 @@
     (if (= :review op)
       (submit-review! c parsed event text sha comments)
       (select-keys (http/json! c {:method :post :path (str (pull-path repo num) "/comments")
-                                 :body (assoc (first comments) :commit_id sha)
-                                 :omit-error-detail? true}) [:id]))))
+                                  :body (assoc (first comments) :commit_id sha)
+                                  :omit-error-detail? true}) [:id]))))
 
 (defn- verify-inline
   "Compare the submitted pins, using original coordinates if a push moved the diff."
@@ -537,12 +537,12 @@
     :note (if (seq comments)
             (write-inline! c parsed plan)
             (select-keys (http/json! c {:method :post
-                                       :path (str "/repos/" repo "/issues/" num "/comments")
-                                       :body {:body text} :omit-error-detail? true})
+                                        :path (str "/repos/" repo "/issues/" num "/comments")
+                                        :body {:body text} :omit-error-detail? true})
                          [:id]))
     :reply (mutation-id! c "addPullRequestReviewThreadReply"
-                             "AddPullRequestReviewThreadReplyInput" :comment
-                             {:pullRequestReviewThreadId thread :body text})
+                         "AddPullRequestReviewThreadReplyInput" :comment
+                         {:pullRequestReviewThreadId thread :body text})
     :review (if (seq comments)
               (write-inline! c parsed plan)
               (submit-review! c parsed event text nil nil))
@@ -568,8 +568,8 @@
                    (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
                  (submit-review! c parsed "APPROVE" nil sha nil)))
     :resolve (let [[mutation input] (if after
-                                     ["resolveReviewThread" "ResolveReviewThreadInput"]
-                                     ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
+                                      ["resolveReviewThread" "ResolveReviewThreadInput"]
+                                      ["unresolveReviewThread" "UnresolveReviewThreadInput"])]
                (mutation-id! c mutation input :thread {:threadId thread}))))
 
 (defn adapter
@@ -585,16 +585,16 @@
                       (verify-inline @c (parse-ref ref) plan id))
      :mr-fields (fn [ref]
                   (fetch ref #(when-let [pr (rest-pull @c %)]
-                                 (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
-                                        :source (get-in pr [:head :ref])
-                                        :target (get-in pr [:base :ref])
-                                        :assignees (mapv :login (:assignees pr))
-                                        :reviewers (mapv :login (:requested_reviewers pr))))))
+                                (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
+                                       :source (get-in pr [:head :ref])
+                                       :target (get-in pr [:base :ref])
+                                       :assignees (mapv :login (:assignees pr))
+                                       :reviewers (mapv :login (:requested_reviewers pr))))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :mr-show (fn [ref] (fetch ref #(when-let [pr (detail @c %)]
-                                    (into pr (show-people @c %)))))
+                                      (into pr (show-people @c %)))))
      :own-approval (fn [ref sha]
                      (fetch ref #(let [reviews (own-reviews @c %)
                                        latest (->> reviews
@@ -624,11 +624,11 @@
                           (empty? (own-approvals @c parsed))
                           (when id
                             (let [review (http/json! @c {:path (str (review-path parsed) "/" id)
-                                                        :omit-error-detail? true})]
+                                                         :omit-error-detail? true})]
                               (and (= id (:id review))
                                    (or (nil? sha) (= sha (:commit_id review)))
                                    (= (case event "COMMENT" "COMMENTED"
-                                                  "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVED")
+                                            "REQUEST_CHANGES" "CHANGES_REQUESTED" "APPROVED")
                                       (:state review))
                                    (or (nil? text)
                                        (= (str/replace text #"\r\n?" "\n")
@@ -639,5 +639,5 @@
                     (mapv (fn [it] (let [t (tg/->ticket it)]
                                      {:ref (:id t) :state :opened :title (:title it) :url (:html_url it)
                                       :draft (boolean (:draft it)) :updated (:updated_at it)}))
-                           (tg/search-issues @c "is:pr is:open author:@me")))
+                          (tg/search-issues @c "is:pr is:open author:@me")))
      :my-review-mrs (fn [] (my-review-mrs @c))}))

@@ -34,12 +34,12 @@
             (or (some (fn [{:keys [old-path new-path patch]}]
                         (when (= file (if line new-path old-path))
                           (when-let [pin (some (fn [pin]
-                                                (when (if line
-                                                        (and (= line (:line pin))
-                                                             (or (nil? old-line) (= old-line (:old-line pin))))
-                                                        (= old-line (:old-line pin)))
-                                                  pin))
-                                                (lines patch))]
+                                                 (when (if line
+                                                         (and (= line (:line pin))
+                                                              (or (nil? old-line) (= old-line (:old-line pin))))
+                                                         (= old-line (:old-line pin)))
+                                                   pin))
+                                               (lines patch))]
                             (when (and (nil? line) (:line pin))
                               (u/fail! u/exit-error
                                        (str (location comment) " is a context line; use --line " (:line pin)

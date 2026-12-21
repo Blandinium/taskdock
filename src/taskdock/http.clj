@@ -59,7 +59,7 @@
   "The value of a Basic Authorization header."
   [user pass]
   (str "Basic " (.encodeToString (java.util.Base64/getEncoder)
-                                  (.getBytes (str user ":" pass) "UTF-8"))))
+                                 (.getBytes (str user ":" pass) "UTF-8"))))
 
 ;; ------------------------------------------------------------- client
 
@@ -156,8 +156,8 @@
               (*recorder* {:client-name (:name c) :method method :url (str (:uri resp)) :status status :body b}))
             ;; :request holds the auth headers: drop it, so no caller can print it.
             (assoc (dissoc resp :request) :body (if (and (str/includes? ct "json") (not (str/blank? (str b))))
-                                (json/parse-string b true)
-                                b)))
+                                                  (json/parse-string b true)
+                                                  b)))
 
           :else
           (u/fail! u/exit-error

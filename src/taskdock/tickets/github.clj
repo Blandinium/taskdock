@@ -149,7 +149,7 @@
         next-users (case (fold user)
                      "none" []
                      "me" (if-let [me (login c)] [me]
-                            (u/fail! u/exit-error "GitHub did not return the token's login"))
+                                  (u/fail! u/exit-error "GitHub did not return the token's login"))
                      [user])
         current (assignees issue)
         noop? (= (mapv fold current) (mapv fold next-users))]
@@ -217,7 +217,7 @@
       (cond-> (assoc req :project repo :labels (vec (or labels (get-in cfg [:create :labels]))))
         (:parent req) (merge (plan-parent c repo (:parent req)))))
     (let [{:keys [repo num] :as parsed} (or (parse-ref (:repo cfg) ref)
-                                          (u/fail! u/exit-error (str "Invalid GitHub issue ref: " ref)))
+                                            (u/fail! u/exit-error (str "Invalid GitHub issue ref: " ref)))
           issue (http/json! c {:path (issue-path parsed)})]
       ;; GitHub exposes PRs through the issues API too. Ticket writes only target issues.
       (when (:pull_request issue)
@@ -232,7 +232,7 @@
 (defn- apply-write [c {:keys [op ref project title text labels issue body github-parent]}]
   (case op
     :create (let [created (http/json! c {:method :post :path (str "/repos/" project "/issues")
-                                        :body {:title title :body text :labels labels}})
+                                         :body {:title title :body text :labels labels}})
                   ;; A sub-issue is linked by the issue's id, not its number. The issue exists
                   ;; by now, so an error must not hide its ref: verify-write reports it.
                   parent-error (when github-parent
@@ -245,13 +245,13 @@
               {:ref (str project "#" (:number created)) :url (:html_url created)
                :github-id (:id created) :parent-error parent-error})
     :note (let [comment (http/json! c {:method :post :path (str (issue-path issue) "/comments")
-                                      :body {:body text}})]
+                                       :body {:body text}})]
             {:ref ref :comment-id (:id comment)})
     (do (http/json! c {:method :patch :path (issue-path issue) :body body})
         {:ref ref})))
 
 (defn- verify-write [c {:keys [op title text labels after body expected-state expected-reason
-                              managed-labels expected-labels parent github-parent]}
+                               managed-labels expected-labels parent github-parent]}
                      {:keys [ref comment-id github-id parent-error]}]
   (when parent-error
     (u/fail! u/exit-manual (str ref " was created, but making it a sub-issue of " parent

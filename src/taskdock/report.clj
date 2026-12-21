@@ -46,8 +46,8 @@
   "Format dependencies with their phase when available, falling back to their state."
   [ws]
   (str/join ", " (map (fn [{:keys [id state phase]}]
-                       (str id " (" (or phase (state-name state) "unknown") ")"))
-                     ws)))
+                        (str id " (" (or phase (state-name state) "unknown") ")"))
+                      ws)))
 
 ;; ------------------------------------------------------------- list
 
@@ -190,27 +190,27 @@
   [k rows]
   (case k
     :needs-you (with-notes (mapv (juxt :id :phase :age :by :title) rows)
-                           (mapv progress-notes rows))
+                 (mapv progress-notes rows))
     :in-progress (with-notes (mapv (juxt :id :phase :age :by :title) rows)
-                             (mapv progress-notes rows))
+                   (mapv progress-notes rows))
     :ready (with-notes (mapv (juxt :id :title) rows)
-                       (mapv #(cond-> []
-                                (:needs %) (conj (str "needs you: " (one-line (:needs %))))
-                                (seq (:resources %)) (conj (str "resources: " (str/join ", " (:resources %)))))
-                             rows))
+             (mapv #(cond-> []
+                      (:needs %) (conj (str "needs you: " (one-line (:needs %))))
+                      (seq (:resources %)) (conj (str "resources: " (str/join ", " (:resources %)))))
+                   rows))
     :waiting (with-notes (mapv (juxt :id :title) rows)
-                         (mapv progress-notes rows))
+               (mapv progress-notes rows))
     :blocked (with-notes (mapv (juxt :id :title) rows)
-                         (mapv #(cond-> []
-                                  (:blocked-by %) (conj (:blocked-by %))
-                                  (seq (:mrs %)) (conj (str "MRs: " (str/join ", " (map (fn [m] (str (:ref m) " " (:state m))) (:mrs %)))
-                                                            (when (:unblocked? %) "             <-- UNBLOCKED?")))
-                                  (and (:unblocked? %) (empty? (:mrs %))) (conj "<-- UNBLOCKED?"))
-                               rows))
+               (mapv #(cond-> []
+                        (:blocked-by %) (conj (:blocked-by %))
+                        (seq (:mrs %)) (conj (str "MRs: " (str/join ", " (map (fn [m] (str (:ref m) " " (:state m))) (:mrs %)))
+                                                  (when (:unblocked? %) "             <-- UNBLOCKED?")))
+                        (and (:unblocked? %) (empty? (:mrs %))) (conj "<-- UNBLOCKED?"))
+                     rows))
     :locks (with-notes (mapv #(vector (:name %) (or (:item %) "-") (:age %) (or (:holder %) "?")
                                       (if (:title %) (str "(" (:title %) ")") (or (:why %) "")))
                              rows)
-                       (mapv #(or (:waiters %) []) rows))))
+             (mapv #(or (:waiters %) []) rows))))
 
 (defn status-text
   "The status screen. only: a section key, or nil for all."

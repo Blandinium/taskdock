@@ -249,8 +249,8 @@
   (str "### " id " - " title "\n"
        "\n"
        (str/join "" (map (fn [[n v]] (if (vector? v)
-                                        (str "- **" n ":**\n" (str/join "" (map #(str "  - " % "\n") v)))
-                                        (str (field-line n v) "\n"))) fields))
+                                       (str "- **" n ":**\n" (str/join "" (map #(str "  - " % "\n") v)))
+                                       (str (field-line n v) "\n"))) fields))
        "\n"
        "**Prompt:**\n"
        "\n"

@@ -53,7 +53,7 @@
       ;; children of each folder, so the queue folder is passed on its own.
       :linux (when (fs/which "inotifywait")
                {:cmd (into ["inotifywait" "-e" (if arrivals? "delete,moved_from,create,moved_to" "delete,moved_from")
-                             "-t" (str secs)] dirs)
+                            "-t" (str secs)] dirs)
                 :armed-line #"Watches established"})
       :macos (when (fs/which "fswatch")
                ;; -1: exit after the first batch of events. fswatch has no timeout flag; the
@@ -61,7 +61,7 @@
                ;; release in the moment before the watch is live can be missed; the safety wake
                ;; bounds that.
                {:cmd (into (cond-> ["fswatch" "-1" "--latency" "0.1" "--event" "Removed" "--event" "Renamed"]
-                               arrivals? (into ["--event" "Created" "--event" "MovedTo"])) dirs)
+                             arrivals? (into ["--event" "Created" "--event" "MovedTo"])) dirs)
                 :armed-line nil})
       :windows (when-let [ps (or (fs/which "pwsh") (fs/which "powershell"))]
                  {:cmd [(str ps) "-NoProfile" "-NonInteractive" "-Command" ps-script]

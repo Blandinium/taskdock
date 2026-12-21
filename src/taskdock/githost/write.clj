@@ -46,7 +46,7 @@
     :text (let [normalize (or (:normalize-text adapter) #(str/replace % #"\r\n?" "\n"))]
             (= (normalize (or a "")) (normalize (or b ""))))
     (:assignees :reviewers) (= (into #{} (map str/lower-case) a)
-                              (into #{} (map str/lower-case) b))
+                               (into #{} (map str/lower-case) b))
     (= a b)))
 
 (defn- people-plan
@@ -210,7 +210,7 @@
       (assoc (dissoc plan :sha) :unapprove true :noop? (not approved?))
       (let [threads (when-not keep-threads (open-thread-ids adapter ref))]
         (cond-> (assoc plan :unapprove false :already-approved approved-head?
-                      :noop? (and approved-head? (empty? threads)))
+                       :noop? (and approved-head? (empty? threads)))
           (some? threads) (assoc :threads threads))))))
 
 (defn- review-plan!
@@ -260,9 +260,9 @@
                                             (or checks "unknown")))
       (not approved?) (u/fail! u/exit-error "required approvals are missing or could not be confirmed")
       (not ready?) (u/fail! u/exit-error (str "the host has not confirmed merge readiness: "
-                                             (or readiness-status mergeability "unknown")
-                                             (when (= "UNKNOWN" readiness-status)
-                                               ". Retry shortly.")))
+                                              (or readiness-status mergeability "unknown")
+                                              (when (= "UNKNOWN" readiness-status)
+                                                ". Retry shortly.")))
       (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
     (require-reviewed-head! expected sha "merging")
     ;; Every refusal above has passed: keep the values checked, so the draft can show them.
@@ -392,15 +392,15 @@
     (lookups/forget-mr! env ref)
     (try
       (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id it) :ref ref
-                               :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
-                                                                        :event :unapprove :sha :method
-                                                                        :squash :delete-source-branch])
-                                                      (select-keys receipt [:note-only :dismissed]))
-                                         partial? (assoc :partial true)
-                                         (seq comments) (assoc :lines (mapv #(select-keys % [:file :line :old-line]) comments))
-                                         (seq changed) (assoc :fields (sort (keys changed))))
-                               :gate gate :basis basis
-                               :approval (when (= basis :approval) approved)})
+                                :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
+                                                                          :event :unapprove :sha :method
+                                                                          :squash :delete-source-branch])
+                                                       (select-keys receipt [:note-only :dismissed]))
+                                          partial? (assoc :partial true)
+                                          (seq comments) (assoc :lines (mapv #(select-keys % [:file :line :old-line]) comments))
+                                          (seq changed) (assoc :fields (sort (keys changed))))
+                                :gate gate :basis basis
+                                :approval (when (= basis :approval) approved)})
       (catch Exception e
         (u/fail! u/exit-error (str "MR write was made, but writes.log could not be updated: "
                                    (ex-message e)))))
@@ -432,7 +432,7 @@
         (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
       (when review-error
         (u/fail! u/exit-error (str ref (if (seq comments) " review" (str " comment " id))
-                                  " posted, but requesting changes failed: " review-error)))
+                                   " posted, but requesting changes failed: " review-error)))
       (when people-error
         (u/fail! u/exit-error
                  (str ref (if (= :open op) " opened, but " ": ") people-error
@@ -534,12 +534,12 @@
                     :when text]
               (validate text)))
         required (when-not (:noop? plan) [(cond approval? :approve-mr
-                                               fields? :open-mr
-                                               (= :merge op) :merge
-                                               :else :mr-comment)])
+                                                fields? :open-mr
+                                                (= :merge op) :merge
+                                                :else :mr-comment)])
         checks (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved)]
     (cond
       (and approval? apply? (not (:noop? plan))) (approve-and-resolve! env by it
-                                                   [{:gate :approve-mr :basis :human :granted true}] plan)
+                                                                       [{:gate :approve-mr :basis :human :granted true}] plan)
       (and apply? (not (:noop? plan))) (apply-plan! env by it approved checks plan)
       :else (draft plan checks))))

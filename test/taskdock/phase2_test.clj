@@ -479,9 +479,9 @@
       (fs/create-dirs q)
       ;; A live waiter (this process) and a stale one (a pid that is not running).
       (spit (str (fs/path q "1-w-1.edn")) (pr-str {:resources ["staging-1"] :by "w-1" :host (u/hostname) :pid (u/pid)
-                                                      :pid-ns (u/pid-namespace)}))
+                                                   :pid-ns (u/pid-namespace)}))
       (spit (str (fs/path q "2-w-2.edn")) (pr-str {:resources ["staging-1"] :by "w-2" :host (u/hostname) :pid 999999999
-                                                      :pid-ns (u/pid-namespace)}))
+                                                   :pid-ns (u/pid-namespace)}))
       (is (str/includes? (:out (run-cli "doctor" "--root" root)) "stale queue entry"))
       (is (re-find #"staging-1\s+held.*1 waiting" (:out (run-cli "resources" "--root" root))))
       (is (= ["1-w-1.edn"] (tu/queue-files (fs/path root "locks"))) "the stale entry is gone")
@@ -507,7 +507,6 @@
       (is (= ["waiting: T5 bob-1"]
              (map #(str/replace % #" \(since.*" "")
                   (:waiters (first (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)))))))))
-
 
 (defn- write-entry!
   "A queue entry for staging-1 by w-<n> on this host with a pid that is not running here."

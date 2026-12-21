@@ -34,7 +34,7 @@
       (= "/rest/api/3/search/jql" uri)
       (let [jql (get-in r [:json :jql])
             ks (if-let [[_ in] (re-find #"key in \(([^)]*)\)" jql)] (map #(str/replace % "\"" "") (str/split in #","))
-                 (sort (keys jira-issues)))]
+                       (sort (keys jira-issues)))]
         [200 {:issues (vec (keep jira-issues ks)) :isLast true}])
 
       (str/starts-with? uri "/api/v4/projects/")
@@ -386,9 +386,9 @@
                 (is (str/includes? (:err r) (str "--related-item " a ": no item can name itself")) (:err r)))
               (let [r (run-cli "link" "--root" root a "--related-item" (str "OPS1," a))]
                 (is (= 1 (:exit r)) "also in a comma list")))
-              (let [r (run-cli "link" "--root" root a)]
-                (is (= 1 (:exit r)))
-                (is (str/includes? (:err r) "--related-item ID or --related TEXT") (:err r)))))))))
+            (let [r (run-cli "link" "--root" root a)]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "--related-item ID or --related TEXT") (:err r)))))))))
 
 (deftest add-and-link-keep-refs-they-cannot-check
   (doseq [cmd [:add :link]]

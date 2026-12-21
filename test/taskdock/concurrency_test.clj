@@ -280,9 +280,9 @@
                          "waits on OPS1 (open), OPS2 (open)"))
       (is (zero? (:exit (run-cli "claim" done-id "--root" ops "--by" "worker-1"))))
       (is (zero? (:exit (run-cli "await-approval" done-id "--root" ops "--by" "worker-1"
-                                "--note" "review"))))
+                                 "--note" "review"))))
       (is (zero? (:exit (run-cli "block" drop-id "--root" ops "--by" "worker-1"
-                                "--reason" "review"))))
+                                 "--reason" "review"))))
       (let [r (tu/result (start))]
         (is (= 2 (:exit r)))
         (is (str/includes? (:err r) "waits on OPS1 (in-progress), OPS2 (blocked)")))

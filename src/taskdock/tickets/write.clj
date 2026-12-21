@@ -103,13 +103,13 @@
         (u/fail! u/exit-error "give --project or configure a default ticket project"))
       (when (and type (#{:github :gitlab} (:adapter tcfg)))
         (u/fail! u/exit-error "--type is unavailable for this ticket system"))
-       (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
+      (cond-> {:op op :title (cmd/opt! ctx :title) :project project :type type
                :labels (or (not-empty (u/split-lists (:label opts))) (vec labels))
                :text (if (seq mentions)
                        (str text "\n\nRelated: " (str/join ", " mentions))
                        text)}
-         (seq (:field opts)) (merge (custom-field-args tcfg (:field opts)))
-         components (assoc :components components)
+        (seq (:field opts)) (merge (custom-field-args tcfg (:field opts)))
+        components (assoc :components components)
         (contains? opts :parent) (assoc :parent (tickets/check-ref! tcfg (str/trim (cmd/opt! ctx :parent))))
         (seq (:link opts)) (assoc :links (mapv #(parse-link! tcfg %) (u/split-lists (:link opts))))
         (contains? opts :priority) (assoc :priority (str/trim (cmd/opt! ctx :priority)))
@@ -122,8 +122,8 @@
                             (cond-> {}
                               title (assoc :new-title (cmd/opt! ctx :title))
                               (or text text-file) (assoc :text (writes/text-input! ctx)))))
-       (= :status op) (merge {:target (cmd/arg! ctx 1 "STATUS")}
-                             (custom-field-args tcfg (get-in ctx [:opts :field])))
+      (= :status op) (merge {:target (cmd/arg! ctx 1 "STATUS")}
+                            (custom-field-args tcfg (get-in ctx [:opts :field])))
       (= :assign op) (assoc :target (cmd/arg! ctx 1 "USER"))
       (= :set op) (merge (set-request ctx tcfg))
       (= :link op) (assoc :links [(parse-link! tcfg (cmd/arg! ctx 1 "TYPE:REF"))]))))
@@ -182,7 +182,7 @@
                                           (assoc :custom-fields (mapv #(select-keys % [:id :name])
                                                                       (:custom-fields plan))))
                                 :gate gate :basis basis
-                               :approval (when (= basis :approval) approved)})
+                                :approval (when (= basis :approval) approved)})
       (catch Exception e
         (u/fail! u/exit-error (str "ticket write was made, but writes.log could not be updated: "
                                    (ex-message e)))))
@@ -217,8 +217,8 @@
        (when parent (str "\nParent: " parent (when parent-title (str " " parent-title))))
        (when priority (str "\nPriority: " priority))
        (when (contains? plan :assignee) (str "\nAssignee: " (display (or assignee-display assignee))))
-        (when (seq links) (str "\nLinks:\n" (str/join "\n" (map #(str "- " (link-line %)) links))))
-        (custom-field-lines plan)
+       (when (seq links) (str "\nLinks:\n" (str/join "\n" (map #(str "- " (link-line %)) links))))
+       (custom-field-lines plan)
        (when (seq duplicates)
          (str "\nOpen tickets with the same title (the write refuses unless --allow-duplicate):\n"
               (str/join "\n" (map (fn [{:keys [id title status]}]
@@ -241,16 +241,16 @@
                                       (str "\nCurrent description:\n" (display (not-empty (:before-text plan)))
                                            "\nNew description:\n" (:after-text plan))
                                       "\nDescription: unchanged"))
-                   (= op :set) (if field
-                                 (str target "\n" (field-label field) ": " (display before)
-                                      " -> " (display after))
-                                 target)
+                  (= op :set) (if field
+                                (str target "\n" (field-label field) ": " (display before)
+                                     " -> " (display after))
+                                target)
                   (= op :link) (str target "\nLink: " (str/join "\nLink: " (map link-line links)))
                   :else (str target "\n" (if (= op :status) "Status" "Assignee")
                              ": " (display before) " -> " (display after)))]
-     {:text (str (when-not noop? "Draft\n") details
-                 (when (and (not noop?) (not= op :create)) (custom-field-lines plan))
-                 (apply str (map #(str "\nWarning: " %) (:warnings plan)))
+    {:text (str (when-not noop? "Draft\n") details
+                (when (and (not noop?) (not= op :create)) (custom-field-lines plan))
+                (apply str (map #(str "\nWarning: " %) (:warnings plan)))
                 (when follow-up (str "\nComment:\n" (:text follow-up)))
                 (when (seq checks)
                   (str "\nGates:\n"
@@ -264,7 +264,7 @@
             (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display
-                                    :links :duplicates :field :custom-fields :warnings])
+                                   :links :duplicates :field :custom-fields :warnings])
                   plans)
             :gates checks}}))
 

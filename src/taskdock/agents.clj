@@ -136,25 +136,25 @@
                                reg))
         where (get-in facts [k :global])]
     (str ;; Setup for the user comes first, so it is not taken for part of the lines to paste.
-         (when-let [setup (get-in facts [k :setup])] (str "First, once: " setup "\nThen add"))
-         (if (get-in facts [k :setup]) " these lines to " "Add these lines to ")
-         (if where (str "`" where "`, which " (get-in facts [k :title]) " reads in every project")
-             (str "the global instructions of " agent))
-         ":\n\n"
-         "## taskdock\n\n"
-         "I use taskdock, a todo queue shared by parallel agent sessions. My workspaces:\n\n"
-         (if (seq reg)
-           (str/join "\n" (map (fn [[n p]] (str "- " n ": " p " (ids like " (prefixes n) "12)")) reg))
-           (str "- " (if ws (str (:name ws) ": " (:root ws)) "(none registered yet: taskdock init DIR --name NAME)")))
-         "\n\n"
-         "When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace "
-         "first and follow it. Also read RULES.md in that workspace if it exists. "
-         "An id picks its workspace (`taskdock show OPS7`); otherwise pass "
-         "`--workspace NAME`.\n"
-         "- Your --by: " (by-text k) ". Never use another session's id.\n"
-         "- Wait for locks: " (if a (wait-text k a) "see the table in the workspace AGENTS.md") ".\n"
-         "- When you have nothing in progress, and after an error: `taskdock session end --by <id>`. "
-         "Waiting for an answer or an approval is not stopping.\n")))
+     (when-let [setup (get-in facts [k :setup])] (str "First, once: " setup "\nThen add"))
+     (if (get-in facts [k :setup]) " these lines to " "Add these lines to ")
+     (if where (str "`" where "`, which " (get-in facts [k :title]) " reads in every project")
+         (str "the global instructions of " agent))
+     ":\n\n"
+     "## taskdock\n\n"
+     "I use taskdock, a todo queue shared by parallel agent sessions. My workspaces:\n\n"
+     (if (seq reg)
+       (str/join "\n" (map (fn [[n p]] (str "- " n ": " p " (ids like " (prefixes n) "12)")) reg))
+       (str "- " (if ws (str (:name ws) ": " (:root ws)) "(none registered yet: taskdock init DIR --name NAME)")))
+     "\n\n"
+     "When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace "
+     "first and follow it. Also read RULES.md in that workspace if it exists. "
+     "An id picks its workspace (`taskdock show OPS7`); otherwise pass "
+     "`--workspace NAME`.\n"
+     "- Your --by: " (by-text k) ". Never use another session's id.\n"
+     "- Wait for locks: " (if a (wait-text k a) "see the table in the workspace AGENTS.md") ".\n"
+     "- When you have nothing in progress, and after an error: `taskdock session end --by <id>`. "
+     "Waiting for an answer or an approval is not stopping.\n")))
 
 ;; ------------------------------------------------------------- spawn
 

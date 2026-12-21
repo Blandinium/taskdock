@@ -186,7 +186,7 @@
           pf (str (fs/path (fs/parent root) "p.txt"))
           _ (spit pf "prompt")
           add (fn [t & refs] (-> (apply run-cli "add" "--root" root "--title" t "--prompt-file" pf refs) :out str/trim
-                              fs/file-name str (str/replace #"\.md$" "")))
+                                 fs/file-name str (str/replace #"\.md$" "")))
           a1 (add "Fix login" "--ticket" (ref i1) "--mr" (str "server!" m-merged))
           a2 (add "Speed up" "--mr" (str "server!" m-open))]
       (check! "cli refs"
@@ -234,18 +234,18 @@
                                :status-labels ["in progress" "blocked"]}}))
       (binding [http/*recorder* (when dir record!)]
         (when-let [ref (check! "ticket create"
-                              #(let [out (run! "create" "--title" "Write check" "--text" "Temporary issue.")
-                                     ref (re-find #"grp/app#\d+" out)]
-                                 (expect! ref out)
-                                 (println "      created" (str/trim out))
-                                 ref))]
+                               #(let [out (run! "create" "--title" "Write check" "--text" "Temporary issue.")
+                                      ref (re-find #"grp/app#\d+" out)]
+                                  (expect! ref out)
+                                  (println "      created" (str/trim out))
+                                  ref))]
           (check! "ticket note" #(expect! (str/includes? (run! "note" ref "--text" "A *plain* note")
-                                                       "#note_")
-                                         "no note URL"))
+                                                         "#note_")
+                                          "no note URL"))
           (check! "ticket edit" #(expect! (str/includes? (run! "edit" ref "--title" "Write check, edited"
                                                                "--text" "New\n\n*text*")
                                                          " edited: ")
-                                           "no edited line"))
+                                          "no edited line"))
           (check! "ticket edit again is a no-op"
                   #(expect! (str/includes? (run! "edit" ref "--text" "New\n\n*text*") "Nothing to do")
                             "not a no-op"))
@@ -286,7 +286,7 @@
       (when-let [opened
                  (check! "mr open with default target"
                          #(let [args ["--repo" "server" "--source" "write-check"
-                                     "--title" "Write check" "--draft"]]
+                                      "--title" "Write check" "--draft"]]
                             (http/json! c {:method :post :path (str "/projects/" server "/repository/commits")
                                            :body {:branch "write-check" :start_branch "main"
                                                   :commit_message "Add write check"
@@ -352,7 +352,7 @@
                             "repeat approval did not resolve the thread")
                    ;; GitLab keeps the resolved flag on each resolvable note of a discussion.
                    (expect! (some (fn [d] (and (= thread (str (:id d)))
-                                        (every? :resolved (filter :resolvable (:notes d)))))
+                                               (every? :resolved (filter :resolvable (:notes d)))))
                                   (http/json! c {:path (str path "/discussions")}))
                             "the thread is still open after approval")
                    (expect! (str/includes? (run! "approve" ref "--unapprove") "approval withdrawn")

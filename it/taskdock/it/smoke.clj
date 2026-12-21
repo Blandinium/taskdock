@@ -236,7 +236,7 @@
         (let [dir (second (drop-while #(not= "--record" %) more))
               host (some-> (:base-url cfg) (str/replace #"^https?://" "") (str/replace #"/.*$" ""))
               secrets (cond-> [] (:email cfg) (conj (:email cfg))
-                        (:token-file cfg) (conj (str/trim (slurp (str (babashka.fs/expand-home (:token-file cfg)))))))]
+                              (:token-file cfg) (conj (str/trim (slurp (str (babashka.fs/expand-home (:token-file cfg)))))))]
           (println (str "taskdock smoke " (name a) (if write? " (including writes)" " (read-only)")))
           (ck/with-recording [dir host secrets]
             (checks! a cfg)

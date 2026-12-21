@@ -223,9 +223,9 @@
                :else [404 {:message "Not Found"}]))]
       (tu/with-isolated-config
         (let [root (tu/make-ws {:config {:tickets {:adapter :github :base-url (:url srv)
-                                                  :repo "alice/other" :create {:project "alice/app"}
-                                                  :statuses {"wip" "in progress"}
-                                                  :status-labels ["in progress" "blocked"]}}})
+                                                   :repo "alice/other" :create {:project "alice/app"}
+                                                   :statuses {"wip" "in progress"}
+                                                   :status-labels ["in progress" "blocked"]}}})
               run! (fn [op & args]
                      (apply tu/run-cli "ticket" op "--root" root "--by" "github-test"
                             "--approved" "Write to the fake server" args))

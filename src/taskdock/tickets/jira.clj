@@ -139,15 +139,15 @@
   [text]
   {:type "doc" :version 1
    :content (mapv (fn [paragraph]
-                     (let [content (->> (str/split paragraph #"\r?\n" -1)
-                                        (map (fn [line]
-                                               (if (empty? line) [] [{:type "text" :text line}])))
-                                        (interpose [{:type "hardBreak"}])
-                                        (apply concat)
-                                        vec)]
-                       (cond-> {:type "paragraph"}
-                         (seq content) (assoc :content content))))
-                   (str/split (str text) #"\r?\n\r?\n" -1))})
+                    (let [content (->> (str/split paragraph #"\r?\n" -1)
+                                       (map (fn [line]
+                                              (if (empty? line) [] [{:type "text" :text line}])))
+                                       (interpose [{:type "hardBreak"}])
+                                       (apply concat)
+                                       vec)]
+                      (cond-> {:type "paragraph"}
+                        (seq content) (assoc :content content))))
+                  (str/split (str text) #"\r?\n\r?\n" -1))})
 
 (defn- adf->text
   "Read back the plain text of a Jira comment, regardless of how its text nodes are split."
@@ -607,7 +607,7 @@
     (when-not chosen
       (u/fail! u/exit-error
                (str (if type (str "unknown Jira issue type: " type)
-                         "Jira issue type is required: pass --type or set :tickets :create :type in the config")
+                        "Jira issue type is required: pass --type or set :tickets :create :type in the config")
                     "; valid types: " (if (seq names) (str/join ", " names) "none"))))
     (let [user (when (and assignee (not= "none" (str/lower-case assignee)))
                  (choose-user cfg c {:project project} assignee))]
@@ -822,7 +822,7 @@
         :link (when (links-there? cfg c ref links)
                 {:ref ref :url url :links (mapv #(select-keys % [:kind :ref :title]) links)})
         :note (let [comment (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref)
-                                                       "/comment/" (http/enc comment-id))})
+                                                      "/comment/" (http/enc comment-id))})
                     body (:body comment)]
                 (when (and (= (str comment-id) (str (:id comment)))
                            ;; Jira Cloud can normalize the ADF without changing the saved text.
@@ -834,7 +834,7 @@
                    :url (str url "?focusedCommentId=" (http/enc comment-id)
                              "#comment-" (http/enc comment-id))}))
         :edit (let [f (:fields (http/json! c {:path (str (api cfg) "/issue/" (http/enc ref))
-                                               :query {:fields "summary,description"}}))]
+                                              :query {:fields "summary,description"}}))]
                 (when (and (or (not (contains? plan :after-title)) (= after-title (:summary f)))
                            (or (not (contains? plan :jira-description))
                                (same-text? cfg jira-description (:description f))))

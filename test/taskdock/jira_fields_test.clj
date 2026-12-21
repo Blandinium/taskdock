@@ -134,8 +134,8 @@
     (let [state (atom {:issues (issues) :next 99})]
       (tu/with-fake-server [srv #(handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
-                                                    :deployment deployment
-                                                    :create {:project "IN" :type "Task"}}}})]
+                                                   :deployment deployment
+                                                   :create {:project "IN" :type "Task"}}}})]
           (f root state srv))))))
 
 (deftest create-with-parent-priority-assignee-and-links
@@ -194,8 +194,8 @@
     (let [state (atom {:issues (issues) :next 99})]
       (tu/with-fake-server [srv #(handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv) :deployment :cloud
-                                                    :create {:project "IN" :type "Task"
-                                                             :components ["Integration"]}}}})]
+                                                   :create {:project "IN" :type "Task"
+                                                            :components ["Integration"]}}}})]
           (is (str/includes? (:out (ticket root "create" "--title" "T" "--text" "B"))
                              "Components: Integration"))
           (is (str/includes? (:out (ticket root "create" "--title" "T" "--text" "B" "--component" "Legacy"))
@@ -413,7 +413,7 @@
     (let [state (atom {})]
       (tu/with-fake-server [srv #(redmine-handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
-                                                    :create {:project "p" :type "Task"}}}})
+                                                   :create {:project "p" :type "Task"}}}})
               args ["create" "--title" "Child" "--text" "Body" "--parent" "#12"]]
           (is (str/includes? (:out (apply ticket root args)) "Parent: #12 Parent task"))
           (let [r (apply ticket root (concat args [:write "--approved" "Create it"]))]

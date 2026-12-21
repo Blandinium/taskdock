@@ -52,8 +52,8 @@
         i1 (issue "Login fails" :fixed_version_id (v "9.0") :assigned_to_id 1)
         i2 (issue "Old bug" :fixed_version_id (v "9.0"))
         i3 (issue "Export slow" :fixed_version_id (v "9.10"))
-         i4 (issue "Docs" :fixed_version_id (v "9.9"))
-         i5 (issue "No version yet" :assigned_to_id 1)]
+        i4 (issue "Docs" :fixed_version_id (v "9.9"))
+        i5 (issue "No version yet" :assigned_to_id 1)]
     ;; Redmine ignores status_id on create (the workflow starts every issue in its default
     ;; status), so statuses are set by an update.
     (put (str "/issues/" i1 ".json") {:issue {:status_id 2}})
@@ -124,7 +124,7 @@
           pf (str (fs/path (fs/parent root) "p.txt"))
           _ (spit pf "prompt")
           add (fn [t & refs] (-> (apply run-cli "add" "--root" root "--title" t "--prompt-file" pf refs) :out str/trim
-                              fs/file-name str (str/replace #"\.md$" "")))
+                                 fs/file-name str (str/replace #"\.md$" "")))
           a1 (add "Fix login" "--ticket" (str "#" i1))
           _a2 (add "Old" "--ticket" (str "#" i2))]
       (check! "cli refs"
@@ -174,30 +174,30 @@
       (binding [http/*recorder* (when dir record!)]
         (when-let [ref
                    (check! "ticket create"
-                            #(let [out (run! "create" "--title" "Write check" "--text" "First\n\n*Second*"
-                                             "--field" "Release channel=preview")
+                           #(let [out (run! "create" "--title" "Write check" "--text" "First\n\n*Second*"
+                                            "--field" "Release channel=preview")
                                   ref (re-find #"#\d+" out)]
                               (expect! ref out)
                               (println "      created" (str url "/issues/" (subs ref 1)))
                               ref))]
           (check! "ticket note" #(expect! (str/includes? (run! "note" ref "--text" "A *plain* note")
-                                                       "#change-")
-                                         "no journal URL"))
+                                                         "#change-")
+                                          "no journal URL"))
           (check! "ticket edit" #(expect! (str/includes? (run! "edit" ref "--title" "Write check, edited"
                                                                "--text" "New\n\n*text*")
                                                          " edited: ")
-                                           "no edited line"))
+                                          "no edited line"))
           ;; Redmine stores CRLF: the same text again must still be a no-op.
           (check! "ticket edit again is a no-op"
                   #(expect! (str/includes? (run! "edit" ref "--text" "New\n\n*text*") "Nothing to do")
                             "not a no-op"))
           (check! "ticket assign me" #(run! "assign" ref "me"))
           (check! "ticket assign none" #(run! "assign" ref "none"))
-           (check! "ticket status with a custom field"
-                   #(run! "status" ref "In Progress" "--field" "Release channel=stable"))
-           (check! "ticket set custom field" #(run! "set" ref "Release channel" "preview"))
-           (doseq [status ["Resolved" "Closed"]]
-             (check! (str "ticket status " status) #(run! "status" ref status)))))
+          (check! "ticket status with a custom field"
+                  #(run! "status" ref "In Progress" "--field" "Release channel=stable"))
+          (check! "ticket set custom field" #(run! "set" ref "Release channel" "preview"))
+          (doseq [status ["Resolved" "Closed"]]
+            (check! (str "ticket status " status) #(run! "status" ref status)))))
       (when dir
         (spit (str (fs/path dir "write-responses.json"))
               (json/generate-string @responses {:pretty true})))

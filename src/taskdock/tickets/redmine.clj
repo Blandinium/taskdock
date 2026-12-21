@@ -84,7 +84,7 @@
 
 (defn- issue! [c ref journals?]
   (:issue (http/json! c (cond-> {:path (issue-path ref)}
-                         journals? (assoc :query {"include" "journals"})))))
+                          journals? (assoc :query {"include" "journals"})))))
 
 (defn- current-user [c]
   (:user (http/json! c {:path "/users/current.json"})))
@@ -146,7 +146,7 @@
               (when (and (seq allowed)
                          (some #(and (not= "" %) (not (allowed %))) requested-values))
                 (u/fail! u/exit-error (str "invalid value for Redmine custom field " name
-                                          "; valid values: " (str/join ", " (sort allowed)))))
+                                           "; valid values: " (str/join ", " (sort allowed)))))
               {:id id :name name :before value
                :value (if (or multiple (< 1 (count requested-values)))
                         ;; An explicit blank clears a multiselect even if Redmine drops empty arrays.
@@ -207,7 +207,7 @@
         status (some #(when (= (ci target) (ci (:name %))) %) statuses)]
     (when-not status
       (u/fail! u/exit-error (str "unknown Redmine status: " target
-                                "; valid statuses: " (str/join ", " (map :name statuses)))))
+                                 "; valid statuses: " (str/join ", " (map :name statuses)))))
     (let [same-status? (= (:id status) (get-in issue [:status :id]))]
       (assoc req :before (get-in issue [:status :name]) :after (:name status)
              :status-id (:id status) :same-status? same-status?
@@ -246,7 +246,7 @@
         _ (when-let [failed (first (filter http/failed? users))]
             (u/fail! u/exit-error (:error failed)))
         match (fn [pred] (filterv #(some (fn [value] (pred (ci value) (ci target)))
-                                       (keep % [:name :login])) users))
+                                         (keep % [:name :login])) users))
         exact (match =)
         matches (if (seq exact) exact (match str/includes?))]
     (if (= 1 (count matches))
@@ -312,7 +312,7 @@
         :edit (plan-edit req issue)
         :status (plan-status cfg c req issue)
         :set (assoc req :after (get-in req [:custom-fields 0 :value])
-                        :noop? (fields-unchanged? (:custom-fields req) current))
+                    :noop? (fields-unchanged? (:custom-fields req) current))
         :assign (plan-assign cfg c req issue)))))
 
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id

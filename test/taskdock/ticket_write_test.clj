@@ -205,7 +205,7 @@
   (tu/with-isolated-config
     (doseq [grantable? [false true]]
       (let [root (tu/make-ws {:config (cond-> cfg grantable?
-                                      (assoc :gates {:grantable [:ticket-create]}))})
+                                              (assoc :gates {:grantable [:ticket-create]}))})
             events (atom [])
             id (claim root "#1")
             grant (td root "grant" id "ticket-create" "--note" "Create it")
@@ -218,7 +218,7 @@
               (is (str/includes? (:err r) "ticket-create"))
               (is (empty? (writes events)))))
           (let [r (apply ticket root (cond-> args (not grantable?)
-                                       (into ["--approved" "Yes, create Example"])))]
+                                             (into ["--approved" "Yes, create Example"])))]
             (is (= 0 (:exit r)) (pr-str r))
             (is (str/includes? (:out r) ref-url))
             (is (str/includes? (:out (td root "show" id)) "Related:** #1, alice/project#42"))
@@ -254,8 +254,8 @@
 (deftest jira-plain-text-adf
   (is (= {:type "doc" :version 1
           :content [{:type "paragraph" :content [{:type "text" :text "First"}
-                                                  {:type "hardBreak"}
-                                                  {:type "text" :text "Second"}]}
+                                                 {:type "hardBreak"}
+                                                 {:type "text" :text "Second"}]}
                     {:type "paragraph" :content [{:type "text" :text "**Plain**"}]}]}
          (jira/text->adf "First\nSecond\n\n**Plain**")))
   (is (= [{:type "paragraph"}]
@@ -317,9 +317,9 @@
       (let [state (atom {})]
         (tu/with-fake-server [srv #(jira-handler state %)]
           (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
-                                                      :deployment deployment
-                                                      :create {:project "PROJ" :type "Task"
-                                                               :labels ["default"]}}}})
+                                                     :deployment deployment
+                                                     :create {:project "PROJ" :type "Task"
+                                                              :labels ["default"]}}}})
                 id (claim root "PROJ-1" ["ticket-note" "Post comment"])
                 create ["create" "--title" "Example" "--text" "First\nSecond"
                         "--mention" "PROJ-12" "--mention" "PROJ-15" "--item" id]]
@@ -346,9 +346,9 @@
                 (is (= {:key "ALT"} (get-in @state [:issue :fields :project])))
                 (is (= {:id "2"} (get-in @state [:issue :fields :issuetype])))
                 (is (= ["one" "two"] (get-in @state [:issue :fields :labels])))))
-             (testing "comment draft and verified write"
-               (let [text "Hello\r\nworld\r\n\r\n\r\n\r\nAll done"
-                     args ["note" "PROJ-1" "--text" text "--item" id]
+            (testing "comment draft and verified write"
+              (let [text "Hello\r\nworld\r\n\r\n\r\n\r\nAll done"
+                    args ["note" "PROJ-1" "--text" text "--item" id]
                     n (count @(:requests srv))]
                 (is (= 0 (:exit (apply ticket root args))))
                 (is (not-any? #(= :post (:method %)) (drop n @(:requests srv))))
@@ -356,8 +356,8 @@
                   (is (= 0 (:exit r)) (pr-str r))
                   (is (= "123" (:comment-id (json/parse-string (:out r) true))))
                   (is (str/includes? (:out r) "#comment-123"))
-                   (is (= (if (= deployment :cloud) (jira/text->adf text) text)
-                          (:comment @state))))))))))))
+                  (is (= (if (= deployment :cloud) (jira/text->adf text) text)
+                         (:comment @state))))))))))))
 
 (deftest jira-create-validates-project-and-type
   (tu/with-isolated-config
@@ -414,7 +414,7 @@
                     (is (= 1 @attempts)))))))))
     (testing "write errors do not expose credentials"
       (tu/with-fake-server [srv (fn [r] [401 (str token " " email " "
-                                                   (get-in r [:headers "authorization"]))])]
+                                                  (get-in r [:headers "authorization"]))])]
         (let [a (jira/adapter {:base-url (:url srv) :deployment :cloud
                                :email email :token-file token-path})
               msg (try ((:apply-write a) {:op :note :ref "PROJ-1" :text "Hi"})
@@ -800,9 +800,9 @@
                       (:description json) (assoc :description
                                                  (str/replace (:description json) "\n" "\r\n"))
                       (:state_event json) (assoc :state (if (= "close" (:state_event json))
-                                                         "closed" "opened"))
+                                                          "closed" "opened"))
                       (:remove_labels json) (update :labels #(filterv (complement
-                                                                      (set (str/split (:remove_labels json) #","))) %))
+                                                                       (set (str/split (:remove_labels json) #","))) %))
                       (:add_labels json) (update :labels conj (:add_labels json))
                       (:assignee_ids json) (assoc :assignees (mapv users (:assignee_ids json))))))]
 
@@ -924,7 +924,7 @@
                        :description (jira/text->adf "Old text")})]
       (tu/with-fake-server [srv #(jira-edit-handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
-                                                    :deployment :cloud :text-format :markdown}}})
+                                                   :deployment :cloud :text-format :markdown}}})
               id (claim root "PROJ-1" ["ticket-update" "Edit PROJ-1"])
               md "## Goal\n\n- one `a`\n  - two\n\nSee **IN-23**."
               args ["edit" "PROJ-1" "--title" "New title" "--text" md "--item" id]]
@@ -983,7 +983,7 @@
     (let [state (atom {:title "Old title" :body "Old\r\ntext"})]
       (tu/with-fake-server [srv #(github-edit-handler state %)]
         (let [root (tu/make-ws {:config {:tickets {:adapter :github :base-url (:url srv)
-                                                    :repo "alice/project"}}})
+                                                   :repo "alice/project"}}})
               id (claim root "#42" ["ticket-update" "Edit #42"])
               text "## Goal\n\nSee **#7**."
               args ["edit" "#42" "--title" "New title" "--text" text "--item" id]]

@@ -160,7 +160,7 @@
                     (str "refs/merge-requests/" num "/train")} ref))
         (try
           (let [commit (http/json! c {:path (str project-path "/repository/commits/" (http/enc sha))
-                                     :omit-error-detail? true})]
+                                      :omit-error-detail? true})]
             (some #{head} (:parent_ids commit)))
           (catch Exception e
             (when-not (http/not-found? e) (throw e)))))))
@@ -335,7 +335,7 @@
    (when (some #(get position %) [:old_path :new_path :old_line :new_line :head_sha])
      (into {} (remove (comp nil? val))
            (select-keys position (into diff-shas [:position_type :old_path :new_path
-                                                 :old_line :new_line :line_range]))))])
+                                                  :old_line :new_line :line_range]))))])
 
 (defn- discussion-notes
   "Read raw note positions across all pages, including the review summary."
@@ -568,9 +568,9 @@
                                 (apply-write! @c path plan)))
                       :review (review! @c (parse-ref cfg ref) plan)
                       :approve (do (http/json! @c (cond-> {:method :post :omit-error-detail? true
-                                                          :path (str (mr-path (parse-ref cfg ref))
-                                                                     (if unapprove "/unapprove" "/approve"))}
-                                                   (not unapprove) (assoc :body {:sha sha})))
+                                                           :path (str (mr-path (parse-ref cfg ref))
+                                                                      (if unapprove "/unapprove" "/approve"))}
+                                                    (not unapprove) (assoc :body {:sha sha})))
                                    {})
                       (apply-write! @c (mr-path (parse-ref cfg ref)) plan)))
      :verify-review (fn [{:keys [op ref event unapprove]} {:keys [note-only review-error]}]
@@ -580,7 +580,7 @@
                           (or note-only review-error (= event "COMMENT") (change-request-status @c parsed)))))
      :read-note (fn [ref id]
                   (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
-                                                            :omit-error-detail? true})]
+                                                             :omit-error-detail? true})]
                                     {:id (:id note) :text (:body note)})))
      :my-open-mrs (fn [] (mapv ->mr (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
      :my-review-mrs (fn [] (my-review-mrs @c))}))

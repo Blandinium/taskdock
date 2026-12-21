@@ -120,7 +120,7 @@
     (view (first groups))
     (let [per (mapv (fn [g] [g (view g)]) groups)]
       {:text (str/join "\n\n" (for [[g r] per]
-                                  (str (cmd/group-header (map :name g) (source (first g))) "\n" (:text r))))
+                                (str (cmd/group-header (map :name g) (source (first g))) "\n" (:text r))))
        :data (mapv (fn [[g r]] (assoc (:data r) :workspaces (mapv :name g))) per)})))
 
 (defn- tickets-query
@@ -232,11 +232,11 @@
                       [(str (if reviewing? "OPEN MERGE REQUESTS FOR REVIEW (" "OPEN MERGE REQUESTS (")
                             (count rows) ")")]
                       (report/table (mapv (fn [m]
-                                           (cond-> [(:ref m) (if (:draft m) "draft" "opened")]
-                                             reviewing? (conj (name (:review-state m)))
-                                             true (conj (if (seq (:items m)) (str/join "," (:items m)) "-")
-                                                        (u/truncate (:title m) 80))))
-                                           rows)
+                                            (cond-> [(:ref m) (if (:draft m) "draft" "opened")]
+                                              reviewing? (conj (name (:review-state m)))
+                                              true (conj (if (seq (:items m)) (str/join "," (:items m)) "-")
+                                                         (u/truncate (:title m) 80))))
+                                          rows)
                                     "  ")
                       [(str "ITEMS WHOSE MRS ARE ALL MERGED OR CLOSED (" (count closed) ")")]
                       (report/table (mapv (fn [c] [(:id c) (u/truncate (:title c) 60)
