@@ -39,10 +39,10 @@
 
 (defn- same-field?
   "Compare descriptions as hosts store them and compare usernames without regard to order or case."
-  [field a b]
+  [adapter field a b]
   (case field
-    :text (let [normalize #(str/replace (or % "") #"\r\n?" "\n")]
-            (= (normalize a) (normalize b)))
+    :text (let [normalize (or (:normalize-text adapter) #(str/replace % #"\r\n?" "\n"))]
+            (= (normalize (or a "")) (normalize (or b ""))))
     (:assignees :reviewers) (= (into #{} (map str/lower-case) a)
                               (into #{} (map str/lower-case) b))
     (= a b)))
@@ -86,7 +86,7 @@
         {:op op :repo repo :source source :target target :fields fields :people people})
       (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
             current (live! adapter :mr-fields ref)
-            fields (into {} (remove (fn [[k v]] (same-field? k v (get current k)))) fields)]
+            fields (into {} (remove (fn [[k v]] (same-field? adapter k v (get current k)))) fields)]
         (when-not (same-host? ref (:url current))
           (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         {:op op :ref ref :url (:url current) :title (:title current)
@@ -279,12 +279,11 @@
                               :host-deletes-branch?)] :gates checks}}))
 
 (defn- matching-note?
-  "Match the server-issued ID and text, allowing the host to normalize line endings."
-  [id text note]
-  (let [normalize #(str/replace % #"\r\n?" "\n")]
-    (and (= id (:id note))
-         (string? (:text note))
-         (= (normalize text) (normalize (:text note))))))
+  "Match the server-issued ID and text after host normalization."
+  [adapter id text note]
+  (and (= id (:id note))
+       (string? (:text note))
+       (same-field? adapter :text text (:text note))))
 
 (defn- verified?
   "Read back the requested fields, exact note, or resolution of the original thread."
@@ -292,19 +291,19 @@
    {:keys [id] result-ref :ref :as receipt}]
   (case op
     (:open :edit) (let [actual (live! adapter :mr-fields (or result-ref ref))]
-                    (and (every? (fn [[k v]] (same-field? k v (get actual k))) fields)
+                    (and (every? (fn [[k v]] (same-field? adapter k v (get actual k))) fields)
                          (or (= :edit op)
                              (and (= :opened (:state actual))
                                   (= source (:source actual)) (= target (:target actual))))))
-    :note (when id (matching-note? id text ((:read-note adapter) ref id)))
+    :note (when id (matching-note? adapter id text ((:read-note adapter) ref id)))
     :review (and (or (not= :gitlab (:kind adapter))
-                     (and id (matching-note? id text ((:read-note adapter) ref id))))
+                     (and id (matching-note? adapter id text ((:read-note adapter) ref id))))
                  ((:verify-review adapter) plan receipt))
     :approve ((:verify-review adapter) plan receipt)
     :merge (= :merged (:state (live! adapter :mr-info ref)))
     :reply (when id
              (let [target (find-thread (live! adapter :mr-threads ref) thread)]
-               (some #(matching-note? id text %) (:notes target))))
+               (some #(matching-note? adapter id text %) (:notes target))))
     :resolve (= after (:resolved (find-thread (live! adapter :mr-threads ref) thread)))))
 
 (defn- apply-plan!
@@ -341,36 +340,45 @@
                         (str "; skipped " (str/join " and " (map name skipped))))))))
     (when (and review-error (= :approve op))
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
-    (let [read-back (writes/verify! (partial verified? host) verified-plan receipt ref)]
+    ;; The create response identifies the new MR even if the follow-up read fails.
+    (let [linked (when (and it (= :open op))
+                   (try (cmd/add-related! ws (:id it) [ref])
+                        (catch Exception e
+                          (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
+                                                     (:id it) " failed: " (ex-message e))))))
+          read-back (try
+                      (writes/verify! (partial verified? host) verified-plan receipt ref)
+                      (catch Exception e
+                        (if (= :open op)
+                          (u/fail! u/exit-manual
+                                   (str "opened " ref " " url
+                                        (if linked (str " and linked it to " (:id it)) "; no item was linked")
+                                        ", but verification failed: " (ex-message e)))
+                          (throw e))))]
       (when branch-error
         (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
       (when review-error
         (u/fail! u/exit-error (str ref " comment " id " posted, but requesting changes failed: " review-error)))
-      (let [linked (when (and it (= :open op))
-                     (try (cmd/add-related! ws (:id it) [ref])
-                          (catch Exception e
-                            (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
-                                                       (:id it) " failed: " (ex-message e))))))]
-        (when people-error
-          (u/fail! u/exit-error
-                   (str ref (if (= :open op) " opened, but " ": ") people-error
-                        ". Read the current fields and retry with mr edit.")))
-        {:text (str (case op
-                      :open (str ref " " url)
-                      :edit (str ref " edited: " url)
-                      :note (str ref " comment " id)
-                      :review (if note-only
-                                (str ref " comment " id " posted as a note (request changes unavailable)")
-                                (str ref " review " id " " (:event plan)))
-                      :approve (str ref (if unapprove " approval withdrawn" " approved"))
-                      :merge (str ref " merged")
-                      :reply (str ref " " thread " reply " id)
-                      :resolve (str ref " " thread " " (resolution after)))
-                    (when (= :unavailable read-back) " (change request read-back unavailable)")
-                    (when linked (str "\n" (:path linked))))
-         :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) receipt)
-                 (= :unavailable read-back) (assoc :read-back read-back)
-                 linked (assoc :path (:path linked)))}))))
+      (when people-error
+        (u/fail! u/exit-error
+                 (str ref (if (= :open op) " opened, but " ": ") people-error
+                      ". Read the current fields and retry with mr edit.")))
+      {:text (str (case op
+                    :open (str ref " " url)
+                    :edit (str ref " edited: " url)
+                    :note (str ref " comment " id)
+                    :review (if note-only
+                              (str ref " comment " id " posted as a note (request changes unavailable)")
+                              (str ref " review " id " " (:event plan)))
+                    :approve (str ref (if unapprove " approval withdrawn" " approved"))
+                    :merge (str ref " merged")
+                    :reply (str ref " " thread " reply " id)
+                    :resolve (str ref " " thread " " (resolution after)))
+                  (when (= :unavailable read-back) " (change request read-back unavailable)")
+                  (when linked (str "\n" (:path linked))))
+       :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) receipt)
+               (= :unavailable read-back) (assoc :read-back read-back)
+               linked (assoc :path (:path linked)))})))
 
 (defn- approve-and-resolve!
   "Apply and verify approval first, then attempt each planned thread and report partial results."

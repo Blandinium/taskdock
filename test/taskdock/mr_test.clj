@@ -142,12 +142,12 @@
       [:get ""] [200 {:references {:full "group/project!12"} :state "opened"
                        :sha (get @state :head merge-head)
                        :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
-      [:post "/notes"] (let [note {:id 55 :body (:body json)}]
+      [:post "/notes"] (let [note {:id 55 :body (str/trimr (:body json))}]
                          (swap! state assoc :note note)
                          [201 note])
       [:get "/notes/55"] [200 (cond-> (:note @state)
-                               (:mismatch? @state) (assoc :body "Different text"))]
-      [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (:body json)}]
+                               (:mismatch? @state) (update :body str/triml))]
+      [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (str/trimr (:body json))}]
                                                (swap! state assoc :reply reply)
                                                [201 reply])
       [:put "/discussions/thread%2F1"] (let [resolved (get (tu/query-params query) "resolved")]
@@ -473,7 +473,7 @@
                 (is (= event (get-in draft [:changes 0 :event])))
                 (is (= "mr-comment" (get-in draft [:gates 0 :gate]))))
               (is (= 1 (:exit (agent "mr" "review" ref flag "--text" "Please update"))))
-              (is (zero? (:exit (agent "mr" "review" ref flag "--text" "Please update"
+              (is (zero? (:exit (agent "mr" "review" ref flag "--text" "Please update\n"
                                        "--approved" "yes")))))
             (when (= :gitlab adapter)
               (is (:requested @state))
@@ -589,10 +589,10 @@
                   key (case adapter :gitlab named-ref :github ref)]
               (fs/create-dirs (fs/parent cache))
               (spit (str cache) (pr-str {key :stale "other" :keep}))
-              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" "Note" "--item" item "--json")))))
+              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" " Note\n" "--item" item "--json")))))
               (is (= {"other" :keep} (read-string (slurp (str cache))))))
             (let [path (fs/path root "reply.txt")]
-              (spit (str path) "Reply")
+              (spit (str path) "Reply\n")
               (is (zero? (:exit (cli "mr" "reply" ref thread "--text-file" path "--approved" "yes")))))
             (is (true? (:after (as-json (cli "mr" "resolve" ref thread "--item" item "--json")))))
             (is (true? (:no-op (as-json (cli "mr" "resolve" ref thread "--json")))))
@@ -600,7 +600,7 @@
             (is (= 4 (count (writes))))
             ;; An accepted write stays in the audit even if verification fails.
             (swap! state assoc :mismatch? true)
-            (let [failed (cli "mr" "note" ref "--text" "Note" "--approved" "yes")]
+            (let [failed (cli "mr" "note" ref "--text" " Note\n" "--approved" "yes")]
               (is (= 4 (:exit failed)))
               (is (str/includes? (:err failed) "read-back did not show")))
             (let [entries (map #(json/parse-string % true) (str/split-lines (slurp (str audit))))]
@@ -611,14 +611,15 @@
 
 (def ^:private mr-users {21 "alice" 22 "bob" 23 "carol" 24 "dana"})
 
-(defn- gitlab-people
-  "Translate GitLab's write-side IDs to the user objects returned on reads."
+(defn- gitlab-fields
+  "Model GitLab's description and user fields as stored by the server."
   [body]
   (reduce (fn [body [ids people]]
             (if-let [values (get body ids)]
               (assoc body people (mapv (fn [id] {:id id :username (mr-users id)}) values))
               body))
-          body [[:assignee_ids :assignees] [:reviewer_ids :reviewers]]))
+          (cond-> body (:description body) (update :description str/trimr))
+          [[:assignee_ids :assignees] [:reviewer_ids :reviewers]]))
 
 (defn- field-server
   "Model project metadata, branch-filtered open MRs, and editable fields on both hosts."
@@ -655,7 +656,7 @@
       (let [mr (if gitlab?
                  (merge {:iid 12 :source_project_id 6 :target_project_id 6 :state "opened"
                          :web_url "https://example.com/group/project/-/merge_requests/12"
-                         :draft (str/starts-with? (:title json) "Draft: ")} (gitlab-people json))
+                         :draft (str/starts-with? (:title json) "Draft: ")} (gitlab-fields json))
                  {:number 12 :node_id "PR_12" :state "open" :title (:title json) :body (:body json)
                   :html_url "https://example.com/owner/repo/pull/12" :draft (:draft json)
                   :head {:ref (:head json)} :base {:ref (:base json) :repo {:full_name "owner/repo"}}})]
@@ -667,7 +668,7 @@
 
       (= [uri method] [detail-path (if gitlab? :put :patch)])
       [200 (swap! state merge
-                  (cond-> (if gitlab? (gitlab-people json) json)
+                  (cond-> (if gitlab? (gitlab-fields json) json)
                     (and gitlab? (:ignore-reviewers @state)) (dissoc :reviewers)
                     (and gitlab? (:title json))
                     (assoc :draft (str/starts-with? (:title json) "Draft: "))))]
@@ -700,6 +701,31 @@
 
       :else [404 {}])))
 
+(deftest mr-open-reports-creation-when-read-back-fails
+  (tu/with-isolated-config
+    (doseq [with-item? [true false]]
+      (let [state (atom nil)
+            handler (fn [{:keys [uri method] :as req}]
+                      (if (and (= method :get) (str/ends-with? uri "/merge_requests/12"))
+                        (if with-item? [200 (assoc @state :title "Wrong title")] [502 {}])
+                        (field-server :gitlab state req)))]
+        (tu/with-fake-server [srv handler]
+          (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                item (when with-item? (tu/add! root "Update export"))
+                _ (when item (is (zero? (:exit (cli "claim" item)))))
+                result (apply cli "mr" "open" "--repo" "group/project" "--source" "export"
+                              "--title" "Export" "--approved" "yes" (when item ["--item" item]))
+                error (:err result)]
+            (is (= 4 (:exit result)))
+            (is (str/includes? error
+                               "opened group/project!12 https://example.com/group/project/-/merge_requests/12"))
+            (is (str/includes? error "verification failed"))
+            (is (str/includes? error (if item (str "linked it to " item) "no item was linked")))
+            (when item
+              (is (str/includes? (:out (cli "show" item)) "**Related:** group/project!12")))
+            (is (= 1 (count (filter remote-write? @(:requests srv)))))))))))
+
 (deftest mr-open-and-edit
   (doseq [[adapter repo ref]
           [[:gitlab "project" "group/project!12"] [:github "owner/repo" "owner/repo/pull/12"]]]
@@ -716,7 +742,7 @@
                 cli #(apply run-cli "--root" root "--by" "alice" %&)
                 mr #(apply cli "mr" %&)
                 open-args ["--repo" repo "--source" "export" "--title" "Export"
-                           "--text" "Original description" "--draft" "--item" item]
+                           "--text" "\nOriginal description\n" "--draft" "--item" item]
                 writes #(filter remote-write? @(:requests srv))]
             (is (zero? (:exit (cli "claim" item))))
             (let [refused (apply mr "open" open-args)]
@@ -756,18 +782,18 @@
               (is (= {:text "" :draft false} (get-in draft [:changes 0 :fields]))))
             (is (= 1 (:exit (mr "edit" ref "--draft" "--ready" "--item" item))))
             (let [text-file (fs/path root "description.txt")]
-              (spit (str text-file) "New description")
+              (spit (str text-file) "New description\n")
               (is (zero? (:exit (mr "edit" ref "--title" "Export" "--text-file" text-file
                                     "--ready" "--item" item)))))
-            (is (= (if (= adapter :gitlab) {:title "Export" :description "New description"}
-                       {:body "New description"})
+            (is (= (if (= adapter :gitlab) {:title "Export" :description "New description\n"}
+                       {:body "New description\n"})
                    (:json (second (writes)))))
             (is (false? (:draft @state)))
             (is (zero? (:exit (mr "edit" ref "--draft" "--item" item))))
             (is (true? (:draft @state)))
             (let [n (count (writes))]
               (is (true? (:no-op (as-json (mr "edit" ref "--draft" "--title" "Export"
-                                             "--text" "New description" "--json")))))
+                                              "--text" "New description\n" "--json")))))
               (is (= n (count (writes)))))
             (let [log (slurp (str audit))
                   entries (map #(json/parse-string % true) (str/split-lines log))]

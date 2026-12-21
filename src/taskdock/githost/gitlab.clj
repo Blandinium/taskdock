@@ -186,6 +186,11 @@
 
 (def ^:private draft-prefix #"(?i)^(?:\[(?:draft|wip)\]|\((?:draft|wip)\)|(?:draft|wip):)\s*")
 
+(defn- normalize-text
+  "Match GitLab's QuickActions::Extractor: remove CRs and use rstrip, preserving leading whitespace."
+  [text]
+  (-> text (str/replace "\r" "") (str/replace #"[ \t\n\f\x0B\x00]+\z" "")))
+
 (defn- mr-fields
   "Read editable fields, treating GitLab's title prefix as draft state."
   [mr]
@@ -356,6 +361,7 @@
   (let [c (delay (tg/client cfg))]
     {:kind :gitlab
      :validate-text tg/validate-text
+     :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
      :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
