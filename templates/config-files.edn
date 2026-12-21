@@ -36,7 +36,10 @@
  ;; Redmine (:query is a map of /issues.json parameters, or {"query_id" 12}):
  ;; {:adapter :redmine :base-url "https://redmine.example.com" :token-file "~/tokens/redmine.token"
  ;;  :query {"project_id" "proj" "status_id" "open" "sort" "priority:desc,id"}
- ;;  :in-progress-statuses ["In Progress"]}
+  ;;  :in-progress-statuses ["In Progress"]
+  ;;  :create {:project "proj" :type "Bug"
+  ;;           :fields {"proj" {"Release channel" "stable"   ; Redmine custom field defaults
+  ;;                            :trackers {"Bug" {"Release channel" "preview"}}}}}}
  ;; GitHub (:repo is where a bare #12 points; :base-url only for GitHub Enterprise):
  ;; {:adapter :github :token-file "~/tokens/github.token" :repo "owner/repo"
  ;;  :query "repo:owner/repo is:issue is:open label:taskdock"}

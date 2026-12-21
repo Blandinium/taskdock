@@ -174,8 +174,8 @@
    [[:tickets :repo] opt-str? "owner/repo (GitHub)"]
    [[:tickets :project] opt-str? "group/project (GitLab)"]
    [[:tickets :in-progress-statuses] #(or (nil? %) (str-vec? %)) "a vector of status names (Redmine)"]
-   [[:tickets :ticket-defaults] redmine-defaults?
-    "a map of Redmine project identifiers to field defaults, with optional :trackers overrides"]
+   [[:tickets :create :fields] redmine-defaults?
+    "a map of project identifiers to custom field defaults, with optional :trackers overrides (Redmine only)"]
    [[:git-host] map? "a map"]
    [[:git-host :adapter] #{:none :gitlab :github} ":none, :gitlab or :github"]
    [[:git-host :base-url] opt-str? "a URL string"]

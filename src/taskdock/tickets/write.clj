@@ -269,14 +269,15 @@
                   plans)
             :gates checks}}))
 
-(defn- result-text [op {:keys [ref url status assignee field value links]}]
+(defn- result-text [op {:keys [ref url status assignee field value fields links]}]
   (case op
     :create (str ref " " url)
     :note (str "Comment: " url)
     :edit (str ref " edited: " url)
     :status (str ref " status: " (display status))
     :assign (str ref " assignee: " (display assignee))
-    :set (str ref " " (name field) ": " (display value))
+    :set (str/join "\n" (for [{:keys [field value]} (or fields [{:field field :value value}])]
+                          (str ref " " (name field) ": " (display value))))
     :link (str ref " links: " (str/join ", " (map link-line links)))))
 
 (defn- apply-ticket! [{:keys [ws item] :as env} checks [plan follow-up]]
@@ -297,6 +298,7 @@
                                                  " (change was made), but the comment failed: "
                                                  (ex-message e))))))]
     {:text (str (result-text op result)
+                (apply str (map #(str "\nWarning: " %) (:warnings result)))
                 (when comment (str "\n" (result-text :note comment)))
                 (when linked (str "\n" (:path linked))))
      :data (cond-> result comment (assoc :comment comment) linked (assoc :path (:path linked)))}))

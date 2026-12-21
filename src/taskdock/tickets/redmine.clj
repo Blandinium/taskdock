@@ -191,17 +191,16 @@
                          (into {} (map (juxt :id :value)) planned))
         missing (when check-required?
                   (mapv :name (filter #(and (:is_required %) (blank-field? (effective (:id %)))) fields)))
-        ;; A plain create still checks known requirements, but has no field choices to preview.
-        warn-unknown? (and check-required? (or (not create?) (seq planned)))]
+         ;; A create still checks known requirements. Only flag uncertainty about fields
+         ;; the caller chose; defaults with unknown scope are best effort.
+        warn-unknown? (and check-required? (or (not create?) (seq explicit)))]
     {:custom-fields planned
      :field-names (mapv :name fields)
      :missing-fields missing
      :warnings (cond-> []
                  (seq missing)
-                 (conj (if create?
-                         (missing-field-message missing)
-                         (str "Blank custom fields marked required: " (str/join ", " missing)
-                              ". Redmine checks whether your workflow requires them for this update.")))
+                 (conj (str "Blank custom fields marked required: " (str/join ", " missing)
+                            ". Redmine checks whether your workflow requires them on save."))
                  (and warn-unknown? (some #(not (contains? % :is_required)) fields))
                  (conj "Redmine did not report which custom fields are required for all issues on this tracker.")
                  (and warn-unknown?
@@ -214,28 +213,20 @@
         fields (with-field-definitions project-fields (when (seq project-fields) (field-definitions c)))
         on-tracker? #(some (fn [t] (= (:id tracker) (:id t))) (:trackers %))
         available (filter #(or (on-tracker? %) (not (contains? % :trackers))) fields)
-        project-defaults (get-in cfg [:ticket-defaults (:identifier project)])
+        project-defaults (get-in cfg [:create :fields (:identifier project)])
         shared (dissoc project-defaults :trackers)
         overrides (get-in project-defaults [:trackers (:name tracker)])
         ;; Resolve both layers by ID so an override can use a name or an ID.
-        defaults (merge (defaults-by-id fields shared) (defaults-by-id fields overrides))
-        ;; Redmine can create an issue while silently dropping fields from other trackers.
-        ;; Only send automatic values when the definitions confirm tracker membership.
-        confirmed (select-keys defaults (map :id (filter on-tracker? fields)))
-        plan (field-plan available requested confirmed {:create? true :check-required? true})
-        planned-ids (set (map :id (:custom-fields plan)))
-        omitted (keep #(when (and (contains? defaults (:id %)) (not (planned-ids (:id %))))
-                         (:name %))
-                      fields)
-        unlisted (remove #(seq (matching-fields fields %)) (keys (merge shared overrides)))
-        skipped (sort (distinct (concat omitted unlisted)))
+        defaults (merge (defaults-by-id available shared) (defaults-by-id available overrides))
+        plan (field-plan available requested defaults {:create? true :check-required? true})
+        unlisted (sort (remove #(seq (matching-fields fields %)) (keys (merge shared overrides))))
         unknown-scope (set (keep #(when-not (contains? % :trackers) (:id %)) available))
-        unverified (filter #(unknown-scope (:id %)) (:custom-fields plan))]
+        unverified (filter #(and (not= :default (:source %)) (unknown-scope (:id %)))
+                           (:custom-fields plan))]
     (cond-> plan
-      (seq skipped)
-      (update :warnings conj (str "Skipped workspace defaults for tracker " (:name tracker)
-                                  " because these fields are not confirmed to apply: "
-                                  (str/join ", " skipped) "."))
+      (seq unlisted)
+      (update :warnings conj (str "Skipped workspace defaults for fields Redmine did not list in project "
+                                  (:identifier project) ": " (str/join ", " unlisted) "."))
       (seq unverified)
       (update :warnings conj (str "Redmine did not report whether tracker " (:name tracker)
                                   " uses these fields: " (str/join ", " (map :name unverified))
@@ -392,7 +383,8 @@
 
 (defn- blank-field-hint [fields status body]
   ;; The REST API omits role- and status-specific workflow rules. A failed save can
-  ;; report their field names in its list of validation messages.
+  ;; report their field names in its validation messages. Match English messages only;
+  ;; Redmine localizes the text and does not send a separate error code for a blank field.
   (when (and (= 422 status) (sequential? (:errors body)))
     (let [by-name (into {} (map (juxt ci identity)) fields)
           missing (->> (:errors body)
@@ -405,9 +397,7 @@
 
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id
                               after-title after-text parent-id same-status? custom-fields
-                              field-names missing-fields] :as plan}]
-  (when (and (= :create op) (seq missing-fields))
-    (u/fail! u/exit-error (missing-field-message missing-fields)))
+                              field-names] :as plan}]
   (let [custom (when (seq custom-fields)
                  {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})
         hint (partial blank-field-hint field-names)]
@@ -435,18 +425,33 @@
                        :body {:issue (merge fields custom)}})
         {:ref ref :journal-ids journal-ids}))))
 
+(defn- unsaved-defaults [defaults current]
+  ;; The created issue lists the fields in scope and visible to the caller. A default
+  ;; for an absent field is harmless. Redmine can also ignore defaults on read-only fields.
+  (let [by-id (into {} (map (juxt :id :value)) current)]
+    (keep (fn [{:keys [id name value]}]
+            (when (and (contains? by-id id) (not= (field-values value) (field-values (by-id id))))
+              name))
+          defaults)))
+
 (defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id custom-fields]
                             :as plan}
                      {:keys [ref journal-ids]}]
   (when ref
     (let [issue (issue! c ref (= op :note))
           url (issue-url cfg ref)
+          current (:custom_fields issue)
+          {defaults true explicit false} (group-by #(= :default (:source %)) custom-fields)
           result {:ref ref :url url}]
-      (when (fields-unchanged? custom-fields (:custom_fields issue))
+      (when (fields-unchanged? explicit current)
         (case op
           :create (when (and (= (num-of ref) (:id issue))
                              (or (nil? parent-id) (= parent-id (get-in issue [:parent :id]))))
-                    result)
+                    (let [unsaved (seq (unsaved-defaults defaults current))]
+                      (cond-> result
+                        unsaved (assoc :warnings
+                                       [(str "Redmine did not save workspace defaults for: "
+                                             (str/join ", " unsaved) ".")]))))
           :note (when-let [journal (some #(when (and (:id %) (not (journal-ids (:id %)))
                                                      (= text (:notes %))) %)
                                          (:journals issue))]
@@ -458,8 +463,9 @@
           ;; Redmine may accept a PUT and silently ignore a disallowed workflow transition.
           :status (when (= status-id (get-in issue [:status :id]))
                     (assoc result :status (get-in issue [:status :name])))
-          :set (let [{:keys [name value]} (first custom-fields)]
-                 (assoc result :field name :value value))
+          :set (let [fields (mapv (fn [{:keys [name value]}] {:field name :value value}) custom-fields)]
+                 (cond-> (merge result (first fields))
+                   (< 1 (count fields)) (assoc :fields fields)))
           :assign (when (= assignee-id (get-in issue [:assigned_to :id]))
                     (assoc result :assignee (get-in issue [:assigned_to :name]))))))))
 

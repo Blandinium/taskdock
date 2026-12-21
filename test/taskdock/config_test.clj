@@ -15,7 +15,7 @@
   (is (re-find #"fairness" (first (:errors (config/check {:fairness :random}))))))
 
 (deftest redmine-ticket-defaults
-  (let [errors #(:errors (config/check {:tickets {:adapter :redmine :ticket-defaults %}}))]
+  (let [errors #(:errors (config/check {:tickets {:adapter :redmine :create {:fields %}}}))]
     (is (empty? (errors {"proj" {"Release channel" "stable"
                                  :trackers {"Bug" {"12" ["linux" "macos"]}}}})))
     (doseq [invalid [[:not-a-map]
@@ -25,7 +25,7 @@
                      {"proj" {"Field" []}}
                      {"proj" {:trackers "Bug"}}
                      {"proj" {:trackers {"Bug" {"Field" :invalid}}}}]]
-      (is (some #(re-find #"tickets :ticket-defaults" %) (errors invalid))
+      (is (some #(re-find #"tickets :create :fields.*Redmine only" %) (errors invalid))
           (pr-str invalid)))))
 
 (deftest find-workspace-rules

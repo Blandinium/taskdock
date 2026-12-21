@@ -45,8 +45,16 @@
       (do (swap! state assoc :created (:issue json)) [201 {:issue {:id 43}}])
 
       (= uri "/issues/43.json")
-      [200 {:issue (cond-> (assoc (:created @state) :id 43)
-                     (:ignore-fields? @state) (dissoc :custom_fields))}]
+      (let [{:keys [tracker_id] :as created} (:created @state)
+            saved (into {} (map (juxt :id :value)) (:custom_fields created))]
+        [200 {:issue (assoc created :id 43
+                            :custom_fields
+                            (vec (for [{:keys [id name trackers]} custom-fields
+                                       :when (some #(= tracker_id (:id %)) trackers)]
+                                   {:id id :name name
+                                    :value (when-not (or (:ignore-fields? @state)
+                                                         (contains? (:ignored-create-field-ids @state) id))
+                                             (saved id))})))}])
 
       (= uri "/issue_statuses.json")
       [200 {:issue_statuses statuses}]
@@ -289,50 +297,68 @@
         (let [cfg {:adapter :redmine :base-url (:url srv) :create {:project "proj" :type "Bug"}}
               root (tu/make-ws {:config {:tickets cfg}})
               with-defaults (tu/make-ws {:config {:tickets
-                                                  (assoc cfg :ticket-defaults
-                                                         {"proj" {"Release channel" "stable"
-                                                                  "Build notes" "ready"
-                                                                  "Platforms" ["linux" "macos"]
-                                                                  :trackers {"Bug" {"11" "preview"}}}})}})
+                                                  (assoc-in cfg [:create :fields]
+                                                            {"proj" {"Release channel" "stable"
+                                                                     "Build notes" "ready"
+                                                                     "Platforms" ["linux" "macos"]
+                                                                     :trackers {"Bug" {"11" "preview"}}}})}})
               create-args ["--title" "Example issue" "--text" "Description"]
               draft #(run-ticket %1 ["draft" %2] %3)
               apply! #(run-ticket %1 [%2] %3 "--approved" "write to the test project")
               writes #(filterv (comp #{:post :put} :method) @(:requests srv))]
-          (testing "create reports all known missing fields on the selected tracker"
+          (testing "create warns about missing fields and lets Redmine enforce the workflow"
             (let [r (draft root "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
-              (is (str/includes? (:out r) "--field 'Release channel=VALUE'"))
-              (is (str/includes? (:out r) "--field 'Platforms=VALUE'"))
+              (is (str/includes? (:out r) "Blank custom fields marked required: Platforms, Release channel"))
               (is (not (str/includes? (:out r) "Build notes"))))
-            (is (= 1 (:exit (apply! root "create" create-args))))
-            (is (empty? (writes))))
+            (is (empty? (writes)))
+            (is (= 0 (:exit (apply! root "create" create-args))))
+            (swap! state assoc :validation-errors ["Release channel cannot be blank"])
+            (let [r (apply! root "create" create-args)]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "HTTP 422"))
+              (is (str/includes? (:err r) "--field 'Release channel=VALUE'")))
+            (swap! state dissoc :validation-errors))
           (testing "the server's own create default also satisfies a required field"
             (swap! state assoc-in [:field-definitions 11 :default_value] "stable")
             (let [r (draft root "create" (into create-args ["--field" "Platforms=linux"]))]
               (is (= 0 (:exit r)) (:err r))
-              (is (not (str/includes? (:out r) "fields are blank"))))
+              (is (not (str/includes? (:out r) "Blank custom fields marked required"))))
             (swap! state update-in [:field-definitions 11] dissoc :default_value))
           (testing "tracker defaults override project defaults by field ID and stay in the payload"
             (let [r (draft with-defaults "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
               (is (str/includes? (:out r) "Release channel (11): \"preview\" (workspace default)"))
-              (is (str/includes? (:out r) "Platforms (13): [\"linux\" \"macos\"] (workspace default)")))
+              (is (str/includes? (:out r) "Platforms (13): [\"linux\" \"macos\"] (workspace default)"))
+              (is (not (str/includes? (:out r) "Build notes"))))
             (is (= 0 (:exit (apply! with-defaults "create" create-args))))
             (is (= {11 "preview" 13 ["linux" "macos"]}
                    (into {} (map (juxt :id :value)) (:custom_fields (:created @state)))))
             (let [r (draft with-defaults "create" (into create-args ["--field" "11="]))]
-              (is (str/includes? (:out r) "--field 'Release channel=VALUE'"))))
-          (testing "create skips unconfirmed defaults without producing a read-back failure"
+              (is (str/includes? (:out r) "Blank custom fields marked required: Release channel"))))
+          (testing "non-admins can send defaults even when the tracker scope is unknown"
             (swap! state assoc :non-admin? true)
             (let [r (draft root "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
               (is (not (str/includes? (:out r) "Warning:"))))
             (let [r (draft with-defaults "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
-              (is (str/includes? (:out r) "Skipped workspace defaults"))
-              (is (str/includes? (:out r) "Build notes, Platforms, Release channel")))
-            (is (= 0 (:exit (apply! with-defaults "create" create-args))))
-            (is (not (contains? (:created @state) :custom_fields)))
+              (is (str/includes? (:out r) "Build notes (12): \"ready\" (workspace default)"))
+              (is (not (str/includes? (:out r) "Warning:"))))
+            (let [r (apply! with-defaults "create" create-args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "#43 "))
+              (is (not (str/includes? (:out r) "Warning:")))
+              (is (= {11 "preview" 12 "ready" 13 ["linux" "macos"]}
+                     (into {} (map (juxt :id :value)) (:custom_fields (:created @state))))))
+            (let [r (apply! with-defaults "create" (into create-args ["--field" "Build notes=explicit"]))]
+              (is (= 4 (:exit r)) "an explicitly requested field must still be saved"))
+            (swap! state assoc :ignored-create-field-ids #{11})
+            (let [r (apply! with-defaults "create" create-args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "#43 "))
+              (is (str/includes? (:out r) "Redmine did not save workspace defaults for: Release channel.")))
+            (swap! state dissoc :ignored-create-field-ids)
             (swap! state dissoc :non-admin?))
           (testing "plain status drafts do not warn or look up a project or definitions"
             (swap! state assoc :field-values {13 ["existing"]} :project-forbidden? true)
@@ -367,7 +393,9 @@
             (let [n (count (writes))]
               (is (= 0 (:exit (run-ticket with-defaults ["set"] ["#42" "Platforms" "new"]))))
               (is (= n (count (writes)))))
-            (is (= 0 (:exit (apply! root "set" ["#42" "Platforms" "new" "--field" "11=stable"]))))
+            (let [r (apply! root "set" ["#42" "Platforms" "new" "--field" "11=stable"])]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "#42 Platforms: [\"new\"]\n#42 Release channel: stable")))
             (is (= {11 "stable" 13 ["new"]} (:field-values @state))))
           (testing "server-only rules still produce retry flags after a 422"
             (swap! state assoc :non-admin? true

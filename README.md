@@ -1851,6 +1851,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:project` | GitLab: the `group/project` a short ref (`#12` or command argument `12`) points to |
 | `:in-progress-statuses` | Redmine: the statuses that count as in progress |
 | `:create` | defaults for `ticket create`: `{:project "PROJ" :type "Task" :labels ["from-taskdock"]}`; Jira also `:components ["Backend"]` |
+| `:create :fields` | Redmine only: custom field defaults by project and optional tracker override |
 | `:statuses` | short names for `ticket status`: `{"wip" "In Progress"}` |
 | `:resolutions` | Jira: the resolution to set per target status, `{"Done" "Done"}` |
 | `:status-labels` | GitHub, GitLab: labels that stand for statuses, `["in progress" "blocked"]` |
@@ -2137,25 +2138,26 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   field if Redmine allows it. For existing issues, Taskdock accepts only fields listed
   on the issue. For new issues, it checks the selected tracker when Redmine exposes the
   field definitions. The create draft warns when Taskdock cannot check tracker support.
-  Create checks for blank required fields when the API exposes that information and stops
-  if a known required field is blank. When a status or set draft changes custom fields,
-  it warns about blank required fields if it can read the field definitions. A workflow
-  can make a field read-only.
+  Create drafts warn about blank required fields when the API exposes that information.
+  Status and set drafts with custom field changes use the same check when they can read
+  the field definitions. Redmine decides whether the workflow requires a field on save.
   If Redmine reports a known custom field as blank, Taskdock shows the `--field` flag
-  to retry with. It reads each changed field back and exits 4 if Redmine did not save it.
-- **Custom field defaults.** In the workspace's `:tickets` map, set defaults by project
+  to retry with when Redmine returns the validation message in English. Taskdock reads
+  each explicit field change back and exits 4 if Redmine did not save it.
+- **Custom field defaults.** Under `:tickets :create :fields`, set defaults by project
   identifier and optionally override them by exact tracker name:
 
   ```clojure
-  :ticket-defaults {"proj" {"Release channel" "stable"
-                            :trackers {"Bug" {"Release channel" "preview"}}}}
+  :create {:fields {"proj" {"Release channel" "stable"
+                            :trackers {"Bug" {"Release channel" "preview"}}}}}
   ```
 
   Keys are field names or IDs as strings. Use a vector of strings for a multiselect.
-  Create drafts show the workspace defaults that will be sent. Taskdock applies them only
-  when Redmine confirms the field belongs to the selected tracker, and warns about skipped
-  defaults. An explicit value (even an empty one) takes precedence. Updates send only
-  explicitly requested field changes.
+  Create drafts show the defaults that will be sent. Taskdock skips fields that Redmine
+  identifies as belonging to other trackers. When tracker scope is unknown, Redmine can
+  ignore defaults for fields that do not apply. If the new issue lists a field but Redmine
+  did not save its default, Taskdock warns and still reports the created issue. An
+  explicit value (even an empty one) takes precedence.
 - **Edit.** `ticket edit REF` replaces the subject (`--title`), the description (`--text` or
   `--text-file`), or both. It needs `ticket-update`. The text goes as it is, with no
   conversion. A field that already has that value is not sent; with nothing to change the
