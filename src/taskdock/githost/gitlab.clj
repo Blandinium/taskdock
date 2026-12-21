@@ -230,13 +230,17 @@
          :reviewers (mapv :username (:reviewers mr))))
 
 (defn- lookup-user
-  "Match only an exact GitLab username and keep the ID needed for writes."
+  "Match a single exact GitLab username and keep the ID needed for writes."
   [c username]
-  (some (fn [user]
-          (when (and (:id user) (:username user)
-                     (= (str/lower-case username) (str/lower-case (:username user))))
-            (select-keys user [:id :username])))
-        (tg/users-by-username c username)))
+  (let [target (str/lower-case username)
+        matches (filter (fn [user]
+                          (and (:id user) (:username user)
+                               (= target (str/lower-case (:username user)))))
+                        (tg/users-by-username c username))]
+    (when (next matches)
+      (u/fail! u/exit-error (str "ambiguous GitLab user: " username)))
+    (when-let [user (first matches)]
+      (select-keys user [:id :username]))))
 
 (defn- open-target
   "Resolve the project and check for an existing same-project MR on these branches."

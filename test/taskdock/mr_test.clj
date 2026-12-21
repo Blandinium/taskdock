@@ -856,9 +856,12 @@
         detail-path (str list-path "/12")]
     (cond
       (= [uri method] ["/api/v4/users" :get])
-      [200 (into [] (keep (fn [[id username]]
-                            (when (= (str "username=" username) (str/lower-case query))
-                              {:id id :username username}))) mr-users)]
+      (let [matches (into [] (keep (fn [[id username]]
+                                     (when (= (str "username=" username) (str/lower-case query))
+                                       {:id id :username username}))) mr-users)]
+        [200 (cond-> matches
+               (= "username=duplicate" query)
+               (conj {:id 31 :username "duplicate"} {:id 32 :username "Duplicate"}))])
 
       (= [uri method] ["/api/v3/users/some-org" :get])
       [200 {:id 31 :login "some-org" :type "Organization"}]
@@ -1069,6 +1072,11 @@
                 (let [r (apply mr (concat verb open-args ["--reviewer" "missing"]))]
                   (is (= 1 (:exit r)))
                   (is (str/includes? (:err r) "user: missing"))))
+              (when (= adapter :gitlab)
+                (doseq [verb [["draft" "open"] ["open" "--approved" "Open with those users"]]]
+                  (let [r (apply mr (concat verb open-args ["--reviewer" "duplicate"]))]
+                    (is (= 1 (:exit r)))
+                    (is (str/includes? (:err r) "ambiguous GitLab user: duplicate")))))
               (let [draft (apply mr "draft" "open" open-args)]
                 (is (= 0 (:exit draft)))
                 (is (str/includes? (:out draft) "Assignees: alice, bob, carol"))
@@ -1093,6 +1101,11 @@
                     draft (as-json (mr "draft" "edit" ref "--reviewer" "carol,bob" "--reviewer" "dana" "--json"))]
                 (is (= {:reviewers ["carol" "bob" "dana"]} (get-in draft [:changes 0 :fields])))
                 (is (= 1 (:exit (mr "edit" ref "--title" "Changed" "--assignee" "missing" "--approved" "Edit"))))
+                (when (= adapter :gitlab)
+                  (doseq [verb [["draft" "edit"] ["edit" "--approved" "Edit users"]]]
+                    (let [r (apply mr (concat verb [ref "--title" "Changed" "--assignee" "duplicate"]))]
+                      (is (= 1 (:exit r)))
+                      (is (str/includes? (:err r) "ambiguous GitLab user: duplicate")))))
                 (is (true? (:no-op (as-json (mr "edit" ref "--assignee" "Carol,bob,alice" "--json")))))
                 (is (= n (count (writes)))))
               (let [n (count (writes))]
