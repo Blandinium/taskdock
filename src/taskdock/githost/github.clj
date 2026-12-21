@@ -81,6 +81,33 @@
         (recur (more (:endCursor pageInfo)) acc)
         acc))))
 
+(defn- find-mrs
+  "Read PRs by head branch, including PRs from forks with that branch name."
+  [c repo source state]
+  (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
+    (u/fail! u/exit-error "give --repo as owner/repo"))
+  (let [[owner project] (str/split repo #"/")
+        query "query($owner:String!,$repo:String!,$source:String!,$states:[PullRequestState!],$after:String) {
+                 repository(owner:$owner,name:$repo) {
+                   nameWithOwner
+                   pullRequests(first:100,after:$after,headRefName:$source,states:$states) {
+                     nodes { number state title baseRefName }
+                     pageInfo { hasNextPage endCursor }
+                   }
+                 }
+               }"
+        states (case state :opened ["OPEN"] :merged ["MERGED"] :closed ["CLOSED"] :all nil)
+        page (fn [cursor]
+               (:repository (graphql! c query {:owner owner :repo project :source source
+                                               :states states :after cursor})))
+        first-page (or (page nil) (u/fail! u/exit-error (str "repository not found: " repo)))]
+    (mapv (fn [{:keys [number state title baseRefName]}]
+            {:ref (str (:nameWithOwner first-page) "/pull/" number)
+             :state (case state "OPEN" :opened "MERGED" :merged "CLOSED" :closed)
+             :title title
+             :target baseRefName})
+          (collect-pages (:pullRequests first-page) #(:pullRequests (page %))))))
+
 (def ^:private reviews-fields
   "latestOpinionatedReviews(first:100,after:$after) {
      nodes { state } pageInfo { hasNextPage endCursor }
@@ -598,6 +625,7 @@
                                        :reviewers (mapv :login (:requested_reviewers pr))))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
+     :mr-find (fn [repo source state] (find-mrs @c repo source state))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :mr-show (fn [ref] (fetch ref #(when-let [pr (detail @c %)]
                                       (into pr (show-people @c %)))))
