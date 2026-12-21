@@ -856,8 +856,9 @@
         detail-path (str list-path "/12")]
     (cond
       (= [uri method] ["/api/v4/users" :get])
-      (let [matches (into [] (keep (fn [[id username]]
-                                     (when (= (str "username=" username) (str/lower-case query))
+      (let [query (str/lower-case query)
+            matches (into [] (keep (fn [[id username]]
+                                     (when (= (str "username=" username) query)
                                        {:id id :username username}))) mr-users)]
         [200 (cond-> matches
                (= "username=duplicate" query)
@@ -1076,7 +1077,7 @@
                 (doseq [verb [["draft" "open"] ["open" "--approved" "Open with those users"]]]
                   (let [r (apply mr (concat verb open-args ["--reviewer" "duplicate"]))]
                     (is (= 1 (:exit r)))
-                    (is (str/includes? (:err r) "ambiguous GitLab user: duplicate")))))
+                    (is (str/includes? (:err r) "ambiguous gitlab user: duplicate")))))
               (let [draft (apply mr "draft" "open" open-args)]
                 (is (= 0 (:exit draft)))
                 (is (str/includes? (:out draft) "Assignees: alice, bob, carol"))
@@ -1103,9 +1104,9 @@
                 (is (= 1 (:exit (mr "edit" ref "--title" "Changed" "--assignee" "missing" "--approved" "Edit"))))
                 (when (= adapter :gitlab)
                   (doseq [verb [["draft" "edit"] ["edit" "--approved" "Edit users"]]]
-                    (let [r (apply mr (concat verb [ref "--title" "Changed" "--assignee" "duplicate"]))]
+                    (let [r (apply mr (concat verb [ref "--title" "Changed" "--assignee" "Duplicate"]))]
                       (is (= 1 (:exit r)))
-                      (is (str/includes? (:err r) "ambiguous GitLab user: duplicate")))))
+                      (is (str/includes? (:err r) "ambiguous gitlab user: Duplicate")))))
                 (is (true? (:no-op (as-json (mr "edit" ref "--assignee" "Carol,bob,alice" "--json")))))
                 (is (= n (count (writes)))))
               (let [n (count (writes))]

@@ -237,8 +237,9 @@
                           (and (:id user) (:username user)
                                (= target (str/lower-case (:username user)))))
                         (tg/users-by-username c username))]
+    ;; GitLab requires unique usernames. Refuse an inconsistent response rather than pick a user.
     (when (next matches)
-      (u/fail! u/exit-error (str "ambiguous GitLab user: " username)))
+      (u/fail! u/exit-error (str "ambiguous gitlab user: " username)))
     (when-let [user (first matches)]
       (select-keys user [:id :username]))))
 
