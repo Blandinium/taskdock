@@ -187,7 +187,7 @@
 (def ^:private draft-prefix #"(?i)^(?:\[(?:draft|wip)\]|\((?:draft|wip)\)|(?:draft|wip):)\s*")
 
 (defn- normalize-text
-  "Match GitLab's quick-action parser, which removes CRs and strips trailing whitespace."
+  "Match GitLab's QuickActions::Extractor: remove CRs and use rstrip, preserving leading whitespace."
   [text]
   (-> text (str/replace "\r" "") (str/replace #"[ \t\n\f\x0B\x00]+\z" "")))
 

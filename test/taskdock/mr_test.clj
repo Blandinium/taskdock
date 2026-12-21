@@ -146,7 +146,7 @@
                          (swap! state assoc :note note)
                          [201 note])
       [:get "/notes/55"] [200 (cond-> (:note @state)
-                               (:mismatch? @state) (assoc :body "Different text"))]
+                               (:mismatch? @state) (update :body str/triml))]
       [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (str/trimr (:body json))}]
                                                (swap! state assoc :reply reply)
                                                [201 reply])
@@ -589,10 +589,10 @@
                   key (case adapter :gitlab named-ref :github ref)]
               (fs/create-dirs (fs/parent cache))
               (spit (str cache) (pr-str {key :stale "other" :keep}))
-              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" "Note\n" "--item" item "--json")))))
+              (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" " Note\n" "--item" item "--json")))))
               (is (= {"other" :keep} (read-string (slurp (str cache))))))
             (let [path (fs/path root "reply.txt")]
-               (spit (str path) "Reply\n")
+              (spit (str path) "Reply\n")
               (is (zero? (:exit (cli "mr" "reply" ref thread "--text-file" path "--approved" "yes")))))
             (is (true? (:after (as-json (cli "mr" "resolve" ref thread "--item" item "--json")))))
             (is (true? (:no-op (as-json (cli "mr" "resolve" ref thread "--json")))))
@@ -600,7 +600,7 @@
             (is (= 4 (count (writes))))
             ;; An accepted write stays in the audit even if verification fails.
             (swap! state assoc :mismatch? true)
-            (let [failed (cli "mr" "note" ref "--text" "Note" "--approved" "yes")]
+            (let [failed (cli "mr" "note" ref "--text" " Note\n" "--approved" "yes")]
               (is (= 4 (:exit failed)))
               (is (str/includes? (:err failed) "read-back did not show")))
             (let [entries (map #(json/parse-string % true) (str/split-lines (slurp (str audit))))]
@@ -656,7 +656,7 @@
       (let [mr (if gitlab?
                  (merge {:iid 12 :source_project_id 6 :target_project_id 6 :state "opened"
                          :web_url "https://example.com/group/project/-/merge_requests/12"
-                          :draft (str/starts-with? (:title json) "Draft: ")} (gitlab-fields json))
+                         :draft (str/starts-with? (:title json) "Draft: ")} (gitlab-fields json))
                  {:number 12 :node_id "PR_12" :state "open" :title (:title json) :body (:body json)
                   :html_url "https://example.com/owner/repo/pull/12" :draft (:draft json)
                   :head {:ref (:head json)} :base {:ref (:base json) :repo {:full_name "owner/repo"}}})]
@@ -742,7 +742,7 @@
                 cli #(apply run-cli "--root" root "--by" "alice" %&)
                 mr #(apply cli "mr" %&)
                 open-args ["--repo" repo "--source" "export" "--title" "Export"
-                            "--text" "Original description\n" "--draft" "--item" item]
+                           "--text" "\nOriginal description\n" "--draft" "--item" item]
                 writes #(filter remote-write? @(:requests srv))]
             (is (zero? (:exit (cli "claim" item))))
             (let [refused (apply mr "open" open-args)]
@@ -792,7 +792,7 @@
             (is (zero? (:exit (mr "edit" ref "--draft" "--item" item))))
             (is (true? (:draft @state)))
             (let [n (count (writes))]
-               (is (true? (:no-op (as-json (mr "edit" ref "--draft" "--title" "Export"
+              (is (true? (:no-op (as-json (mr "edit" ref "--draft" "--title" "Export"
                                              "--text" "New description\n" "--json")))))
               (is (= n (count (writes)))))
             (let [log (slurp (str audit))
