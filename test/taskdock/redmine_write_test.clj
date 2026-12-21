@@ -20,6 +20,9 @@
                2 {:id 2 :name "Bob Example" :login "bob"}
                3 {:id 3 :name "Bob Exampleton" :login "bobby"}}]
     (cond
+      (and (= uri "/projects/7.json") (:project-forbidden? @state))
+      [403 nil]
+
       (#{"/projects/proj.json" "/projects/7.json"} uri)
       [200 {:project (cond-> {:id 7 :identifier "proj"
                               :trackers trackers}
@@ -84,8 +87,10 @@
                       :description (:description @state)
                       :status (some #(when (= (:status-id @state) (:id %)) %) statuses)
                       :custom_fields (mapv (fn [{:keys [id] :as field}]
-                                             (assoc (select-keys field [:id :name :multiple])
-                                                    :value (get-in @state [:field-values id])))
+                                             (cond-> (assoc (select-keys field [:id :name :multiple])
+                                                            :value (get-in @state [:field-values id]))
+                                               (:issue-field-metadata? @state)
+                                               (merge (get-in @state [:field-definitions id]))))
                                            (filter #(some (fn [t] (= (:tracker-id @state 4) (:id t)))
                                                           (:trackers %))
                                                    custom-fields))
@@ -276,6 +281,7 @@
               with-defaults (tu/make-ws {:config {:tickets
                                                   (assoc cfg :ticket-defaults
                                                          {"proj" {"Release channel" "stable"
+                                                                  "Build notes" "ready"
                                                                   "Platforms" ["linux" "macos"]
                                                                   :trackers {"Bug" {"11" "preview"}}}})}})
               create-args ["--title" "Example issue" "--text" "Description"]
@@ -306,16 +312,38 @@
                    (into {} (map (juxt :id :value)) (:custom_fields (:created @state)))))
             (let [r (draft with-defaults "create" (into create-args ["--field" "11="]))]
               (is (str/includes? (:out r) "--field 'Release channel=VALUE'"))))
-          (testing "status and set check the resulting values; a default leaves populated fields alone"
-            (swap! state assoc :field-values {13 ["existing"]})
-            (let [r (draft root "status" ["#42" "In Progress"])]
-              (is (str/includes? (:out r) "--field 'Release channel=VALUE'"))
-              (is (not (str/includes? (:out r) "--field 'Platforms=VALUE'"))))
-            (is (str/includes? (:out (draft root "set" ["#42" "Platforms" "new"]))
-                               "--field 'Release channel=VALUE'"))
+          (testing "create skips unconfirmed defaults without producing a read-back failure"
+            (swap! state assoc :non-admin? true)
+            (let [r (draft with-defaults "create" create-args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "Skipped workspace defaults"))
+              (is (str/includes? (:out r) "Build notes, Platforms, Release channel")))
+            (is (= 0 (:exit (apply! with-defaults "create" create-args))))
+            (is (not (contains? (:created @state) :custom_fields)))
+            (swap! state dissoc :non-admin?))
+          (testing "status warnings do not prevent writes or require a project or definitions read"
+            (swap! state assoc :field-values {13 ["existing"]} :issue-field-metadata? true
+                   :project-forbidden? true)
+            (let [request-count (count @(:requests srv))
+                  r (draft with-defaults "status" ["#42" "In Progress"])]
+              (is (str/includes? (:out r) "Blank custom fields marked required: Release channel"))
+              (is (not-any? #{"/projects/7.json" "/custom_fields.json"}
+                            (map :uri (drop request-count @(:requests srv))))))
             (is (= 0 (:exit (apply! with-defaults "status" ["#42" "In Progress"]))))
-            (is (= {:issue {:status_id 2 :custom_fields [{:id 11 :value "preview"}]}}
-                   (:json (last (writes)))))
+            (is (= {:issue {:status_id 2}} (:json (last (writes)))))
+            (let [n (count (writes))
+                  r (run-ticket with-defaults ["status"] ["#42" "In Progress"])]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "Nothing to do"))
+              (is (= n (count (writes))))))
+          (testing "set warns about blank required fields and sends only requested changes"
+            (let [r (draft with-defaults "set" ["#42" "Platforms" "new"])]
+              (is (str/includes? (:out r) "Blank custom fields marked required: Release channel")))
+            (is (= 0 (:exit (apply! with-defaults "set" ["#42" "Platforms" "new"]))))
+            (is (= {:issue {:custom_fields [{:id 13 :value ["new"]}]}} (:json (last (writes)))))
+            (let [n (count (writes))]
+              (is (= 0 (:exit (run-ticket with-defaults ["set"] ["#42" "Platforms" "new"]))))
+              (is (= n (count (writes)))))
             (is (= 0 (:exit (apply! root "set" ["#42" "Platforms" "new" "--field" "11=stable"]))))
             (is (= {11 "stable" 13 ["new"]} (:field-values @state))))
           (testing "server-only rules still produce retry flags after a 422"
@@ -326,4 +354,8 @@
               (is (= 1 (:exit r)))
               (is (str/includes? (:err r) "HTTP 422"))
               (is (str/includes? (:err r) "--field 'Release channel=VALUE' --field 'Platforms=VALUE'"))
-              (is (not (str/includes? (:err r) "--field 'Subject=VALUE'"))))))))))
+              (is (not (str/includes? (:err r) "--field 'Subject=VALUE'"))))
+            (let [r (apply! root "status" ["#42" "New"])]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "HTTP 422"))
+              (is (str/includes? (:err r) "--field 'Release channel=VALUE'")))))))))
