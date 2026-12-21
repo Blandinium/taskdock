@@ -134,17 +134,25 @@
       :desc (str write-desc "; checks the gates first") :run write
       :spec (merge spec ticket-write-spec)})))
 
+(def ^:private mr-people-spec
+  {:assignee (many "assignee usernames, comma list; repeatable")
+   :reviewer (many "reviewer usernames, comma list; repeatable")})
+
+(def ^:private mr-people-args " [--assignee USER]... [--reviewer USER]...")
+
 (def ^:private mr-verbs
-  [{:verb "open" :max-args 0 :args "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]"
+  [{:verb "open" :max-args 0 :args (str "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]" mr-people-args)
     :what "open a merge request"
-    :spec (merge ticket-text-spec {:repo (s "project path, GitLab alias or GitHub owner/repo")
-                                  :source (s "pushed source branch")
-                                  :target (s "target branch; defaults to the repository's default")
-                                  :title (s "merge request title") :draft (b "open as a draft")})}
-   {:verb "edit" :max-args 1 :args "REF [--title T] [--text T | --text-file F] [--draft | --ready]"
+    :spec (merge ticket-text-spec mr-people-spec
+                 {:repo (s "project path, GitLab alias or GitHub owner/repo")
+                  :source (s "pushed source branch")
+                  :target (s "target branch; defaults to the repository's default")
+                  :title (s "merge request title") :draft (b "open as a draft")})}
+   {:verb "edit" :max-args 1 :args (str "REF [--title T] [--text T | --text-file F] [--draft | --ready]" mr-people-args)
     :what "edit a merge request"
-    :spec (merge ticket-text-spec {:title (s "new merge request title")
-                                  :draft (b "mark as draft") :ready (b "mark as ready for review")})}
+    :spec (merge ticket-text-spec mr-people-spec
+                 {:title (s "new merge request title")
+                  :draft (b "mark as draft") :ready (b "mark as ready for review")})}
    {:verb "note" :max-args 1 :args "REF (--text T | --text-file F)"
     :what "post a merge request comment" :spec ticket-text-spec}
    {:verb "reply" :max-args 2 :args "REF THREAD (--text T | --text-file F)"

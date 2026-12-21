@@ -121,11 +121,16 @@
 (defn- assignees [issue]
   (or (:assignees issue) (when-let [user (:assignee issue)] [user])))
 
+(defn users-by-username
+  "Look up a GitLab username without searching display names or emails."
+  [c username]
+  (http/json! c {:path "/users" :query {:username username}}))
+
 (defn- find-user! [c username]
   (let [target (str/trim (str username))
         _ (when (str/blank? target)
             (u/fail! u/exit-error "assignee is required"))
-        exact (http/json! c {:path "/users" :query {"username" target}})
+        exact (users-by-username c target)
         matches (if (seq exact)
                   exact
                   ;; GitLab's search also matches display names and emails. Only usernames qualify.

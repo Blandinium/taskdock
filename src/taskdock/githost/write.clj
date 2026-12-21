@@ -38,12 +38,29 @@
         (= authority (url-authority ref)))))
 
 (defn- same-field?
-  "Compare descriptions as hosts store them, including empty bodies and line endings."
+  "Compare descriptions as hosts store them and compare usernames without regard to order or case."
   [field a b]
-  (if (= :text field)
-    (let [normalize #(str/replace (or % "") #"\r\n?" "\n")]
-      (= (normalize a) (normalize b)))
+  (case field
+    :text (let [normalize #(str/replace (or % "") #"\r\n?" "\n")]
+            (= (normalize a) (normalize b)))
+    (:assignees :reviewers) (= (into #{} (map str/lower-case) a)
+                              (into #{} (map str/lower-case) b))
     (= a b)))
+
+(defn- people-plan
+  "Resolve every requested username before applying any write, sharing lookups across both roles."
+  [adapter opts]
+  (let [lookup (memoize (fn [username]
+                          (or ((:lookup-user adapter) username)
+                              (u/fail! u/exit-error (str "unknown " (name (:kind adapter))
+                                                         " user: " username)))))]
+    (into {}
+          (for [[flag field] [[:assignee :assignees] [:reviewer :reviewers]]
+                :when (contains? opts flag)]
+            (let [names (u/split-lists (get opts flag))]
+              (when (empty? names)
+                (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
+              [field (vec (distinct (map lookup names)))])))))
 
 (defn- field-plan!
   "Plan creation or keep only the fields that differ from the live MR."
@@ -54,7 +71,8 @@
             (u/fail! u/exit-error "give either --draft or --ready"))
         title (when (or opening? (contains? opts :title)) (cmd/opt! ctx :title))
         _ (when-let [validate (and title (:validate-title adapter))] (validate title))
-        fields (cond-> {}
+        people (people-plan adapter opts)
+        fields (cond-> (update-vals people #(mapv :username %))
                  title (assoc :title title)
                  (or (contains? opts :text) (contains? opts :text-file))
                  (assoc :text (writes/text-input! ctx))
@@ -65,14 +83,15 @@
             {:keys [repo target existing]} ((:open-target adapter) (cmd/opt! ctx :repo) source target)]
         (when existing
           (u/fail! u/exit-error (str "an open merge request already exists for these branches: " existing)))
-        {:op op :repo repo :source source :target target :fields fields})
+        {:op op :repo repo :source source :target target :fields fields :people people})
       (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
             current (live! adapter :mr-fields ref)
             fields (into {} (remove (fn [[k v]] (same-field? k v (get current k)))) fields)]
         (when-not (same-host? ref (:url current))
           (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         {:op op :ref ref :url (:url current) :title (:title current)
-         :current current :fields fields :noop? (empty? fields)}))))
+         :current current :fields fields :people (select-keys people (keys fields))
+         :noop? (empty? fields)}))))
 
 (defn- comment-plan!
   "Read the MR and check thread membership before building the draft or sending a write."
@@ -219,7 +238,9 @@
   (str (when (= :open op) (str "Open in " repo "\nBranches: " source " -> " target))
        (when (contains? fields :title) (str "\nTitle: " (:title fields)))
        (when (contains? fields :text) (str "\nDescription:\n" (:text fields)))
-       (when (contains? fields :draft) (str "\nStatus: " (if (:draft fields) "draft" "ready")))))
+       (when (contains? fields :draft) (str "\nStatus: " (if (:draft fields) "draft" "ready")))
+       (when-let [names (:assignees fields)] (str "\nAssignees: " (str/join ", " names)))
+       (when-let [names (:reviewers fields)] (str "\nReviewers: " (str/join ", " names)))))
 
 (defn- draft
   "Show the intended change and gate status, or report a no-op."
@@ -254,7 +275,7 @@
                   "\nGates:\n" (name gate) ": "
                   (cond forbidden "forbidden" granted "granted" :else "not granted")))
      :data {:draft (not noop?) :no-op (boolean noop?)
-            :changes [(dissoc plan :url :noop? :current :source-repo :source-branch
+            :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch
                               :host-deletes-branch?)] :gates checks}}))
 
 (defn- matching-note?
@@ -290,9 +311,12 @@
   "Apply, invalidate the old cache and audit the accepted write before verification."
   [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove] :as plan}]
   (writes/require-gates! checks)
-  (let [{:keys [id url status-error review-error branch-error note-only] :as receipt} ((:apply-write host) plan)
+  (let [{:keys [id url status-error people-error incomplete-fields review-error branch-error note-only]
+         :as receipt} ((:apply-write host) plan)
         ref (or (:ref receipt) (:ref plan))
-        changed (cond-> fields status-error (dissoc :draft))
+        changed (reduce dissoc fields incomplete-fields)
+        verified-plan (cond-> plan (seq incomplete-fields) (assoc :fields changed))
+        partial? (or review-error branch-error people-error (and status-error (seq (:people plan))))
         {:keys [gate basis]} (first checks)]
     (lookups/forget-mr! env ref)
     (try
@@ -301,7 +325,7 @@
                                                                         :event :unapprove :sha :method
                                                                         :squash :delete-source-branch])
                                                       (select-keys receipt [:note-only :dismissed]))
-                                         (or review-error branch-error) (assoc :partial true)
+                                         partial? (assoc :partial true)
                                          (seq changed) (assoc :fields (sort (keys changed))))
                                :gate gate :basis basis
                                :approval (when (= basis :approval) approved)})
@@ -309,11 +333,15 @@
         (u/fail! u/exit-error (str "MR write was made, but writes.log could not be updated: "
                                    (ex-message e)))))
     (when status-error
-      (writes/verify! (partial verified? host) (assoc plan :fields changed) receipt ref)
-      (u/fail! u/exit-error (str ref " fields updated, but draft status change failed: " status-error)))
+      (writes/verify! (partial verified? host) verified-plan receipt ref)
+      (let [skipped (filter (:people plan) [:assignees :reviewers])]
+        (u/fail! u/exit-error
+                 (str ref " fields updated, but draft status change failed: " status-error
+                      (when (seq skipped)
+                        (str "; skipped " (str/join " and " (map name skipped))))))))
     (when (and review-error (= :approve op))
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
-    (let [read-back (writes/verify! (partial verified? host) plan receipt ref)]
+    (let [read-back (writes/verify! (partial verified? host) verified-plan receipt ref)]
       (when branch-error
         (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
       (when review-error
@@ -323,6 +351,10 @@
                           (catch Exception e
                             (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
                                                        (:id it) " failed: " (ex-message e))))))]
+        (when people-error
+          (u/fail! u/exit-error
+                   (str ref (if (= :open op) " opened, but " ": ") people-error
+                        ". Read the current fields and retry with mr edit.")))
         {:text (str (case op
                       :open (str ref " " url)
                       :edit (str ref " edited: " url)
