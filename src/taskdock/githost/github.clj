@@ -303,12 +303,12 @@
 
 (defn- check-run
   "Normalize a GitHub check run. Only the GitHub Actions app can supply an Actions job."
-  [repo {:keys [id name status conclusion html_url details_url app]}]
+  [repo {:keys [id name status conclusion html_url details_url app output]}]
   (let [job (when (= "github-actions" (:slug app))
               (second (re-find #"/actions/runs/\d+/job/(\d+)(?:[?#].*)?$" (str details_url))))]
     (with-meta {:id (str "check:" id) :name name :state (or conclusion status)
                 :url (or details_url html_url)}
-      {:output (str "/repos/" repo "/check-runs/" id)
+      {:output output
        :job (when job (str "/repos/" repo "/actions/jobs/" job "/logs"))})))
 
 (defn- checks
@@ -317,6 +317,7 @@
   (when-let [pr (rest-pull c parsed)]
     (if-let [sha (get-in pr [:head :sha])]
       (let [commit (str "/repos/" repo "/commits/" (http/enc sha))
+            ;; Check runs include free-form output. Keep it out of recorded fixtures.
             runs (binding [http/*recorder* nil]
                    (tg/paged c (str commit "/check-runs") {:filter "latest"} :check_runs))
             statuses (tg/paged c (str commit "/status") {} :statuses)]
@@ -329,15 +330,11 @@
   "Read an Actions job log if available, or the check run's own output."
   [c check]
   (let [{:keys [job output]} (meta check)
+        {:keys [title summary text]} output
         log (when job (http/log-text! c job))]
     (or (when-not (str/blank? log) log)
         (when output
-          (binding [http/*recorder* nil]
-            (try
-              (let [{:keys [title summary text]} (:output (http/json! c {:path output :omit-error-detail? true}))]
-                (http/clean-log c (str/join "\n" (remove str/blank? [title summary text]))))
-              (catch Exception e
-                (when-not (#{403 404 410} (http/status-of e)) (throw e)))))))))
+          (http/clean-log c (str/join "\n" (remove str/blank? [title summary text])))))))
 
 (defn- open-target
   "Resolve the default branch and look for an open PR with the same head and base."

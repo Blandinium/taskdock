@@ -12,10 +12,10 @@
   `(:mr-list a) repo state` lists MRs for :opened or :all, adding :source and :description
   for ticket searches.
   `(:mr-detail a) ref` returns the status and merge fields used by `mr wait` and `mr merge`.
-   `(:mr-show a) ref` adds :assignees (usernames) and :reviewers ({:username :state} maps),
-   or nil for a list the host cannot provide.
-   `(:mr-checks a) ref` lists {:id :name :state :url} for the current head. `(:check-log a) row`
-   returns scrubbed text for one check row or nil when the host has no log.
+  `(:mr-show a) ref` adds :assignees (usernames) and :reviewers ({:username :state} maps),
+  or nil for a list the host cannot provide.
+  `(:mr-checks a) ref` lists {:id :name :state :url} for the current head. `(:check-log a) row`
+  returns scrubbed text for one check row or nil when the host has no log.
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   A plain note has nil :resolved. Both lookups use the same error and missing maps as
   :mr-info. `:mr-fields` reads editable fields for planning and verification.

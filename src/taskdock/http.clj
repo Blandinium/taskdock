@@ -144,6 +144,8 @@
                                    raw-log? (merge @no-redirects)))
                    (catch Exception e
                      ;; A log download URL can be signed. Omit it and the JVM message.
+                     ;; For other requests the JVM message helps diagnose the connection;
+                     ;; scrub it in case the JVM includes a secret.
                      (u/fail! u/exit-error
                               (if raw-log?
                                 (str (:name c) ": cannot reach job log")
@@ -227,6 +229,7 @@
                        (and (= "http" (.getScheme source) (.getScheme target))
                             (= (.getAuthority source) (.getAuthority target)))))
       (u/fail! u/exit-error (str (:name c) ": invalid job log download URL")))
+    ;; The signed URL grants access; the storage host must not receive the API token.
     (let [{:keys [status body]} (request! (assoc c :headers {}) {:url (str target) :raw-log? true})]
       (when (redirect-statuses status)
         (u/fail! u/exit-error (str (:name c) ": job log download redirected again")))

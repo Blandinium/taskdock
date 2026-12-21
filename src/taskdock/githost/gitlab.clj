@@ -165,11 +165,25 @@
           (catch Exception e
             (when-not (http/not-found? e) (throw e)))))))
 
+(defn- external-statuses
+  "Read external statuses from the source project, if the source commit is visible."
+  [c project-path {:keys [sha source_branch source_project_id target_project_id project_id]}]
+  (when sha
+    (let [path (if source_project_id (str "/projects/" source_project_id) project-path)
+          fork? (and source_project_id (not= source_project_id (or target_project_id project_id)))]
+      (try
+        (tg/paged c (str path "/repository/commits/" (http/enc sha) "/statuses")
+                  {"stage" "external" "ref" source_branch})
+        (catch Exception e
+          ;; The target project can expose the merge request even if the fork is private or gone.
+          (when-not (and fork? (#{403 404} (http/status-of e)))
+            (throw e)))))))
+
 (defn- checks
   "List jobs in the current head pipeline and external statuses on the source commit."
   [c cfg ref]
   (let [{:keys [project num]} (parse-ref cfg ref)
-        {:keys [sha source_project_id source_branch head_pipeline] :as mr}
+        {:keys [sha head_pipeline] :as mr}
         (fetch cfg ref #(http/json! c {:path %}))]
     (if (or (:error mr) (:missing mr))
       mr
@@ -180,10 +194,7 @@
                        head_pipeline)
             jobs (when pipeline
                    (tg/paged c (str pipeline-path "/pipelines/" (:id pipeline) "/jobs") {}))
-            status-path (if source_project_id (str "/projects/" source_project_id) project-path)
-            statuses (when sha
-                       (tg/paged c (str status-path "/repository/commits/" (http/enc sha) "/statuses")
-                                 {"stage" "external" "ref" source_branch}))
+            statuses (external-statuses c project-path mr)
             job-ids (into #{} (map :id) jobs)
             rows (into (mapv (fn [{:keys [id name status web_url]}]
                                (with-meta {:id (str id) :name name :state status :url web_url}
