@@ -2300,13 +2300,15 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   for that exact branch name, including requests from forks. It searches all states
   by default. If none match, it exits 0 with no text output (`[]` with `--json`).
 - `taskdock ticket mrs REF` checks merge request titles, descriptions and source branches
-  for the ticket key or number, even when no item names the ticket or merge request.
+  for ticket refs such as `PROJ-123`, `#123` or `owner/repo#123`, even when no item
+  names the ticket or merge request. A bare number matches only in source branches.
   It searches open requests in all GitLab `:project-aliases` projects or in the GitHub
   ticket's repository. Use `--repo` (repeatable, or a comma list) to choose other
   repositories or when there is no default. Use `--state all` to include merged and
   closed requests and `--json` for an array of matches. No matches is a successful
-  result with no text output. The search reads each page in the selected repositories;
-  results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
+  result with no text output. An uncached `--state all` search reads the full history
+  (one API request per 100 entries; 20,000 pull requests take about 200 calls).
+  Results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
 - `taskdock mr show REF` shows branches, checks, approvals and mergeability.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
   `--unresolved` for unresolved review threads only. Both commands support `--json`.

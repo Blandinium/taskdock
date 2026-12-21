@@ -87,10 +87,15 @@
                           :title title :body body :head {:ref branch}
                           :base {:ref "main"}}))
               title-hit (record 1 "opened" "Fix #123" nil "fix")
-              description-hit (record 2 "opened" "Add docs" "See #123." "docs")
+              description-hit (record 2 "opened" "Add docs"
+                                      (if gitlab? "See #123." "See owner/repo#123.") "docs")
               branch-hit (record 3 "opened" "Change defaults" nil "fix/123-defaults")
               closed-hit (record 4 "merged" "Finish #123" nil "done")
-              miss (record 5 "opened" "Fix #1234" "other/repo#123 or other-owner/repo#123" "fix/9123")]
+              miss (record 5 "opened" "Timeout 123 ms; fix #1234"
+                           (str "Released 2026-12-21 (v1.5.0). Depends on !123. "
+                                "See other/repo#123, other-owner/repo#123 or "
+                                "https://example.com/other/repo/issues/123.")
+                           "fix/9123")]
           (tu/with-fake-server
             [srv (fn [{:keys [method uri query]}]
                    (let [{:strs [state page] :as params} (tu/query-params query)
@@ -132,8 +137,10 @@
                 (is (= (conj open-rows {:ref (mr-ref 4) :state "merged" :target "main" :title "Finish #123"})
                        rows)))
               (is (= [] (parse-rows (cli (if gitlab? "#77" "owner/repo#77") "--json"))))
+              (is (= [] (parse-rows (cli "#21" "--json"))))
+              (is (= [] (parse-rows (cli "#5" "--json"))))
               (when-not gitlab?
-                (is (= open-rows (parse-rows (cli "owner/repo#123" "--json")))))
+                (is (= open-rows (parse-rows (cli "OWNER/REPO#123" "--json" "-q")))))
               (is (= 1 (:exit (cli ref "--repo" "owner/unreadable"))))
               (is (= 2 (:exit (cli ref "--repo" "owner/unreadable" "-q"))))
               (is (= 1 (:exit (cli ref "--state" "merged"))))

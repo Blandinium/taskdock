@@ -47,7 +47,9 @@
   [v]
   (if (nil? v) "-" (str/replace (if (keyword? v) (name v) (str v)) #"\s+" " ")))
 
-(defn- mr-table [rows]
+(defn- mr-table
+  "Render the same columns for branch and ticket searches."
+  [rows]
   {:data rows
    :text (str/join "\n"
                    (for [{:keys [ref state target title]} rows]
@@ -65,18 +67,19 @@
       (u/fail! u/exit-error "merge request search is unavailable with -q"))
     (mr-table ((:mr-find (adapter! ctx)) repo source (keyword state)))))
 
-(defn- ticket-pattern
-  "Match whole ticket keys or numbers. Do not treat other/repo#N as a bare N."
+(defn- ticket-patterns
+  "Match ticket refs in text. Only source branches can also match a bare number."
   [ref]
-  (let [before (cond
-                 (str/includes? ref "/") "(?<![\\w/.-])"
-                 (str/starts-with? ref "#") "(?<![\\p{L}\\p{N}/])"
-                 :else "(?<![\\p{L}\\p{N}])")]
-    (re-pattern
-     (str "(?iu)" before (Pattern/quote ref) "(?![\\p{L}\\p{N}])"
-          (when-let [[_ n] (re-matches #"(?:[\w./-]+)?#(\d+)" ref)]
-            (str "|(?<![\\p{L}\\p{N}/])#" n "(?![\\p{L}\\p{N}])"
-                 "|(?<![\\p{L}\\p{N}#])" n "(?![\\p{L}\\p{N}])"))))))
+  (let [[_ project n] (re-matches #"([\w./-]+)?#(\d+)" ref)
+        end "(?![\\p{L}\\p{N}])"
+        mention (if n
+                  (str "(?<![\\p{L}\\p{N}/])#" n end
+                       (when project (str "|(?<![\\w/.-])" (Pattern/quote ref) end)))
+                  (str "(?<![\\p{L}\\p{N}])" (Pattern/quote ref) end))
+        text (re-pattern (str "(?iu)" mention))]
+    [text (if n
+            (re-pattern (str "(?iu)" mention "|(?<![\\p{L}\\p{N}#!])" n end))
+            text)]))
 
 (defn- search-repos
   "Resolve the explicit repositories or use the defaults for this git host."
@@ -107,8 +110,12 @@
     (when-not (#{"opened" "all"} state)
       (u/fail! u/exit-error "--state must be opened or all"))
     (let [repos (search-repos hcfg tcfg ref (:repo opts))
-          pattern (ticket-pattern ref)
-          key [(:kind adapter) (:base-url hcfg) repos ref state]
+          search-ref (if (str/starts-with? ref "#")
+                       (str (tickets/default-project tcfg) ref)
+                       ref)
+          [text-pattern branch-pattern] (ticket-patterns search-ref)
+          key {:host [(:kind adapter) (:base-url hcfg)] :repos repos
+               :ref (str/lower-case search-ref) :state state}
           {:keys [rows uncached error]}
           (lookups/ticket-mrs!
            ws (:q opts) key
@@ -117,9 +124,10 @@
              ;; matches, so read the selected repositories in order and check all three fields.
              (->> repos
                   (mapcat #((:mr-list adapter) % (keyword state)))
-                  (filter (fn [mr]
-                            (some #(when % (re-find pattern %))
-                                  ((juxt :title :description :source) mr))))
+                  (filter (fn [{:keys [title description source]}]
+                            (or (re-find text-pattern (or title ""))
+                                (re-find text-pattern (or description ""))
+                                (re-find branch-pattern (or source "")))))
                   (map #(select-keys % [:ref :state :target :title]))
                   (distinct)
                   vec)))]
