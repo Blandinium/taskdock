@@ -282,7 +282,7 @@ taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD -
 taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
 taskdock mr draft review REF (--comment | --request-changes) --text-file F
 taskdock mr VERB ... (same arguments as the draft) [--approved W]   (never mr approve)
-taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--all-workspaces]
+taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--reviewing] [--all-workspaces]
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES
 taskdock lock list [--all-workspaces]  taskdock resources [--all-workspaces]

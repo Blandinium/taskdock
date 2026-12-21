@@ -5,7 +5,9 @@
   An adapter is a map of functions: `(:mr-info a) ref` ->
   `{:ref :state (:opened :merged :closed) :merged-at :title :url :draft}` (or `{:missing true}`,
   `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
-  `(:my-open-mrs a)`. `(:mr-detail a) ref` returns the fields shown by `mr show`.
+  `(:my-open-mrs a)`. `(:my-review-mrs a)` lists open MRs for the token's reviewer account,
+  adding :review-state (:requested, :reviewed, :re-check or :unknown).
+  `(:mr-detail a) ref` returns the fields shown by `mr show`.
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   A plain note has nil :resolved. Both lookups use the same error and missing maps as
   :mr-info. `:mr-fields` reads editable fields for planning and verification.

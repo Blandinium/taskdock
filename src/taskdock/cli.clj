@@ -289,8 +289,9 @@
    {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by version, with the items that cover them"
     :run views/tickets :spec {:versions (many "versions to show: whole version names as the ticket system has them, comma list; repeatable") :query (s "a native query, instead of :tickets :query")
                               :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket system and query")}}
-   {:cmd ["mrs"] :group "Views" :usage "mrs [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
-    :spec {:all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
+   {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing] [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
+    :spec {:reviewing (b "show open merge requests you review instead of the ones you opened")
+           :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
    {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
     :desc "show a merge request with its checks, approvals and mergeability" :run mr-read/show :spec {}}
    {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"

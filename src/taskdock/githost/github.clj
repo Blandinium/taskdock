@@ -306,14 +306,53 @@
   [{:keys [repo num]}]
   (str (pull-path repo num) "/reviews"))
 
+(defn- review-user
+  "Identify the account making the requests."
+  [c]
+  (let [user (http/json! c {:path "/user"})]
+    (when-not (:id user)
+      (u/fail! u/exit-error "GitHub did not identify the authenticated user"))
+    user))
+
+(defn- user-reviews
+  "Read all reviews by a user, oldest first as returned by GitHub."
+  [c parsed id]
+  (filterv #(= id (get-in % [:user :id])) (paged c (review-path parsed))))
+
 (defn- own-reviews
   "Find the authenticated account's reviews."
   [c parsed]
-  (let [id (:id (http/json! c {:path "/user"}))]
-    (when-not id
-      (u/fail! u/exit-error "GitHub did not identify the authenticated user"))
-    (filterv #(= id (get-in % [:user :id]))
-             (paged c (review-path parsed)))))
+  (user-reviews c parsed (:id (review-user c))))
+
+(defn- review-mr
+  "Check current PR state because GitHub's search index can lag behind a review or close."
+  [c id ref]
+  (let [parsed (parse-ref ref)
+        pr (rest-pull c parsed)]
+    (when (= "open" (:state pr))
+      (let [m (->mr pr)
+            ;; Unsubmitted reviews have no timestamp and do not count.
+            latest (last (filter :submitted_at (user-reviews c parsed id)))
+            reviewed-sha (:commit_id latest)
+            head (:sha (meta m))
+            requested? (some #(= id (:id %)) (:requested_reviewers pr))]
+        (when (or requested? latest)
+          (assoc m :review-state (cond
+                                   (and reviewed-sha head (not= reviewed-sha head)) :re-check
+                                   requested? :requested
+                                   :else :reviewed)))))))
+
+(defn- my-review-mrs
+  "Find both direct review requests and PRs already reviewed by the authenticated account."
+  [c]
+  (let [{:keys [id login]} (review-user c)]
+    (when (str/blank? login)
+      (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
+    (let [refs (distinct (map (comp :id tg/->ticket)
+                              (concat (tg/search-issues c "is:pr is:open user-review-requested:@me")
+                                      (tg/search-issues c (str "is:pr is:open reviewed-by:" login)))))]
+      (into [] (keep (fn [m] (if (http/failed? m) (throw (:ex m)) m)))
+            (http/pmap-pool #(review-mr c id %) refs)))))
 
 (defn- own-approvals
   "Find all approvals the authenticated account can withdraw."
@@ -462,4 +501,5 @@
                     (mapv (fn [it] (let [t (tg/->ticket it)]
                                      {:ref (:id t) :state :opened :title (:title it) :url (:html_url it)
                                       :draft (boolean (:draft it)) :updated (:updated_at it)}))
-                          (tg/search-issues @c "is:pr is:open author:@me")))}))
+                           (tg/search-issues @c "is:pr is:open author:@me")))
+     :my-review-mrs (fn [] (my-review-mrs @c))}))
