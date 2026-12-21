@@ -211,6 +211,51 @@
       {:repo repo :target target
        :existing (when existing (str repo "/pull/" (:number existing)))})))
 
+(defn- lookup-user
+  "Look up an exact GitHub login and distinguish a missing user from other request errors."
+  [c username]
+  (try
+    (let [{:keys [login id]} (http/json! c {:path (str "/users/" (http/enc username))})]
+      (when (and login (= (str/lower-case username) (str/lower-case login)))
+        {:username login :id id}))
+    (catch Exception e
+      (when-not (http/not-found? e) (throw e)))))
+
+(defn- update-reviewers!
+  "Replace individual review requests while leaving team requests in place."
+  [c path current desired]
+  (let [missing (fn [names present]
+                  (let [present (into #{} (map str/lower-case) present)]
+                    (into [] (remove #(contains? present (str/lower-case %))) names)))
+        add (missing desired current)
+        remove-users (missing current desired)]
+    ;; Request new reviews first so a rejected request does not remove any existing requests.
+    (doseq [[method names] [[:post add] [:delete remove-users]] :when (seq names)]
+      (http/json! c {:method method :path path :body {:reviewers names} :omit-error-detail? true}))))
+
+(defn- apply-people!
+  "Apply the separately routed people fields and retain the receipt if a later call fails."
+  [c repo num fields current receipt]
+  (let [{:keys [assignees reviewers]} fields
+        assignee-error (when assignees
+                         (try
+                           (http/json! c {:method :patch :path (str "/repos/" repo "/issues/" num)
+                                          :body {:assignees assignees} :omit-error-detail? true})
+                           nil
+                           (catch Exception e (ex-message e))))]
+    (if assignee-error
+      (assoc receipt :people-error (str "setting assignees failed: " assignee-error)
+             :incomplete-fields [:assignees :reviewers])
+      (if reviewers
+        (try
+          (update-reviewers! c (str (pull-path repo num) "/requested_reviewers")
+                             (:reviewers current) reviewers)
+          receipt
+          (catch Exception e
+            (assoc receipt :people-error (str "setting reviewers failed: " (ex-message e))
+                   :incomplete-fields [:reviewers])))
+        receipt))))
+
 (defn- edit-pull!
   "Patch changed text fields and switch draft status through GraphQL when requested."
   [c {:keys [ref fields current]}]
@@ -225,27 +270,35 @@
     (when (seq patch)
       (http/json! c {:method :patch :path (pull-path repo num)
                      :body patch :omit-error-detail? true}))
-    (if status?
-      (try
-        (let [[mutation input] (if (:draft fields)
-                                 ["convertPullRequestToDraft" "ConvertPullRequestToDraftInput"]
-                                 ["markPullRequestReadyForReview" "MarkPullRequestReadyForReviewInput"])]
-          (mutation-id! c mutation input :pullRequest {:pullRequestId node-id})
-          receipt)
-        (catch Exception e
-          ;; The REST update may have landed even if GitHub rejects the status change.
-          (if (seq patch) (assoc receipt :status-error (ex-message e)) (throw e))))
-      receipt)))
+    (let [receipt (if status?
+                    (try
+                      (let [[mutation input] (if (:draft fields)
+                                               ["convertPullRequestToDraft" "ConvertPullRequestToDraftInput"]
+                                               ["markPullRequestReadyForReview" "MarkPullRequestReadyForReviewInput"])]
+                        (mutation-id! c mutation input :pullRequest {:pullRequestId node-id})
+                        receipt)
+                      (catch Exception e
+                        ;; The REST update may have landed even if GitHub rejects the status change.
+                        (if (seq patch)
+                          (assoc receipt :status-error (ex-message e)
+                                 :incomplete-fields [:draft :assignees :reviewers])
+                          (throw e))))
+                    receipt)]
+      (if (:status-error receipt)
+        receipt
+        (apply-people! c repo num fields current receipt)))))
 
 (defn- open-pull!
   "Create a pull request and return its canonical ref and web URL."
   [c {:keys [repo source target fields]}]
   (let [body (cond-> (assoc (select-keys fields [:title :draft]) :head source :base target)
                (contains? fields :text) (assoc :body (:text fields)))
-        pr (http/json! c {:method :post :path (pull-path repo nil)
-                         :body body :omit-error-detail? true})]
-    {:ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
-     :url (:html_url pr)}))
+         pr (http/json! c {:method :post :path (pull-path repo nil)
+                          :body body :omit-error-detail? true})
+         repo (get-in pr [:base :repo :full_name] repo)
+         num (:number pr)
+         receipt {:ref (str repo "/pull/" num) :url (:html_url pr)}]
+     (apply-people! c repo num fields {:reviewers (mapv :login (:requested_reviewers pr))} receipt)))
 
 (defn- review-path
   "The REST reviews collection for this pull request."
@@ -356,9 +409,12 @@
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
      :mr-fields (fn [ref]
                   (fetch ref #(when-let [pr (rest-pull @c %)]
-                                (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
-                                       :source (get-in pr [:head :ref])
-                                       :target (get-in pr [:base :ref])))))
+                                 (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
+                                        :source (get-in pr [:head :ref])
+                                        :target (get-in pr [:base :ref])
+                                        :assignees (mapv :login (:assignees pr))
+                                        :reviewers (mapv :login (:requested_reviewers pr))))))
+      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-detail (fn [ref] (fetch ref #(detail @c %)))
      :own-approval (fn [ref sha]

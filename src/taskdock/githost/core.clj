@@ -9,6 +9,7 @@
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   A plain note has nil :resolved. Both lookups use the same error and missing maps as
   :mr-info. `:mr-fields` reads editable fields for planning and verification.
+  `:lookup-user` takes a username and returns `{:username :id}` or nil if unknown.
   `:open-target` resolves a repository and base branch and reports any duplicate.
   `:apply-write` sends a validated plan and returns a receipt identifying the write.
   `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.

@@ -1035,14 +1035,16 @@ taskdock mr wait REF [--timeout D] [--interval D]
 Show a draft to open a merge request.
 
 ```text
-taskdock mr draft open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--item ID]
+taskdock mr draft open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--assignee USER]... [--reviewer USER]... [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--assignee` | assignee usernames, comma list; repeatable |
 | `--draft` | open as a draft |
 | `--item` | item whose grants the draft checks |
 | `--repo` | project path, GitLab alias or GitHub owner/repo |
+| `--reviewer` | reviewer usernames, comma list; repeatable |
 | `--source` | pushed source branch |
 | `--target` | target branch; defaults to the repository's default |
 | `--text` | full text |
@@ -1054,14 +1056,16 @@ taskdock mr draft open --repo R --source BRANCH [--target BRANCH] --title T [--t
 Show a draft to edit a merge request.
 
 ```text
-taskdock mr draft edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--item ID]
+taskdock mr draft edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--assignee USER]... [--reviewer USER]... [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--assignee` | assignee usernames, comma list; repeatable |
 | `--draft` | mark as draft |
 | `--item` | item whose grants the draft checks |
 | `--ready` | mark as ready for review |
+| `--reviewer` | reviewer usernames, comma list; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
@@ -1160,15 +1164,17 @@ taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--it
 Open a merge request; checks the gates first.
 
 ```text
-taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--item ID] [--approved WORDS]
+taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--assignee USER]... [--reviewer USER]... [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--assignee` | assignee usernames, comma list; repeatable |
 | `--draft` | open as a draft |
 | `--item` | item for grants and audit |
 | `--repo` | project path, GitLab alias or GitHub owner/repo |
+| `--reviewer` | reviewer usernames, comma list; repeatable |
 | `--source` | pushed source branch |
 | `--target` | target branch; defaults to the repository's default |
 | `--text` | full text |
@@ -1180,15 +1186,17 @@ taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T 
 Edit a merge request; checks the gates first.
 
 ```text
-taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--item ID] [--approved WORDS]
+taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--assignee USER]... [--reviewer USER]... [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--assignee` | assignee usernames, comma list; repeatable |
 | `--draft` | mark as draft |
 | `--item` | item for grants and audit |
 | `--ready` | mark as ready for review |
+| `--reviewer` | reviewer usernames, comma list; repeatable |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
@@ -2163,17 +2171,24 @@ pair already has an open merge request, the command prints its ref and refuses. 
 it prints the new ref and URL. With `--item ID`, it also adds the ref to the claimed item.
 
 ```sh
-taskdock mr draft open --repo group/project --source export --title "Update export" --draft
-taskdock mr open --repo group/project --source export --title "Update export" --draft --item T12
-taskdock mr draft edit 'group/project!12' --text-file description.md --ready
+taskdock mr draft open --repo group/project --source export --title "Update export" --draft --assignee alice --reviewer bob
+taskdock mr open --repo group/project --source export --title "Update export" --draft --assignee alice --reviewer bob --item T12
+taskdock mr draft edit 'group/project!12' --text-file description.md --ready --reviewer bob,carol
 ```
+
+On both hosts, use `--assignee USER` and `--reviewer USER` to set the corresponding list.
+Both flags take usernames, accept comma lists, and may be repeated. Omit a flag to leave
+that list alone. Drafts show the usernames to be set. An unknown username exits 1 before
+any write. On GitHub, `--reviewer` sets pending requests for individual users and leaves
+team requests alone. GitHub sets assignees and reviewers in separate calls after opening
+the pull request. If one fails, use the reported ref with `mr edit` to finish the change.
 
 `mr edit` sends only changed fields. Use `--draft` or `--ready` to change review status
 and `--text ""` to clear the description. If the requested values are already set,
 the command exits 0 without writing. Both commands need the `open-mr` gate to write. Pass the user's approval with `--approved WORDS` or use a grant on a claimed item
 with `--item ID` when the workspace makes that gate grantable. For edits, the item must name
-the merge request. GitLab requires an `api` token, and GitHub fine-grained tokens need
-Pull requests (write).
+the merge request. Taskdock reads back changed fields; a mismatch exits 4. GitLab
+requires an `api` token, and GitHub fine-grained tokens need Pull requests (write).
 
 #### Commenting on merge requests
 
