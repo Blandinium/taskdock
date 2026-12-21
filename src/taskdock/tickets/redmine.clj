@@ -115,7 +115,7 @@
     (when-not (= 1 (count matches))
       (u/fail! u/exit-error
                (str (if (seq matches) "ambiguous" "unknown") " Redmine custom field: " target
-                    "; project fields: "
+                    "; available fields: "
                     (or (not-empty (str/join ", " (for [{:keys [id name]} fields]
                                                     (str name " (" id ")"))))
                         "none"))))
@@ -126,16 +126,18 @@
   (into #{} (comp (map #(str/replace (str %) #"\r\n?" "\n")) (remove empty?))
         (if (sequential? value) value [value])))
 
-(defn- plan-fields [c project-fields current requested]
-  (let [by-id (fn [fields] (into {} (map (juxt :id identity)) fields))
-        fields (merge-with merge (by-id project-fields) (by-id current))
-        available (sort-by (juxt :name :id) (vals fields))
+(defn- with-field-definitions [c fields]
+  (let [definitions (into {} (map (juxt :id identity)) (field-definitions c))]
+    (mapv #(merge (definitions (:id %)) %) fields)))
+
+(defn- plan-fields [fields requested]
+  (let [by-id (into {} (map (juxt :id identity)) fields)
+        available (sort-by (juxt :name :id) fields)
         requests (mapv (fn [[target value]] [(resolve-field available target) value]) requested)
-        definitions (by-id (field-definitions c))
         values (group-by first requests)]
     (mapv (fn [id]
             (let [{:keys [name value multiple possible_values]}
-                  (merge (definitions id) (fields id))
+                  (by-id id)
                   requested-values (mapv second (values id))
                   allowed (set (map #(if (map? %) (str (:value %)) %) possible_values))]
               (when (and (false? multiple) (< 1 (count requested-values)))
@@ -150,6 +152,22 @@
                         (or (not-empty (vec (distinct (remove empty? requested-values)))) [""])
                         (first requested-values))}))
           (distinct (map first requests)))))
+
+(defn- plan-create-fields [c project tracker requested]
+  (let [fields (with-field-definitions c (:issue_custom_fields project))
+        ;; The project lists fields for all its trackers. Only the definitions show which
+        ;; trackers use a field. Keep fields with unknown scope so non-admins can use them.
+        available (remove #(and (contains? % :trackers)
+                                (not-any? (fn [t] (= (:id tracker) (:id t))) (:trackers %)))
+                          fields)
+        planned (plan-fields available requested)
+        unverified (into #{} (comp (remove #(contains? % :trackers)) (map :id)) available)
+        names (map :name (filter #(unverified (:id %)) planned))]
+    (cond-> {:custom-fields planned}
+      (seq names) (assoc :warnings
+                         [(str "Redmine did not report whether tracker " (:name tracker)
+                               " uses these fields: " (str/join ", " names)
+                               ". Redmine may create the ticket without them.")]))))
 
 (defn- fields-unchanged? [fields current]
   (let [by-id (into {} (map (juxt :id :value)) current)]
@@ -172,7 +190,7 @@
     ;; Redmine has no labels: drop the key so the draft leaves out its Labels line.
     (cond-> (-> (dissoc req :labels)
                 (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker)))
-      (seq custom-fields) (assoc :custom-fields (plan-fields c (:issue_custom_fields live) nil custom-fields))
+      (seq custom-fields) (merge (plan-create-fields c live tracker custom-fields))
       (:parent req) (merge (let [p (try (issue! c (:parent req) false)
                                         (catch Exception e
                                           (if (http/not-found? e)
@@ -283,12 +301,11 @@
     (plan-create c req)
     (let [issue (issue! c ref false)
           current (:custom_fields issue)
+          ;; The issue lists only fields visible on its own tracker, including blank values.
           req (cond-> (assoc req :ref (str "#" (:id issue)) :title (:subject issue))
                 (seq custom-fields)
                 (assoc :custom-fields
-                       (plan-fields c (:issue_custom_fields (project! c (get-in issue [:project :id])
-                                                                     "issue_custom_fields"))
-                                    current custom-fields)))]
+                       (plan-fields (with-field-definitions c current) custom-fields)))]
       (case op
         :note req
         :edit (plan-edit req issue)

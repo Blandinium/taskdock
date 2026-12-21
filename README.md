@@ -2051,7 +2051,10 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   fields or to replace a multiselect with several values. Each value keeps its commas.
   To change one field on its own, use `ticket set '#123' 'Release channel' stable`.
   Field names ignore case. A numeric field ID also works. Use an empty value to clear a
-  field if Redmine allows it. Drafts show the values. Taskdock checks list choices when
+  field if Redmine allows it. For existing issues, Taskdock accepts only fields listed
+  on the issue. For new issues, it checks the selected tracker when Redmine exposes the
+  field definitions. The create draft warns when Taskdock cannot check tracker support.
+  Drafts show the values. Taskdock checks list choices when
   the API exposes them; otherwise Redmine checks them on save. Taskdock reads each field
   back and exits 4 if Redmine did not save it.
 - **Edit.** `ticket edit REF` replaces the subject (`--title`), the description (`--text` or

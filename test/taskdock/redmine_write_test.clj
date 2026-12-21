@@ -6,9 +6,10 @@
 
 (def ^:private custom-fields
   [{:id 11 :name "Release channel" :multiple false
+    :trackers [{:id 4 :name "Bug"}]
     :possible_values [{:value "stable" :label "Stable"} {:value "preview" :label "Preview"}]}
-   {:id 12 :name "Build notes" :multiple false}
-   {:id 13 :name "Platforms" :multiple true}])
+   {:id 12 :name "Build notes" :multiple false :trackers [{:id 6 :name "Feature"}]}
+   {:id 13 :name "Platforms" :multiple true :trackers [{:id 4 :name "Bug"} {:id 6 :name "Feature"}]}])
 
 (defn- handler [state {:keys [uri method json query]}]
   (let [statuses [{:id 1 :name "New"} {:id 2 :name "In Progress"}
@@ -18,7 +19,8 @@
                3 {:id 3 :name "Bob Exampleton" :login "bobby"}}]
     (cond
       (#{"/projects/proj.json" "/projects/7.json"} uri)
-      [200 {:project (cond-> {:id 7 :identifier "proj" :trackers [{:id 4 :name "Bug"}]}
+      [200 {:project (cond-> {:id 7 :identifier "proj"
+                             :trackers [{:id 4 :name "Bug"} {:id 6 :name "Feature"}]}
                        (str/includes? (get (tu/query-params query) "include" "") "issue_custom_fields")
                        (assoc :issue_custom_fields (mapv #(select-keys % [:id :name]) custom-fields)))}]
 
@@ -75,7 +77,9 @@
                       :custom_fields (mapv (fn [{:keys [id] :as field}]
                                              (assoc (select-keys field [:id :name :multiple])
                                                     :value (get-in @state [:field-values id])))
-                                           (remove #(= 12 (:id %)) custom-fields))
+                                           (filter #(some (fn [t] (= (:tracker-id @state 4) (:id t)))
+                                                          (:trackers %))
+                                                   custom-fields))
                       :assigned_to (some-> (users (:assignee-id @state)) (dissoc :login))
                       :journals (when (= "journals" ((tu/query-params query) "include"))
                                   (:journals @state))}}])
@@ -181,25 +185,47 @@
               puts #(filterv (comp #{:put} :method) @(:requests srv))]
           (testing "create accepts repeated fields and preserves commas and equals signs"
             (let [args ["--title" "Example" "--text" "Description"
-                        "--field" "release channel=preview" "--field" "12=a,b=c"
+                        "--field" "release channel=preview"
+                        "--field" "Platforms=a,b=c"
                         "--field" "Platforms=linux" "--field" "13=macos"]
                   r (apply draft "create" args)]
               (is (= 0 (:exit r)) (:err r))
-              (is (str/includes? (:out r) "Build notes (12): \"a,b=c\""))
+              (is (str/includes? (:out r) "Platforms (13): [\"a,b=c\" \"linux\" \"macos\"]"))
               (is (nil? (:created @state)))
               (is (= 0 (:exit (apply apply! "create" args))))
-              (is (= [{:id 11 :value "preview"} {:id 12 :value "a,b=c"}
-                      {:id 13 :value ["linux" "macos"]}]
+              (is (= [{:id 11 :value "preview"} {:id 13 :value ["a,b=c" "linux" "macos"]}]
                      (:custom_fields (:created @state))))))
           (testing "drafts validate field names and list choices without writing"
             (let [unknown (draft "set" "#42" "missing" "value")
                   invalid (draft "status" "#42" "Closed" "--field" "11=typo")]
               (is (= 1 (:exit unknown)))
-              (is (str/includes? (:err unknown) "Build notes (12)"))
+              (is (str/includes? (:err unknown) "Platforms (13)"))
               (is (= 1 (:exit invalid)))
               (is (str/includes? (:err invalid) "valid values: preview, stable"))
               (is (= 1 (:exit (draft "status" "#42" "Closed" "--field" "11"))))
               (is (empty? (puts)))))
+          (testing "a project field on a different tracker cannot pass draft or write checks"
+            (swap! state assoc :tracker-id 6 :non-admin? true)
+            (let [args ["#42" "Closed" "--field" "Release channel=stable"]]
+              (is (= 1 (:exit (apply draft "status" args))))
+              (is (= 1 (:exit (apply apply! "status" args))))
+              (is (= 1 (:exit (apply! "set" "#42" "11" "stable"))))
+              (is (empty? (puts)))
+              (is (= 1 (:status-id @state))))
+            ;; An empty field listed on the issue is still available.
+            (is (= 0 (:exit (draft "set" "#42" "Build notes" "ready"))))
+            (swap! state dissoc :tracker-id))
+          (testing "create rejects a field excluded by the tracker, or warns if scope is unknown"
+            (let [args ["--title" "Feature" "--text" "Description" "--type" "Feature"
+                        "--field" "11=stable"]
+                  created (:created @state)
+                  r (apply draft "create" args)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "tracker Feature uses these fields: Release channel"))
+              (swap! state dissoc :non-admin?)
+              (is (= 1 (:exit (apply draft "create" args))))
+              (is (= 1 (:exit (apply apply! "create" args))))
+              (is (= created (:created @state)))))
           (testing "a non-admin can draft and send a status and required field in one PUT"
             (swap! state assoc :non-admin? true)
             (let [args ["#42" "Closed" "--field" "11=stable"]
@@ -224,6 +250,6 @@
               (is (= 2 (:status-id @state)))
               (is (= 4 (:exit r)))
               (is (str/includes? (:err r) "read-back did not show the status write")))
-            (is (= 4 (:exit (apply! "set" "#42" "Build notes" ""))))
+            (is (= 4 (:exit (apply! "set" "#42" "11" ""))))
             (is (= 4 (:exit (apply! "create" "--title" "Ignored field" "--text" "Description"
                                      "--field" "11=stable"))))))))))

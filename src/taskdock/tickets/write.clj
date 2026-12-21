@@ -247,6 +247,7 @@
                              ": " (display before) " -> " (display after)))]
      {:text (str (when-not noop? "Draft\n") details
                  (when (and (not noop?) (not= op :create)) (custom-field-lines plan))
+                 (apply str (map #(str "\nWarning: " %) (:warnings plan)))
                 (when follow-up (str "\nComment:\n" (:text follow-up)))
                 (when (seq checks)
                   (str "\nGates:\n"
@@ -260,7 +261,7 @@
             (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display
-                                    :links :duplicates :field :custom-fields])
+                                    :links :duplicates :field :custom-fields :warnings])
                   plans)
             :gates checks}}))
 
