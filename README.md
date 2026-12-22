@@ -2451,7 +2451,9 @@ approvals given and required, and the merge readiness. Where the host gives only
 decision, the draft names it, for example `confirmed by review decision APPROVED` on GitHub.
 For a repository without CI, use `--no-checks` on both the draft and the merge. The draft
 shows that no checks ran. The host must confirm that the head has no pipeline or checks
-and is ready to merge. If checks may still be starting, wait for them instead.
+and is ready to merge. On GitHub, queued workflows and workflows waiting for approval
+block `--no-checks` even before they have any check runs. If checks may still be starting,
+wait for them instead.
 Pass the SHA from the draft as `--sha` to `mr merge`.
 Taskdock refuses if the live head differs and sends the reviewed SHA to the host so the
 host can reject a push that races with the merge. You can also pass `--sha` to the draft to

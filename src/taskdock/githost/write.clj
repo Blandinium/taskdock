@@ -255,8 +255,6 @@
       (or draft (= :draft state)) (u/fail! u/exit-error "cannot merge a draft merge request")
       (not= :opened state) (u/fail! u/exit-error "the merge request must be open")
       (= "conflicts" mergeability) (u/fail! u/exit-error "the merge request has conflicts")
-      (and no-checks? (not (:no-checks opts)))
-      (u/fail! u/exit-error "no pipeline or checks found; use --no-checks only for a repository without CI")
       (and (not no-checks?) (not= "success" checks))
       (u/fail! u/exit-error (str "the pipeline or required checks have not passed: " (or checks "unknown")))
       (and (:no-checks opts) (not no-checks?))
@@ -268,6 +266,10 @@
                                                 ". Retry shortly.")))
       (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
     (require-reviewed-head! expected sha "merging")
+    (when no-checks?
+      ((:confirm-no-checks! adapter) ref detail)
+      (when-not (:no-checks opts)
+        (u/fail! u/exit-error "no pipeline or checks found; use --no-checks only for a repository without CI")))
     ;; Every refusal above has passed: keep the values checked, so the draft can show them.
     (merge (cond-> {:op :merge :ref ref :url url :title title :sha sha
                     :checks checks

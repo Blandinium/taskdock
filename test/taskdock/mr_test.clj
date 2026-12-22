@@ -717,7 +717,8 @@
   [adapter state {:keys [uri method json]}]
   (let [{:keys [closed draft checks approvals conflicts unknown-head head moved merged
                 branch-moved unverified pipeline-sha pipeline-ref pipeline-parents
-                mergeable merge-status required review-decision ce check-data commit-statuses]} @state
+                mergeable merge-status required review-decision ce check-data commit-statuses
+                check-suites private-fork]} @state
         sha (when-not unknown-head (or head merge-head))
         gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
         github-path "/api/v3/repos/owner/repo/pulls/12"]
@@ -733,6 +734,7 @@
                     :state (cond (and merged (not unverified)) "merged" closed "closed" :else "opened")
                     :draft draft :sha sha :has_conflicts conflicts
                     :detailed_merge_status (or merge-status (if approvals "mergeable" "not_approved"))}
+             private-fork (assoc :source_project_id 99 :target_project_id 12)
              (not= :missing check-data)
              (assoc :head_pipeline (when-not (= :none check-data)
                                      {:status checks :sha (or pipeline-sha sha) :ref pipeline-ref})))]
@@ -753,6 +755,12 @@
 
       (= uri (str "/api/v4/projects/group%2Fproject/repository/commits/" sha "/statuses"))
       [200 (or commit-statuses [])]
+
+      (= uri (str "/api/v4/projects/99/repository/commits/" sha "/statuses"))
+      [404 {}]
+
+      (= uri (str "/api/v3/repos/owner/repo/commits/" sha "/check-suites"))
+      [200 (if (= :missing check-suites) {} {:check_suites (or check-suites [])})]
 
       (= uri github-path)
       [200 {:state "closed" :merged_at (when (and merged (not unverified)) date)}]
@@ -911,22 +919,37 @@
               (is (zero? (:exit result)) (:err result))
               (is (str/includes? (:out result) "Checks: none ran (explicit --no-checks)"))
               (is (str/includes? (:out result) merge-head)))
-            (doseq [[changes reason] (concat
-                                      [[{:check-data :missing} "checks have not passed"]
-                                       [{:check-data :present} "checks have not passed"]
-                                       [{:check-data :present :checks "failed"} "checks have not passed"]
-                                       [{:check-data :present :checks "pending"} "checks have not passed"]
-                                       [{:check-data :present :checks "running"} "checks have not passed"]
-                                       [{:check-data :present :checks "success"} "checks exist"]
-                                       [{:closed true} "must be open"]
-                                       [{:draft true} "draft merge request"]
-                                       [{:approvals false} "required approvals"]
-                                       [{:conflicts true} "has conflicts"]
-                                       [{:merge-status "checking"} "has not confirmed merge readiness"]]
-                                      (when (= :gitlab adapter)
-                                        [[{:commit-statuses [{:status "pending"}]} "head has commit statuses"]]))]
+            (doseq [[changes reason] [[{:check-data :missing} "checks have not passed"]
+                                      [{:check-data :present} "checks have not passed"]
+                                      [{:check-data :present :checks "failed"} "checks have not passed"]
+                                      [{:check-data :present :checks "pending"} "checks have not passed"]
+                                      [{:check-data :present :checks "running"} "checks have not passed"]
+                                      [{:check-data :present :checks "success"} "checks exist"]
+                                      [{:closed true} "must be open"]
+                                      [{:draft true} "draft merge request"]
+                                      [{:approvals false} "required approvals"]
+                                      [{:conflicts true} "has conflicts"]
+                                      [{:merge-status "checking"} "has not confirmed merge readiness"]]]
               (reset! state (merge ready changes))
               (doseq [result [(draft "--no-checks") (apply! "--no-checks")]]
+                (is (= 1 (:exit result)) (pr-str [adapter changes result]))
+                (is (str/includes? (:err result) reason) (:err result))))
+            (doseq [[changes reason]
+                    (case adapter
+                      :gitlab [[{:commit-statuses [{:status "pending"}]} "head has commit statuses"]
+                               [{:private-fork true} "could not confirm the head has no commit statuses"]]
+                      :github [[{:check-suites [{:app {:slug "github-actions"} :status "completed"
+                                                 :conclusion "action_required" :latest_check_runs_count 0}]}
+                                "GitHub reports check suites"]
+                               [{:check-suites [{:app {:slug "github-actions"} :status "queued"
+                                                 :conclusion nil :latest_check_runs_count 0}]}
+                                "GitHub reports check suites"]
+                               [{:check-suites [{:app {:slug "example-ci"} :status "completed"
+                                                 :conclusion "failure" :latest_check_runs_count 0}]}
+                                "GitHub reports check suites"]
+                               [{:check-suites :missing} "did not return the head's check suites"]])]
+              (reset! state (merge ready changes))
+              (doseq [result [(draft) (draft "--no-checks") (apply! "--no-checks")]]
                 (is (= 1 (:exit result)) (pr-str [adapter changes result]))
                 (is (str/includes? (:err result) reason) (:err result))))
             (reset! state (assoc ready :head "new-head"))
@@ -935,6 +958,10 @@
             (is (str/includes? (:err (cli "merge" ref "--sha" merge-head "--no-checks"))
                                "missing or forbidden gates: merge"))
             (is (empty? (filter remote-write? @(:requests srv))))
+            (when (= :github adapter)
+              (swap! state assoc :check-suites [{:app {:slug "example-app"} :status "queued"
+                                                 :conclusion nil :latest_check_runs_count 0}])
+              (is (zero? (:exit (draft "--no-checks")))))
             (let [result (apply! "--no-checks")]
               (is (zero? (:exit result)) (:err result))
               (is (= (str ref " merged") (:out result)))

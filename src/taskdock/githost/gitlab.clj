@@ -210,21 +210,24 @@
             :state (:status pipeline) :url (:web_url pipeline)}]
           rows)))))
 
+(defn- confirm-no-checks!
+  "Check for commit statuses outside the merge request pipeline."
+  [c {:keys [project]} detail]
+  (let [source (get-in (meta detail) [:merge :status-source])
+        statuses (commit-statuses c (str "/projects/" (http/enc project)) source {})]
+    (cond
+      (nil? statuses) (u/fail! u/exit-error "could not confirm the head has no commit statuses")
+      (seq statuses) (u/fail! u/exit-error "the head has commit statuses; wait for its checks to pass"))))
+
 (defn- merge-options
   "Resolve project policy so the draft and request describe the same merge."
   [c cfg ref detail opts]
   (let [{:keys [project num]} (parse-ref cfg ref)
         project-path (str "/projects/" (http/enc project))
-        {:keys [sha pipeline status-source squash delete-default force-delete]} (:merge (meta detail))
-        _ (if (:no-checks opts)
-             ;; A null pipeline does not rule out commit statuses outside the MR pipeline.
-            (let [statuses (commit-statuses c project-path status-source {})]
-              (cond
-                (nil? statuses) (u/fail! u/exit-error "could not confirm the head has no commit statuses")
-                (seq statuses) (u/fail! u/exit-error "--no-checks cannot be used: the head has commit statuses")))
-             ;; The asynchronous pipeline pointer can still refer to the previous branch head.
-            (when-not (pipeline-at-head? c project-path num sha pipeline)
-              (u/fail! u/exit-error "the passing pipeline does not match the merge request head")))
+        {:keys [sha pipeline squash delete-default force-delete]} (:merge (meta detail))
+        ;; The asynchronous pipeline pointer can still refer to the previous branch head.
+        _ (when-not (or (:no-checks opts) (pipeline-at-head? c project-path num sha pipeline))
+            (u/fail! u/exit-error "the passing pipeline does not match the merge request head"))
         {:keys [merge_method squash_option remove_source_branch_after_merge]}
         (http/json! c {:path project-path :omit-error-detail? true})
         squash? (case squash_option
@@ -652,6 +655,7 @@
                      (fetch cfg ref #(let [approved (own-approval @c %)]
                                        {:approved? approved :approved-head? approved})))
      :merge-options (fn [ref detail opts] (merge-options @c cfg ref detail opts))
+     :confirm-no-checks! (fn [ref detail] (confirm-no-checks! @c (parse-ref cfg ref) detail))
      ;; The head pipeline pointer lags a push: until it moves, its status is the old head's.
      :checks-at-head? (fn [ref detail]
                         (let [{:keys [project num]} (parse-ref cfg ref)
