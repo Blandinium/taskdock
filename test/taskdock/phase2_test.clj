@@ -341,13 +341,16 @@
 (deftest release-keeps-a-lock-taken-meanwhile
   ;; While the repos are checked, the lock is broken and another session takes it. Each release
   ;; path must leave that new lock alone.
+  ;; A repo lock, since only those are still held during the check. No real checkout is needed.
   (tu/with-isolated-config
-    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
-          t1 (add! root "job" "--resources" "staging-1")
+    (let [repos (tu/temp-dir)
+          _ (fs/create-dirs (fs/path repos "app" ".git"))
+          root (tu/make-ws {:config {:resources {:git-repos-under [repos]}}})
+          t1 (add! root "job" "--resources" "app")
           a (:out (run-cli "session" "new" "--agent" "codex" "--root" root))
           b (:out (run-cli "session" "new" "--agent" "codex" "--root" root))
           check repos/check
-          holder #(:holder (lock/read-lock (fs/path root "locks") "staging-1"))
+          holder #(:holder (lock/read-lock (fs/path root "locks") "app"))
           racing (fn [steal & args]
                    (let [raced? (atom false)]
                      (with-redefs [repos/check (fn [& xs]
@@ -359,8 +362,8 @@
                          (is @raced?)
                          r))))
           take-b (fn []
-                   (run-cli "lock" "release" "staging-1" "--force" "--root" root "--by" b)
-                   (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" b)))))]
+                   (run-cli "lock" "release" "app" "--force" "--root" root "--by" b)
+                   (is (zero? (:exit (run-cli "lock" "take" "app" "--root" root "--by" b)))))]
       (testing "release of an item that another session starts meanwhile"
         (run-cli "claim" "--root" root t1 "--by" a)
         (is (zero? (:exit (run-cli "start" "--root" root t1 "--by" a))))
@@ -373,15 +376,100 @@
         (run-cli "release" "--root" root t1 "--by" b)
         (is (nil? (holder))))
       (testing "lock release"
-        (run-cli "lock" "take" "staging-1" "--root" root "--by" a)
-        (is (str/includes? (:out (racing take-b "lock" "release" "staging-1" "--root" root "--by" a))
-                           "not held: staging-1"))
+        (run-cli "lock" "take" "app" "--root" root "--by" a)
+        (is (str/includes? (:out (racing take-b "lock" "release" "app" "--root" root "--by" a))
+                           "not held: app"))
         (is (= b (holder)))
-        (run-cli "lock" "release" "staging-1" "--root" root "--by" b))
+        (run-cli "lock" "release" "app" "--root" root "--by" b))
       (testing "session end"
-        (run-cli "lock" "take" "staging-1" "--root" root "--by" a)
+        (run-cli "lock" "take" "app" "--root" root "--by" a)
         (racing take-b "session" "end" "--root" root "--by" a)
         (is (= b (holder)))))))
+
+(deftest a-failing-repo-check-leaves-no-locks
+  (tu/with-isolated-config
+    (let [repos (tu/temp-dir)
+          _ (fs/create-dirs (fs/path repos "app" ".git"))
+          root (tu/make-ws {:config {:resources {:static ["staging-1"] :git-repos-under [repos]}}})
+          shared (str (fs/path root "locks" "resources.edn"))
+          by ["--root" root "--by" "s-1"]
+          run (fn [& args] (apply run-cli (concat args by)))
+          started! (fn []
+                     (let [id (add! root "job" "--resources" "app,staging-1")]
+                       (is (zero? (:exit (run "claim" id "--start"))))
+                       (is (= ["app" "staging-1"] (locks root)))
+                       id))]
+      (testing "a resources.edn that breaks while start waits: it still starts, and done frees all"
+        (let [id (add! root "job" "--resources" "app,staging-1")
+              take! lock/take!
+              r (with-redefs [lock/take! (fn [& args]
+                                           (let [r (apply take! args)]
+                                             (spit shared "{:static [")
+                                             r))]
+                  (run "claim" id "--start" "--wait"))]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/includes? (:out r) "locked: app, staging-1"))
+          (is (= "working" (phase root id)))
+          (let [r (run "done" id "--result" "ok")]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:out r) "released: app, staging-1")))
+          (is (empty? (locks root)))
+          (fs/delete shared)))
+      (testing "lock release with a broken resources.edn"
+        (run "lock" "take" "app,staging-1")
+        (spit shared "{:static [")
+        (is (zero? (:exit (run "lock" "release" "--all"))))
+        (is (empty? (locks root)))
+        (fs/delete shared))
+      (testing "other locks are freed before the check, repo locks also when it throws"
+        (doseq [end [#(run "done" % "--result" "ok")
+                     (fn [_] (run "lock" "release" "--all"))
+                     (fn [id] (run "done" id "--result" "ok")
+                       (run "lock" "take" "app,staging-1")
+                       (run "session" "end"))]]
+          (let [id (started!)
+                during (atom nil)]
+            (with-redefs [repos/check (fn [& _]
+                                        (reset! during (locks root))
+                                        (throw (ex-info "broken" {})))]
+              (let [r (end id)]
+                (is (zero? (:exit r)) (:err r))
+                (is (str/includes? (:out r) "released: app, staging-1"))))
+            (is (= ["app"] @during))
+            (is (empty? (locks root)))))))))
+
+(deftest a-hanging-git-is-killed
+  (if (fs/windows?)
+    (println "skipping a-hanging-git-is-killed: needs a shell script")
+    (tu/with-isolated-config
+      (let [repos (tu/temp-dir)
+            _ (doseq [n ["app" "lib"]] (fs/create-dirs (fs/path repos n ".git")))
+            root (tu/make-ws {:config {:resources {:static ["staging-1"] :git-repos-under [repos]}}})
+            pids (fs/path (tu/temp-dir) "pids")
+            git (fs/path (tu/temp-dir) "git")
+            id (add! root "job" "--resources" "app,lib,staging-1")
+            t0 (System/nanoTime)]
+        (spit (str git) (str "#!/bin/sh\necho $$ >> '" pids "'\nexec sleep 60\n"))
+        (fs/set-posix-file-permissions git "rwx------")
+        (binding [repos/*git* (str git)
+                  repos/*git-timeout-ms* 500]
+          (let [r (run-cli "claim" id "--start" "--root" root "--by" "s-1")]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:out r) "locked: app, lib, staging-1")))
+          (let [r (run-cli "done" id "--result" "ok" "--root" root "--by" "s-1")]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:out r) "released: app, lib, staging-1"))
+            (is (= "" (:err r)))))
+        (is (< (/ (- (System/nanoTime) t0) 1e9) 30))
+        (is (empty? (locks root)))
+        (let [started (str/split-lines (slurp (str pids)))]
+          (is (= 2 (count started)) "the repos of one command share the time limit")
+          (doseq [pid started
+                  :let [h (.orElse (java.lang.ProcessHandle/of (parse-long pid)) nil)]
+                  :when h]
+            (is (try (.get (.onExit h) 10 java.util.concurrent.TimeUnit/SECONDS) true
+                     (catch java.util.concurrent.TimeoutException _ false))
+                "git is killed")))))))
 
 (deftest repo-locks-at-session-end
   (tu/with-isolated-config

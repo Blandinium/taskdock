@@ -414,6 +414,30 @@
       ;; The take id means nothing to a reader.
       (u/warn! (str/trimr (lock/render-body (dissoc l :take)))))))
 
+(defn- repo-dirs-or-none
+  "`config/repo-dirs`, or {} when it fails, for example on a malformed resources.edn. For use
+  while locks are held or about to be freed: they matter more than the repo check, which is then
+  skipped."
+  [ws]
+  (try (config/repo-dirs ws) (catch Exception _ {})))
+
+(defn- release-checked!
+  "Free locks (bodies from `lock/read-lock`) and print a reminder for each repo among them that is
+  not fit to hand over. repos is {name path}. Returns the names freed, in the order of locks.
+  A repo must be checked before its lock is freed (see `repos/check`), but the check must not keep
+  a lock held: other locks go first, and the repo locks go whatever the check does."
+  [dir repos locks]
+  (let [repo? #(contains? repos (:name %))
+        others (lock/release-locks! dir (remove repo? locks))
+        repo-locks (filter repo? locks)
+        freed (volatile! nil)
+        found (try (repos/check dir repos repo-locks)
+                   (catch Exception _ nil)
+                   (finally (vreset! freed (lock/release-locks! dir repo-locks))))
+        released (filterv (set (concat others @freed)) (map :name locks))]
+    (repos/remind! found released)
+    released))
+
 (defn take-locks!
   "lock/take! for a session, with the fair queue and keep-place: the first queue time of this
   wait is stored in the session file the first time it has to wait, reused when it runs again
@@ -438,7 +462,7 @@
                                   (when on-wait (on-wait r)))})]
     ;; Only now that we hold the locks: before, a repo could show the last holder's work.
     (when (:ok r)
-      (repos/snapshot! (:locks-dir ws) (config/repo-dirs ws) (:taken r) (:take body)))
+      (repos/snapshot! (:locks-dir ws) (repo-dirs-or-none ws) (:taken r) (:take body)))
     (when (and (:ok r) wait fair)
       (session/clear-queue-since! by key))
     ;; Counted from the first queue time, so a wait run again after --timeout reports its
@@ -777,9 +801,7 @@
           ;; the repos are checked another session can start it and lock the same resources:
           ;; those locks are not ours to release.
           locks (lock/item-locks dir (:name ws) id)
-          found (repos/check dir (config/repo-dirs ws) locks)
-          released (lock/release-locks! dir locks)]
-      (repos/remind! found released)
+          released (release-checked! dir (repo-dirs-or-none ws) locks)]
       {:text (released-text (:path it') released)
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
 
@@ -1117,11 +1139,9 @@
         _ (when (and (empty? names) (not (:all opts))) (u/fail! u/exit-error "name a resource, or --all"))
         dir (locks-dir ws)
         locks (lock/releasable! dir names by (:force opts))
-        found (repos/check dir (config/repo-dirs ws) locks)
-        released (lock/release-locks! dir locks)
+        released (release-checked! dir (repo-dirs-or-none ws) locks)
         ;; A lock that was not held, or that someone else released first, is reported as not held.
         r {:released released :not-held (vec (remove (set released) names))}]
-    (repos/remind! found (:released r))
     {:text (str "released: " (if (seq (:released r)) (str/join ", " (:released r)) "-")
                 (when (seq (:not-held r)) (str "\nnot held: " (str/join ", " (:not-held r)))))
      :data r}))
@@ -1306,11 +1326,8 @@
                                                  (lock/list-locks dir)))
                                  keep? (set (map :name kept))
                                  locks (filterv #(and (= (:holder %) by) (not (keep? (:name %))))
-                                                (lock/list-locks dir))
-                                 found (repos/check dir repos locks)
-                                 released (lock/release-locks! dir locks)]]
-                       (do (repos/remind! found released)
-                           {:released released :kept kept})))
+                                                (lock/list-locks dir))]]
+                       {:released (release-checked! dir repos locks) :kept kept}))
         released (vec (mapcat :released results))
         kept (vec (mapcat :kept results))
         dequeued (vec (mapcat (fn [d] (keep #(when (and (= by (:by %)) (queue/dequeue! %)) (:path %))

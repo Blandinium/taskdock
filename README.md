@@ -532,7 +532,8 @@ files that were not there when the lock was taken it prints
 `app: 1 new untracked file (notes.txt); commit or remove what you added before another session uses it`.
 Older untracked files are not mentioned: taking the lock records them in `.repo-status/` in the
 locks folder. Without that record it only prints how many there are. An edit to a file that was
-already untracked is not noticed. These are reminders only; nothing is refused.
+already untracked is not noticed. These are reminders only; nothing is refused, and when git
+takes longer than 10 seconds the check is skipped.
 
 ### Phases
 
