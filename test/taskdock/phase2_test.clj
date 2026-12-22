@@ -300,6 +300,14 @@
            d)
          (catch Exception _ nil))))
 
+(deftest repo-status-parsing
+  (is (= {:tracked? false :untracked #{}} (repos/parse-status "")))
+  (is (= {:tracked? false :untracked #{"a b.txt" "tmp/c"}} (repos/parse-status "?? a b.txt\u0000?? tmp/c\u0000")))
+  (is (= {:tracked? true :untracked #{"x"}} (repos/parse-status " M a\u0000?? x\u0000")))
+  (is (= {:tracked? true :untracked #{"x"}} (repos/parse-status "R  new\u0000?? old\u0000?? x\u0000"))
+      "the old path of a rename is not an entry")
+  (is (str/includes? (repos/new-files-reminder "app" ["d" "c" "b" "a"]) "4 new untracked files (a, b, c and 1 more)")))
+
 (deftest repo-locks-at-session-end
   (tu/with-isolated-config
     (let [repos (tu/temp-dir)
@@ -340,18 +348,33 @@
             (let [r (run-cli "done" "--root" root t1 "--result" "ok" "--by" id)]
               (is (zero? (:exit r)) (:err r))
               (is (str/includes? (:out r) "released: app, staging-1"))
-              (is (= (repos/reminder "app") (:err r))))
+              (is (= (repos/new-files-reminder "app" ["new.txt"]) (:err r))))
             (is (empty? (locks root))))
-          (testing "lock release and session end check repos they free; a clean one gives no reminder"
+          (testing "untracked files from before the take give no reminder"
             (run-cli "lock" "take" "app" "--root" root "--by" id)
-            (is (= (repos/reminder "app") (:err (run-cli "lock" "release" "app" "--root" root "--by" id))))
+            (is (= "" (:err (run-cli "lock" "release" "app" "--root" root "--by" id))))
             (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (is (= "" (:err (run-cli "session" "end" "--by" id "--root" root)))))
+          (testing "a new file in an old untracked folder does"
+            (fs/create-dirs (fs/path app "tmp"))
+            (spit (str (fs/path app "tmp" "old.txt")) "x")
+            (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (spit (str (fs/path app "tmp" "my file.txt")) "x")
             (let [r (run-cli "session" "end" "--by" id "--root" root)]
               (is (str/includes? (:out r) "released: app") "a lock taken without an item is not kept")
-              (is (= (repos/reminder "app") (:err r))))
-            (clean!)
+              (is (= (repos/new-files-reminder "app" ["tmp/my file.txt"]) (:err r)))))
+          (testing "without a snapshot of this take, only a count"
             (run-cli "lock" "take" "app" "--root" root "--by" id)
-            (is (= "" (:err (run-cli "lock" "release" "app" "--root" root "--by" id)))))
+            (let [snap (repos/snapshot-path (fs/path root "locks") "app")]
+              (spit (str snap) (pr-str {:take "another" :untracked []})))
+            (is (= "app: 3 untracked files; not known if new since the lock was taken"
+                   (:err (run-cli "lock" "release" "app" "--root" root "--by" id)))))
+          (testing "changed tracked files always do, also when changed before the take"
+            (p/shell {:out :string :err :string} "git" "-C" app "add" "new.txt")
+            (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (is (= (repos/reminder "app") (:err (run-cli "lock" "release" "app" "--root" root "--by" id))))
+            (p/shell {:out :string :err :string} "git" "-C" app "rm" "-q" "--cached" "new.txt"))
+          (clean!)
           (testing "no reminder and no error when git is not found"
             (dirty!)
             (let [t2 (add! root "again" "--resources" "app")]

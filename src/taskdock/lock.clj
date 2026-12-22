@@ -237,9 +237,15 @@
                        (:name l)))
              (list-locks locks-dir))))
 
+(defn item-lock?
+  "true when lock body l was taken for item id in workspace ws-name. A lock without a workspace
+  (from an older body) matches any workspace."
+  [ws-name id l]
+  (and (= (:item l) id)
+       (or (nil? (:workspace l)) (= (:workspace l) ws-name))))
+
 (defn release-item-locks!
   "Release every lock of item id in workspace ws-name. Used when an item is done, dropped or
-  blocked. A lock without a workspace (from an older body) matches any workspace."
+  blocked."
   [locks-dir ws-name id]
-  (release-where! locks-dir #(and (= (:item %) id)
-                                  (or (nil? (:workspace %)) (= (:workspace %) ws-name)))))
+  (release-where! locks-dir #(item-lock? ws-name id %)))
