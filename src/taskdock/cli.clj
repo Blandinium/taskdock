@@ -369,7 +369,8 @@
       :run admin/refresh-draft :spec {}}
      {:cmd ["refresh"] :group "Workspace and agents" :usage "refresh"
       :desc "rewrite the workspace agent instructions that differ" :run admin/refresh :spec {}}
-     {:cmd ["import"] :max-args 1 :group "Workspace and agents" :usage "import DIR" :desc "copy a taskdock root into this workspace"
+     {:cmd ["import"] :max-args 1 :group "Workspace and agents" :usage "import DIR"
+      :desc "copy a taskdock root into this workspace; copy only blocks/*.md and list skipped block files"
       :run admin/import-root :spec {}}
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}

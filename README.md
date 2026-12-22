@@ -1771,7 +1771,7 @@ taskdock refresh
 
 #### `import`
 
-Copy a taskdock root into this workspace.
+Copy a taskdock root into this workspace; copy only blocks/*.md and list skipped block files.
 
 ```text
 taskdock import DIR
