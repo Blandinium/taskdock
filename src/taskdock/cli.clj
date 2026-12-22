@@ -255,7 +255,7 @@
      {:cmd ["grant"] :max-args :many :group "Items: lifecycle" :usage "grant ID GATES|none... [--note T]"
       :desc "record gates the user granted ahead for this item (none: nothing granted)" :run cmd/grant :id-arg true :spec {:note (s "the user's words")}}
      {:cmd ["answer"] :max-args 1 :group "Items: lifecycle" :usage "answer ID (--text T | --text-file F)"
-      :desc "append the user's answers to the item, dated" :run cmd/answer :id-arg true
+      :desc "append the user's dated answers to an open, blocked or in-progress item" :run cmd/answer :id-arg true
       :spec {:text (s "the answers") :text-file (s "file with the answers, or - for stdin")}}
      {:cmd ["move" "draft"] :max-args 1 :group "Items: lifecycle" :usage "move draft ID --to WORKSPACE"
       :desc "show the draft of a move to another workspace; writes nothing" :run move/draft :id-arg true

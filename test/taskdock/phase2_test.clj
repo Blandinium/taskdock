@@ -194,7 +194,6 @@
           s1 ["--by" "s-1"]
           f (str (fs/path (tu/temp-dir) "answers.md"))
           stamp #"\*\*Answers:\*\* \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)"]
-      (is (= 3 (:exit (apply run-cli "answer" "--root" root a "--text" "yes" s1))) "not in progress")
       (run-cli "claim" "--root" root a "--by" "s-1")
       (let [before (item-text root a)]
         (is (= 3 (:exit (run-cli "answer" "--root" root a "--text" "yes" "--by" "s-2"))) "another session")
@@ -215,6 +214,31 @@
           (is (= 2 (count (re-seq stamp t))))
           (is (re-find (re-pattern (str "Retry 3 times\\.\n\n" stamp "\n\nBranch: main\n\nServer: staging-1\n$")) t)
               t))))))
+
+(deftest answer-before-claim-and-while-blocked
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          a (add! root "Fix login")
+          s1 ["--by" "s-1"]
+          s2 ["--by" "s-2"]
+          stamp "\\*\\*Answers:\\*\\* \\(\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}\\)"
+          open-path (:out (run-cli "path" "--root" root a))
+          r (apply run-cli "answer" "--root" root a "--text" "Use the default branch." s1)]
+      (is (zero? (:exit r)) (:err r))
+      (is (= open-path (:out r)))
+      (is (re-find (re-pattern (str stamp "\n\nUse the default branch\\.\n$")) (item-text root a)))
+      (is (zero? (:exit (apply run-cli "claim" "--root" root a s1))))
+      (is (zero? (:exit (apply run-cli "block" "--root" root a "--reason" "Waiting for a server" s1))))
+      (let [blocked-path (:out (run-cli "path" "--root" root a))
+            r (apply run-cli "answer" "--root" root a "--text" "Use staging-1." s2)]
+        (is (zero? (:exit r)) (:err r))
+        (is (= blocked-path (:out r)))
+        (is (re-find (re-pattern (str "Use the default branch\\.\n\n" stamp "\n\nUse staging-1\\.\n$"))
+                     (item-text root a))))
+      (is (zero? (:exit (apply run-cli "drop" "--root" root a "--result" "No longer needed" s1))))
+      (let [before (item-text root a)]
+        (is (= 3 (:exit (apply run-cli "answer" "--root" root a "--text" "Too late." s1))))
+        (is (= before (item-text root a)))))))
 
 (deftest sessions
   (tu/with-isolated-config

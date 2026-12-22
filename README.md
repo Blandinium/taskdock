@@ -842,7 +842,7 @@ taskdock grant ID GATES|none... [--note T]
 
 #### `answer`
 
-Append the user's answers to the item, dated.
+Append the user's dated answers to an open, blocked or in-progress item.
 
 ```text
 taskdock answer ID (--text T | --text-file F)
