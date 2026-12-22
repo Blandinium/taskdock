@@ -25,11 +25,11 @@
 (deftest release-rules
   (let [d (tu/temp-dir)]
     (lock/try-take! d ["x"] (lock/render-body {:holder "a-1" :item "T1" :workspace "w"}))
-    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"held by a-1" (lock/release! d ["x"] "b-1" false)))
-    (is (= ["x"] (:released (lock/release! d ["x"] "b-1" true))) "--force breaks it")
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"held by a-1" (lock/releasable! d ["x"] "b-1" false)))
+    (is (= ["x"] (lock/release-locks! d (lock/releasable! d ["x"] "b-1" true))) "--force breaks it")
     (lock/try-take! d ["x" "y"] (lock/render-body {:holder "a-1" :item "T1" :workspace "w"}))
     (lock/try-take! d ["z"] (lock/render-body {:holder "a-1" :item "T1" :workspace "other"}))
-    (is (= ["x" "y"] (lock/release-item-locks! d "w" "T1")) "only this workspace's item locks")
+    (is (= ["x" "y"] (lock/release-locks! d (lock/item-locks d "w" "T1"))) "only this workspace's item locks")
     (is (fs/exists? (fs/path d "z")))))
 
 (deftest release-taken-only-deletes-its-own-take
@@ -38,7 +38,7 @@
     (lock/try-take! d ["x" "y"] (lock/render-body (assoc m :take "t-1")))
     (is (= "t-1" (:take (lock/read-lock d "x"))))
     ;; y is released and taken again by the same holder for the same item.
-    (lock/release! d ["y"] "a-1" false)
+    (lock/release-locks! d (lock/releasable! d ["y"] "a-1" false))
     (lock/try-take! d ["y"] (lock/render-body (assoc m :take "t-2")))
     (is (= ["x"] (lock/release-taken! d ["x" "y" "z"] "t-1")))
     (is (= ["y"] (lock/lock-names d)))))
@@ -57,7 +57,7 @@
                                   {:wait true :timeout-ms 20000 :on-wait (fn [_] (deliver waiting true))}))]
         (is (deref waiting 10000 false) "the waiter waits")
         (alter-var-root #'u/*now* (constantly taken))
-        (lock/release! d ["x"] "other" false)
+        (lock/release-locks! d (lock/releasable! d ["x"] "other" false))
         (is (:ok (deref w 20000 nil)))
         (let [l (lock/read-lock d "x")]
           (is (= "a-1" (:holder l)))

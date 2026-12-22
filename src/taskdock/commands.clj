@@ -773,9 +773,12 @@
           it' (files/transition! ws id {:from from :to to :verb verb :update update})
           ;; Locks go after the move: if the move fails, the session still holds its locks.
           dir (locks-dir ws)
-          found (repos/check dir (config/repo-dirs ws)
-                             (filter #(lock/item-lock? (:name ws) id %) (lock/list-locks dir)))
-          released (lock/release-item-locks! dir (:name ws) id)]
+          ;; Read the locks once, straight after the move. The item may be open now, and while
+          ;; the repos are checked another session can start it and lock the same resources:
+          ;; those locks are not ours to release.
+          locks (lock/item-locks dir (:name ws) id)
+          found (repos/check dir (config/repo-dirs ws) locks)
+          released (lock/release-locks! dir locks)]
       (repos/remind! found released)
       {:text (released-text (:path it') released)
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
@@ -1110,11 +1113,14 @@
         {:keys [opts args]} ctx
         names (if (:all opts)
                 (map :name (filter #(= (:holder %) by) (lock/list-locks (locks-dir ws))))
-                (map (comp str/lower-case str/trim) (mapcat u/split-list args)))
+                (distinct (map (comp str/lower-case str/trim) (mapcat u/split-list args))))
         _ (when (and (empty? names) (not (:all opts))) (u/fail! u/exit-error "name a resource, or --all"))
         dir (locks-dir ws)
-        found (repos/check dir (config/repo-dirs ws) (filter #(contains? (set names) (:name %)) (lock/list-locks dir)))
-        r (lock/release! dir names by (:force opts))]
+        locks (lock/releasable! dir names by (:force opts))
+        found (repos/check dir (config/repo-dirs ws) locks)
+        released (lock/release-locks! dir locks)
+        ;; A lock that was not held, or that someone else released first, is reported as not held.
+        r {:released released :not-held (vec (remove (set released) names))}]
     (repos/remind! found (:released r))
     {:text (str "released: " (if (seq (:released r)) (str/join ", " (:released r)) "-")
                 (when (seq (:not-held r)) (str "\nnot held: " (str/join ", " (:not-held r)))))
@@ -1299,9 +1305,10 @@
                                                               :workspace (:ws-name it) :phase (:phase it)})))
                                                  (lock/list-locks dir)))
                                  keep? (set (map :name kept))
-                                 free? #(and (= (:holder %) by) (not (keep? (:name %))))
-                                 found (repos/check dir repos (filter free? (lock/list-locks dir)))
-                                 released (lock/release-where! dir free?)]]
+                                 locks (filterv #(and (= (:holder %) by) (not (keep? (:name %))))
+                                                (lock/list-locks dir))
+                                 found (repos/check dir repos locks)
+                                 released (lock/release-locks! dir locks)]]
                        (do (repos/remind! found released)
                            {:released released :kept kept})))
         released (vec (mapcat :released results))

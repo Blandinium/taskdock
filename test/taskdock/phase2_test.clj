@@ -300,13 +300,88 @@
            d)
          (catch Exception _ nil))))
 
-(deftest repo-status-parsing
-  (is (= {:tracked? false :untracked #{}} (repos/parse-status "")))
-  (is (= {:tracked? false :untracked #{"a b.txt" "tmp/c"}} (repos/parse-status "?? a b.txt\u0000?? tmp/c\u0000")))
-  (is (= {:tracked? true :untracked #{"x"}} (repos/parse-status " M a\u0000?? x\u0000")))
-  (is (= {:tracked? true :untracked #{"x"}} (repos/parse-status "R  new\u0000?? old\u0000?? x\u0000"))
-      "the old path of a rename is not an entry")
+(deftest repo-status-in-git
+  (let [d (tu/temp-dir)
+        lib (git-repo! d "lib")
+        app (git-repo! d "app")
+        git! (fn [dir & args]
+               (apply p/shell {:out :string :err :string} "git" "-C" dir "-c" "user.name=alice"
+                      "-c" "user.email=alice@example.com" "-c" "commit.gpgsign=false"
+                      "-c" "protocol.file.allow=always" args))
+        file! (fn [dir n text] (spit (str (fs/path dir n)) text))]
+    (if-not app
+      (println "skipping repo-status-in-git: git not found")
+      (do
+        (file! lib "a.txt" "a")
+        (git! lib "add" ".")
+        (git! lib "commit" "-q" "-m" "lib")
+        (file! app "old name" "some text")
+        (git! app "add" ".")
+        (git! app "submodule" "add" "-q" lib "vendor lib")
+        (git! app "commit" "-q" "-m" "app")
+        (let [sub (str (fs/path app "vendor lib"))]
+          (is (= {:tracked? false :untracked #{}} (repos/status app)))
+          (testing "untracked files in a submodule are untracked files, not a tracked change"
+            (file! sub "b.txt" "b")
+            (file! app "c d.txt" "c")
+            (is (= {:tracked? false :untracked #{"vendor lib/b.txt" "c d.txt"}} (repos/status app))))
+          (testing "a changed tracked file in a submodule is a tracked change"
+            (file! sub "a.txt" "changed")
+            (is (= {:tracked? true :untracked #{"vendor lib/b.txt" "c d.txt"}} (repos/status app)))
+            (git! sub "checkout" "-q" "a.txt"))
+          (testing "a rename: its old path is not an entry"
+            (git! app "mv" "old name" "new name")
+            (is (= {:tracked? true :untracked #{"vendor lib/b.txt" "c d.txt"}} (repos/status app))))))))
+  (testing "a rename from a name of only spaces does not hide the next entry"
+    (is (= {:tracked? true :untracked #{"new.txt"} :submodules #{}}
+           (repos/parse-status "2 R. N... 100644 100644 100644 1 1 R100 b\u0000 \u0000? new.txt\u0000"))))
+  (is (= {:tracked? false :untracked #{} :submodules #{}} (repos/parse-status "")))
   (is (str/includes? (repos/new-files-reminder "app" ["d" "c" "b" "a"]) "4 new untracked files (a, b, c and 1 more)")))
+
+(deftest release-keeps-a-lock-taken-meanwhile
+  ;; While the repos are checked, the lock is broken and another session takes it. Each release
+  ;; path must leave that new lock alone.
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          t1 (add! root "job" "--resources" "staging-1")
+          a (:out (run-cli "session" "new" "--agent" "codex" "--root" root))
+          b (:out (run-cli "session" "new" "--agent" "codex" "--root" root))
+          check repos/check
+          holder #(:holder (lock/read-lock (fs/path root "locks") "staging-1"))
+          racing (fn [steal & args]
+                   (let [raced? (atom false)]
+                     (with-redefs [repos/check (fn [& xs]
+                                                 ;; steal runs commands too: race only once.
+                                                 (when (compare-and-set! raced? false true) (steal))
+                                                 (apply check xs))]
+                       (let [r (apply run-cli args)]
+                         (is (zero? (:exit r)) (:err r))
+                         (is @raced?)
+                         r))))
+          take-b (fn []
+                   (run-cli "lock" "release" "staging-1" "--force" "--root" root "--by" b)
+                   (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" b)))))]
+      (testing "release of an item that another session starts meanwhile"
+        (run-cli "claim" "--root" root t1 "--by" a)
+        (is (zero? (:exit (run-cli "start" "--root" root t1 "--by" a))))
+        (racing (fn []
+                  (run-cli "session" "end" "--root" root "--by" a)
+                  (run-cli "claim" "--root" root t1 "--by" b)
+                  (is (zero? (:exit (run-cli "start" "--root" root t1 "--by" b)))))
+                "release" "--root" root t1 "--by" a)
+        (is (= b (holder)))
+        (run-cli "release" "--root" root t1 "--by" b)
+        (is (nil? (holder))))
+      (testing "lock release"
+        (run-cli "lock" "take" "staging-1" "--root" root "--by" a)
+        (is (str/includes? (:out (racing take-b "lock" "release" "staging-1" "--root" root "--by" a))
+                           "not held: staging-1"))
+        (is (= b (holder)))
+        (run-cli "lock" "release" "staging-1" "--root" root "--by" b))
+      (testing "session end"
+        (run-cli "lock" "take" "staging-1" "--root" root "--by" a)
+        (racing take-b "session" "end" "--root" root "--by" a)
+        (is (= b (holder)))))))
 
 (deftest repo-locks-at-session-end
   (tu/with-isolated-config

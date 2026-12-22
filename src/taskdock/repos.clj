@@ -25,29 +25,49 @@
 (def ^:dynamic *git* "git")
 
 (defn parse-status
-  "The output of `git status --porcelain -z` -> {:tracked? changed tracked files?
-  :untracked #{path}}. Entries are `XY path`, each ended by a NUL."
+  "The output of `git status --porcelain=v2 -z` -> {:tracked? changed tracked files?
+  :untracked #{path} :submodules #{path of each submodule with untracked files in it}}."
   [out]
-  (loop [[e & more] (remove str/blank? (str/split (str out) #"\u0000"))
-         r {:tracked? false :untracked #{}}]
-    (cond
-      (nil? e) r
-      (str/starts-with? e "?? ") (recur more (update r :untracked conj (subs e 3)))
-      ;; A rename or copy has its old path as an extra entry, without the XY prefix. Skip it:
-      ;; it could look like anything.
-      (re-find #"^(?:[RC].|.[RC]) " e) (recur (rest more) (assoc r :tracked? true))
-      :else (recur more (assoc r :tracked? true)))))
+  ;; Only empty fields are dropped (from empty output): a file name may be all spaces.
+  (loop [[e & more] (remove empty? (str/split (str out) #"\u0000"))
+         r {:tracked? false :untracked #{} :submodules #{}}]
+    (if (nil? e)
+      r
+      (let [kind (first e)
+            ;; The path comes last and may hold spaces, so split off only the fields before it.
+            fields ({\1 9 \2 10 \u 11} kind)
+            [_ xy sub :as parts] (when fields (str/split e #" " fields))]
+        (cond
+          (= kind \?) (recur more (update r :untracked conj (subs e 2)))
+          (nil? fields) (recur more r)
+          :else
+          ;; sub is `N...`, or for a submodule `S` and three flags: new commit, changed tracked
+          ;; files, untracked files. Git marks a submodule as modified for untracked files alone.
+          (recur (if (= kind \2) (rest more) more) ; a rename has its old path as an extra field
+                 (cond-> r
+                   (not (and (= xy ".M") (= sub "S..U"))) (assoc :tracked? true)
+                   (re-matches #"S..U" sub) (update :submodules conj (peek parts)))))))))
 
 (defn status
-  "The state of the checkout at dir (see `parse-status`), or nil when git is missing or fails:
-  no locking behaviour depends on this answer."
+  "The state of the checkout at dir: {:tracked? changed tracked files? :untracked #{path}}, with
+  the untracked files inside submodules included. nil when git is missing or fails: no locking
+  behaviour depends on this answer."
   [dir]
   (try
     ;; --untracked-files=all: by default git shows an untracked folder as one line, which would
     ;; hide a new file in an old untracked folder. -z: paths come unquoted.
     (let [r (p/shell {:out :string :err :string :continue true} *git* "-C" (str dir)
-                     "status" "--porcelain" "-z" "--untracked-files=all")]
-      (when (zero? (:exit r)) (parse-status (:out r))))
+                     "status" "--porcelain=v2" "-z" "--untracked-files=all")]
+      (when (zero? (:exit r))
+        (let [{:keys [tracked? untracked submodules]} (parse-status (:out r))]
+          {:tracked? tracked?
+           ;; Git only says that a submodule has untracked files; ask the submodule which. If
+           ;; that fails, the submodule's own path stands for them.
+           :untracked (into untracked
+                            (mapcat (fn [m] (if-let [s (status (fs/path dir m))]
+                                              (map #(str m "/" %) (:untracked s))
+                                              [m])))
+                            submodules)})))
     ;; A missing git program throws here, before any exit code.
     (catch Exception _ nil)))
 

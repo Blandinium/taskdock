@@ -197,25 +197,32 @@
             (queue/dequeue! me)
             (when hook (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil)))))))))
 
-(defn release!
-  "Delete the named locks. Refuses (exit 3) a lock held by another holder unless force.
-  Returns {:released [...] :not-held [...]}."
+(defn releasable!
+  "The bodies of the named locks that are held. Refuses (exit 3) a lock held by another holder
+  unless force. Hand them to `release-locks!`."
   [locks-dir names by force]
-  (let [locks (map (fn [n] [n (read-lock locks-dir n)]) (distinct names))
-        others (filter (fn [[_ l]] (and l (not= (:holder l) by))) locks)]
+  (let [locks (keep #(read-lock locks-dir %) (distinct names))
+        others (remove #(= (:holder %) by) locks)]
     (when (and (seq others) (not force))
       (u/fail! u/exit-conflict
-               (str (str/join "; " (map (fn [[n l]] (str n " is held by " (:holder l)
-                                                         (when (:item l) (str " for " (:item l)))))
+               (str (str/join "; " (map (fn [l] (str (:name l) " is held by " (:holder l)
+                                                     (when (:item l) (str " for " (:item l)))))
                                         others))
                     ". Only the user breaks a lock, with --force.")))
-    ;; A lock that was not held, or that someone else deleted first, is reported as not held.
-    (reduce (fn [acc [n l]]
-              (if (and l (fsx/delete! (lock-path locks-dir n)))
-                (update acc :released conj n)
-                (update acc :not-held conj n)))
-            {:released [] :not-held []}
-            locks)))
+    (vec locks)))
+
+(defn release-locks!
+  "Delete exactly these acquisitions: locks are bodies from `read-lock`. Between reading them and
+  this call (a `git status` can take seconds) a lock may have been released and taken again; its
+  body then has another take id, and it stays. Returns the names deleted."
+  [locks-dir locks]
+  ;; The whole body is compared, so a lock from an older version, without a take id, works too.
+  ;; Read, then delete: file systems have no compare-and-delete, so a window of microseconds
+  ;; is left.
+  (vec (keep (fn [{n :name :as l}]
+               (when (and (= l (read-lock locks-dir n)) (fsx/delete! (lock-path locks-dir n)))
+                 n))
+             locks)))
 
 (defn release-taken!
   "Delete the named locks that acquisition take still holds: those whose body has `take: take`.
@@ -230,22 +237,10 @@
                          n)))
              (distinct names))))
 
-(defn release-where!
-  "Delete every lock whose body matches pred. Returns the names."
-  [locks-dir pred]
-  (vec (keep (fn [l] (when (and (pred l) (fsx/delete! (lock-path locks-dir (:name l))))
-                       (:name l)))
-             (list-locks locks-dir))))
-
-(defn item-lock?
-  "true when lock body l was taken for item id in workspace ws-name. A lock without a workspace
+(defn item-locks
+  "The bodies of every lock taken for item id in workspace ws-name. A lock without a workspace
   (from an older body) matches any workspace."
-  [ws-name id l]
-  (and (= (:item l) id)
-       (or (nil? (:workspace l)) (= (:workspace l) ws-name))))
-
-(defn release-item-locks!
-  "Release every lock of item id in workspace ws-name. Used when an item is done, dropped or
-  blocked."
   [locks-dir ws-name id]
-  (release-where! locks-dir #(item-lock? ws-name id %)))
+  (filterv #(and (= (:item %) id)
+                 (or (nil? (:workspace %)) (= (:workspace %) ws-name)))
+           (list-locks locks-dir)))
