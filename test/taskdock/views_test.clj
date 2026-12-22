@@ -71,7 +71,7 @@
           (let [r (run-cli "tickets" "--root" root)
                 out (:out r)]
             (is (zero? (:exit r)) (:err r))
-            (is (< (str/index-of out "## 9.0: 2 open") (str/index-of out "## 9.9: 1 open")
+            (is (< (str/index-of out "## 9.0: 1 open") (str/index-of out "## 9.9: 1 open")
                    (str/index-of out "## 9.10: 1 open") (str/index-of out "## No version: 1 open"))
                 out)
             (is (re-find #"\| PROJ-1 \| In Progress \| 2026-12-04 Bob Example \| T1 \| Login fails \|" out) out)
@@ -144,6 +144,22 @@
       (let [root (ws-with (:url srv))]
         (is (= 2 (:exit (run-cli "tickets" "--root" root "-q"))))
         (is (empty? @(:requests srv)))))))
+
+(deftest tickets-with-only-a-closed-issue
+  (tu/with-isolated-config
+    (let [issue {:number 1 :title "Fixed bug" :state "closed"
+                 :repository_url "https://api.github.com/repos/owner/repo"}]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri]}]
+               (case uri
+                 "/search/issues" [200 {:items [issue] :total_count 1}]
+                 [404 {:message "no route"}]))]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :github :base-url (:url srv)}}})
+              r (run-cli "tickets" "--root" root "--query" "repo:owner/repo is:issue")
+              out (:out r)]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/includes? out "## No version: 0 open") out)
+          (is (str/includes? out "| owner/repo#1 | closed | - | - | Fixed bug |") out))))))
 
 (deftest tickets-group-by-project-lines
   (tu/with-isolated-config
