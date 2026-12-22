@@ -1210,16 +1210,17 @@ taskdock mr draft review REF (--comment | --request-changes) (--text T | --text-
 
 #### `mr draft merge`
 
-Show a draft to merge an open, approved merge request with passing checks and no conflicts.
+Show a draft to merge an open, approved, conflict-free merge request with passing checks (or --no-checks if none exist).
 
 ```text
-taskdock mr draft merge REF [--sha SHA] [--squash] [--delete-source-branch] [--item ID]
+taskdock mr draft merge REF [--sha SHA] [--no-checks] [--squash] [--delete-source-branch] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item whose grants the draft checks |
+| `--no-checks` | allow merging only when the host confirms no pipeline or checks for the head |
 | `--sha` | reviewed head SHA from the draft, required to merge |
 | `--squash` | squash the source commits |
 
@@ -1351,10 +1352,10 @@ taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F
 
 #### `mr merge`
 
-Merge an open, approved merge request with passing checks and no conflicts; checks the gates first.
+Merge an open, approved, conflict-free merge request with passing checks (or --no-checks if none exist); checks the gates first.
 
 ```text
-taskdock mr merge REF --sha SHA [--squash] [--delete-source-branch] [--item ID] [--approved WORDS]
+taskdock mr merge REF --sha SHA [--no-checks] [--squash] [--delete-source-branch] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1362,6 +1363,7 @@ taskdock mr merge REF --sha SHA [--squash] [--delete-source-branch] [--item ID] 
 | `--approved` | the user's approval in their words |
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item for grants and audit |
+| `--no-checks` | allow merging only when the host confirms no pipeline or checks for the head |
 | `--sha` | reviewed head SHA from the draft, required to merge |
 | `--squash` | squash the source commits |
 
@@ -2443,10 +2445,15 @@ taskdock mr merge 'group/project!12' --sha REVIEWED_SHA --squash --delete-source
 ```
 
 Both commands check live state. The MR must be open, ready for review, conflict-free,
-and have passing CI and all required approvals. The draft shows the method, source branch
+and have all required approvals. Checks must pass by default. The draft shows the method, source branch
 deletion, and exact head SHA. It also shows the values it checked: the checks state, the
 approvals given and required, and the merge readiness. Where the host gives only a
 decision, the draft names it, for example `confirmed by review decision APPROVED` on GitHub.
+For a repository without CI, use `--no-checks` on both the draft and the merge. The draft
+shows that no checks ran. The host must confirm that the head has no pipeline or checks
+and is ready to merge. On GitHub, queued workflows and workflows waiting for approval
+block `--no-checks` even before they have any check runs. If checks may still be starting,
+wait for them instead.
 Pass the SHA from the draft as `--sha` to `mr merge`.
 Taskdock refuses if the live head differs and sends the reviewed SHA to the host so the
 host can reject a push that races with the merge. You can also pass `--sha` to the draft to

@@ -230,6 +230,7 @@
            :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
            :url (:url pr) :description (:body pr)}
           {:merge {:sha (:headRefOid pr)
+                   :no-checks? (and (contains? pr :statusCheckRollup) (nil? (:statusCheckRollup pr)))
                    ;; Counts alone cannot establish code-owner or ruleset approval.
                    :approved? (or (= "APPROVED" (:reviewDecision pr))
                                   (and (contains? pr :reviewDecision) (nil? (:reviewDecision pr))
@@ -569,6 +570,26 @@
                                                    :line (or (:original_line %) (:line %))))
                                 actual)))))))
 
+(defn- confirm-no-checks!
+  "Check the base repository for suites on the PR head, even for a fork PR."
+  [c {:keys [repo]} detail]
+  (let [sha (get-in (meta detail) [:merge :sha])
+        path (str "/repos/" repo "/commits/" (http/enc sha) "/check-suites")
+        suites (tg/paged c path {}
+                         (fn [{:keys [check_suites]}]
+                           (when-not (vector? check_suites)
+                             (u/fail! u/exit-error "GitHub did not return the head's check suites"))
+                           check_suites))]
+    ;; Actions can queue a workflow or wait for approval before it has any check runs.
+    ;; Other apps can leave empty queued suites that never produce a run.
+    (when (some (fn [{:keys [app status conclusion latest_check_runs_count]}]
+                  (or (= "github-actions" (:slug app))
+                      (some? conclusion)
+                      (not= "queued" status)
+                      (not= 0 latest_check_runs_count)))
+                suites)
+      (u/fail! u/exit-error "GitHub reports check suites for the head; check the workflow status on GitHub"))))
+
 (defn- merge-options
   "Account for repository auto-deletion and identify the source even for a fork."
   [_ detail opts]
@@ -683,6 +704,7 @@
                                     :approved-head? (and (= "APPROVED" (:state latest))
                                                          (= sha (:commit_id latest)))})))
      :merge-options merge-options
+     :confirm-no-checks! (fn [ref detail] (confirm-no-checks! @c (parse-ref ref) detail))
      :mr-threads (fn [ref] (fetch ref #(threads @c %)))
      :apply-write (fn [{:keys [op ref] :as plan}]
                     (case op

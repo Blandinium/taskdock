@@ -199,14 +199,17 @@ taskdock mr draft note REF --text-file F --item ITEM                  # mr-comme
 taskdock mr draft reply REF THREAD --text-file F --item ITEM          # mr-comment
 taskdock mr draft resolve REF THREAD [--unresolve] --item ITEM        # mr-comment
 taskdock mr draft review REF (--comment | --request-changes) --text-file F --item ITEM  # mr-comment
-taskdock mr draft merge REF [--squash] [--delete-source-branch] --item ITEM            # merge
-taskdock mr merge REF --sha REVIEWED_SHA [--squash] [--delete-source-branch] --item ITEM
+taskdock mr draft merge REF [--no-checks] [--squash] [--delete-source-branch] --item ITEM  # merge
+taskdock mr merge REF --sha REVIEWED_SHA [--no-checks] [--squash] [--delete-source-branch] --item ITEM
 taskdock mr note REF --text-file F --item ITEM                        # the write, same arguments
 ```
 
-Push the branch before `mr open`. `mr merge` refuses unless the merge request is ready, its
-checks pass and its approvals are in. Use the head SHA shown by the merge draft as
-`REVIEWED_SHA`. Never run `mr approve`: approving is the user's
+Push the branch before `mr open`. `mr merge` requires host readiness, all required approvals,
+and passing checks. In a repository without CI, use `--no-checks` on the draft and the approved
+write. The host must report no checks for that head, and the draft shows that none ran. GitHub
+workflows that are queued or waiting for approval count even before they have check runs. If
+checks may still be starting, wait. Use the head SHA shown by the merge draft as `REVIEWED_SHA`.
+Never run `mr approve`: approving is the user's
 (`approve-mr` is forbidden). Show them `taskdock mr draft approve REF`, then ask them to
 run `{{approve-command}}` themselves (in Claude Code, `! {{approve-command}}`).
 Replace `REF` with the actual ref, `REVIEWED_SHA` with the head from the draft the user

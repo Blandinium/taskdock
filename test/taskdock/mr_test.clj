@@ -717,7 +717,8 @@
   [adapter state {:keys [uri method json]}]
   (let [{:keys [closed draft checks approvals conflicts unknown-head head moved merged
                 branch-moved unverified pipeline-sha pipeline-ref pipeline-parents
-                mergeable merge-status required review-decision ce]} @state
+                mergeable merge-status required review-decision ce check-data commit-statuses
+                check-suites private-fork]} @state
         sha (when-not unknown-head (or head merge-head))
         gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
         github-path "/api/v3/repos/owner/repo/pulls/12"]
@@ -729,11 +730,14 @@
             [200 {:merged true :state "merged"}]))
 
       (= uri gitlab-path)
-      [200 {:title "Merge export" :web_url "https://example.com/group/project/-/merge_requests/12"
-            :state (cond (and merged (not unverified)) "merged" closed "closed" :else "opened")
-            :draft draft :sha sha :has_conflicts conflicts
-            :detailed_merge_status (if approvals "mergeable" "not_approved")
-            :head_pipeline {:status checks :sha (or pipeline-sha sha) :ref pipeline-ref}}]
+      [200 (cond-> {:title "Merge export" :web_url "https://example.com/group/project/-/merge_requests/12"
+                    :state (cond (and merged (not unverified)) "merged" closed "closed" :else "opened")
+                    :draft draft :sha sha :has_conflicts conflicts
+                    :detailed_merge_status (or merge-status (if approvals "mergeable" "not_approved"))}
+             private-fork (assoc :source_project_id 99 :target_project_id 12)
+             (not= :missing check-data)
+             (assoc :head_pipeline (when-not (= :none check-data)
+                                     {:status checks :sha (or pipeline-sha sha) :ref pipeline-ref})))]
 
       (= uri (str gitlab-path "/approvals"))
       [200 (case ce
@@ -749,6 +753,15 @@
       (= uri "/api/v4/projects/group%2Fproject/repository/commits/merge-result")
       [200 {:parent_ids pipeline-parents}]
 
+      (= uri (str "/api/v4/projects/group%2Fproject/repository/commits/" sha "/statuses"))
+      [200 (or commit-statuses [])]
+
+      (= uri (str "/api/v4/projects/99/repository/commits/" sha "/statuses"))
+      [404 {}]
+
+      (= uri (str "/api/v3/repos/owner/repo/commits/" sha "/check-suites"))
+      [200 (if (= :missing check-suites) {} {:check_suites (or check-suites [])})]
+
       (= uri github-path)
       [200 {:state "closed" :merged_at (when (and merged (not unverified)) date)}]
 
@@ -759,19 +772,21 @@
 
       (and (= :github adapter) (= uri "/api/graphql"))
       [200 {:data {:repository
-                   {:pullRequest {:title "Merge export" :url "https://example.com/owner/repo/pull/12"
-                                  :state (if closed "CLOSED" "OPEN") :isDraft draft
-                                  :headRefOid sha :headRefName "topic/export"
-                                  :isCrossRepository true :headRepository {:id "fork-repo"}
-                                  :statusCheckRollup {:state (some-> checks str/upper-case)}
-                                  :reviewDecision (cond (= :none review-decision) nil
-                                                        approvals "APPROVED"
-                                                        :else "REVIEW_REQUIRED")
-                                  :baseRef (when required
-                                             {:refUpdateRule {:requiredApprovingReviewCount required}})
-                                  :latestOpinionatedReviews {:nodes [{:state "APPROVED"}]}
-                                  :mergeable (if conflicts "CONFLICTING" (or mergeable "MERGEABLE"))
-                                  :mergeStateStatus (if conflicts "DIRTY" (or merge-status "CLEAN"))}}}}]
+                   {:pullRequest (cond-> {:title "Merge export" :url "https://example.com/owner/repo/pull/12"
+                                          :state (if closed "CLOSED" "OPEN") :isDraft draft
+                                          :headRefOid sha :headRefName "topic/export"
+                                          :isCrossRepository true :headRepository {:id "fork-repo"}
+                                          :reviewDecision (cond (= :none review-decision) nil
+                                                                approvals "APPROVED"
+                                                                :else "REVIEW_REQUIRED")
+                                          :baseRef (when required
+                                                     {:refUpdateRule {:requiredApprovingReviewCount required}})
+                                          :latestOpinionatedReviews {:nodes [{:state "APPROVED"}]}
+                                          :mergeable (if conflicts "CONFLICTING" (or mergeable "MERGEABLE"))
+                                          :mergeStateStatus (if conflicts "DIRTY" (or merge-status "CLEAN"))}
+                                   (not= :missing check-data)
+                                   (assoc :statusCheckRollup (when-not (= :none check-data)
+                                                               {:state (some-> checks str/upper-case)})))}}}]
 
       :else [404 {}])))
 
@@ -883,6 +898,75 @@
                                       :afterOid "0000000000000000000000000000000000000000"}]}
                        (get-in delete-request [:json :variables :input]))))
               (is (str/includes? (slurp (str audit)) merge-head)))))))))
+
+(deftest mr-merge-without-checks
+  (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
+                                  [:github "owner/repo/pull/12" "/api/v3"]]]
+    (tu/with-isolated-config
+      (let [ready {:check-data :none :approvals true}
+            state (atom ready)]
+        (tu/with-fake-server [srv (partial merge-server adapter state)]
+          (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
+                                                      :base-url (str (:url srv) host-url)}}})
+                cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                draft #(apply cli "draft" "merge" ref %&)
+                apply! #(apply cli "merge" ref "--sha" merge-head
+                               "--approved" "merge without CI" %&)]
+            (doseq [result [(draft) (apply!)]]
+              (is (= 1 (:exit result)))
+              (is (str/includes? (:err result) "no pipeline or checks found; use --no-checks")))
+            (let [result (draft "--no-checks")]
+              (is (zero? (:exit result)) (:err result))
+              (is (str/includes? (:out result) "Checks: none ran (explicit --no-checks)"))
+              (is (str/includes? (:out result) merge-head)))
+            (doseq [[changes reason] [[{:check-data :missing} "checks have not passed"]
+                                      [{:check-data :present} "checks have not passed"]
+                                      [{:check-data :present :checks "failed"} "checks have not passed"]
+                                      [{:check-data :present :checks "pending"} "checks have not passed"]
+                                      [{:check-data :present :checks "running"} "checks have not passed"]
+                                      [{:check-data :present :checks "success"} "checks exist"]
+                                      [{:closed true} "must be open"]
+                                      [{:draft true} "draft merge request"]
+                                      [{:approvals false} "required approvals"]
+                                      [{:conflicts true} "has conflicts"]
+                                      [{:merge-status "checking"} "has not confirmed merge readiness"]]]
+              (reset! state (merge ready changes))
+              (doseq [result [(draft "--no-checks") (apply! "--no-checks")]]
+                (is (= 1 (:exit result)) (pr-str [adapter changes result]))
+                (is (str/includes? (:err result) reason) (:err result))))
+            (doseq [[changes reason]
+                    (case adapter
+                      :gitlab [[{:commit-statuses [{:status "pending"}]} "head has commit statuses"]
+                               [{:private-fork true} "could not confirm the head has no commit statuses"]]
+                      :github [[{:check-suites [{:app {:slug "github-actions"} :status "completed"
+                                                 :conclusion "action_required" :latest_check_runs_count 0}]}
+                                "GitHub reports check suites"]
+                               [{:check-suites [{:app {:slug "github-actions"} :status "queued"
+                                                 :conclusion nil :latest_check_runs_count 0}]}
+                                "GitHub reports check suites"]
+                               [{:check-suites [{:app {:slug "example-ci"} :status "completed"
+                                                 :conclusion "failure" :latest_check_runs_count 0}]}
+                                "GitHub reports check suites"]
+                               [{:check-suites :missing} "did not return the head's check suites"]])]
+              (reset! state (merge ready changes))
+              (doseq [result [(draft) (draft "--no-checks") (apply! "--no-checks")]]
+                (is (= 1 (:exit result)) (pr-str [adapter changes result]))
+                (is (str/includes? (:err result) reason) (:err result))))
+            (reset! state (assoc ready :head "new-head"))
+            (is (= 3 (:exit (apply! "--no-checks"))))
+            (reset! state ready)
+            (is (str/includes? (:err (cli "merge" ref "--sha" merge-head "--no-checks"))
+                               "missing or forbidden gates: merge"))
+            (is (empty? (filter remote-write? @(:requests srv))))
+            (when (= :github adapter)
+              (swap! state assoc :check-suites [{:app {:slug "example-app"} :status "queued"
+                                                 :conclusion nil :latest_check_runs_count 0}])
+              (is (zero? (:exit (draft "--no-checks")))))
+            (let [result (apply! "--no-checks")]
+              (is (zero? (:exit result)) (:err result))
+              (is (= (str ref " merged") (:out result)))
+              (is (= merge-head (get-in (first (filter remote-write? @(:requests srv))) [:json :sha])))
+              (is (str/includes? (slurp (str (fs/path root "writes.log"))) "\"no-checks\":true")))))))))
 
 (defn- gitlab-reviews
   "Offer request changes when enabled and model the authenticated user's approval."

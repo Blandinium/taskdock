@@ -242,22 +242,23 @@
   (if resolved "resolved" "unresolved"))
 
 (defn- merge-plan!
-  "Require a fresh, green, approved and conflict-free head before preparing the write."
+  "Require an approved, conflict-free head with passing checks or an explicit no-checks choice."
   [adapter apply? {:keys [opts] :as ctx}]
   (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
         expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
         _ (when (and apply? (nil? expected))
             (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft merge"))
         {:keys [url title state draft checks mergeability] :as detail} (live! adapter :mr-detail ref)
-        {:keys [sha approved? approval-basis ready? readiness-status]} (:merge (meta detail))]
+        {:keys [sha approved? approval-basis ready? readiness-status no-checks?]} (:merge (meta detail))]
     (cond
       (not (same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
       (or draft (= :draft state)) (u/fail! u/exit-error "cannot merge a draft merge request")
       (not= :opened state) (u/fail! u/exit-error "the merge request must be open")
       (= "conflicts" mergeability) (u/fail! u/exit-error "the merge request has conflicts")
-      (not= "success" checks) (u/fail! u/exit-error
-                                       (str "the pipeline or required checks have not passed: "
-                                            (or checks "unknown")))
+      (and (not no-checks?) (not= "success" checks))
+      (u/fail! u/exit-error (str "the pipeline or required checks have not passed: " (or checks "unknown")))
+      (and (:no-checks opts) (not no-checks?))
+      (u/fail! u/exit-error "--no-checks cannot be used when checks exist; review a draft without it")
       (not approved?) (u/fail! u/exit-error "required approvals are missing or could not be confirmed")
       (not ready?) (u/fail! u/exit-error (str "the host has not confirmed merge readiness: "
                                               (or readiness-status mergeability "unknown")
@@ -265,19 +266,24 @@
                                                 ". Retry shortly.")))
       (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
     (require-reviewed-head! expected sha "merging")
+    (when no-checks?
+      ((:confirm-no-checks! adapter) ref detail)
+      (when-not (:no-checks opts)
+        (u/fail! u/exit-error "no pipeline or checks found; use --no-checks only for a repository without CI")))
     ;; Every refusal above has passed: keep the values checked, so the draft can show them.
-    (merge {:op :merge :ref ref :url url :title title :sha sha
-            :checks checks
-            :approvals (cond-> (select-keys (:approvals detail) [:given :required])
-                         approval-basis (assoc :confirmed-by approval-basis))
-            :readiness (cond-> {:mergeability mergeability}
-                         (and readiness-status (not= readiness-status mergeability))
-                         (assoc :status readiness-status))}
+    (merge (cond-> {:op :merge :ref ref :url url :title title :sha sha
+                    :checks checks
+                    :approvals (cond-> (select-keys (:approvals detail) [:given :required])
+                                 approval-basis (assoc :confirmed-by approval-basis))
+                    :readiness (cond-> {:mergeability mergeability}
+                                 (and readiness-status (not= readiness-status mergeability))
+                                 (assoc :status readiness-status))}
+             no-checks? (assoc :no-checks true))
            ((:merge-options adapter) ref detail opts))))
 
 (defn- merge-checks-draft
   "Render the checks, approvals and readiness that merge-plan! confirmed."
-  [{:keys [checks approvals readiness]}]
+  [{:keys [checks no-checks approvals readiness]}]
   (let [{:keys [given required confirmed-by]} approvals
         counts (str/join ", " (cond-> []
                                 (some? given) (conj (str given " given"))
@@ -287,7 +293,7 @@
                    confirmed-by (str "confirmed by " confirmed-by)
                    (seq counts) counts
                    :else "confirmed")]
-    (str "\nChecks: " checks
+    (str "\nChecks: " (if no-checks "none ran (explicit --no-checks)" checks)
          "\nApprovals: " approval
          "\nReadiness: " (:mergeability readiness)
          (when-let [status (:status readiness)] (str ", merge state " status)))))
@@ -394,7 +400,7 @@
       (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id it) :ref ref
                                 :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
                                                                           :event :unapprove :sha :method
-                                                                          :squash :delete-source-branch])
+                                                                          :squash :delete-source-branch :no-checks])
                                                        (select-keys receipt [:note-only :dismissed]))
                                           partial? (assoc :partial true)
                                           (seq comments) (assoc :lines (mapv #(select-keys % [:file :line :old-line]) comments))

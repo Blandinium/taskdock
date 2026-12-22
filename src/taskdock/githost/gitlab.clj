@@ -146,6 +146,9 @@
         people? (assoc :assignees (assignees mr) :reviewers (reviewers c path mr approval)))
       {:merge {:sha (:sha mr) :approved? approved? :approval-basis approval-basis
                :pipeline (:head_pipeline mr)
+               :no-checks? (and (contains? mr :head_pipeline) (nil? (:head_pipeline mr))
+                                (nil? (:pipeline mr)))
+               :status-source (select-keys mr [:sha :source_project_id :target_project_id :project_id])
                :ready? (or (= "mergeable" status)
                            (and (nil? status) (= "can_be_merged" (:merge_status mr))))
                :squash (:squash mr) :delete-default (:should_remove_source_branch mr)
@@ -165,15 +168,14 @@
           (catch Exception e
             (when-not (http/not-found? e) (throw e)))))))
 
-(defn- external-statuses
-  "Read external statuses from the source project, if the source commit is visible."
-  [c project-path {:keys [sha source_branch source_project_id target_project_id project_id]}]
+(defn- commit-statuses
+  "Read commit statuses from the source project, or return nil if the source commit is not visible."
+  [c project-path {:keys [sha source_project_id target_project_id project_id]} query]
   (when sha
     (let [path (if source_project_id (str "/projects/" source_project_id) project-path)
           fork? (and source_project_id (not= source_project_id (or target_project_id project_id)))]
       (try
-        (tg/paged c (str path "/repository/commits/" (http/enc sha) "/statuses")
-                  {"stage" "external" "ref" source_branch})
+        (tg/paged c (str path "/repository/commits/" (http/enc sha) "/statuses") query)
         (catch Exception e
           ;; The target project can expose the merge request even if the fork is private or gone.
           (when-not (and fork? (#{403 404} (http/status-of e)))
@@ -194,7 +196,7 @@
                        head_pipeline)
             jobs (when pipeline
                    (tg/paged c (str pipeline-path "/pipelines/" (:id pipeline) "/jobs") {}))
-            statuses (external-statuses c project-path mr)
+            statuses (commit-statuses c project-path mr {"stage" "external" "ref" (:source_branch mr)})
             job-ids (into #{} (map :id) jobs)
             rows (into (mapv (fn [{:keys [id name status web_url]}]
                                (with-meta {:id (str id) :name name :state status :url web_url}
@@ -208,6 +210,15 @@
             :state (:status pipeline) :url (:web_url pipeline)}]
           rows)))))
 
+(defn- confirm-no-checks!
+  "Check for commit statuses outside the merge request pipeline."
+  [c {:keys [project]} detail]
+  (let [source (get-in (meta detail) [:merge :status-source])
+        statuses (commit-statuses c (str "/projects/" (http/enc project)) source {})]
+    (cond
+      (nil? statuses) (u/fail! u/exit-error "could not confirm the head has no commit statuses")
+      (seq statuses) (u/fail! u/exit-error "the head has commit statuses; wait for its checks to pass"))))
+
 (defn- merge-options
   "Resolve project policy so the draft and request describe the same merge."
   [c cfg ref detail opts]
@@ -215,7 +226,7 @@
         project-path (str "/projects/" (http/enc project))
         {:keys [sha pipeline squash delete-default force-delete]} (:merge (meta detail))
         ;; The asynchronous pipeline pointer can still refer to the previous branch head.
-        _ (when-not (pipeline-at-head? c project-path num sha pipeline)
+        _ (when-not (or (:no-checks opts) (pipeline-at-head? c project-path num sha pipeline))
             (u/fail! u/exit-error "the passing pipeline does not match the merge request head"))
         {:keys [merge_method squash_option remove_source_branch_after_merge]}
         (http/json! c {:path project-path :omit-error-detail? true})
@@ -644,6 +655,7 @@
                      (fetch cfg ref #(let [approved (own-approval @c %)]
                                        {:approved? approved :approved-head? approved})))
      :merge-options (fn [ref detail opts] (merge-options @c cfg ref detail opts))
+     :confirm-no-checks! (fn [ref detail] (confirm-no-checks! @c (parse-ref cfg ref) detail))
      ;; The head pipeline pointer lags a push: until it moves, its status is the old head's.
      :checks-at-head? (fn [ref detail]
                         (let [{:keys [project num]} (parse-ref cfg ref)
