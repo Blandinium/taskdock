@@ -564,7 +564,7 @@
 ;; ------------------------------------------------------------- import
 
 (defn import-root
-  "Copy another taskdock root's items, id markers and blocks into this workspace. All or
+  "Copy another taskdock root's items, id markers and Markdown blocks into this workspace. All or
   nothing: every check runs before the first copy, so a clash copies nothing. Items keep their
   state folder and their ids, so they must use this workspace's prefix."
   [ctx]
@@ -589,7 +589,10 @@
         src-markers (files/marker-ids sws)
         clashes (filter here-ids (distinct (map :file-id entries)))
         dup (->> entries (group-by :file-id) (filter #(> (count (val %)) 1)) keys)
-        block-files (fsx/list-files (fs/path src "blocks"))
+        {:keys [block-files skipped-files]}
+        (group-by #(if (str/ends-with? (fs/file-name %) ".md") :block-files :skipped-files)
+                  (fsx/list-files (fs/path src "blocks")))
+        skipped-blocks (mapv fs/file-name skipped-files)
         ;; A block with the same name is fine if it is the same text; a different one clashes.
         block-clash (filter #(let [t (fs/path (:root ws) "blocks" (fs/file-name %))]
                                (and (fs/exists? t) (not= (slurp (str t)) (slurp (str %)))))
@@ -618,5 +621,6 @@
                          block-files)]
         {:text (str "copied " (count @copied) " items"
                     (when (seq @copied) (str ": " (ids/render-list @copied)))
-                    (when (seq blocks) (str "\ncopied blocks: " (str/join ", " blocks))))
-         :data {:items (vec (ids/sort-ids @copied)) :blocks (vec blocks)}}))))
+                    (when (seq blocks) (str "\ncopied blocks: " (str/join ", " blocks)))
+                    (when (seq skipped-blocks) (str "\nskipped blocks: " (str/join ", " skipped-blocks))))
+         :data {:items (vec (ids/sort-ids @copied)) :blocks (vec blocks) :skipped-blocks skipped-blocks}}))))

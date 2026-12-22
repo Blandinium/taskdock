@@ -380,6 +380,29 @@
       (is (= "T3" (add! dst "c")))
       (is (zero? (:exit (run-cli "doctor" "--root" dst)))))))
 
+(deftest import-copies-only-markdown-blocks
+  (tu/with-isolated-config
+    (let [src (tu/make-ws)
+          dst (tu/make-ws)
+          block "notes.md"
+          backup "notes.md.bak-20260101"
+          extra "README"]
+      (spit (str (fs/path src "blocks" block)) "Block text")
+      (spit (str (fs/path src "blocks" backup)) "Source backup")
+      (spit (str (fs/path src "blocks" extra)) "Extra file")
+      (spit (str (fs/path dst "blocks" backup)) "Local backup")
+      (let [r (run-cli "import" "--root" dst src)]
+        (is (zero? (:exit r)) (:err r))
+        (is (str/includes? (:out r) "copied blocks: notes.md"))
+        (is (str/includes? (:out r) "skipped blocks: README, notes.md.bak-20260101")))
+      (is (= "Block text" (slurp (str (fs/path dst "blocks" block)))))
+      (is (= "Local backup" (slurp (str (fs/path dst "blocks" backup)))))
+      (is (not (fs/exists? (fs/path dst "blocks" extra))))
+      (let [r (run-cli "import" "--root" dst src "--json")]
+        (is (zero? (:exit r)) (:err r))
+        (is (= {:items [] :blocks [] :skipped-blocks [extra backup]}
+               (json/parse-string (:out r) true)))))))
+
 (deftest doctor-finds-problems
   (tu/with-isolated-config
     (let [root (tu/make-ws)]
