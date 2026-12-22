@@ -300,6 +300,177 @@
            d)
          (catch Exception _ nil))))
 
+(deftest repo-status-in-git
+  (let [d (tu/temp-dir)
+        lib (git-repo! d "lib")
+        app (git-repo! d "app")
+        git! (fn [dir & args]
+               (apply p/shell {:out :string :err :string} "git" "-C" dir "-c" "user.name=alice"
+                      "-c" "user.email=alice@example.com" "-c" "commit.gpgsign=false"
+                      "-c" "protocol.file.allow=always" args))
+        file! (fn [dir n text] (spit (str (fs/path dir n)) text))]
+    (if-not app
+      (println "skipping repo-status-in-git: git not found")
+      (do
+        (file! lib "a.txt" "a")
+        (git! lib "add" ".")
+        (git! lib "commit" "-q" "-m" "lib")
+        (file! app "old name" "some text")
+        (git! app "add" ".")
+        (git! app "submodule" "add" "-q" lib "vendor lib")
+        (git! app "commit" "-q" "-m" "app")
+        (let [sub (str (fs/path app "vendor lib"))]
+          (is (= {:tracked? false :untracked #{}} (repos/status app)))
+          (testing "untracked files in a submodule are untracked files, not a tracked change"
+            (file! sub "b.txt" "b")
+            (file! app "c d.txt" "c")
+            (is (= {:tracked? false :untracked #{"vendor lib/b.txt" "c d.txt"}} (repos/status app))))
+          (testing "a changed tracked file in a submodule is a tracked change"
+            (file! sub "a.txt" "changed")
+            (is (= {:tracked? true :untracked #{"vendor lib/b.txt" "c d.txt"}} (repos/status app)))
+            (git! sub "checkout" "-q" "a.txt"))
+          (testing "a rename: its old path is not an entry"
+            (git! app "mv" "old name" "new name")
+            (is (= {:tracked? true :untracked #{"vendor lib/b.txt" "c d.txt"}} (repos/status app))))))))
+  (testing "a rename from a name of only spaces does not hide the next entry"
+    (is (= {:tracked? true :untracked #{"new.txt"} :submodules #{}}
+           (repos/parse-status "2 R. N... 100644 100644 100644 1 1 R100 b\u0000 \u0000? new.txt\u0000"))))
+  (is (= {:tracked? false :untracked #{} :submodules #{}} (repos/parse-status "")))
+  (is (str/includes? (repos/new-files-reminder "app" ["d" "c" "b" "a"]) "4 new untracked files (a, b, c and 1 more)")))
+
+(deftest release-keeps-a-lock-taken-meanwhile
+  ;; While the repos are checked, the lock is broken and another session takes it. Each release
+  ;; path must leave that new lock alone.
+  ;; A repo lock, since only those are still held during the check. No real checkout is needed.
+  (tu/with-isolated-config
+    (let [repos (tu/temp-dir)
+          _ (fs/create-dirs (fs/path repos "app" ".git"))
+          root (tu/make-ws {:config {:resources {:git-repos-under [repos]}}})
+          t1 (add! root "job" "--resources" "app")
+          a (:out (run-cli "session" "new" "--agent" "codex" "--root" root))
+          b (:out (run-cli "session" "new" "--agent" "codex" "--root" root))
+          check repos/check
+          holder #(:holder (lock/read-lock (fs/path root "locks") "app"))
+          racing (fn [steal & args]
+                   (let [raced? (atom false)]
+                     (with-redefs [repos/check (fn [& xs]
+                                                 ;; steal runs commands too: race only once.
+                                                 (when (compare-and-set! raced? false true) (steal))
+                                                 (apply check xs))]
+                       (let [r (apply run-cli args)]
+                         (is (zero? (:exit r)) (:err r))
+                         (is @raced?)
+                         r))))
+          take-b (fn []
+                   (run-cli "lock" "release" "app" "--force" "--root" root "--by" b)
+                   (is (zero? (:exit (run-cli "lock" "take" "app" "--root" root "--by" b)))))]
+      (testing "release of an item that another session starts meanwhile"
+        (run-cli "claim" "--root" root t1 "--by" a)
+        (is (zero? (:exit (run-cli "start" "--root" root t1 "--by" a))))
+        (racing (fn []
+                  (run-cli "session" "end" "--root" root "--by" a)
+                  (run-cli "claim" "--root" root t1 "--by" b)
+                  (is (zero? (:exit (run-cli "start" "--root" root t1 "--by" b)))))
+                "release" "--root" root t1 "--by" a)
+        (is (= b (holder)))
+        (run-cli "release" "--root" root t1 "--by" b)
+        (is (nil? (holder))))
+      (testing "lock release"
+        (run-cli "lock" "take" "app" "--root" root "--by" a)
+        (is (str/includes? (:out (racing take-b "lock" "release" "app" "--root" root "--by" a))
+                           "not held: app"))
+        (is (= b (holder)))
+        (run-cli "lock" "release" "app" "--root" root "--by" b))
+      (testing "session end"
+        (run-cli "lock" "take" "app" "--root" root "--by" a)
+        (racing take-b "session" "end" "--root" root "--by" a)
+        (is (= b (holder)))))))
+
+(deftest a-failing-repo-check-leaves-no-locks
+  (tu/with-isolated-config
+    (let [repos (tu/temp-dir)
+          _ (fs/create-dirs (fs/path repos "app" ".git"))
+          root (tu/make-ws {:config {:resources {:static ["staging-1"] :git-repos-under [repos]}}})
+          shared (str (fs/path root "locks" "resources.edn"))
+          by ["--root" root "--by" "s-1"]
+          run (fn [& args] (apply run-cli (concat args by)))
+          started! (fn []
+                     (let [id (add! root "job" "--resources" "app,staging-1")]
+                       (is (zero? (:exit (run "claim" id "--start"))))
+                       (is (= ["app" "staging-1"] (locks root)))
+                       id))]
+      (testing "a resources.edn that breaks while start waits: it still starts, and done frees all"
+        (let [id (add! root "job" "--resources" "app,staging-1")
+              take! lock/take!
+              r (with-redefs [lock/take! (fn [& args]
+                                           (let [r (apply take! args)]
+                                             (spit shared "{:static [")
+                                             r))]
+                  (run "claim" id "--start" "--wait"))]
+          (is (zero? (:exit r)) (:err r))
+          (is (str/includes? (:out r) "locked: app, staging-1"))
+          (is (= "working" (phase root id)))
+          (let [r (run "done" id "--result" "ok")]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:out r) "released: app, staging-1")))
+          (is (empty? (locks root)))
+          (fs/delete shared)))
+      (testing "lock release with a broken resources.edn"
+        (run "lock" "take" "app,staging-1")
+        (spit shared "{:static [")
+        (is (zero? (:exit (run "lock" "release" "--all"))))
+        (is (empty? (locks root)))
+        (fs/delete shared))
+      (testing "other locks are freed before the check, repo locks also when it throws"
+        (doseq [end [#(run "done" % "--result" "ok")
+                     (fn [_] (run "lock" "release" "--all"))
+                     (fn [id] (run "done" id "--result" "ok")
+                       (run "lock" "take" "app,staging-1")
+                       (run "session" "end"))]]
+          (let [id (started!)
+                during (atom nil)]
+            (with-redefs [repos/check (fn [& _]
+                                        (reset! during (locks root))
+                                        (throw (ex-info "broken" {})))]
+              (let [r (end id)]
+                (is (zero? (:exit r)) (:err r))
+                (is (str/includes? (:out r) "released: app, staging-1"))))
+            (is (= ["app"] @during))
+            (is (empty? (locks root)))))))))
+
+(deftest a-hanging-git-is-killed
+  (if (fs/windows?)
+    (println "skipping a-hanging-git-is-killed: needs a shell script")
+    (tu/with-isolated-config
+      (let [repos (tu/temp-dir)
+            _ (doseq [n ["app" "lib"]] (fs/create-dirs (fs/path repos n ".git")))
+            root (tu/make-ws {:config {:resources {:static ["staging-1"] :git-repos-under [repos]}}})
+            pids (fs/path (tu/temp-dir) "pids")
+            git (fs/path (tu/temp-dir) "git")
+            id (add! root "job" "--resources" "app,lib,staging-1")
+            t0 (System/nanoTime)]
+        (spit (str git) (str "#!/bin/sh\necho $$ >> '" pids "'\nexec sleep 60\n"))
+        (fs/set-posix-file-permissions git "rwx------")
+        (binding [repos/*git* (str git)
+                  repos/*git-timeout-ms* 500]
+          (let [r (run-cli "claim" id "--start" "--root" root "--by" "s-1")]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:out r) "locked: app, lib, staging-1")))
+          (let [r (run-cli "done" id "--result" "ok" "--root" root "--by" "s-1")]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:out r) "released: app, lib, staging-1"))
+            (is (= "" (:err r)))))
+        (is (< (/ (- (System/nanoTime) t0) 1e9) 30))
+        (is (empty? (locks root)))
+        (let [started (str/split-lines (slurp (str pids)))]
+          (is (= 2 (count started)) "the repos of one command share the time limit")
+          (doseq [pid started
+                  :let [h (.orElse (java.lang.ProcessHandle/of (parse-long pid)) nil)]
+                  :when h]
+            (is (try (.get (.onExit h) 10 java.util.concurrent.TimeUnit/SECONDS) true
+                     (catch java.util.concurrent.TimeoutException _ false))
+                "git is killed")))))))
+
 (deftest repo-locks-at-session-end
   (tu/with-isolated-config
     (let [repos (tu/temp-dir)
@@ -340,18 +511,33 @@
             (let [r (run-cli "done" "--root" root t1 "--result" "ok" "--by" id)]
               (is (zero? (:exit r)) (:err r))
               (is (str/includes? (:out r) "released: app, staging-1"))
-              (is (= (repos/reminder "app") (:err r))))
+              (is (= (repos/new-files-reminder "app" ["new.txt"]) (:err r))))
             (is (empty? (locks root))))
-          (testing "lock release and session end check repos they free; a clean one gives no reminder"
+          (testing "untracked files from before the take give no reminder"
             (run-cli "lock" "take" "app" "--root" root "--by" id)
-            (is (= (repos/reminder "app") (:err (run-cli "lock" "release" "app" "--root" root "--by" id))))
+            (is (= "" (:err (run-cli "lock" "release" "app" "--root" root "--by" id))))
             (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (is (= "" (:err (run-cli "session" "end" "--by" id "--root" root)))))
+          (testing "a new file in an old untracked folder does"
+            (fs/create-dirs (fs/path app "tmp"))
+            (spit (str (fs/path app "tmp" "old.txt")) "x")
+            (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (spit (str (fs/path app "tmp" "my file.txt")) "x")
             (let [r (run-cli "session" "end" "--by" id "--root" root)]
               (is (str/includes? (:out r) "released: app") "a lock taken without an item is not kept")
-              (is (= (repos/reminder "app") (:err r))))
-            (clean!)
+              (is (= (repos/new-files-reminder "app" ["tmp/my file.txt"]) (:err r)))))
+          (testing "without a snapshot of this take, only a count"
             (run-cli "lock" "take" "app" "--root" root "--by" id)
-            (is (= "" (:err (run-cli "lock" "release" "app" "--root" root "--by" id)))))
+            (let [snap (repos/snapshot-path (fs/path root "locks") "app")]
+              (spit (str snap) (pr-str {:take "another" :untracked []})))
+            (is (= "app: 3 untracked files; not known if new since the lock was taken"
+                   (:err (run-cli "lock" "release" "app" "--root" root "--by" id)))))
+          (testing "changed tracked files always do, also when changed before the take"
+            (p/shell {:out :string :err :string} "git" "-C" app "add" "new.txt")
+            (run-cli "lock" "take" "app" "--root" root "--by" id)
+            (is (= (repos/reminder "app") (:err (run-cli "lock" "release" "app" "--root" root "--by" id))))
+            (p/shell {:out :string :err :string} "git" "-C" app "rm" "-q" "--cached" "new.txt"))
+          (clean!)
           (testing "no reminder and no error when git is not found"
             (dirty!)
             (let [t2 (add! root "again" "--resources" "app")]

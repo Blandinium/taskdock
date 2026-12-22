@@ -74,7 +74,7 @@ asks a git host again at intervals, since a host sends no event a file watcher c
 | Windows | PowerShell | nothing: Windows has it |
 
 `git` is optional: when it is there, freeing the lock of a repo resource reminds you of
-uncommitted changes in it.
+uncommitted changes and new untracked files in it.
 
 Then either clone the repo and put its `bin/` folder on your `PATH`:
 
@@ -526,9 +526,14 @@ them all, and waiters are served first come, first served. `done`, `block`, `rel
 
 A repo lock (a resource from `:git-repos-under`) must not be freed while the clone holds
 uncommitted changes. So `session end` keeps the repo locks of items still in progress, and
-freeing a repo lock runs `git status` in it: with uncommitted changes it prints
-`app: uncommitted changes; commit or revert them before another session uses it`. That is a
-reminder only; nothing is refused.
+freeing a repo lock runs `git status` in it. With changed tracked files it prints
+`app: uncommitted changes; commit or revert them before another session uses it`. With untracked
+files that were not there when the lock was taken it prints
+`app: 1 new untracked file (notes.txt); commit or remove what you added before another session uses it`.
+Older untracked files are not mentioned: taking the lock records them in `.repo-status/` in the
+locks folder. Without that record it only prints how many there are. An edit to a file that was
+already untracked is not noticed. These are reminders only; nothing is refused, and when git
+takes longer than 10 seconds the check is skipped.
 
 ### Phases
 

@@ -47,7 +47,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `deps` | waits, readiness, cycles, filters (pure) |
 | `store.files` | the item store: states, atomic moves, new ids, rewrites |
 | `lock` | locks, all or nothing, waiting (with the fair queue) |
-| `repos` | repo resources: the uncommitted-changes reminder when a repo lock is freed |
+| `repos` | repo resources: the snapshot of untracked files when a repo lock is taken, the reminder about changes when it is freed |
 | `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
 | `session` | session files in the user state folder, keep-place queue times |
 | `workspaces` | the registry, ids that pick their workspace, cross-workspace lookups |
