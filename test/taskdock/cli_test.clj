@@ -239,6 +239,16 @@
           (is (zero? (:exit r)) (:err r))
           (is (= (str "### " id " - Only title\r\n" fields "\r\n> Only prompt\r\n") (slurp path))))
         (spit prompt-file "First line\n\n- **Custom:** prompt text\n"))
+      (testing "prompt edits keep all recorded answers byte for byte"
+        (spit path (str "### " id " - Old title\r\n" fields
+                        "\r\n> Old prompt\r\n> **Answers:** (2026-01-05 10:00)\r\n"))
+        (doseq [text ["Use the default branch.\n\nKeep the current server." "Retry once."]]
+          (is (zero? (:exit (run-cli "answer" "--root" root id "--text" text "--by" "alice")))))
+        (let [answered (slurp path)
+              answers (subs answered (str/index-of answered "\r\n**Answers:** ("))
+              r (edit "--title" "New title" "--prompt-file" prompt-file)]
+          (is (zero? (:exit r)) (:err r))
+          (is (= (str expected answers) (slurp path)))))
       (testing "stdin also works, including an older item without a prompt marker"
         (spit path (str "### " id " - Legacy title\r\n\r\n- **Custom:**  untouched "))
         (let [r (with-in-str "Stdin prompt\n" (edit "--title" "New title" "--prompt-file" "-" "--json"))]
