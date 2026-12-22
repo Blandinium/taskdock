@@ -312,8 +312,9 @@
         [404 {}]))))
 
 (defn- github-inline-server
-  "Model PR diffs and record the single comment or review accepted by GitHub."
-  [state {:keys [uri method json]}]
+  "Model PR diffs and record the single comment or review accepted by GitHub. `:tamper` in the
+  state changes the review's comments as read back."
+  [state {:keys [uri method json query]}]
   (case [method (str/replace uri "/api/v3/repos/owner/repo/pulls" "")]
     [:get "/12"] [200 {:head {:sha (get @state :head "head")} :html_url "https://example.com/owner/repo/pull/12"}]
     [:get "/12/files"] [200 [{:previous_filename "old.clj" :filename "new.clj" :patch line-patch}]]
@@ -321,9 +322,22 @@
     [:get "/comments/101"] [200 (cond-> (:single @state) (:misplace? @state) (assoc :side "LEFT"))]
     [:post "/12/reviews"] (do (swap! state assoc :review json) [200 {:id 42}])
     [:get "/12/reviews/42"] [200 {:id 42 :commit_id "head" :state "COMMENTED" :body (get-in @state [:review :body])}]
+    ;; As on GitHub, a review's own comments come without their line fields.
     [:get "/12/reviews/42/comments"]
-    [200 (mapv #(assoc % :original_commit_id "head" :original_line (:line %) :pull_request_review_id 42)
+    [200 (mapv #(assoc % :original_commit_id "head" :pull_request_review_id 42 :position 1
+                       :line nil :original_line nil :side nil)
                (get-in @state [:review :comments]))]
+    ;; All comments of the PR, on two pages, with one of another review on the first.
+    [:get "/12/comments"]
+    (let [[comment & more] (map #(assoc % :original_commit_id "head" :original_line (:line %)
+                                        :pull_request_review_id 42)
+                                ((:tamper @state identity) (get-in @state [:review :comments])))]
+      (if (re-find #"(?:^|&)page=2(?:&|$)" (or query ""))
+        [200 (vec more)]
+        [200 [{:path "new.clj" :line 21 :original_line 21 :side "RIGHT" :body "Earlier remark"
+               :original_commit_id "older" :pull_request_review_id 41}
+              comment]
+         {"Link" "<https://example.com/comments?page=2>; rel=\"next\""}]))
     [404 {}]))
 
 (deftest inline-comments
@@ -402,7 +416,16 @@
                 (is (= {:event "COMMENT" :commit_id "head" :body "Review summary"
                         :comments [{:path "new.clj" :line 10 :side "LEFT" :body "Keep the old case"}
                                    {:path "new.clj" :line 51 :side "RIGHT" :body "Check the added line"}]}
-                       (:review @state)))))))))))
+                       (:review @state))))
+              (when-not gitlab?
+                (doseq [[what tamper] {"missing" (comp vec butlast)
+                                       "extra" #(conj % (first %))
+                                       "on another line" #(assoc-in % [1 :line] 52)
+                                       "on the other side" #(assoc-in % [1 :side] "LEFT")}]
+                  (testing (str "the read-back fails when a review comment is " what)
+                    (swap! state assoc :tamper tamper)
+                    (is (= 4 (:exit (apply cli "review" ref "--approved" "post review"
+                                           "--sha" "head" review))))))))))))))
 
 (deftest gitlab-inline-review-with-paged-drafts-and-no-request-changes
   (tu/with-isolated-config

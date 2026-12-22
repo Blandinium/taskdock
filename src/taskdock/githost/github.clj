@@ -549,10 +549,13 @@
 
 (defn- verify-inline
   "Compare the submitted pins, using original coordinates if a push moved the diff."
-  [c {:keys [repo] :as parsed} {:keys [op sha comments]} id]
+  [c {:keys [repo num]} {:keys [op sha comments]} id]
   (when id
     (let [actual (if (= :review op)
-                   (tg/paged c (str (review-path parsed) "/" id "/comments"))
+                   ;; The review's own comments endpoint returns null for line, original_line
+                   ;; and side, so pick the review's comments from all those of the PR.
+                   (filterv #(= id (:pull_request_review_id %))
+                            (tg/paged c (str (pull-path repo num) "/comments")))
                    [(http/json! c {:path (str (pull-path repo nil) "/comments/" id)
                                    :omit-error-detail? true})])
           signature (fn [comment] (update comment :body #(some-> % (str/replace #"\r\n?" "\n"))))]
@@ -560,9 +563,7 @@
       ;; was posted in original_commit_id and original_line, so compare those when present.
       ;; Counting with frequencies means two identical comments need two matches.
       (and (every? #(= sha (or (:original_commit_id %) (:commit_id %))) actual)
-           (if (= :review op)
-             (every? #(= id (:pull_request_review_id %)) actual)
-             (= id (:id (first actual))))
+           (or (= :review op) (= id (:id (first actual))))
            (= (frequencies (map (comp signature inline-body) comments))
               (frequencies (map #(signature (assoc (select-keys % [:path :side :body])
                                                    :line (or (:original_line %) (:line %))))
