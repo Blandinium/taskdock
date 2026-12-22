@@ -146,6 +146,9 @@
         people? (assoc :assignees (assignees mr) :reviewers (reviewers c path mr approval)))
       {:merge {:sha (:sha mr) :approved? approved? :approval-basis approval-basis
                :pipeline (:head_pipeline mr)
+               :no-checks? (and (contains? mr :head_pipeline) (nil? (:head_pipeline mr))
+                                (nil? (:pipeline mr)))
+               :status-source (select-keys mr [:sha :source_project_id :target_project_id :project_id])
                :ready? (or (= "mergeable" status)
                            (and (nil? status) (= "can_be_merged" (:merge_status mr))))
                :squash (:squash mr) :delete-default (:should_remove_source_branch mr)
@@ -165,15 +168,14 @@
           (catch Exception e
             (when-not (http/not-found? e) (throw e)))))))
 
-(defn- external-statuses
-  "Read external statuses from the source project, if the source commit is visible."
-  [c project-path {:keys [sha source_branch source_project_id target_project_id project_id]}]
+(defn- commit-statuses
+  "Read commit statuses from the source project, or return nil if the source commit is not visible."
+  [c project-path {:keys [sha source_project_id target_project_id project_id]} query]
   (when sha
     (let [path (if source_project_id (str "/projects/" source_project_id) project-path)
           fork? (and source_project_id (not= source_project_id (or target_project_id project_id)))]
       (try
-        (tg/paged c (str path "/repository/commits/" (http/enc sha) "/statuses")
-                  {"stage" "external" "ref" source_branch})
+        (tg/paged c (str path "/repository/commits/" (http/enc sha) "/statuses") query)
         (catch Exception e
           ;; The target project can expose the merge request even if the fork is private or gone.
           (when-not (and fork? (#{403 404} (http/status-of e)))
@@ -194,7 +196,7 @@
                        head_pipeline)
             jobs (when pipeline
                    (tg/paged c (str pipeline-path "/pipelines/" (:id pipeline) "/jobs") {}))
-            statuses (external-statuses c project-path mr)
+            statuses (commit-statuses c project-path mr {"stage" "external" "ref" (:source_branch mr)})
             job-ids (into #{} (map :id) jobs)
             rows (into (mapv (fn [{:keys [id name status web_url]}]
                                (with-meta {:id (str id) :name name :state status :url web_url}
@@ -213,10 +215,16 @@
   [c cfg ref detail opts]
   (let [{:keys [project num]} (parse-ref cfg ref)
         project-path (str "/projects/" (http/enc project))
-        {:keys [sha pipeline squash delete-default force-delete]} (:merge (meta detail))
-        ;; The asynchronous pipeline pointer can still refer to the previous branch head.
-        _ (when-not (pipeline-at-head? c project-path num sha pipeline)
-            (u/fail! u/exit-error "the passing pipeline does not match the merge request head"))
+        {:keys [sha pipeline status-source squash delete-default force-delete]} (:merge (meta detail))
+        _ (if (:no-checks opts)
+             ;; A null pipeline does not rule out commit statuses outside the MR pipeline.
+            (let [statuses (commit-statuses c project-path status-source {})]
+              (cond
+                (nil? statuses) (u/fail! u/exit-error "could not confirm the head has no commit statuses")
+                (seq statuses) (u/fail! u/exit-error "--no-checks cannot be used: the head has commit statuses")))
+             ;; The asynchronous pipeline pointer can still refer to the previous branch head.
+            (when-not (pipeline-at-head? c project-path num sha pipeline)
+              (u/fail! u/exit-error "the passing pipeline does not match the merge request head")))
         {:keys [merge_method squash_option remove_source_branch_after_merge]}
         (http/json! c {:path project-path :omit-error-detail? true})
         squash? (case squash_option

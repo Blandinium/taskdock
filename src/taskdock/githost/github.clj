@@ -230,6 +230,7 @@
            :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
            :url (:url pr) :description (:body pr)}
           {:merge {:sha (:headRefOid pr)
+                   :no-checks? (and (contains? pr :statusCheckRollup) (nil? (:statusCheckRollup pr)))
                    ;; Counts alone cannot establish code-owner or ruleset approval.
                    :approved? (or (= "APPROVED" (:reviewDecision pr))
                                   (and (contains? pr :reviewDecision) (nil? (:reviewDecision pr))

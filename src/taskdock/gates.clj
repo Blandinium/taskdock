@@ -11,7 +11,7 @@
   [{:id :commit :desc "create, amend or squash a commit"}
    {:id :push :desc "push to any remote (new branch or existing)"}
    {:id :open-mr :desc "open a merge request or pull request, or change its title, description, labels or reviewers"}
-   {:id :merge :desc "merge a merge request or pull request (only once its pipeline is green and its required approvals are in)"}
+   {:id :merge :desc "merge a merge request or pull request (requires approvals and passing checks, or an explicit --no-checks choice if none exist)"}
    {:id :mr-comment :desc "post a review comment or reply, request changes, or resolve a thread"}
    {:id :ticket-create :desc "create a ticket"}
    {:id :ticket-note :desc "post a note or comment on a ticket"}

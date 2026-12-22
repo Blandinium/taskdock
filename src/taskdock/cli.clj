@@ -173,10 +173,11 @@
                                    :request-changes (b "request changes")
                                    :comments-file (s "JSON array of {file, line and/or old-line, text} objects; - for stdin")
                                    :sha (s "reviewed head SHA from the draft, required to post a review with line comments")})}
-   {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--squash] [--delete-source-branch]"
-    :write-args "REF --sha SHA [--squash] [--delete-source-branch]"
-    :what "merge an open, approved merge request with passing checks and no conflicts"
+   {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--no-checks] [--squash] [--delete-source-branch]"
+    :write-args "REF --sha SHA [--no-checks] [--squash] [--delete-source-branch]"
+    :what "merge an open, approved, conflict-free merge request with passing checks (or --no-checks if none exist)"
     :spec {:sha (s "reviewed head SHA from the draft, required to merge")
+           :no-checks (b "allow merging only when the host confirms no pipeline or checks for the head")
            :squash (b "squash the source commits")
            :delete-source-branch (b "delete the source branch after merging")}}
    {:verb "approve" :max-args 1 :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
