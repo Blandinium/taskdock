@@ -173,7 +173,8 @@
               (concat
                (when-let [h (cache-header cached-at)] [h])
                (for [{:keys [version tickets]} part1]
-                 (str "## " (if (= "" version) (str/capitalize missing-label) version) ": " (count tickets) " open"
+                 (str "## " (if (= "" version) (str/capitalize missing-label) version)
+                      ": " (count (remove lk/ticket-done? tickets)) " open"
                       (when (seq tickets)
                         (str "\n\n"
                              (md-table ["Ticket" "Status" "Last note" "Items" "Subject"]
