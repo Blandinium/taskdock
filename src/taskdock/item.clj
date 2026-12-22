@@ -210,11 +210,18 @@
     (assoc doc :lines (assoc lines i (str prefix title end)))))
 
 (defn replace-prompt
-  "Replace all text below the prompt marker. Keep every line above it byte for byte. Older items
-  may lack a prompt marker: then one is added at the end."
+  "Replace the prompt and keep all recorded answers. Add a prompt marker if one is missing."
   [doc prompt]
-  (let [lines (:lines doc)
-        before-prompt (if-let [marker (prompt-index doc)]
+  (let [;; An answer starts with a blank line and an unquoted, dated heading.
+        answers-start (first (keep-indexed (fn [i [blank heading]]
+                                             (when (and (str/blank? blank)
+                                                        (re-matches #"\*\*Answers:\*\* \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)" heading))
+                                               i))
+                                           (partition 2 1 (text-lines doc))))
+        lines (:lines doc)
+        answers (when answers-start (subvec lines answers-start))
+        lines (if answers-start (subvec lines 0 answers-start) lines)
+        before-prompt (if-let [marker (prompt-index (assoc doc :lines lines))]
                         (subvec lines 0 (inc marker))
                         (let [last-line (peek lines)
                               lines (cond
@@ -223,7 +230,8 @@
                                       :else (conj (pop lines) (mk-line doc last-line)))]
                           (into lines (map #(mk-line doc %) ["" "**Prompt:**"]))))
         quoted (str/split (quote-prompt prompt) #"\n" -1)]
-    (assoc doc :lines (into before-prompt (concat (map #(mk-line doc %) (cons "" quoted)) [""])))))
+    (assoc doc :lines (into before-prompt (concat (map #(mk-line doc %) (cons "" quoted))
+                                                  (or answers [""]))))))
 
 (defn append-block
   "Append a block at the end of the doc: a blank line, the heading line (such as

@@ -95,6 +95,13 @@
 
 (defn- crlf [s] (str/replace s "\n" "\r\n"))
 
+(deftest replace-prompt-on-legacy-item-with-answers
+  (let [header "### T1 - Legacy\n\n- **Custom:** kept\n"
+        answers "\n**Answers:** (2026-12-11 10:00)\n\n**Prompt:**\n\nAnswer text\n"
+        doc (item/parse (crlf (str header answers)))]
+    (is (= (crlf (str header "\n**Prompt:**\n\n> New prompt\n" answers))
+           (item/render (item/replace-prompt doc "New prompt"))))))
+
 (deftest bullet-fields
   (doseq [[label t] [["LF" bullet-item] ["CRLF" (crlf bullet-item)]]]
     (testing label

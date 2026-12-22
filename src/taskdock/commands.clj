@@ -718,17 +718,22 @@
     {:text (:path it') :data {:id (:id it) :path (:path it') :granted (mapv gates/gate-name gs)}}))
 
 (defn answer
-  "Record the user's answers on the item: append `**Answers:** (YYYY-MM-DD HH:MM)` and the text
-  at the end of the file. Each call adds its own block, so later answers never overwrite earlier
-  ones and the next session that takes the item reads them all."
+  "Record the user's answers on an open, blocked or in-progress item. Append a dated heading
+   at the end of the file. Each call adds its own block, so later answers never overwrite earlier
+   ones and the next session that takes the item reads them all."
   [ctx]
   (let [ws (ws! ctx)
         by (session! ctx)
         {:keys [text text-file]} (:opts ctx)
         _ (when (= (some? text) (some? text-file))
             (u/fail! u/exit-error "give exactly one of --text and --text-file"))
-        ;; Check state and holder before reading stdin, so a refused call does not block on it.
-        it (in-progress-of! ctx ws by "record answers for")
+        id (canon! ws (arg! ctx 0 "ID"))
+        verb "record answers for"
+        check-holder #(files/check-holder! ws % by)
+        it (files/get-item! ws id)
+        ;; Check before reading stdin so a refused call does not wait for input.
+        _ (files/check-state! it deps/live-states verb)
+        _ (check-holder it)
         text (str/trim (str (if text-file
                               (if (= "-" text-file)
                                 (slurp *in*)
@@ -739,10 +744,10 @@
                               text)))
         _ (when (str/blank? text) (u/fail! u/exit-error "the answers are empty"))
         heading (str "**Answers:** (" (u/stamp-str) ")")
-        ;; :states rechecks under the item's write lock: the item may be released meanwhile.
-        it' (files/rewrite! ws (:id it) {:states #{:in-progress} :verb "record answers for"
-                                         :update #(item/append-block % heading text)})]
-    {:text (:path it') :data {:id (:id it) :path (:path it')}}))
+        ;; The item may be closed or claimed while we read. Check again under its write lock.
+        it' (files/rewrite! ws id {:states deps/live-states :verb verb :check check-holder
+                                   :update #(item/append-block % heading text)})]
+    {:text (:path it') :data {:id id :path (:path it')}}))
 
 ;; The item's new path, plus the locks that were released with it.
 (defn- released-text [path released]
