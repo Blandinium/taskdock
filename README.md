@@ -1192,10 +1192,10 @@ taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
 
 #### `mr draft review`
 
-Show a draft to submit a merge request review.
+Show a draft to submit a merge request review; overall text is required except for GitLab reviews with line comments.
 
 ```text
-taskdock mr draft review REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F [--sha SHA]] [--item ID]
+taskdock mr draft review REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F [--sha SHA]] [--item ID]
 ```
 
 | Flag | What it does |
@@ -1333,10 +1333,10 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--approved WORDS]
 
 #### `mr review`
 
-Submit a merge request review; checks the gates first.
+Submit a merge request review; overall text is required except for GitLab reviews with line comments; checks the gates first.
 
 ```text
-taskdock mr review REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F --sha SHA] [--item ID] [--approved WORDS]
+taskdock mr review REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F --sha SHA] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |

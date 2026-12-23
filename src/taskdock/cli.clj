@@ -166,9 +166,9 @@
    {:verb "resolve" :max-args 2 :args "REF THREAD [--unresolve]"
     :what "resolve or reopen a merge request thread"
     :spec {:unresolve (b "reopen the thread")}}
-   {:verb "review" :max-args 1 :args "REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F [--sha SHA]]"
-    :write-args "REF (--comment | --request-changes) (--text T | --text-file F) [--comments-file F --sha SHA]"
-    :what "submit a merge request review"
+   {:verb "review" :max-args 1 :args "REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F [--sha SHA]]"
+    :write-args "REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F --sha SHA]"
+    :what "submit a merge request review; overall text is required except for GitLab reviews with line comments"
     :spec (merge ticket-text-spec {:comment (b "submit a comment")
                                    :request-changes (b "request changes")
                                    :comments-file (s "JSON array of {file, line and/or old-line, text} objects; - for stdin")
