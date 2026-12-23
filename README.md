@@ -1150,7 +1150,7 @@ taskdock mr draft edit REF [--title T] [--text T | --text-file F] [--draft | --r
 Show a draft to post a merge request comment.
 
 ```text
-taskdock mr draft note REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) [--sha SHA]] [--item ID]
+taskdock mr draft note REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) [--sha SHA]] [--item ID]
 ```
 
 | Flag | What it does |
@@ -1162,6 +1162,7 @@ taskdock mr draft note REF (--text T | --text-file F) [--file PATH (--line N [--
 | `--sha` | reviewed head SHA from the draft, required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
+| `--thread` | start a resolvable general thread on GitLab; GitHub general comments cannot be resolved |
 
 #### `mr draft reply`
 
@@ -1195,7 +1196,7 @@ taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
 Show a draft to submit a merge request review; overall text is required except for GitLab reviews with line comments.
 
 ```text
-taskdock mr draft review REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F [--sha SHA]] [--item ID]
+taskdock mr draft review REF (--comment | --request-changes) [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]] [--item ID]
 ```
 
 | Flag | What it does |
@@ -1207,6 +1208,7 @@ taskdock mr draft review REF (--comment | --request-changes) [--text T | --text-
 | `--sha` | reviewed head SHA from the draft, required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
+| `--thread` | post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved |
 
 #### `mr draft merge`
 
@@ -1288,7 +1290,7 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 Post a merge request comment; checks the gates first.
 
 ```text
-taskdock mr note REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) --sha SHA] [--item ID] [--approved WORDS]
+taskdock mr note REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) --sha SHA] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1301,6 +1303,7 @@ taskdock mr note REF (--text T | --text-file F) [--file PATH (--line N [--old-li
 | `--sha` | reviewed head SHA from the draft, required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
+| `--thread` | start a resolvable general thread on GitLab; GitHub general comments cannot be resolved |
 
 #### `mr reply`
 
@@ -1336,7 +1339,7 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--approved WORDS]
 Submit a merge request review; overall text is required except for GitLab reviews with line comments; checks the gates first.
 
 ```text
-taskdock mr review REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F --sha SHA] [--item ID] [--approved WORDS]
+taskdock mr review REF (--comment | --request-changes) [--text T | --text-file F] [--thread | --comments-file F --sha SHA] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1349,6 +1352,7 @@ taskdock mr review REF (--comment | --request-changes) [--text T | --text-file F
 | `--sha` | reviewed head SHA from the draft, required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
+| `--thread` | post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved |
 
 #### `mr merge`
 
@@ -2394,6 +2398,10 @@ and `mr resolve` marks a thread resolved. Take the thread ID from `mr threads RE
 `--unresolve` to reopen a thread. If the thread is already in the requested state, the command
 exits 0 without writing.
 
+On GitLab, add `--thread` to the draft and the write to start a resolvable general thread.
+The write prints the thread ID, and `mr threads REF --unresolved` lists it until it is resolved.
+GitHub general comments cannot be resolved.
+
 ```sh
 taskdock mr draft note 'group/project!12' --text-file comment.md --item T12
 taskdock mr note 'group/project!12' --text-file comment.md --item T12
@@ -2413,9 +2421,10 @@ for general comments.
 
 `mr review REF --comment` posts a review comment. Use `--request-changes` to request changes
 and supply the review text with `--text` or `--text-file`. Both modes use the `mr-comment`
-gate. GitHub submits a review. GitLab posts the text as a note and sets the review status
-through GraphQL where available. If requesting changes is unavailable, the command reports
-that it posted a note.
+gate. GitHub submits a review. For a review without line comments, GitLab posts the text as a
+plain note by default. Add `--thread` to make the review text a resolvable thread. GitLab sets
+the request-changes status through GraphQL where available. If requesting changes is unavailable,
+the command reports that it posted the text without setting the status.
 On GitLab, comment text and MR descriptions may not hold a line that starts with `/word`:
 GitLab would run it as a quick action (`/merge`, `/approve`, `/close`), outside the gates.
 
