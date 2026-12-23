@@ -429,15 +429,24 @@
   [c path]
   (mapcat :notes (tg/paged c (str path "/discussions") {})))
 
-(defn- write-inline-note!
-  "Create one text discussion and retain both IDs for read-back."
-  [c path {:keys [comments diff-refs] :as plan}]
-  (check-diff-refs! c path plan)
+(defn- write-discussion!
+  "Create one discussion, with a position for a line comment, and retain both IDs."
+  [c path {:keys [comments diff-refs text] :as plan}]
   (let [comment (first comments)
+        body (if comment
+               (do (check-diff-refs! c path plan)
+                   {:body (:text comment) :position (position diff-refs comment)})
+               {:body text})
         result (http/json! c {:method :post :path (str path "/discussions")
-                              :body {:body (:text comment) :position (position diff-refs comment)}
-                              :omit-error-detail? true})]
+                              :body body :omit-error-detail? true})]
     {:id (get-in result [:notes 0 :id]) :discussion (:id result)}))
+
+(defn- write-note!
+  "Route plain notes and discussions to their respective GitLab endpoints."
+  [c path {:keys [as-thread comments] :as plan}]
+  (if (or as-thread (seq comments))
+    (write-discussion! c path plan)
+    (apply-write! c path plan)))
 
 (defn- stage-review!
   "Stage and check only this command's drafts; delete known drafts if staging fails."
@@ -505,16 +514,24 @@
                         (str/join ", " ids) ")"))))
       {:verification {:before before :author (:author_id (first drafts))}})))
 
+(defn- verify-discussion
+  "Read back the exact note, checking its position or that a general thread can resolve."
+  [c path expected as-thread {:keys [id discussion]}]
+  (when (and id discussion)
+    (let [actual (http/json! c {:path (str path "/discussions/" (http/enc discussion))
+                                :omit-error-detail? true})]
+      (and (= discussion (:id actual))
+           (some #(and (= id (:id %))
+                       (= expected (note-signature %))
+                       (or (not as-thread) (:resolvable %)))
+                 (:notes actual))))))
+
 (defn- verify-inline
   "Read back newly published notes and check each pin, including identical repeated comments."
-  [c path {:keys [op comments diff-refs text]} {:keys [id discussion verification]}]
+  [c path {:keys [op comments diff-refs text]} {:keys [verification] :as receipt}]
   (let [expected (mapv #(note-signature {:body (:text %) :position (position diff-refs %)}) comments)]
     (if (= :note op)
-      (when (and id discussion)
-        (let [actual (http/json! c {:path (str path "/discussions/" (http/enc discussion))
-                                    :omit-error-detail? true})]
-          (and (= discussion (:id actual))
-               (some #(and (= id (:id %)) (= (first expected) (note-signature %))) (:notes actual)))))
+      (verify-discussion c path (first expected) false receipt)
       ;; Count signatures, so two identical comments need two notes. Compare with <=, not =:
       ;; the same account may post other notes between publish and read-back. The summary is
       ;; a note without a position.
@@ -555,7 +572,7 @@
       (if (http/not-found? e) false (throw e)))))
 
 (defn- request-changes!
-  "Record the review status separately from the REST note, which carries the text."
+  "Record the review status separately from the REST write that carries the text."
   [c {:keys [project num]}]
   (let [response (graphql c "mutation($input: MergeRequestRequestChangesInput!) {
                                mergeRequestRequestChanges(input: $input) { errors mergeRequest { id } }
@@ -616,7 +633,7 @@
   (let [path (mr-path parsed)
         receipt (if (seq comments)
                   (publish-inline-review! c path plan)
-                  (apply-write! c path (assoc plan :op :note)))]
+                  (write-note! c path (assoc plan :op :note)))]
     (if (and (= event "REQUEST_CHANGES") (not note-only))
       (try
         (merge receipt (request-changes! c parsed))
@@ -658,6 +675,9 @@
      :line-plan (fn [ref sha comments] (fetch cfg ref #(line-plan @c % sha comments)))
      :verify-inline (fn [{:keys [ref] :as plan} receipt]
                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
+     :verify-thread (fn [{:keys [ref text]} receipt]
+                      (verify-discussion @c (mr-path (parse-ref cfg ref))
+                                         (note-signature {:body text}) true receipt))
      :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
@@ -689,10 +709,7 @@
                     (case op
                       (:open :edit) (apply-fields! @c cfg plan)
                       :merge (merge! @c (mr-path (parse-ref cfg ref)) plan)
-                      :note (let [path (mr-path (parse-ref cfg ref))]
-                              (if (seq (:comments plan))
-                                (write-inline-note! @c path plan)
-                                (apply-write! @c path plan)))
+                      :note (write-note! @c (mr-path (parse-ref cfg ref)) plan)
                       :review (review! @c (parse-ref cfg ref) plan)
                       :approve (do (http/json! @c (cond-> {:method :post :omit-error-detail? true
                                                            :path (str (mr-path (parse-ref cfg ref))

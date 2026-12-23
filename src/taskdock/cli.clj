@@ -154,10 +154,11 @@
     :spec (merge ticket-text-spec mr-people-spec
                  {:title (s "new merge request title")
                   :draft (b "mark as draft") :ready (b "mark as ready for review")})}
-   {:verb "note" :max-args 1 :args "REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) [--sha SHA]]"
-    :write-args "REF (--text T | --text-file F) [--file PATH (--line N [--old-line N] | --old-line N) --sha SHA]"
+   {:verb "note" :max-args 1 :args "REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) [--sha SHA]]"
+    :write-args "REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) --sha SHA]"
     :what "post a merge request comment"
-    :spec (merge ticket-text-spec {:file (s "file path in the diff")
+    :spec (merge ticket-text-spec {:thread (b "start a resolvable general thread on GitLab; GitHub general comments cannot be resolved")
+                                   :file (s "file path in the diff")
                                    :line (s "line number on the new side")
                                    :old-line (s "line number on the old side; use alone for a deletion")
                                    :sha (s "reviewed head SHA from the draft, required to post a line comment")})}
@@ -166,11 +167,12 @@
    {:verb "resolve" :max-args 2 :args "REF THREAD [--unresolve]"
     :what "resolve or reopen a merge request thread"
     :spec {:unresolve (b "reopen the thread")}}
-   {:verb "review" :max-args 1 :args "REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F [--sha SHA]]"
-    :write-args "REF (--comment | --request-changes) [--text T | --text-file F] [--comments-file F --sha SHA]"
+   {:verb "review" :max-args 1 :args "REF (--comment | --request-changes) [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]]"
+    :write-args "REF (--comment | --request-changes) [--text T | --text-file F] [--thread | --comments-file F --sha SHA]"
     :what "submit a merge request review; overall text is required except for GitLab reviews with line comments"
     :spec (merge ticket-text-spec {:comment (b "submit a comment")
                                    :request-changes (b "request changes")
+                                   :thread (b "post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved")
                                    :comments-file (s "JSON array of {file, line and/or old-line, text} objects; - for stdin")
                                    :sha (s "reviewed head SHA from the draft, required to post a review with line comments")})}
    {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--no-checks] [--squash] [--delete-source-branch]"

@@ -315,7 +315,7 @@
 
 (defn- draft
   "Show the intended change and gate status, or report a no-op."
-  [{:keys [op ref title thread before after text noop? event note-only unapprove threads already-approved
+  [{:keys [op ref title thread before after text noop? event note-only unapprove threads already-approved as-thread
            comments sha] :as plan} checks]
   (let [{:keys [gate granted forbidden]} (first checks)]
     {:text (if noop?
@@ -336,9 +336,12 @@
                                 (merge-checks-draft plan))
                     :review (str "\nReview: " event
                                  (when note-only
-                                   (if (seq comments)
-                                     " (request changes unavailable; submit a comment review)"
-                                     " (request changes unavailable; post as a note)"))
+                                   (str " (request changes unavailable; "
+                                        (cond
+                                          (seq comments) "submit a comment review"
+                                          as-thread "post as a thread"
+                                          :else "post as a note")
+                                        ")"))
                                  "\n" (or text "No overall text."))
                     :approve (str (cond unapprove "\nWithdraw approval"
                                         already-approved "\nAlready approved"
@@ -347,6 +350,7 @@
                                   (when (some? threads)
                                     (str "\nResolve threads: " (if (seq threads) (str/join ", " threads) "none"))))
                     (when text (str "\nComment:\n" text)))
+                  (when as-thread "\nComment type: resolvable general thread")
                   (when (seq comments)
                     (str "\nHead: " sha
                          (apply str (for [comment comments]
@@ -364,6 +368,14 @@
        (string? (:text note))
        (same-field? adapter :text text (:text note))))
 
+(defn- verified-comment?
+  "Check the comment in the same form in which the host stored it."
+  [adapter {:keys [comments as-thread ref text] :as plan} {:keys [id] :as receipt}]
+  (cond
+    (seq comments) ((:verify-inline adapter) plan receipt)
+    as-thread ((:verify-thread adapter) plan receipt)
+    id (matching-note? adapter id text ((:read-note adapter) ref id))))
+
 (defn- verified?
   "Read back the requested fields, exact note, or resolution of the original thread."
   [adapter {:keys [op ref thread text after fields source target comments] :as plan}
@@ -374,13 +386,9 @@
                          (or (= :edit op)
                              (and (= :opened (:state actual))
                                   (= source (:source actual)) (= target (:target actual))))))
-    :note (if (seq comments)
-            ((:verify-inline adapter) plan receipt)
-            (when id (matching-note? adapter id text ((:read-note adapter) ref id))))
-    :review (and (if (seq comments)
-                   ((:verify-inline adapter) plan receipt)
-                   (or (not= :gitlab (:kind adapter))
-                       (and id (matching-note? adapter id text ((:read-note adapter) ref id)))))
+    :note (verified-comment? adapter plan receipt)
+    :review (and (or (and (not (seq comments)) (not= :gitlab (:kind adapter)))
+                     (verified-comment? adapter plan receipt))
                  ((:verify-review adapter) plan receipt))
     :approve ((:verify-review adapter) plan receipt)
     :merge (= :merged (:state (live! adapter :mr-info ref)))
@@ -391,11 +399,12 @@
 
 (defn- apply-plan!
   "Apply, invalidate the old cache and audit the accepted write before verification."
-  [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove comments] :as plan}]
+  [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
   (writes/require-gates! checks)
-  (let [{:keys [id url status-error people-error incomplete-fields review-error branch-error note-only]
+  (let [{:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
          :as receipt} ((:apply-write host) plan)
         ref (or (:ref receipt) (:ref plan))
+        thread-label (when (and as-thread discussion) (str "; thread " discussion))
         changed (reduce dissoc fields incomplete-fields)
         verified-plan (cond-> plan (seq incomplete-fields) (assoc :fields changed))
         partial? (or review-error branch-error people-error (and status-error (seq (:people plan))))
@@ -404,7 +413,7 @@
     (try
       (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id it) :ref ref
                                 :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
-                                                                          :event :unapprove :sha :method
+                                                                          :event :unapprove :sha :method :as-thread
                                                                           :squash :delete-source-branch :no-checks])
                                                        (select-keys receipt [:note-only :dismissed]))
                                           partial? (assoc :partial true)
@@ -443,7 +452,7 @@
         (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
       (when review-error
         (u/fail! u/exit-error (str ref (if (seq comments) " review" (str " comment " id))
-                                   " posted, but requesting changes failed: " review-error)))
+                                   " posted" thread-label ", but requesting changes failed: " review-error)))
       (when people-error
         (u/fail! u/exit-error
                  (str ref (if (= :open op) " opened, but " ": ") people-error
@@ -456,12 +465,14 @@
                               (seq comments) (str ref " review" (when id (str " " id))
                                                   ": " (count comments) " line comments"
                                                   (when note-only " (request changes unavailable)"))
-                              note-only (str ref " comment " id " posted as a note (request changes unavailable)")
+                              note-only (str ref " comment " id " posted as a " (if as-thread "thread" "note")
+                                             " (request changes unavailable)")
                               :else (str ref " review " id " " (:event plan)))
                     :approve (str ref (if unapprove " approval withdrawn" " approved"))
                     :merge (str ref " merged")
                     :reply (str ref " " thread " reply " id)
                     :resolve (str ref " " thread " " (resolution after)))
+                  thread-label
                   (when (= :unavailable read-back) " (change request read-back unavailable)")
                   (when linked (str "\n" (:path linked))))
        :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
@@ -527,6 +538,13 @@
         hcfg (get-in ws [:config :git-host])
         adapter (or (host/adapter hcfg)
                     (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))
+        as-thread (:thread opts)
+        _ (when as-thread
+            (cond
+              (not= :gitlab (:kind adapter))
+              (u/fail! u/exit-error "--thread is GitLab only; GitHub general comments cannot be resolved")
+              (some opts [:file :line :old-line :sha :comments-file])
+              (u/fail! u/exit-error "--thread cannot be combined with line comments or --sha")))
         env {:ws ws :hcfg hcfg :host adapter}
         it (when (contains? opts :item) (writes/claimed-item! ws by (cmd/opt! ctx :item)))
         approved (when (contains? opts :approved) (cmd/opt! ctx :approved))
@@ -538,6 +556,11 @@
                :else (comment-plan! adapter op ctx))
         plan (if (#{:note :review} op)
                (inline-plan! adapter op apply? ctx plan)
+               plan)
+        plan (if as-thread
+               (do (when (str/blank? (:text plan))
+                     (u/fail! u/exit-error "--thread needs nonblank text"))
+                   (assoc plan :as-thread true))
                plan)
         ;; Check comment text and a new description alike: GitLab runs quick actions in both.
         _ (when-let [validate (:validate-text adapter)]

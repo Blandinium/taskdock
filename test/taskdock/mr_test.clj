@@ -654,6 +654,19 @@
                          [201 note])
       [:get "/notes/55"] [200 (cond-> (:note @state)
                                 (:mismatch? @state) (update :body str/triml))]
+      [:post "/discussions"]
+      (let [discussion {:id "general" :individual_note false
+                        :notes [{:id 57 :body (str/trimr (:body json))
+                                 :resolvable (not (:nonresolvable? @state)) :resolved false}]}]
+        (if (contains? json :position)
+          [400 {}]
+          (do (swap! state assoc :general discussion)
+              [201 discussion])))
+      [:get "/discussions/general"] [200 (:general @state)]
+      [:put "/discussions/general"]
+      (if (= "true" (get (tu/query-params query) "resolved"))
+        [200 (:general (swap! state assoc-in [:general :notes 0 :resolved] true))]
+        [400 {}])
       [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (str/trimr (:body json))}]
                                                 (swap! state assoc :reply reply)
                                                 [201 reply])
@@ -663,11 +676,12 @@
                                                [200 {:id "thread/1"}])
                                            [400 {}]))
       [:get "/discussions"]
-      [200 [{:id "thread/1" :individual_note false
-             :notes (cond-> [{:id 1 :body "Update this line" :resolvable true
-                              :resolved (:resolved @state)}]
-                      (:reply @state) (conj (:reply @state)))}
-            {:id "plain" :individual_note true :notes [{:id 2 :body "Thanks"}]}]]
+      [200 (cond-> [{:id "thread/1" :individual_note false
+                     :notes (cond-> [{:id 1 :body "Update this line" :resolvable true
+                                      :resolved (:resolved @state)}]
+                              (:reply @state) (conj (:reply @state)))}
+                    {:id "plain" :individual_note true :notes [{:id 2 :body "Thanks"}]}]
+             (:general @state) (conj (:general @state)))]
       [404 {}])))
 
 (defn- github-writes
@@ -1287,6 +1301,60 @@
               (is (= ["grant" "approval" "grant" "grant" "approval"] (map :basis entries)))
               (is (every? #(= "mr-comment" (:gate %)) entries))
               (is (not (str/includes? (slurp (str audit)) "Reply"))))))))))
+
+(deftest gitlab-general-threads
+  (tu/with-isolated-config
+    (let [state (atom {:supported true :resolved true})
+          ref "group/project!12"]
+      (tu/with-fake-server [srv (partial gitlab-reviews state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+              unresolved #(as-json (cli "threads" ref "--unresolved" "--json"))]
+          (doseq [args [["note" ref "--file" "a.clj" "--line" "1"]
+                        ["review" ref "--comment" "--comments-file" "batch.json"]]]
+            (let [result (apply cli "draft" (concat args ["--thread" "--text" "Update"]))]
+              (is (= 1 (:exit result)))
+              (is (str/includes? (:err result) "--thread cannot be combined"))))
+          (doseq [[args supported] [[["note" ref] true]
+                                    [["review" ref "--request-changes"] true]
+                                    [["review" ref "--request-changes"] false]]]
+            (swap! state assoc :supported supported :requested false)
+            (let [args (into args ["--thread" "--text" "Please update\n"])
+                  writes-before (count (filter remote-write? @(:requests srv)))
+                  draft (apply cli "draft" args)]
+              (is (= 0 (:exit draft)) (:err draft))
+              (is (str/includes? (:out draft) "resolvable general thread"))
+              (is (= 1 (:exit (apply cli args))))
+              (is (= writes-before (count (filter remote-write? @(:requests srv)))))
+              (let [result (apply cli (into args ["--approved" "post thread"]))]
+                (is (= 0 (:exit result)) (:err result))
+                (is (str/includes? (:out result) "thread general"))
+                (is (= (not supported) (str/includes? (:out result) "request changes unavailable")))
+                (is (= (and supported (= "review" (first args))) (boolean (:requested @state)))))
+              (let [active (unresolved)]
+                (is (= ["general"] (mapv :id active)))
+                (is (= "Please update" (-> active first :notes first :text))))
+              (let [result (cli "resolve" ref "general" "--approved" "resolve thread")]
+                (is (= 0 (:exit result)) (:err result)))
+              (is (empty? (unresolved)))))
+          (swap! state assoc :nonresolvable? true)
+          (let [result (cli "note" ref "--thread" "--text" "Not resolvable" "--approved" "post thread")]
+            (is (= 4 (:exit result)))
+            (is (str/includes? (:err result) "read-back did not show"))))))))
+
+(deftest github-refuses-general-threads
+  (tu/with-isolated-config
+    (let [state (atom {})]
+      (tu/with-fake-server [srv (partial github-reviews state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (str (:url srv) "/api/v3")}}})
+              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)]
+          (doseq [args [["note" "owner/repo/pull/12"]
+                        ["review" "owner/repo/pull/12" "--request-changes"]]
+                  invocation [(cons "draft" args) (into args ["--approved" "post thread"])]]
+            (let [result (apply cli (concat invocation ["--thread" "--text" "Please update"]))]
+              (is (= 1 (:exit result)))
+              (is (str/includes? (:err result) "GitHub general comments cannot be resolved"))))
+          (is (empty? @(:requests srv))))))))
 
 (def ^:private mr-users {21 "alice" 22 "bob" 23 "carol" 24 "dana"})
 
