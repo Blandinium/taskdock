@@ -976,7 +976,11 @@
     (let [query (:query json)]
       (cond
         (str/includes? query "__type")
-        [200 {:data {:__type (when (:supported @state) {:name "MergeRequestRequestChangesInput"})}}]
+        (let [input-type (when (:supported @state) {:name "MergeRequestRequestChangesInput"})]
+          [200 {:data (if (:full-schema @state)
+                        {:__schema {:types (cond-> [{:name "Query"}]
+                                             input-type (conj input-type))}}
+                        {:__type input-type})}])
         (str/starts-with? query "mutation")
         (do (swap! state assoc :requested true)
             [200 {:data {:mergeRequestRequestChanges {:errors [] :mergeRequest {:id "mr"}}}}])
@@ -1087,12 +1091,19 @@
                     (is (= 1 (:exit result)))
                     (is (str/includes? (:err result) "quick action"))))
                 (is (= count-before (count (filter remote-write? @(:requests srv))))))
-              (swap! state assoc :supported false :requested false)
-              (let [result (agent "mr" "review" ref "--request-changes" "--text" "Update"
-                                  "--approved" "yes")]
-                (is (zero? (:exit result)))
-                (is (str/includes? (:out result) "posted as a note"))
-                (is (false? (:requested @state))))
+              (doseq [[full-schema supported] [[false false] [true true] [true false]]]
+                (testing (str "full schema: " full-schema ", request changes supported: " supported)
+                  (swap! state assoc :full-schema full-schema :supported supported :requested false)
+                  (let [args ["review" ref "--request-changes" "--text" "Update"]
+                        draft (apply agent "mr" "draft" args)]
+                    (is (zero? (:exit draft)) (:err draft))
+                    (is (= (not supported)
+                           (str/includes? (:out draft) "request changes unavailable")))
+                    (is (false? (:requested @state)))
+                    (let [result (apply agent "mr" (concat args ["--approved" "yes"]))]
+                      (is (zero? (:exit result)) (:err result))
+                      (is (= (not supported) (str/includes? (:out result) "posted as a note")))
+                      (is (= supported (:requested @state)))))))
               (swap! state assoc :fail-resolve true)
               (let [result (approve)]
                 (is (= 1 (:exit result)))

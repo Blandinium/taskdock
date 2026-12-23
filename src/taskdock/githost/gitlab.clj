@@ -541,10 +541,15 @@
   "Check the live schema since older and Community Edition hosts may omit the mutation."
   [c]
   (try
-    (let [result (graphql c "{ __type(name: \"MergeRequestRequestChangesInput\") { name } }" {})]
-      (when-not (and (contains? (:data result) :__type) (empty? (:errors result)))
-        (u/fail! u/exit-error "GitLab could not check support for requesting changes"))
-      (some? (get-in result [:data :__type])))
+    (let [input-type "MergeRequestRequestChangesInput"
+          {:keys [data errors]} (graphql c (str "{ __type(name: \"" input-type "\") { name } }") {})
+          types (get-in data [:__schema :types])]
+      (cond
+        (seq errors) (u/fail! u/exit-error "GitLab could not check support for requesting changes")
+        (contains? data :__type) (some? (:__type data))
+        ;; Some GitLab hosts return the full schema for a single-type query.
+        (vector? types) (boolean (some #(= input-type (:name %)) types))
+        :else (u/fail! u/exit-error "GitLab could not check support for requesting changes")))
     (catch Exception e
       (if (http/not-found? e) false (throw e)))))
 
