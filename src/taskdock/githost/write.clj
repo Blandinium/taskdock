@@ -183,6 +183,12 @@
                    nil)
         expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
         sha (:sha (meta plan))]
+    (when (and (= :review op) (seq comments))
+      (cond
+        (and (nil? text) (= :github (:kind adapter)))
+        (u/fail! u/exit-error "GitHub requires overall review text; give --text or --text-file")
+        (and (some? text) (str/blank? text))
+        (u/fail! u/exit-error "overall review text must not be blank")))
     (when (and expected (empty? comments))
       (u/fail! u/exit-error "--sha requires a line comment or --comments-file"))
     (if (seq comments)
@@ -192,8 +198,6 @@
         (when (str/blank? sha)
           (u/fail! u/exit-error "the merge request head SHA is unavailable"))
         (require-reviewed-head! expected sha "commenting")
-        (when (and (= :review op) (str/blank? text))
-          (u/fail! u/exit-error "a review with line comments needs a nonblank summary"))
         (merge (cond-> (assoc plan :sha sha) (= :note op) (dissoc :text))
                (live! adapter :line-plan ref sha comments)))
       plan)))
@@ -230,7 +234,8 @@
       (u/fail! u/exit-error "only one of --text-file and --comments-file may read stdin"))
     (let [plan (comment-plan! adapter op ctx)]
       (case op
-        :review (let [text (writes/text-input! ctx)
+        :review (let [text (when (or (:text opts) (:text-file opts) (not (:comments-file opts)))
+                             (writes/text-input! ctx))
                       supported? (:request-changes-supported? adapter)]
                   (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
                          :note-only (boolean (and request-changes supported? (not (supported?))))))
@@ -334,7 +339,7 @@
                                    (if (seq comments)
                                      " (request changes unavailable; submit a comment review)"
                                      " (request changes unavailable; post as a note)"))
-                                 "\n" text)
+                                 "\n" (or text "No overall text."))
                     :approve (str (cond unapprove "\nWithdraw approval"
                                         already-approved "\nAlready approved"
                                         :else "\nApprove")

@@ -204,6 +204,10 @@ taskdock mr merge REF --sha REVIEWED_SHA [--no-checks] [--squash] [--delete-sour
 taskdock mr note REF --text-file F --item ITEM                        # the write, same arguments
 ```
 
+On GitLab, `--comments-file F` can replace `--text` or `--text-file` when the file contains at
+least one line comment. GitHub requires overall review text. To post a review with line comments,
+pass `--sha` with the head shown by the draft.
+
 Push the branch before `mr open`. `mr merge` requires host readiness, all required approvals,
 and passing checks. In a repository without CI, use `--no-checks` on the draft and the approved
 write. The host must report no checks for that head, and the draft shows that none ran. GitHub
@@ -296,7 +300,7 @@ taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--dra
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
 taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
-taskdock mr draft review REF (--comment | --request-changes) --text-file F
+taskdock mr draft review REF (--comment | --request-changes) [--text-file F] [--comments-file F]
 taskdock mr VERB ... (same arguments as the draft) [--approved W]   (never mr approve)
 taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--reviewing] [--all-workspaces]
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]

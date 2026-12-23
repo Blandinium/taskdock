@@ -984,6 +984,22 @@
         (str/starts-with? query "mutation")
         (do (swap! state assoc :requested true)
             [200 {:data {:mergeRequestRequestChanges {:errors [] :mergeRequest {:id "mr"}}}}])
+        (and (:reviewer-fallback @state) (str/includes? query "changeRequesters("))
+        [200 {:errors [{:message "Field 'changeRequesters' doesn't exist on type 'MergeRequest'"
+                        :extensions {:code "undefinedField"}}]}]
+        (and (:reviewer-fallback @state) (str/includes? query "reviewers("))
+        (let [after (get-in json [:variables :after])
+              own-state (:reviewer-fallback @state)]
+          (if (= :unavailable own-state)
+            [200 {:errors [{:message "Cannot read reviewer states"}]}]
+            [200 {:data {:currentUser {:id "alice"}
+                         :project {:mergeRequest
+                                   {:reviewers
+                                    (if (= "page-2" after)
+                                      {:nodes [{:id "alice" :mergeRequestInteraction {:reviewState own-state}}]
+                                       :pageInfo {:hasNextPage false}}
+                                      {:nodes [{:id "bob" :mergeRequestInteraction {:reviewState "REQUESTED_CHANGES"}}]
+                                       :pageInfo {:hasNextPage true :endCursor "page-2"}})}}}}]))
         (:read-back-error @state)
         [200 {:errors [{:message "Cannot read change requesters"}]}]
         :else
@@ -1020,6 +1036,67 @@
       (and (= uri (str reviews "/87/dismissals")) (= method :put) (= "DISMISS" (:event json)))
       (do (swap! state assoc-in [:review :state] "DISMISSED") [200 (:review @state)])
       :else (github-writes state req))))
+
+(deftest line-only-reviews
+  (doseq [[adapter ref] [[:gitlab "group/project!12"] [:github "owner/repo/pull/12"]]]
+    (testing (name adapter)
+      (tu/with-isolated-config
+        (let [state (atom {:pending [] :published [] :supported true})
+              gitlab? (= :gitlab adapter)
+              handler (fn [{:keys [uri] :as req}]
+                        (if gitlab?
+                          (if (= uri "/api/graphql") (gitlab-reviews state req) (gitlab-inline-server state req))
+                          (github-inline-server state req)))]
+          (tu/with-fake-server [srv handler]
+            (let [cfg {:adapter adapter :base-url (if gitlab? (:url srv) (str (:url srv) "/api/v3"))}
+                  root (tu/make-ws {:config {:git-host cfg}})
+                  cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                  batch (str (fs/path root "review.json"))
+                  line {:file "new.clj" :line 51 :text "Check the added line"}]
+              (is (= 1 (:exit (cli "draft" "review" ref "--comment"))))
+              (spit batch "[]")
+              (is (str/includes? (:err (cli "draft" "review" ref "--comment" "--comments-file" batch))
+                                 "nonempty JSON array"))
+              (spit batch (json/generate-string [line]))
+              (doseq [flag ["--comment" "--request-changes"]]
+                (let [args [ref flag "--comments-file" batch]
+                      draft (apply cli "draft" "review" args)
+                      result (apply cli "review" "--approved" "post review" "--sha" "head" args)]
+                  (if gitlab?
+                    (do
+                      (is (= 0 (:exit draft)) (:err draft))
+                      (is (str/includes? (:out draft) "No overall text."))
+                      (is (= 0 (:exit result)) (:err result))
+                      (is (= [(:text line)] (mapv #(get-in % [:notes 0 :body]) (:published @state))))
+                      (is (= (= flag "--request-changes") (boolean (:requested @state)))))
+                    (doseq [refused [draft result]]
+                      (is (= 1 (:exit refused)))
+                      (is (str/includes? (:err refused) "GitHub requires overall review text"))))
+                  ;; A new submission gets new note IDs on the real host.
+                  (swap! state assoc :published [])))
+              (when-not gitlab?
+                (is (not-any? #(= :post (:method %)) @(:requests srv)))))))))))
+
+(deftest gitlab-request-changes-reviewer-read-back
+  (doseq [[own-state exit message] [["REQUESTED_CHANGES" 0 nil]
+                                    ["REVIEWED" 4 "read-back did not show the review write"]
+                                    [:unavailable 0 "change request read-back unavailable"]]]
+    (testing (str own-state)
+      (tu/with-isolated-config
+        (let [state (atom {:supported true :reviewer-fallback own-state})]
+          (tu/with-fake-server [srv (partial gitlab-reviews state)]
+            (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+                  result (run-cli "--root" root "--by" "alice" "mr" "review" "group/project!12"
+                                  "--request-changes" "--text" "Please update" "--approved" "post it")
+                  cursors (for [req @(:requests srv)
+                                :when (str/includes? (get-in req [:json :query] "") "reviewers(")]
+                            (get-in req [:json :variables :after]))]
+              (is (:requested @state))
+              (is (= exit (:exit result)) (:err result))
+              (if message
+                (is (str/includes? (str (:out result) (:err result)) message))
+                (is (not (str/includes? (:out result) "unavailable"))))
+              (is (= (if (= :unavailable own-state) [nil] [nil "page-2"]) cursors)))))))))
 
 (deftest mr-reviews-and-approval
   (doseq [[adapter handler ref thread] [[:gitlab gitlab-reviews "group/project!12" "thread/1"]

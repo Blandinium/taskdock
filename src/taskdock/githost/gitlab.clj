@@ -472,15 +472,15 @@
                         (when (seq remaining) (str " (cleanup failed for " (str/join ", " remaining) ")")))))))))
 
 (defn- publish-inline-review!
-  "Publish the staged comments and summary in one GitLab review."
+  "Publish the staged comments and any overall text in one GitLab review."
   [c path {:keys [comments diff-refs text] :as plan}]
   (let [draft-path (str path "/draft_notes")
         pending #(tg/paged c draft-path {} {:omit-error-detail? true})
         ;; The ids of the notes already there, so verify-inline can tell the notes this review
         ;; adds from older ones.
         before (into #{} (map :id) (discussion-notes c path))
-        notes (conj (mapv #(hash-map :body (:text %) :position (position diff-refs %)) comments)
-                    {:body text})]
+        notes (cond-> (mapv #(hash-map :body (:text %) :position (position diff-refs %)) comments)
+                (some? text) (conj {:body text}))]
     (check-diff-refs! c path plan)
     ;; Older GitLab releases ignore ids and publish all drafts for the current user.
     (when (seq (pending))
@@ -524,7 +524,8 @@
                                                  (= author (get-in note [:author :id])))]
                                   (note-signature note)))]
         (every? (fn [[signature n]] (<= n (get actual signature 0)))
-                (frequencies (conj expected (note-signature {:body text}))))))))
+                (frequencies (cond-> expected
+                               (some? text) (conj (note-signature {:body text})))))))))
 
 (defn- graphql
   "Use the same credentials for GitLab's GraphQL API and suppress server error bodies."
@@ -567,33 +568,47 @@
       {:note-only true}
       :else {:review-error "GitLab rejected the request-changes status"})))
 
+(defn- change-request-status-from
+  "Find the current user's state in a paged GraphQL connection."
+  [c {:keys [project num]} connection]
+  (let [reviewers? (= :reviewers connection)
+        query (str "query($project: ID!, $iid: String!, $after: String) {
+                     currentUser { id }
+                     project(fullPath: $project) { mergeRequest(iid: $iid) { "
+                   (name connection) "(first: 100, after: $after) {
+                         nodes { id " (when reviewers? "mergeRequestInteraction { reviewState }") " }
+                         pageInfo { hasNextPage endCursor }
+                       }
+                     } }
+                   }")]
+    (loop [after nil, seen #{}]
+      ;; This follows an accepted mutation. A failed read leaves the state unknown.
+      (let [result (try (graphql c query {:project project :iid (str num) :after after})
+                        (catch Exception _ nil))
+            id (get-in result [:data :currentUser :id])
+            {:keys [nodes pageInfo]} (get-in result [:data :project :mergeRequest connection])
+            {:keys [hasNextPage endCursor]} pageInfo
+            reviewer (when (and (string? id) (vector? nodes))
+                       (some #(when (= id (:id %)) %) nodes))]
+        (cond
+          (or (seq (:errors result)) (not (string? id)) (not (vector? nodes))) :unavailable
+          reviewer (if reviewers?
+                     (let [state (get-in reviewer [:mergeRequestInteraction :reviewState])]
+                       (if (string? state) (= "REQUESTED_CHANGES" state) :unavailable))
+                     true)
+          (not-every? #(string? (:id %)) nodes) :unavailable
+          (false? hasNextPage) (if reviewers? :unavailable false)
+          (and (true? hasNextPage) (string? endCursor) (not (contains? seen endCursor)))
+          (recur endCursor (conj seen endCursor))
+          :else :unavailable)))))
+
 (defn- change-request-status
-  "Read back the user's change request across pages, or return :unavailable."
-  [c {:keys [project num]}]
-  (loop [after nil, seen #{}]
-    ;; This query follows an accepted mutation. Transport and decoding errors leave
-    ;; the review status unknown, just like missing data in a GraphQL response.
-    (let [result (try
-                   (graphql c "query($project: ID!, $iid: String!, $after: String) {
-                              currentUser { id }
-                              project(fullPath: $project) { mergeRequest(iid: $iid) {
-                                changeRequesters(first: 100, after: $after) {
-                                  nodes { id } pageInfo { hasNextPage endCursor }
-                                }
-                              } }
-                            }" {:project project :iid (str num) :after after})
-                   (catch Exception _ nil))
-          id (get-in result [:data :currentUser :id])
-          {:keys [nodes pageInfo]} (get-in result [:data :project :mergeRequest :changeRequesters])
-          {:keys [hasNextPage endCursor]} pageInfo]
-      (cond
-        (or (seq (:errors result)) (not (string? id)) (not (vector? nodes))) :unavailable
-        (some #(= id (:id %)) nodes) true
-        (not-every? #(string? (:id %)) nodes) :unavailable
-        (false? hasNextPage) false
-        (and (true? hasNextPage) (string? endCursor) (not (contains? seen endCursor)))
-        (recur endCursor (conj seen endCursor))
-        :else :unavailable))))
+  "Read back the authenticated user's change request on either GitLab schema."
+  [c parsed]
+  (let [status (change-request-status-from c parsed :changeRequesters)]
+    (if (= :unavailable status)
+      (change-request-status-from c parsed :reviewers)
+      status)))
 
 (defn- review!
   "Post the text once, retaining its receipt if setting the status fails."
