@@ -450,7 +450,9 @@ your context nor the memory of the session that wrote it. The fields are `Added`
 Taskdock adds lines such as `Claimed`, `Phase` and `Result` as the item moves.
 `taskdock answer` adds your answers to an
 agent's questions at the end, as a dated `**Answers:**` block, so the next session that takes the
-item reads them. You may edit an item's text by hand, but never move, rename or create item files
+item reads them. `taskdock release T1 --note-file F` appends a dated `**Status:**` block
+for the next session as it returns the item to open. Grants end with the claim.
+You may edit an item's text by hand, but never move, rename or create item files
 by hand.
 
 On `add` and `edit`, repeat `--needs` for each question and `--done` for each check. One value
@@ -874,11 +876,16 @@ taskdock unblock ID
 
 #### `release`
 
-Give a claimed item back: to open; release its locks.
+Return the item to open and release its locks; grants end with the claim, so the next session must ask again.
 
 ```text
-taskdock release ID
+taskdock release ID [--note T | --note-file F]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--note` | append a dated status for the next session |
+| `--note-file` | file with the status (may span several lines), or - for stdin |
 
 #### `drop`
 

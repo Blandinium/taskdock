@@ -108,6 +108,10 @@ claim.
    `ticket` commands (see "Tickets and merge requests"). Then say what is left and whether
    project docs or notes should change.
 
+   To give unfinished work back, use `taskdock release ITEM --note-file F` or `--note "..."`.
+   Say what you finished, what is left and what you changed outside the repo. Release adds
+   a dated status and removes the claim's grants. Tell the user the next session must ask again.
+
 7. When you have nothing in progress, or after closing, blocking or releasing your items, and
    also after an error:
 
@@ -311,7 +315,8 @@ taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
 taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T | --result-file F)
-taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID      taskdock release ID
+taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID
+taskdock release ID [--note T | --note-file F]
 taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock edit ID [--title T] [--prompt-file F] [--needs T]... [--done T]...

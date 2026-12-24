@@ -389,6 +389,51 @@
       (is (str/ends-with? (:out (run-cli "claim" "--root" root "--by" "s-1")) "T1.md"))
       (is (= 2 (:exit (run-cli "claim" "--root" root "--by" "s-1"))) "nothing ready"))))
 
+(deftest release-with-status
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "Review")
+          run #(apply run-cli "--root" root "--by" "alice" %&)
+          file (str (fs/path root "note.txt"))
+          now (java.time.LocalDateTime/of 2030 1 7 9 30)
+          first-note "**Status:** (2030-01-07 09:30)\n\nChecked the API."
+          history (str first-note "\n\n**Status:** (2030-01-08 09:30)\n\nChecked the UI.\nTests remain.")]
+      (let [path (:out (run "claim" id))]
+        (is (zero? (:exit (run "grant" id "commit" "--note" "yes"))))
+        (doseq [args [["--note" " "] ["--note-file" file] ["--note" "a" "--note-file" "-"]]]
+          (is (= 1 (:exit (apply run "release" id args))))
+          (is (str/includes? (slurp path) "**Granted:** commit"))))
+      (binding [u/*now* now]
+        (let [r (run "release" id "--note" "Checked the API.")]
+          (is (zero? (:exit r)))
+          (is (str/includes? (:out r) "grant removed"))
+          (is (not (str/includes? (:out (run "show" id)) "**Granted:**")))))
+      (is (str/includes? (slurp (:out (run "claim" id))) (str "> Prompt for Review\n\n" first-note)))
+      (spit file "Checked the UI.\r\nTests remain.\r\n")
+      (binding [u/*now* (.plusDays now 1)]
+        (let [r (run "release" id "--note-file" file)]
+          (is (zero? (:exit r)))
+          (is (not (str/includes? (:out r) "grant removed")))))
+      (is (str/includes? (:out (run "show" id)) (str "> Prompt for Review\n\n" history)))
+      (is (zero? (:exit (run "edit" id "--prompt-file" file))))
+      (is (str/includes? (slurp (:out (run "claim" id))) history)))))
+
+(deftest release-checks-the-claim-after-reading-the-note
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "Review")
+          run #(apply run-cli "--root" root "--by" "alice" %&)
+          transition! files/transition!]
+      (is (zero? (:exit (run "claim" id))))
+      ;; The same session gives back and reclaims the item before the write lock is taken.
+      (with-redefs [files/transition! (fn [ws id opts]
+                                        (with-redefs [files/transition! transition!]
+                                          (is (zero? (:exit (run "release" id))))
+                                          (is (zero? (:exit (run "claim" id))))
+                                          (transition! ws id opts)))]
+        (is (= 3 (:exit (run "release" id "--note" "Outdated")))))
+      (is (not (str/includes? (:out (run "show" id)) "Outdated"))))))
+
 (deftest not-before-date
   (tu/with-isolated-config
     (let [root (tu/make-ws)

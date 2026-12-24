@@ -224,17 +224,17 @@
     (assoc doc :lines (assoc lines i (str prefix title end)))))
 
 (defn replace-prompt
-  "Replace the prompt and keep all recorded answers. Add a prompt marker if one is missing."
+  "Replace the prompt and keep answers and status notes. Add a prompt marker if missing."
   [doc prompt]
-  (let [;; An answer starts with a blank line and an unquoted, dated heading.
-        answers-start (first (keep-indexed (fn [i [blank heading]]
+  (let [;; History starts with a blank line and an unquoted, dated heading.
+        history-start (first (keep-indexed (fn [i [blank heading]]
                                              (when (and (str/blank? blank)
-                                                        (re-matches #"\*\*Answers:\*\* \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)" heading))
+                                                        (re-matches #"\*\*(?:Answers|Status):\*\* \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)" heading))
                                                i))
                                            (partition 2 1 (text-lines doc))))
         lines (:lines doc)
-        answers (when answers-start (subvec lines answers-start))
-        lines (if answers-start (subvec lines 0 answers-start) lines)
+        history (when history-start (subvec lines history-start))
+        lines (if history-start (subvec lines 0 history-start) lines)
         before-prompt (if-let [marker (prompt-index (assoc doc :lines lines))]
                         (subvec lines 0 (inc marker))
                         (let [last-line (peek lines)
@@ -245,7 +245,7 @@
                           (into lines (map #(mk-line doc %) ["" "**Prompt:**"]))))
         quoted (str/split (quote-prompt prompt) #"\n" -1)]
     (assoc doc :lines (into before-prompt (concat (map #(mk-line doc %) (cons "" quoted))
-                                                  (or answers [""]))))))
+                                                  (or history [""]))))))
 
 (defn append-block
   "Append a block at the end of the doc: a blank line, the heading line (such as

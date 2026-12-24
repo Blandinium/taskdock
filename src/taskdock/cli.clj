@@ -262,8 +262,11 @@
              :reason-file (s "file with the reason on one line (to avoid shell quoting), or - for stdin")}}
      {:cmd ["unblock"] :max-args 1 :group "Items: lifecycle" :usage "unblock ID" :desc "blocked to open"
       :run cmd/unblock :id-arg true :spec {}}
-     {:cmd ["release"] :max-args 1 :group "Items: lifecycle" :usage "release ID"
-      :desc "give a claimed item back: to open; release its locks" :run cmd/release :id-arg true :spec {}}
+     {:cmd ["release"] :max-args 1 :group "Items: lifecycle" :usage "release ID [--note T | --note-file F]"
+      :desc "return the item to open and release its locks; grants end with the claim, so the next session must ask again"
+      :run cmd/release :id-arg true
+      :spec {:note (s "append a dated status for the next session")
+             :note-file (s "file with the status (may span several lines), or - for stdin")}}
      {:cmd ["drop"] :max-args 1 :group "Items: lifecycle" :usage "drop ID (--result T | --result-file F)"
       :desc "given up: to dropped/YYYY-MM; release its locks" :run cmd/drop-item :id-arg true
       :spec {:result (s "why; one line")

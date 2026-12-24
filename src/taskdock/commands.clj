@@ -167,21 +167,21 @@
       (u/fail! u/exit-error "the title is one line"))
     title))
 
-(defn- read-prompt-file!
-  "Read prompt text from a UTF-8 file or stdin, like --prompt-file on add."
-  [prompt-file]
-  (if (= "-" prompt-file)
+(defn- read-input-file!
+  "Read a UTF-8 file or stdin."
+  [file label]
+  (if (= "-" file)
     (slurp *in*)
-    (let [path (fs/expand-home prompt-file)]
+    (let [path (fs/expand-home file)]
       (if (fs/exists? path)
         (slurp (str path) :encoding "UTF-8")
-        (u/fail! u/exit-error (str "no prompt file " prompt-file))))))
+        (u/fail! u/exit-error (str "no " label " file " file))))))
 
 (defn- read-prompt
   "The new item's prompt: the --prompt-file text (`-` reads stdin) followed by each --include
   block (repeatable, comma lists) from <root>/blocks/, joined by blank lines. Exit 1 if that is empty."
   [{:keys [prompt-file include]} ws]
-  (let [main (when prompt-file (read-prompt-file! prompt-file))
+  (let [main (when prompt-file (read-input-file! prompt-file "prompt"))
         blocks (mapv (fn [b]
                        (let [p (fs/path (:root ws) "blocks" (str (str/replace b #"\.md$" "") ".md"))]
                          (if (fs/exists? p)
@@ -831,13 +831,17 @@
   "The shared part of done, drop, block, unblock and release: check state and holder, move the
   item, then release every lock taken for it, with a reminder for each repo left dirty.
   :text, when given, is called after the checks (it may read stdin) and :update gets its value."
-  [ctx {:keys [from to verb update text check]}]
+  [ctx {:keys [from to verb update text check same-claim?]}]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         it (files/get-item! ws id)]
     (files/check-state! it from verb)
     (files/check-holder! ws it (:by ctx))
     (let [update (if text (update (text)) update)
+          ;; Reading a status from stdin can outlast the claim we checked above.
+          check (fn [current]
+                  (when same-claim? (check-claim! it current))
+                  (when check (check current)))
           it' (files/transition! ws id {:from from :to to :verb verb :update update :check check})
           ;; Locks go after the move: if the move fails, the session still holds its locks.
           dir (locks-dir ws)
@@ -898,13 +902,29 @@
                                             (str b " (unblocked " (u/date-str) ")"))
                             doc))}))
 
+(defn- release-note! [{:keys [note note-file]}]
+  (when (and note note-file)
+    (u/fail! u/exit-error "give only one of --note and --note-file"))
+  (when-let [s (or note (when note-file (read-input-file! note-file "note")))]
+    (when (str/blank? s) (u/fail! u/exit-error "the status note is empty"))
+    s))
+
 (defn release
-  "Give a claimed item back: to open/, without Claimed and Phase."
+  "Return the item to open, optionally leaving a dated status. Grants end with the claim."
   [ctx]
-  (finish! ctx {:from #{:in-progress} :to :open :verb "release"
-                ;; Grants end with the claim: the next session asks the user again.
-                :update #(-> % (item/remove-field "Claimed") (item/remove-field "Phase")
-                             (item/remove-field "Granted"))}))
+  (let [removed? (volatile! false)
+        give-back (fn [status doc]
+                    ;; Report the grant actually present under the write lock.
+                    (vreset! removed? (some? (item/field doc "Granted")))
+                    (cond-> (-> doc (item/remove-field "Claimed") (item/remove-field "Phase")
+                                (item/remove-field "Granted"))
+                      status (item/append-block (str "**Status:** (" (u/stamp-str) ")") status)))
+        result (finish! ctx {:from #{:in-progress} :to :open :verb "release" :same-claim? true
+                             :text #(release-note! (:opts ctx))
+                             :update #(partial give-back %)})]
+    (cond-> result
+      @removed? (update :text str "\ngrant removed: the next session must ask again")
+      @removed? (assoc-in [:data :grant-removed] true))))
 
 ;; ------------------------------------------------------------- content
 
@@ -1059,7 +1079,7 @@
     ;; Refuse closed or claimed items before potentially blocking on stdin. The store
     ;; rechecks the state when writing, as the item can be claimed while we read.
     (files/check-state! (files/get-item! ws id) #{:open} "edit")
-    (let [prompt (when prompt-file (str/trim (read-prompt-file! prompt-file)))]
+    (let [prompt (when prompt-file (str/trim (read-input-file! prompt-file "prompt")))]
       (when (and prompt-file (str/blank? prompt))
         (u/fail! u/exit-error "the item needs a non-blank prompt"))
       (let [replace-content (fn [doc]
