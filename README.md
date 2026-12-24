@@ -64,8 +64,7 @@ drop                  give the item up: dropped, locks freed
 ## Install
 
 You need [babashka](https://babashka.org) (`bb`) 1.3.190 or newer, and the file watcher of your
-platform. taskdock waits for locks with the watcher and never polls for them. Only `mr wait`
-asks a git host again at intervals, since a host sends no event a file watcher could see:
+platform. taskdock waits for locks with the watcher and never polls for them.
 
 | Platform | Watcher | Install |
 |---|---|---|
@@ -2470,6 +2469,9 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   Results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
 - `taskdock mr show REF` shows branches, the head commit SHA, checks, approvals and mergeability.
   The `Head` line gives the full SHA, available as `sha` in `--json` output.
+  When GitLab reports `unchecked` or `checking` for an open merge request, `mr show`,
+  `mr draft merge` and `mr merge` retry for up to three seconds. If GitLab is still checking,
+  run the command again shortly. Overviews return without waiting.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
   `--unresolved` for unresolved review threads only. Both commands support `--json`.
   By default, text output hides GitLab system notes, including events inside review

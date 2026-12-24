@@ -1,7 +1,7 @@
 (ns taskdock.githost.read
   "Read merge requests by branch, ticket, or ref. Adapters normalize host data for text and
-  JSON. mr wait is the one place where taskdock polls: a host sends no event that a local
-  file watcher could see, so it asks the host again at a fixed interval."
+  JSON. mr wait asks the host for checks at a fixed interval because a host sends no
+  event that a local file watcher could see."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.githost.core :as host]
@@ -146,7 +146,7 @@
   [ctx]
   (let [[ref adapter] (target! ctx)
         {:keys [title state source target author assignees reviewers
-                checks approvals mergeability url description]
+                checks approvals mergeability mergeability-hint url description]
          :as mr} (lookup! adapter :mr-show ref)
         sha (get-in (meta mr) [:merge :sha])
         reviewer-names (for [{:keys [username state]} reviewers]
@@ -156,7 +156,10 @@
                ["Reviewers" (if (nil? reviewers) "unknown" (not-empty (str/join ", " reviewer-names)))]
                ["Checks" checks]
                ["Approvals" (str (display (:given approvals)) " / " (display (:required approvals)))]
-               ["Mergeability" mergeability] ["URL" url]]]
+               ["Mergeability" (if mergeability-hint
+                                 (str "unknown (" mergeability "). " mergeability-hint)
+                                 mergeability)]
+               ["URL" url]]]
     {:data (assoc mr :sha sha)
      :text (str (when (= :gitlab (:kind adapter)) (str "Ref: " (display (:ref mr)) "\n"))
                 (str/join "\n" (map (fn [[label value]] (str label ": " (display value))) lines))

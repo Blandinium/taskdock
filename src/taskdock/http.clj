@@ -122,14 +122,15 @@
 
 (defn request!
   "Send one request through client c. opts: :method (:get), :path (appended to base) or :url,
-  :query (map), :body (encoded as JSON), :headers, :omit-error-detail? (for endpoints that
-  might echo submitted text), :error-hint (fn of status and parsed error body, returning
-  extra guidance or nil). Returns {:status :headers :body} with the body
+  :query (map), :body (encoded as JSON), :headers, :timeout-ms (30000 per attempt),
+  :omit-error-detail? (for endpoints that might echo submitted text), :error-hint (fn of
+  status and parsed error body, returning extra guidance or nil). Returns
+  {:status :headers :body} with the body
   parsed as JSON (keyword keys) when it is JSON. With :raw-log?, keep the text body, skip
   recording, and return redirects without following them. A 429, or a 503 for a non-POST request,
   with Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw with :http/status."
-  [c {:keys [method path url query body headers omit-error-detail? error-hint raw-log?]
-      :or {method :get}}]
+  [c {:keys [method path url query body headers timeout-ms omit-error-detail? error-hint raw-log?]
+      :or {method :get timeout-ms 30000}}]
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
       (let [resp (try
@@ -140,7 +141,7 @@
                                                                  (map (fn [[k v]] [(name k) (str v)])) (into {}))
                                           :body (some-> body json/generate-string)
                                           :throw false
-                                          :timeout 30000}
+                                          :timeout timeout-ms}
                                    raw-log? (merge @no-redirects)))
                    (catch Exception e
                      ;; A log download URL can be signed. Omit it and the JVM message.
@@ -151,7 +152,8 @@
                                 (str (:name c) ": cannot reach job log")
                                 (scrub c (str (:name c) ": cannot reach " (short-url url) ": "
                                               (or (ex-message e) (.getName (class e))))))
-                              {:http/status :unreachable})))
+                              {:http/status :unreachable
+                               :http/timeout? (instance? java.net.http.HttpTimeoutException e)})))
             status (:status resp)]
         (cond
           ;; A POST may already have taken effect when a server returns 503; retrying could

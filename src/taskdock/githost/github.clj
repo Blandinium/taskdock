@@ -738,7 +738,7 @@
      :open-target (fn [repo source target] (open-target @c repo source target))
      :mr-find (fn [repo source state] (find-mrs @c repo source state))
      :mr-list (fn [repo state] (list-mrs @c repo state))
-     :mr-detail (fn [ref] (fetch ref #(detail @c %)))
+     :mr-detail (fn [ref & [_purpose]] (fetch ref #(detail @c %)))
      :mr-show (fn [ref] (fetch ref #(when-let [pr (detail @c %)]
                                       (into pr (show-people @c %)))))
      :mr-checks (fn [ref] (fetch ref #(checks @c %)))

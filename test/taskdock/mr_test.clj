@@ -1,9 +1,11 @@
 (ns taskdock.mr-test
   "Merge request detail, discussion and alias checks through the CLI against both hosts."
   (:require [babashka.fs :as fs]
+            [babashka.http-client :as client]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.githost.gitlab :as gitlab]
             [taskdock.githost.read :as mr-read]
             [taskdock.http :as http]
             [taskdock.test-util :as tu :refer [run-cli]]))
@@ -834,6 +836,92 @@
 
       :else [404 {}])))
 
+(deftest gitlab-mergeability-timeout
+  ;; Simulate a slow retry without relying on the speed of a local HTTP server.
+  (let [host (gitlab/adapter {:base-url "https://example.com"})
+        timeouts (atom [])
+        response (fn [body] {:status 200 :headers {"content-type" "application/json"}
+                             :body (json/generate-string body)})]
+    (binding [gitlab/*sleep!* identity]
+      (with-redefs [client/request
+                    (fn [{:keys [uri timeout]}]
+                      (cond
+                        (str/ends-with? uri "/approvals") (response {})
+                        (= 1 (count (swap! timeouts conj timeout)))
+                        (response {:state "opened" :iid 12 :merge_status "unchecked"})
+                        :else (throw (java.net.http.HttpTimeoutException. "timed out"))))]
+        (let [result ((:mr-show host) "group/project!12")]
+          (is (= 2 (count @timeouts)))
+          (is (< 0 (last @timeouts) 3001))
+          (is (= "unchecked" (:mergeability result)))
+          (is (= "Run the command again shortly." (:mergeability-hint result))))))))
+
+(deftest gitlab-mergeability
+  (tu/with-isolated-config
+    (let [ready {:checks "success" :approvals true}
+          state (atom ready)
+          rounds (atom [])
+          path "/api/v4/projects/group%2Fproject/merge_requests/12"
+          handler (fn [request]
+                    (when (= path (:uri request))
+                      (when-let [changes (first @rounds)]
+                        (swap! state merge changes)
+                        (swap! rounds next)))
+                    (merge-server :gitlab state request))]
+      (tu/with-fake-server [srv handler]
+        (let [cfg {:adapter :gitlab :base-url (:url srv)}
+              root (tu/make-ws {:config {:git-host cfg}})
+              ref "group/project!12"
+              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+              apply! #(cli "merge" ref "--sha" merge-head "--approved" "merge the reviewed head")
+              start! (fn [& responses]
+                       (reset! state ready)
+                       (reset! rounds responses)
+                       (reset! (:requests srv) []))
+              reads #(count (filter (fn [r] (= path (:uri r))) @(:requests srv)))
+              unchecked {:merge-status "unchecked"}
+              checking {:merge-status "checking"}
+              mergeable {:merge-status "mergeable"}]
+          (binding [gitlab/*sleep!* identity]
+            (testing "show uses the latest response and reads approvals only once"
+              (start! unchecked checking (assoc mergeable :head "new-head"))
+              (let [detail (as-json (cli "show" ref "--json"))]
+                (is (= ["mergeable" "new-head"] ((juxt :mergeability :sha) detail)))
+                (is (= [path path path (str path "/approvals")] (mapv :uri @(:requests srv))))))
+            (testing "stop on a conflict, a closed request or an already known answer"
+              (start! checking {:merge-status "conflict"} mergeable)
+              (is (str/includes? (:out (cli "show" ref)) "Mergeability: conflicts"))
+              (is (= 2 (reads)))
+              (doseq [answer [mergeable (assoc unchecked :closed true) (assoc checking :merged true)]]
+                (start! answer)
+                (is (zero? (:exit (cli "show" ref))))
+                (is (= 1 (reads)))))
+            (testing "overview lookups and mr wait do not wait for mergeability"
+              (start! unchecked)
+              (is (= :opened (:state ((:mr-info (gitlab/adapter cfg)) ref))))
+              (is (= 1 (reads)))
+              (is (zero? (:exit (cli "wait" ref))))
+              (is (= 2 (reads))))
+            (testing "pending after all retries gives guidance and never writes, even without approval counts"
+              (start! (assoc unchecked :ce :status) checking)
+              (is (str/includes? (:out (cli "show" ref)) "Mergeability: unknown (checking). Run the command again"))
+              (is (= 4 (reads)))
+              (doseq [result [(cli "draft" "merge" ref) (apply!)]]
+                (is (= 1 (:exit result)))
+                (is (str/includes? (:err result) "checking. Run the command again")))
+              (is (= 12 (reads)))
+              (is (empty? (filter remote-write? @(:requests srv)))))
+            (testing "both merge plans retry and enforce the final reviewed head"
+              (start! unchecked mergeable)
+              (is (str/includes? (:out (cli "draft" "merge" ref)) "Readiness: mergeable"))
+              (is (= 2 (reads)))
+              (start! checking (assoc mergeable :head "new-head"))
+              (is (= 3 (:exit (apply!))))
+              (is (empty? (filter remote-write? @(:requests srv))))
+              (start! checking mergeable)
+              (is (zero? (:exit (apply!))))
+              (is (= 1 (count (filter remote-write? @(:requests srv))))))))))))
+
 (deftest mr-merge-checks-and-writes
   (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
                                   [:github "owner/repo/pull/12" "/api/v3"]]]
@@ -975,7 +1063,8 @@
                                       [{:conflicts true} "has conflicts"]
                                       [{:merge-status "checking"} "has not confirmed merge readiness"]]]
               (reset! state (merge ready changes))
-              (doseq [result [(draft "--no-checks") (apply! "--no-checks")]]
+              (doseq [result (binding [gitlab/*sleep!* identity]
+                               [(draft "--no-checks") (apply! "--no-checks")])]
                 (is (= 1 (:exit result)) (pr-str [adapter changes result]))
                 (is (str/includes? (:err result) reason) (:err result))))
             (doseq [[changes reason]

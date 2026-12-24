@@ -13,7 +13,8 @@
   for the given source branch, with :all for any state.
   `(:mr-list a) repo state` lists MRs for :opened or :all, adding :source and :description
   for ticket searches.
-  `(:mr-detail a) ref` returns the status and merge fields used by `mr wait` and `mr merge`.
+  `(:mr-detail a) ref` returns the status and merge fields used by `mr wait`. Pass a second
+  argument `:merge` for merge plans so GitLab can retry a pending mergeability check.
   `(:confirm-no-checks! a) ref detail` refuses if the head has checks outside the rollup or
   pipeline, or if the adapter cannot confirm that there are none.
   `(:mr-show a) ref` adds :assignees (usernames) and :reviewers ({:username :state} maps),

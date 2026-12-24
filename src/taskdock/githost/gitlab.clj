@@ -149,12 +149,50 @@
             (:reviewers mr)))
     []))
 
+;; Tests can exercise the full retry schedule without sleeping.
+(def ^:dynamic *sleep!* (fn [ms] (Thread/sleep (long ms))))
+
+(defn- pending-mergeability?
+  "Older hosts may supply only merge_status. A detailed status takes precedence."
+  [mr]
+  (and (= "opened" (:state mr))
+       (not (:has_conflicts mr))
+       (contains? #{"unchecked" "checking"} (or (:detailed_merge_status mr) (:merge_status mr)))))
+
+(defn- retry-mergeability
+  "Keep the last pending response if time runs out. Surface other errors, including
+  rate limits, without waiting out Retry-After inside the short retry window."
+  [c path timeout-ms]
+  (when (pos? timeout-ms)
+    (binding [http/*max-retries* 0]
+      (try
+        (http/json! c {:path path :timeout-ms timeout-ms})
+        (catch clojure.lang.ExceptionInfo e
+          (when-not (:http/timeout? (ex-data e)) (throw e)))))))
+
+(defn- read-mergeability
+  "The first GET can start GitLab's check. Retry just that GET, keeping the whole
+  latest response so a change of head or state also reaches the merge guards."
+  [c path purpose]
+  (let [deadline (+ (System/nanoTime) 3000000000)
+        remaining-ms #(quot (- deadline (System/nanoTime)) 1000000)]
+    (loop [mr (http/json! c {:path path})
+           [delay-ms & more] (when (#{:show :merge} purpose) [400 800 1200])]
+      (if (and delay-ms (pending-mergeability? mr) (< delay-ms (remaining-ms)))
+        (do
+          (*sleep!* delay-ms)
+          (if-let [latest (retry-mergeability c path (remaining-ms))]
+            (recur latest more)
+            mr))
+        mr))))
+
 (defn- detail
   "Normalize the detailed MR response and its approvals."
-  [c path people?]
-  (let [mr (http/json! c {:path path})
+  [c path purpose]
+  (let [mr (read-mergeability c path purpose)
         m (->mr mr c)
         status (:detailed_merge_status mr)
+        pending? (pending-mergeability? mr)
         approval (approvals c path)
         {:keys [approvals_left approvals_required approved]} approval
         ;; CE omits rule counts. Its detailed status still accounts for host merge policy.
@@ -181,11 +219,13 @@
                       :mergeability (cond
                                       (or (:has_conflicts mr) (= "conflict" status)) "conflicts"
                                       status status
+                                      pending? (:merge_status mr)
                                       (= "can_be_merged" (:merge_status mr)) "mergeable")
                       :description (:description mr))]
     (with-meta
       (cond-> fields
-        people? (assoc :assignees (assignees mr) :reviewers (reviewers c path mr approval)))
+        (= :show purpose) (assoc :assignees (assignees mr) :reviewers (reviewers c path mr approval))
+        (and purpose pending?) (assoc :mergeability-hint "Run the command again shortly."))
       {:merge {:sha (:sha mr) :approved? approved? :approval-basis approval-basis
                :pipeline (:head_pipeline mr)
                :no-checks? (and (contains? mr :head_pipeline) (nil? (:head_pipeline mr))
@@ -757,8 +797,8 @@
      :validate-title (fn [title]
                        (when (re-find draft-prefix title)
                          (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))
-     :mr-detail (fn [ref] (read-ref ref #(detail @c % false)))
-     :mr-show (fn [ref] (read-ref ref #(detail @c % true)))
+     :mr-detail (fn [ref & [purpose]] (read-ref ref #(detail @c % purpose)))
+     :mr-show (fn [ref] (read-ref ref #(detail @c % :show)))
      :mr-checks (fn [ref] (checks @c (parse ref) ref))
      :check-log (fn [check]
                   (when-let [trace (:trace (meta check))] (http/log-text! @c trace)))

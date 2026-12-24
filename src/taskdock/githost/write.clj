@@ -275,13 +275,16 @@
         expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
         _ (when (and apply? (nil? expected))
             (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft merge"))
-        {:keys [url title state draft checks mergeability] :as detail} (live! adapter :mr-detail ref)
+        {:keys [url title state draft checks mergeability mergeability-hint] :as detail}
+        (live! adapter :mr-detail ref :merge)
         {:keys [sha approved? approval-basis ready? readiness-status no-checks?]} (:merge (meta detail))]
     (cond
       (not (same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
       (or draft (= :draft state)) (u/fail! u/exit-error "cannot merge a draft merge request")
       (not= :opened state) (u/fail! u/exit-error "the merge request must be open")
       (= "conflicts" mergeability) (u/fail! u/exit-error "the merge request has conflicts")
+      mergeability-hint (u/fail! u/exit-error (str "the host has not confirmed merge readiness: "
+                                                   mergeability ". " mergeability-hint))
       (and (not no-checks?) (not= "success" checks))
       (u/fail! u/exit-error (str "the pipeline or required checks have not passed: " (or checks "unknown")))
       (and (:no-checks opts) (not no-checks?))
