@@ -16,9 +16,9 @@
         (recur more (parse-long a) (parse-long b) lines)
         (if (and old new)
           (case (first row)
-            \+ (recur more old (inc new) (conj lines {:line new}))
-            \- (recur more (inc old) new (conj lines {:old-line old}))
-            \space (recur more (inc old) (inc new) (conj lines {:old-line old :line new}))
+            \+ (recur more old (inc new) (conj lines {:line new :row row}))
+            \- (recur more (inc old) new (conj lines {:old-line old :row row}))
+            \space (recur more (inc old) (inc new) (conj lines {:old-line old :line new :row row}))
             \\ (recur more old new lines)
             (recur more nil nil lines))
           (recur more nil nil lines)))
@@ -31,8 +31,9 @@
        (when (and line old-line) ", ") (when old-line (str "old " old-line))))
 
 (defn resolve-lines
-  "Find each pin in the changed files, filling in the old coordinate for context lines."
-  [files comments]
+  "Find each pin and its code, filling in the old coordinate for context lines.
+  clean-code scrubs host secrets and terminal controls from the preview."
+  [files comments clean-code]
   ;; A review often puts several comments in one file: parse each patch once.
   (let [lines (memoize hunk-lines)]
     (mapv (fn [{:keys [file line old-line] :as comment}]
@@ -54,7 +55,10 @@
                               (u/fail! u/exit-error
                                        (str (location comment) " is a context line; use --line " (:line pin)
                                             " with --file " new-path)))
-                            (merge comment pin {:old-path old-path :new-path new-path}))))
+                            ;; Strip only the diff marker, preserving indentation and blank lines.
+                            (merge comment (dissoc pin :row)
+                                   {:old-path old-path :new-path new-path
+                                    :code (clean-code (subs (:row pin) 1))}))))
                       files)
                 (u/fail! u/exit-error (str (location comment) " is outside the available diff"))))
           comments)))

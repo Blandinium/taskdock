@@ -325,7 +325,9 @@
     [:post "/12/comments"] (do (swap! state assoc :single (assoc json :id 101)) [201 {:id 101}])
     [:get "/comments/101"] [200 (cond-> (:single @state) (:misplace? @state) (assoc :side "LEFT"))]
     [:post "/12/reviews"] (do (swap! state assoc :review json) [200 {:id 42}])
-    [:get "/12/reviews/42"] [200 {:id 42 :commit_id "head" :state "COMMENTED" :body (get-in @state [:review :body])}]
+    [:get "/12/reviews/42"] (let [{:keys [event commit_id body]} (:review @state)]
+                              [200 {:id 42 :commit_id commit_id :body body
+                                    :state (case event "COMMENT" "COMMENTED" "REQUEST_CHANGES" "CHANGES_REQUESTED")}])
     ;; As on GitHub, a review's own comments come without their line fields.
     [:get "/12/reviews/42/comments"]
     [200 (mapv #(assoc % :original_commit_id "head" :pull_request_review_id 42 :position 1
@@ -362,8 +364,7 @@
                                                  {:file "new.clj" :line 51 :text "Check the added line"}]))
               (let [draft (apply cli "draft" "note" ref pin)]
                 (is (= 0 (:exit draft)))
-                (is (str/includes? (:out draft) "new.clj:new 21, old 11"))
-                (is (str/includes? (:out draft) "Check context")))
+                (is (str/includes? (:out draft) "new.clj:new 21, old 11\n  | context\nCheck context")))
               (is (= 0 (:exit (apply cli "draft" "review" ref review))))
               (testing "a write requires the head from its draft"
                 (doseq [[op args] [["note" pin] ["review" review]]]
@@ -1080,17 +1081,67 @@
       (do (swap! state assoc-in [:review :state] "DISMISSED") [200 (:review @state)])
       :else (github-writes state req))))
 
+(defn- inline-review-server
+  "Handle both the diff and the change-request state for an inline review."
+  [adapter state {:keys [uri] :as req}]
+  (case adapter
+    :gitlab (if (= uri "/api/graphql") (gitlab-reviews state req) (gitlab-inline-server state req))
+    :github (github-inline-server state req)))
+
+(deftest request-changes-with-line-comments
+  (doseq [[adapter ref] [[:gitlab "group/project!12"] [:github "owner/repo/pull/12"]]]
+    (testing (name adapter)
+      (tu/with-isolated-config
+        (let [state (atom {:pending [] :published [] :supported true})]
+          (tu/with-fake-server [srv (partial inline-review-server adapter state)]
+            (let [gitlab? (= :gitlab adapter)
+                  cfg {:adapter adapter :base-url (if gitlab? (:url srv) (str (:url srv) "/api/v3"))}
+                  root (tu/make-ws {:config {:git-host cfg}})
+                  batch (str (fs/path root "review.json"))
+                  comments [{:file "old.clj" :old_line 10 :body "Keep this case"}
+                            {:file "new.clj" :line 51 :body "Check the addition"}]
+                  cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                  args [ref "--comments-file" batch "--text" "Please revise"]
+                  draft #(apply cli "draft" "review" "--request-changes" %)
+                  write #(apply cli "review" "--request-changes" "--approved" "post review" "--sha" "head" args)]
+              (doseq [bad [(assoc-in comments [1 :line] 24)
+                           (assoc-in comments [1 :text] "Other text")
+                           (assoc-in comments [0 :old-line] 11)]]
+                (spit batch (json/generate-string bad))
+                (is (= 1 (:exit (draft args))))
+                (is (= 1 (:exit (write)))))
+              (spit batch (json/generate-string comments))
+              (let [preview (:out (draft args))
+                    data (as-json (draft (conj args "--json")))]
+                (is (str/includes? preview "old.clj:old 10\n  | old\nKeep this case"))
+                (is (str/includes? preview "new.clj:new 51\n  | added\nCheck the addition"))
+                (is (= ["old" "added"] (mapv :code (get-in data [:changes 0 :comments]))))
+                (is (= "REQUEST_CHANGES" (get-in data [:changes 0 :event])))
+                (is (= "mr-comment" (get-in data [:gates 0 :gate]))))
+              (is (str/includes? (:out (apply cli "draft" "review" args)) "Review: COMMENT"))
+              (is (empty? (filter remote-write? @(:requests srv))))
+              (let [result (write)]
+                (is (= 0 (:exit result)) (:err result)))
+              (if gitlab?
+                (do
+                  (is (:requested @state))
+                  (is (= ["Keep this case" "Check the addition" "Please revise"]
+                         (mapv #(get-in % [:notes 0 :body]) (:published @state))))
+                  (is (= 1 (count (filter #(str/ends-with? (:uri %) "/bulk_publish") @(:requests srv))))))
+                (do
+                  (is (= 1 (count (filter remote-write? @(:requests srv)))))
+                  (is (= {:event "REQUEST_CHANGES" :commit_id "head" :body "Please revise"
+                          :comments [{:path "new.clj" :line 10 :side "LEFT" :body "Keep this case"}
+                                     {:path "new.clj" :line 51 :side "RIGHT" :body "Check the addition"}]}
+                         (:review @state))))))))))))
+
 (deftest line-only-reviews
   (doseq [[adapter ref] [[:gitlab "group/project!12"] [:github "owner/repo/pull/12"]]]
     (testing (name adapter)
       (tu/with-isolated-config
         (let [state (atom {:pending [] :published [] :supported true})
-              gitlab? (= :gitlab adapter)
-              handler (fn [{:keys [uri] :as req}]
-                        (if gitlab?
-                          (if (= uri "/api/graphql") (gitlab-reviews state req) (gitlab-inline-server state req))
-                          (github-inline-server state req)))]
-          (tu/with-fake-server [srv handler]
+              gitlab? (= :gitlab adapter)]
+          (tu/with-fake-server [srv (partial inline-review-server adapter state)]
             (let [cfg {:adapter adapter :base-url (if gitlab? (:url srv) (str (:url srv) "/api/v3"))}
                   root (tu/make-ws {:config {:git-host cfg}})
                   cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)

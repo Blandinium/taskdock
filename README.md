@@ -619,12 +619,19 @@ To send several comments as one review, pass a JSON file such as `comments.json`
 ]
 ```
 
+You can also use `old_line` for `old-line` and `body` for `text`. Use one spelling per field.
+With `--comments-file`, the review defaults to `--comment`. To request changes instead,
+preview the review and check the file, line, code and text of each remark.
+
 ```sh
-taskdock mr draft review REF --comment --text "Two points on the diff" --comments-file comments.json
+taskdock mr draft review REF --request-changes --text "Please revise" --comments-file comments.json
+taskdock mr review REF --request-changes --text "Please revise" --comments-file comments.json --sha REVIEWED_SHA --item ITEM
 ```
 
-The write command requires `--sha` with the head shown by the draft. If the head changed, review
-the new diff and draft again. On GitLab, clear any existing draft notes on that MR first.
+GitHub requires overall review text. On GitLab you can omit it when there are line comments.
+The write needs the `mr-comment` gate and the head SHA shown by the draft. If the head changed,
+review the new diff and draft again. If any pin is invalid, no remarks are published.
+On GitLab, clear any existing draft notes on that MR first.
 Older GitLab versions publish all drafts for the account on that MR, so avoid adding drafts in
 another session while submitting the review.
 
@@ -1198,13 +1205,13 @@ taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
 Show a draft to submit a merge request review; overall text is required except for GitLab reviews with line comments.
 
 ```text
-taskdock mr draft review REF (--comment | --request-changes) [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]] [--item ID]
+taskdock mr draft review REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--comment` | submit a comment |
-| `--comments-file` | JSON array of {file, line and/or old-line, text} objects; - for stdin |
+| `--comment` | submit a comment (default with --comments-file, otherwise choose --comment or --request-changes) |
+| `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item whose grants the draft checks |
 | `--request-changes` | request changes |
 | `--sha` | reviewed head SHA from the draft, required to post a review with line comments |
@@ -1341,14 +1348,14 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--approved WORDS]
 Submit a merge request review; overall text is required except for GitLab reviews with line comments; checks the gates first.
 
 ```text
-taskdock mr review REF (--comment | --request-changes) [--text T | --text-file F] [--thread | --comments-file F --sha SHA] [--item ID] [--approved WORDS]
+taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
-| `--comment` | submit a comment |
-| `--comments-file` | JSON array of {file, line and/or old-line, text} objects; - for stdin |
+| `--comment` | submit a comment (default with --comments-file, otherwise choose --comment or --request-changes) |
+| `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item for grants and audit |
 | `--request-changes` | request changes |
 | `--sha` | reviewed head SHA from the draft, required to post a review with line comments |

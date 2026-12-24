@@ -1,6 +1,7 @@
 (ns taskdock.githost.write
   "Merge-request writes: read the target, show a draft or check gates and apply, then verify."
   (:require [cheshire.core :as json]
+            [clojure.set :as set]
             [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.githost.core :as host]
@@ -170,6 +171,17 @@
             (if (contains? m field) (update m field line-number! field) m))
           comment [:line :old-line]))
 
+(defn- review-comment!
+  "Accept either JSON spelling without silently overwriting a pin or its text."
+  [comment]
+  (when-not (map? comment)
+    (u/fail! u/exit-error "each line comment must be a JSON object"))
+  (let [aliases {:body :text :old_line :old-line}]
+    (doseq [[alias field] aliases]
+      (when (and (contains? comment alias) (contains? comment field))
+        (u/fail! u/exit-error (str "give only one of " (name alias) " and " (name field)))))
+    (inline-input! (set/rename-keys comment aliases))))
+
 (defn- review-comments!
   "Read all line comments from a review file, without echoing invalid input."
   [{:keys [opts] :as ctx}]
@@ -179,7 +191,7 @@
                         (catch Exception _ (u/fail! u/exit-error "--comments-file is not valid JSON")))]
       (when-not (and (vector? comments) (seq comments))
         (u/fail! u/exit-error "--comments-file must contain a nonempty JSON array"))
-      (mapv inline-input! comments))))
+      (mapv review-comment! comments))))
 
 (defn- inline-plan!
   "Pin a note or a batch of review comments to the current head and the actual diff lines."
@@ -230,7 +242,9 @@
   [adapter op apply? {:keys [opts] :as ctx}]
   (let [{:keys [comment request-changes unapprove keep-threads]} opts
         expected (when (and (= :approve op) (contains? opts :sha)) (cmd/opt! ctx :sha))]
-    (when (and (= :review op) (= (boolean comment) (boolean request-changes)))
+    (when (and (= :review op)
+               (or (and comment request-changes)
+                   (not (or comment request-changes (:comments-file opts)))))
       (u/fail! u/exit-error "give exactly one of --comment and --request-changes"))
     (when (and unapprove keep-threads)
       (u/fail! u/exit-error "give either --unapprove or --keep-threads"))
@@ -362,7 +376,8 @@
                   (when (seq comments)
                     (str "\nHead: " sha
                          (apply str (for [comment comments]
-                                      (str "\n" (diff/location comment) "\n" (:text comment))))))
+                                      (str "\n" (diff/location comment)
+                                           "\n  | " (:code comment) "\n" (:text comment))))))
                   "\nGates:\n" (name gate) ": "
                   (cond forbidden "forbidden" granted "granted" :else "not granted")))
      :data {:draft (not noop?) :no-op (boolean noop?)

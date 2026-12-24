@@ -444,7 +444,7 @@
                                       {:old-path old_path :new-path new_path
                                        :patch (when-not (or collapsed too_large) diff)})
                                     files)
-                               comments))))
+                               comments (partial http/clean-log c)))))
 
 (defn- position
   "Build the host position; absent coordinates stay absent on added and deleted lines."

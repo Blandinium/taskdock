@@ -578,7 +578,7 @@
                 (map (fn [{:keys [filename previous_filename patch]}]
                        {:old-path (or previous_filename filename) :new-path filename :patch patch})
                      files)
-                comments)}))
+                comments (partial http/clean-log c))}))
 
 (defn- inline-body
   "Build a GitHub review comment using the path in the PR and a side-specific line."
