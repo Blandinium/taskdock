@@ -321,7 +321,8 @@
              :source (s "exact source branch name")
              :state (s "opened, merged, closed or all (default: all)")}}
      {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
-      :desc "show a merge request with its assignees, reviewer states, checks, approvals and mergeability" :run mr-read/show :spec {}}
+      :desc "show a merge request's head SHA, assignees, reviewer states, checks, approvals and mergeability"
+      :run mr-read/show :spec {}}
      {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
       :desc "show a merge request's review threads and notes" :run mr-read/threads
       :spec {:unresolved (b "show only unresolved review threads")}}

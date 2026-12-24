@@ -1058,7 +1058,7 @@ taskdock mr find --repo R --source BRANCH [--state opened|merged|closed|all]
 
 #### `mr show`
 
-Show a merge request with its assignees, reviewer states, checks, approvals and mergeability.
+Show a merge request's head SHA, assignees, reviewer states, checks, approvals and mergeability.
 
 ```text
 taskdock mr show REF
@@ -2411,7 +2411,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   result with no text output. An uncached `--state all` search reads the full history
   (one API request per 100 entries; 20,000 pull requests take about 200 calls).
   Results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
-- `taskdock mr show REF` shows branches, checks, approvals and mergeability.
+- `taskdock mr show REF` shows branches, the head commit SHA, checks, approvals and mergeability.
+  The `Head` line gives the full SHA, available as `sha` in `--json` output.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
   `--unresolved` for unresolved review threads only. Both commands support `--json`.
 - `taskdock mr checks REF [--failed] [--log JOB] [--tail N]` lists check IDs, names, states

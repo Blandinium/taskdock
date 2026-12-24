@@ -472,6 +472,8 @@
       (is (= "taskdock: :user :by is not set in config.edn. Ask the user to set it before approving."
              (:err result))))))
 
+(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
+
 (defn- gitlab
   "GitLab detail, approvals, reviewers and two pages of discussions."
   [{:keys [uri query]}]
@@ -481,7 +483,7 @@
       "" [200 {:references {:full "group/project!12"} :state "opened" :draft true
                :title "Update export" :description "Export details" :web_url "https://example.com/mr/12"
                :source_branch "export" :target_branch "main" :author {:username "alice"}
-               :head_pipeline {:status "running"} :detailed_merge_status "conflict"
+               :sha merge-head :head_pipeline {:status "running" :sha "older"} :detailed_merge_status "conflict"
                :assignee {:username "alice"}
                :reviewers [{:id 2 :username "bob"} {:id 3 :username "carol"}
                            {:id 4 :username "dana"} {:id 5 :username "erin"}]}]
@@ -520,7 +522,7 @@
 
         (str/includes? query "latestOpinionatedReviews")
         (pr {:title "Update export" :state "OPEN" :isDraft false
-             :headRefName "export" :baseRefName "main" :author {:login "alice"}
+             :headRefOid merge-head :headRefName "export" :baseRefName "main" :author {:login "alice"}
              :statusCheckRollup {:state "SUCCESS"} :mergeable "MERGEABLE"
              :baseRef {:refUpdateRule {:requiredApprovingReviewCount 2}}
              :url "https://example.com/owner/repo/pull/12" :body "Export details"
@@ -562,6 +564,8 @@
             text (:out (cli "show" "project!12"))
             all (as-json (cli "threads" "group/project!12" "--json"))
             open (cli "threads" "project!12" "--unresolved")]
+        (is (= merge-head (:sha detail)))
+        (is (str/includes? text (str "\nHead: " merge-head "\n")))
         (is (= ["draft" "export" "main" "alice" "running" "conflicts"]
                ((juxt :state :source :target :author :checks :mergeability) detail)))
         (is (= {:given 1 :required 2} (:approvals detail)))
@@ -593,6 +597,8 @@
             text (:out (cli "show" "owner/repo/pull/12"))
             all (as-json (cli "threads" "owner/repo#12" "--json"))
             open (as-json (cli "threads" "owner/repo#12" "--json" "--unresolved"))]
+        (is (= merge-head (:sha detail)))
+        (is (str/includes? text (str "\nHead: " merge-head "\n")))
         (is (= ["opened" "export" "main" "alice" "success" "mergeable"]
                ((juxt :state :source :target :author :checks :mergeability) detail)))
         (is (= {:given 1 :required 2} (:approvals detail)))
@@ -642,8 +648,6 @@
   (is (= (run-cli "mr" "unknown") (run-cli "pr" "unknown")))
   (is (= (run-cli "mrs" "-h") (run-cli "prs" "-h")))
   (is (= (run-cli "mr" "draft" "reply" "-h") (run-cli "pr" "draft" "reply" "-h"))))
-
-(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
 
 (defn- gitlab-writes
   "Model the GitLab note and discussion endpoints, including their read-back state."
