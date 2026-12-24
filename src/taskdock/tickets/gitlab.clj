@@ -12,17 +12,40 @@
   (:require [clojure.string :as str]
             [taskdock.http :as http]
             [taskdock.tickets.core :as core]
-            [taskdock.util :as u]))
+            [taskdock.util :as u])
+  (:import [java.net URI URISyntaxException]))
 
-(defn web-base [cfg] (str/replace (str (:base-url cfg)) #"/+$" ""))
+(defn web-base
+  "The configured GitLab web root without a trailing slash."
+  [cfg]
+  (str/replace (str (:base-url cfg)) #"/+$" ""))
 
 (defn client
   "The HTTP client for cfg (`:tickets` or `:git-host` of the workspace config)."
   [cfg]
-  (let [token (http/read-secret cfg)]
-    (http/client {:name "gitlab" :base (str (web-base cfg) "/api/v4")
-                  :headers (cond-> {} token (assoc "PRIVATE-TOKEN" token))
-                  :secrets [token]})))
+  (let [token (http/read-secret cfg)
+        base (web-base cfg)]
+    (assoc (http/client {:name "gitlab" :base (str base "/api/v4")
+                         :headers (cond-> {} token (assoc "PRIVATE-TOKEN" token))
+                         :secrets [token]})
+           :web-base (URI. base))))
+
+(defn web-url
+  "GitLab behind a TLS proxy can report HTTP links. Use the configured HTTPS host
+  and port for its own links, preserving the original path, query and fragment."
+  [{:keys [web-base]} url]
+  (if (and (string? url) (= "https" (some-> web-base .getScheme str/lower-case)))
+    (let [link (try (URI. url) (catch URISyntaxException _ nil))]
+      (if (and (some-> link .getHost)
+               (#{"http" "https"} (some-> link .getScheme str/lower-case))
+               (.equalsIgnoreCase (.getHost link) (.getHost web-base)))
+        (str "https://" (.getHost web-base)
+             (when (pos? (.getPort web-base)) (str ":" (.getPort web-base)))
+             (.getRawPath link)
+             (when-let [q (.getRawQuery link)] (str "?" q))
+             (when-let [f (.getRawFragment link)] (str "#" f)))
+        url))
+    url))
 
 (defn paged
   "Every element of a GitLab list endpoint, following X-Next-Page. Accepts extra request options."
@@ -43,7 +66,7 @@
 
 (defn ->ticket
   "One GitLab issue as a ticket map (see taskdock.tickets.core)."
-  [issue]
+  [issue & [c]]
   (let [ref (get-in issue [:references :full])]
     {:id (or ref (str "#" (:iid issue)))
      :title (:title issue)
@@ -53,7 +76,7 @@
      :version (get-in issue [:milestone :title])
      :project (or (:project (parse-ref nil ref)) (some-> (:project_id issue) str))
      :updated (:updated_at issue)
-     :url (:web_url issue)}))
+     :url (web-url c (:web_url issue))}))
 
 (defn- issues-path [project]
   (str "/projects/" (http/enc project) "/issues"))
@@ -74,25 +97,26 @@
   (try
     (let [path (issue-path parsed)
           is (http/json! c {:path path})]
-      (assoc (->ticket is) :last-note (last-note c path)))
+      (assoc (->ticket is c) :last-note (last-note c path)))
     (catch Exception e
       (if (http/not-found? e) {:id (str project "#" num) :missing true} (throw e)))))
 
-(defn- related-ref [cfg {:keys [references iid web_url]}]
+(defn- related-ref [c {:keys [references iid web_url]}]
   ;; The links endpoint can omit references, even for an issue in a different project.
   (or (:full references)
-      (when (str/starts-with? (str web_url) (str (web-base cfg) "/"))
-        (when-let [[_ project] (re-matches #"(.+?)/(?:-/)?issues/\d+"
-                                           (subs web_url (inc (count (web-base cfg)))))]
-          (str project "#" iid)))
-      web_url))
+      (let [url (web-url c web_url)
+            prefix (str (:web-base c) "/")]
+        (or (when (str/starts-with? (str url) prefix)
+              (when-let [[_ project] (re-matches #"(.+?)/(?:-/)?issues/\d+" (subs url (count prefix)))]
+                (str project "#" iid)))
+            url))))
 
 (defn- show-issue [cfg c ref]
   (let [{:keys [num] :as parsed} (parse-ref (:project cfg) ref)
         _ (when-not num (u/fail! u/exit-error (str "invalid GitLab issue ref: " ref)))
         path (issue-path parsed)
         issue (http/json! c {:path path})
-        ticket (->ticket issue)]
+        ticket (->ticket issue c)]
     (assoc ticket
            :description (:description issue)
            :assignees (if (seq (:assignees issue))
@@ -101,7 +125,7 @@
            :versions (vec (keep identity [(:version ticket)]))
            :custom-fields [] :attachments []
            :related (mapv (fn [related]
-                            {:ref (related-ref cfg related) :type (:link_type related)})
+                            {:ref (related-ref c related) :type (:link_type related)})
                           (paged c (str path "/links") {}))
            :notes (mapv (fn [{:keys [id body author created_at system]}]
                           {:id id :text body :at created_at :author (:username author)
@@ -116,7 +140,7 @@
                         (q "project_id") [(issues-path (q "project_id")) (dissoc q "project_id")]
                         (q "group_id") [(str "/groups/" (http/enc (q "group_id")) "/issues") (dissoc q "group_id")]
                         :else ["/issues" q])]
-    (mapv ->ticket (paged c path params))))
+    (mapv #(->ticket % c) (paged c path params))))
 
 (defn- ci [value]
   (str/lower-case (str/trim (str value))))
@@ -258,7 +282,7 @@
               {:ref ref :comment-id comment-id
                :url (str (web-base cfg) "/" project "/-/issues/" num "#note_" comment-id)})))
         (let [issue (http/json! c {:path path})
-              result {:ref ref :url (:web_url issue)}]
+              result {:ref ref :url (web-url c (:web_url issue))}]
           (case op
             :create (when (= num (:iid issue)) result)
             ;; Only the fields sent are checked; the description compares without line endings.

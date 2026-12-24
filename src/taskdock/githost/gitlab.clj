@@ -77,13 +77,13 @@
 (defn ->mr
   "One GitLab merge request as the map `:mr-info` returns (see
   taskdock.githost.core)."
-  [mr]
+  [mr & [c]]
   (with-meta
     {:ref (or (get-in mr [:references :full]) (str "!" (:iid mr)))
      :state (case (:state mr) "merged" :merged "closed" :closed :opened)
      :merged-at (:merged_at mr)
      :title (:title mr)
-     :url (:web_url mr)
+     :url (tg/web-url c (:web_url mr))
      :draft (boolean (or (:draft mr) (:work_in_progress mr)))
      :updated (:updated_at mr)}
     {:sha (:sha mr)}))
@@ -153,7 +153,7 @@
   "Normalize the detailed MR response and its approvals."
   [c path people?]
   (let [mr (http/json! c {:path path})
-        m (->mr mr)
+        m (->mr mr c)
         status (:detailed_merge_status mr)
         approval (approvals c path)
         {:keys [approvals_left approvals_required approved]} approval
@@ -240,15 +240,15 @@
             statuses (commit-statuses c project-path mr {"stage" "external" "ref" (:source_branch mr)})
             job-ids (into #{} (map :id) jobs)
             rows (into (mapv (fn [{:keys [id name status web_url]}]
-                               (with-meta {:id (str id) :name name :state status :url web_url}
+                               (with-meta {:id (str id) :name name :state status :url (tg/web-url c web_url)}
                                  {:trace (str pipeline-path "/jobs/" id "/trace")}))
                              jobs)
                        (for [{:keys [id name status target_url]} statuses
                              :when (not (job-ids id))]
-                         {:id (str id) :name name :state status :url target_url}))]
+                         {:id (str id) :name name :state status :url (tg/web-url c target_url)}))]
         (if (and pipeline (empty? rows))
           [{:id (str "pipeline:" (:id pipeline)) :name "pipeline"
-            :state (:status pipeline) :url (:web_url pipeline)}]
+            :state (:status pipeline) :url (tg/web-url c (:web_url pipeline))}]
           rows)))))
 
 (defn- confirm-no-checks!
@@ -316,8 +316,8 @@
 
 (defn- mr-fields
   "Read editable fields, treating GitLab's title prefix as draft state."
-  [mr]
-  (assoc (->mr mr) :title (str/replace-first (:title mr) draft-prefix "")
+  [c mr]
+  (assoc (->mr mr c) :title (str/replace-first (:title mr) draft-prefix "")
          :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)
          :assignees (assignees mr)
          :reviewers (mapv :username (:reviewers mr))))
@@ -359,7 +359,7 @@
                     (u/fail! u/exit-error "give --repo as a GitLab project path or configured alias"))
         path (str "/projects/" (http/enc project) "/merge_requests")]
     (mapv (fn [mr]
-            (assoc (select-keys (->mr mr) [:state :title])
+            (assoc (select-keys (->mr mr c) [:state :title])
                    :ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
                    :target (:target_branch mr)
                    :source (:source_branch mr)
@@ -391,7 +391,8 @@
                (:reviewers people) (assoc :reviewer_ids (mapv :id (:reviewers people))))
         mr (http/json! c {:method (if opening? :post :put) :path path
                           :body body :omit-error-detail? true})]
-    {:ref (or ref (get-in mr [:references :full]) (str repo "!" (:iid mr))) :url (:web_url mr)}))
+    {:ref (or ref (get-in mr [:references :full]) (str repo "!" (:iid mr)))
+     :url (tg/web-url c (:web_url mr))}))
 
 (defn- apply-write!
   "Send a note, reply or resolution to the MR endpoint selected by the plan."
@@ -714,7 +715,7 @@
                   (review/reasons id (map review-discussion (tg/paged c (str path "/discussions") {}))
                                   nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
                                             (tg/paged c (str path "/commits") {}))))]
-    (merge (->mr mr) (review/summary state reasons))))
+    (merge (->mr mr c) (review/summary state reasons))))
 
 (defn- my-review-mrs
   "List open MRs assigned for review to the authenticated user."
@@ -741,14 +742,14 @@
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
      :pin-ref! (fn [ref offline?] (pin-ref! cfg search ref offline?))
-     :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}))))
+     :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}) @c)))
      :line-plan (fn [ref sha comments] (read-ref ref #(line-plan @c % sha comments)))
      :verify-inline (fn [{:keys [ref] :as plan} receipt]
                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
      :verify-thread (fn [{:keys [ref text]} receipt]
                       (verify-discussion @c (mr-path (parse-ref cfg ref))
                                          (note-signature {:body text}) true receipt))
-     :mr-fields (fn [ref] (read-ref ref #(mr-fields (http/json! @c {:path %}))))
+     :mr-fields (fn [ref] (read-ref ref #(mr-fields @c (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
      :mr-find (fn [repo source state] (find-mrs @c cfg repo source state))
@@ -796,5 +797,6 @@
                   (read-ref ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
                                                             :omit-error-detail? true})]
                                    {:id (:id note) :text (:body note)})))
-     :my-open-mrs (fn [] (mapv ->mr (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
+     :my-open-mrs (fn [] (mapv #(->mr % @c)
+                               (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
      :my-review-mrs (fn [] (my-review-mrs @c))}))
