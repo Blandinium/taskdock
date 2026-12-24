@@ -1886,7 +1886,7 @@ taskdock agent docs AGENT
 
 #### `agent run draft`
 
-Preview a sequential batch without claiming, launching or pushing.
+Preview a sequential batch for codex or opencode without claiming, launching or pushing.
 
 ```text
 taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
@@ -1898,12 +1898,12 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant
 | `--grant` | required: commit or commit,push (push to origin after verification) |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5) |
 | `--no-mr` | never open a merge request (already the default) |
-| `--reasoning` | Codex reasoning effort: low, medium, high or xhigh |
+| `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 #### `agent run`
 
-Run one fresh Codex session per item on the current branch.
+Run one fresh Codex or OpenCode session per item on the current branch.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
@@ -1915,7 +1915,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES
 | `--grant` | required: commit or commit,push (push to origin after verification) |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5) |
 | `--no-mr` | never open a merge request (already the default) |
-| `--reasoning` | Codex reasoning effort: low, medium, high or xhigh |
+| `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
 | `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
 
 #### `agent runs`
@@ -2818,20 +2818,38 @@ taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant com
 taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
 ```
 
+For OpenCode, omit `--reasoning`. This example keeps the commits local:
+
+```sh
+taskdock agent run draft opencode --where Batch=search --branch feat/search --grant commit
+taskdock agent run opencode --where Batch=search --branch feat/search --grant commit
+```
+
 Give an ordered list of open IDs or use `--where Batch=search` to select open items in ID
 order. A range includes every ID between its endpoints. Resolve outstanding questions first.
 Items with a future `Not before` are refused. Each unfinished dependency must come earlier in the selection. The runner saves the order
 locally without changing dependencies. Give each item the checkout's shared resource so
 other sessions respect its lock. Future items stay open until their turn.
 
-Each item gets a fresh `codex exec --approve-for-me` process using Codex from PATH and its
-configured model. This needs a Codex CLI with automatic approval review. Taskdock tells the
-worker to ask no questions, run checks, commit scoped work and leave pushes and item state
-to the runner. No merge requests are requested or opened by the runner. These instructions
-are cooperative, not a sandbox. Review the items and your Codex permissions before starting.
+Each item gets a fresh session. Install the CLI on PATH and set up its model and credentials
+before you start. The batch uses the CLI directly. The `:agents` launch settings apply to
+`agent spawn`.
+
+- **Codex**: `codex exec --approve-for-me` requires a CLI with automatic approval review.
+  Use `--reasoning` to set the effort for the batch.
+- **OpenCode**: use OpenCode v2 with `opencode run --standalone --format json`. The private
+  server needs access to your provider credentials. Taskdock sends the item on stdin and
+  reads the final answer from the JSON events. It never passes `--auto`. OpenCode rejects
+  permission prompts in a noninteractive run. Check that your
+  [permissions](https://opencode.ai/docs/permissions/) allow the worker to read workspace
+  instructions, edit the checkout, run checks, stage files and commit without asking.
+
+Review the items and permissions first. Taskdock asks the worker to run checks, commit only
+the requested changes and leave pushes and item state to the runner. The runner opens no
+merge requests. The worker follows these instructions on trust.
 
 The runner claims the item, waits for its resources, records exactly the requested gates and
-checks the worker's final HEAD against a clean checkout. Codex reports test results itself.
+checks the worker's final HEAD against a clean checkout. The worker reports its own test results.
 With `--grant commit`, all commits stay local. With `--grant commit,push`, the runner pushes
 the branch to origin and verifies its head before marking each item done. A new remote
 branch includes **all** local commits on that branch. An existing remote branch must match
@@ -2844,7 +2862,7 @@ taskdock agent resume RUN
 ```
 
 Use the run ID printed at startup. Stop takes effect between items, including after any
-current lock wait and worker finish. Resume uses the saved checkout, selection and grants
+current lock wait and worker finish. Resume uses the saved agent, checkout, selection and grants
 on the same machine and workspace. A failed worker leaves the item claimed and its locks
 held for inspection. Check that the worker has exited and resolve any dirty tree or head
 mismatch before resuming. If the worker already committed, the retry continues from those
