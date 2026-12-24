@@ -1240,7 +1240,7 @@ taskdock mr draft note REF (--text T | --text-file F) [--thread | --file PATH (-
 | `--item` | item whose grants the draft checks |
 | `--line` | line number on the new side |
 | `--old-line` | line number on the old side; use alone for a deletion |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a line comment |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | start a resolvable general thread on GitLab; GitHub general comments cannot be resolved |
@@ -1286,7 +1286,7 @@ taskdock mr draft review REF [--comment | --request-changes] [--text T | --text-
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item whose grants the draft checks |
 | `--request-changes` | request changes (on GitLab the token owner must be a reviewer) |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a review with line comments |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved |
@@ -1304,7 +1304,7 @@ taskdock mr draft merge REF [--sha SHA] [--no-checks] [--squash] [--delete-sourc
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item whose grants the draft checks |
 | `--no-checks` | allow merging only when the host confirms no pipeline or checks for the head |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to merge |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to merge |
 | `--squash` | squash the source commits |
 
 #### `mr draft approve`
@@ -1319,7 +1319,7 @@ taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--it
 |---|---|
 | `--item` | item whose grants the draft checks |
 | `--keep-threads` | leave unresolved threads open |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to approve |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to approve |
 | `--unapprove` | withdraw your approval |
 
 ### Merge request writes
@@ -1381,7 +1381,7 @@ taskdock mr note REF (--text T | --text-file F) [--thread | --file PATH (--line 
 | `--item` | item for grants and audit |
 | `--line` | line number on the new side |
 | `--old-line` | line number on the old side; use alone for a deletion |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a line comment |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | start a resolvable general thread on GitLab; GitHub general comments cannot be resolved |
@@ -1430,7 +1430,7 @@ taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item for grants and audit |
 | `--request-changes` | request changes (on GitLab the token owner must be a reviewer) |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a review with line comments |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved |
@@ -1449,7 +1449,7 @@ taskdock mr merge REF --sha SHA [--no-checks] [--squash] [--delete-source-branch
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item for grants and audit |
 | `--no-checks` | allow merging only when the host confirms no pipeline or checks for the head |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to merge |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to merge |
 | `--squash` | squash the source commits |
 
 #### `mr approve`
@@ -1465,7 +1465,7 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--keep-threads` | leave unresolved threads open |
-| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to approve |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to approve |
 | `--unapprove` | withdraw your approval |
 
 ### Tickets
@@ -2667,10 +2667,10 @@ the command reports that it posted the text without setting the status.
 On GitLab, comment text and MR descriptions may not hold a line that starts with `/word`:
 GitLab would run it as a quick action (`/merge`, `/approve`, `/close`), outside the gates.
 
-For approval, merging and line comments in reviews or notes, pass the first 7 to 40
-hexadecimal characters of the draft's head SHA to `--sha` in either case. Taskdock checks
-the prefix against the live head, sends the full SHA to the host and prints it in the
-result (`sha` in JSON).
+For approval, merging and line comments in reviews or notes, pass the draft's head SHA
+to `--sha`. Use the full SHA (40 hex digits for SHA-1 or 64 for SHA-256) or a prefix of
+at least 7 hex digits, in either case. Taskdock checks it against the full live head,
+sends the full SHA to the host and prints it in the result (`sha` in JSON).
 
 When handing the user a shell command to run manually, prefer a single-quoted short GitLab
 ref, including for approval. Check that the receiving command resolves it to the intended

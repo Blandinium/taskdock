@@ -777,7 +777,7 @@
                                   }" {:input {:repositoryId source-repo
                                               :refUpdates [{:name (str "refs/heads/" source-branch)
                                                             :beforeOid sha
-                                                            :afterOid "0000000000000000000000000000000000000000"}]}})]
+                                                            :afterOid (apply str (repeat (count sha) "0"))}]}})]
           (if (:updateRefs result) {} {:branch-error "GitHub did not confirm the deletion"}))
         (catch Exception e {:branch-error (ex-message e)}))
       {})))

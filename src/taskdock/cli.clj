@@ -151,7 +151,7 @@
 (def ^:private mr-people-args " [--assignee USER]... [--reviewer USER]...")
 
 (defn- mr-sha-spec [action]
-  (s (str "first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to " action)))
+  (s (str "reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to " action)))
 
 (def ^:private mr-verbs
   [{:verb "open" :max-args 0 :args (str "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]" mr-people-args)

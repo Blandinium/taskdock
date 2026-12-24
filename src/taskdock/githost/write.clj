@@ -153,11 +153,12 @@
 (defn- require-reviewed-head!
   "Match the reviewed prefix locally. Keep the full live SHA in the plan for the host."
   [expected sha action]
-  (when expected
-    (when-not (and (string? sha) (str/starts-with? (str/lower-case sha) (str/lower-case expected)))
-      (u/fail! u/exit-conflict (str "the merge request head changed; review the new head before " action)))
-    (when-not (re-matches #"(?i)[0-9a-f]{40}" sha)
-      (u/fail! u/exit-error "the host did not return the full merge request head SHA"))))
+  (when (or (not (string? sha)) (str/blank? sha))
+    (u/fail! u/exit-error "the merge request head SHA is unavailable"))
+  (when (and expected (not (str/starts-with? (str/lower-case sha) (str/lower-case expected))))
+    (u/fail! u/exit-conflict (str "the merge request head changed; review the new head before " action)))
+  (when-not (and (#{40 64} (count sha)) (re-matches #"(?i)[0-9a-f]+" sha))
+    (u/fail! u/exit-error "the host did not return the full merge request head SHA")))
 
 (defn- line-number!
   "Accept a positive integer from a flag or JSON."
@@ -223,8 +224,6 @@
       (do
         (when (and apply? (nil? expected))
           (u/fail! u/exit-error (str "give --sha with the reviewed head shown by mr draft " (name op))))
-        (when (str/blank? sha)
-          (u/fail! u/exit-error "the merge request head SHA is unavailable"))
         (require-reviewed-head! expected sha "commenting")
         (merge (cond-> (assoc plan :sha sha) (= :note op) (dissoc :text))
                (live! adapter :line-plan ref sha comments)))
@@ -234,8 +233,6 @@
   "Plan approval and resolution independently, using the authenticated reviewer's state."
   [adapter {:keys [ref sha] :as plan} {:keys [unapprove keep-threads]} expected]
   (when-not unapprove
-    (when (str/blank? sha)
-      (u/fail! u/exit-error "the merge request head SHA is unavailable"))
     (require-reviewed-head! expected sha "approving"))
   (let [{:keys [approved? approved-head?]} (live! adapter :own-approval ref sha)]
     (if unapprove
@@ -322,8 +319,7 @@
       (not ready?) (u/fail! u/exit-error (str "the host has not confirmed merge readiness: "
                                               (or readiness-status mergeability "unknown")
                                               (when (= "UNKNOWN" readiness-status)
-                                                ". Retry shortly.")))
-      (or (not (string? sha)) (str/blank? sha)) (u/fail! u/exit-error "the merge request head SHA is unavailable"))
+                                                ". Retry shortly."))))
     (require-reviewed-head! expected sha "merging")
     (when no-checks?
       ((:confirm-no-checks! adapter) ref detail)
@@ -553,7 +549,8 @@
   (let [result (if already-approved
                  (do
                    ;; There is no approval write to check the SHA when only resolving threads.
-                   (require-reviewed-head! sha (:sha (meta (live! host :mr-info ref))) "approving")
+                   (when-not (= sha (:sha (meta (live! host :mr-info ref))))
+                     (u/fail! u/exit-conflict "the merge request head changed; review the new head before approving"))
                    {:text (str ref " already approved") :data {:op :approve :ref ref}})
                  (apply-plan! env by it nil checks plan))]
     (if (seq threads)
@@ -602,8 +599,8 @@
         _ (when (:q opts)
             (u/fail! u/exit-error "MR writes require live merge request data; remove -q"))
         _ (when (contains? opts :sha)
-            (when-not (and (string? (:sha opts)) (re-matches #"(?i)[0-9a-f]{7,40}" (:sha opts)))
-              (u/fail! u/exit-error "--sha takes 7 to 40 hexadecimal characters from the start of the reviewed head SHA")))
+            (when-not (and (string? (:sha opts)) (re-matches #"(?i)[0-9a-f]{7,64}" (:sha opts)))
+              (u/fail! u/exit-error "--sha takes 7 to 64 hexadecimal characters from the start of the reviewed head SHA")))
         ws (or ws (cmd/ws! ctx))
         by (cmd/by! ctx)
         hcfg (get-in ws [:config :git-host])
