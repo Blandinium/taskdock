@@ -517,7 +517,12 @@
       (is (zero? (:exit (run-cli "set" "--root" root id "priority" "P2"))))
       (let [r (run-cli "set" "--root" root id "priority" "high")]
         (is (= 1 (:exit r)))
-        (is (str/includes? (:err r) "must be one of: P1, P2"))))))
+        (is (str/includes? (:err r) "must be one of: P1, P2")))))
+  (testing "a definition without :values takes any text"
+    (tu/with-isolated-config
+      (let [root (tu/make-ws {:config {:fields [{:name "Priority" :required true}]}})
+            id (add! root "ticket" "--field" "Priority=P1")]
+        (is (zero? (:exit (run-cli "set" "--root" root id "priority" "P2"))))))))
 
 (deftest status-sections
   (tu/with-isolated-config
