@@ -312,7 +312,8 @@ Before `ticket create`, try `taskdock ticket find retry timeout --project PROJ`.
 for either term, includes closed tickets and lists each ticket once. Use `--state open` to
 exclude closed tickets. Quote several words to send them as one search term.
 
-Each tracker searches titles and descriptions. Jira and Redmine can also match notes.
+Each tracker searches titles and descriptions. Jira and Redmine can also match notes. Jira does
+not index punctuation, so taskdock drops it: `"[export] fails"` finds tickets with both words.
 `--limit` controls how many tickets you see. The remaining count covers distinct results
 returned by the tracker. GitHub returns at most 1,000 results per term.
 
@@ -1955,7 +1956,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
-| `--where` | select matching open items (NAME=VALUE) by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
+| `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent run`
 
@@ -1972,7 +1973,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
-| `--where` | select matching open items (NAME=VALUE) by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
+| `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent runs`
 
@@ -2617,6 +2618,14 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   result with no text output. An uncached `--state all` search reads the full history
   (one API request per 100 entries; 20,000 pull requests take about 200 calls).
   Results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
+- `taskdock mr diff REF` prints the head commit SHA and the unified diff. `--stat` lists only the
+  paths and line counts, and `--file PATH` limits the output to exact paths. A `WARNING` line
+  means that the host left out part of the diff.
+  - `--since SHA` shows only the changes after that commit. It exits 1 if the commit is no
+    longer in the branch, for example after a rebase.
+  - `--since-review` starts from the head at your last review or note. GitLab does not record
+    that head, so taskdock takes the last version pushed before the note. If the head cannot
+    be determined, the command exits 1; use `--since SHA`.
 - `taskdock mr show REF` shows branches, the head commit SHA, assignees, reviewer states,
   checks, approvals and mergeability.
   The `Head` line gives the full SHA, available as `sha` in `--json` output.
@@ -2670,7 +2679,10 @@ repository. Use a project path or a configured project alias on GitLab, and `own
 GitHub. If you omit `--target`, taskdock asks the host for the default branch. If the branch
 pair already has an open merge request, the command prints its ref and refuses. On success
 it prints the new ref and URL. With `--item ID`, it also adds the ref to the claimed
-item's `Related` and `Produced MRs` fields.
+item's `Related` and `Produced MRs` fields. If the item has no `Produced MRs` yet and `Related`
+already names other merge requests, it adds the ref only to `Related` and prints a warning, so
+that `mrs` keeps counting the earlier ones. Then record the ones the item produced with
+`taskdock link ID --produced-mr REF,REF`.
 
 ```sh
 taskdock mr draft open --repo group/project --source export --title "Update export" --draft --assignee alice --reviewer bob
@@ -2918,17 +2930,18 @@ taskdock agent run opencode --where Batch=search --branch feat/search --grant co
 ```
 
 `--items` keeps the order you give. A range includes every ID between its endpoints.
-`--where Batch=search` selects matching open items by priority (high, normal, low), then
-by numeric ID. `agent resume` keeps the saved order even if priorities change.
-Items with text under "Needs from the
-user" are refused. Record your answers with `taskdock answer T1 --text "..."`, then clear the
+`--where Batch=search` selects matching open items. At each step it takes, from the items whose
+dependencies are finished or earlier in the batch, the one with the highest priority (high,
+normal, low), then the lowest numeric ID. `agent resume` keeps the saved order even if
+priorities change. Items with text under "Needs from the user" are refused. Record your answers with `taskdock answer T1 --text "..."`, then clear the
 field with `taskdock edit T1 --needs "None known"`. The runner checks again before each item
 starts, so a question you add during the run stops it there. Once an item is claimed, clear
 the field in its file.
 `--where` skips items whose `Not before` time has not arrived. If none remain, the runner
 reports `no items selected`. With `--items`, a single deferred item prevents the batch from
 starting. The runner checks `Not before` again before each attempt, including on resume.
-Each unfinished dependency must come earlier in the selection. The runner saves the order
+Each unfinished dependency must be in the selection, and with `--items` it must come earlier.
+The runner saves the order
 locally without changing dependencies. Give each item the checkout's shared resource so
 other sessions respect its lock. Future items stay open until their turn.
 

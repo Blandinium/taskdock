@@ -65,15 +65,22 @@
       (let [root (setup!)
             draft #(apply command root "run" "draft" "codex" "--branch" "feature" "--grant" "commit" %&)
             priority #(is (zero? (:exit (run-cli "set" "--root" root %1 "priority" %2))))
+            items #(:items (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))
             expected ["T3" "T10" "T1" "T4" "T2"]
             calls (atom [])]
         (priority "T2" "high")
-        (is (str/includes? (:err (draft "--where" "Batch=test")) "T2 needs T1 earlier in the batch"))
-        (priority "T2" "low")
+        (is (= ["T1" "T2"] (items)))
         (doseq [n (range 3 11)]
           (add! root (str "item " n) "--field" (if (#{3 4 10} n) "Batch=test" "Batch=other")
                 "--field" (if (= n 4) "priority=normal" "priority=high")))
-        (is (= expected (:items (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))))
+        ;; T2 competes on priority only once T1, which it waits on, is placed.
+        (is (= ["T3" "T10" "T1" "T2" "T4"] (items)))
+        (priority "T2" "low")
+        (is (= expected (items)))
+        ;; A wait outside the batch still refuses it.
+        (is (zero? (:exit (run-cli "depend" "--root" root "T4" "--on" "T5"))))
+        (is (str/includes? (:err (draft "--where" "Batch=test")) "T4 needs T5 earlier in the batch"))
+        (is (zero? (:exit (run-cli "depend" "--root" root "T4" "--off" "T5"))))
         (is (= ["T1" "T2" "T3"] (:items (json/parse-string (:out (draft "--items" "T1-T3" "--json")) true))))
         (with-redefs [worker/run (fn [{:keys [id items index]} _]
                                    (swap! calls conj (nth items index))
@@ -577,7 +584,9 @@
                       ;; Exercise stdin and the final-message file without starting Codex.
                       (is (= "--json" (nth args 7)))
                       (process opts "bb" "-e" "(spit (first *command-line-args*) (slurp *in*))
-                                               (println (second *command-line-args*))"
+                                               (println \"plain text warning {\")
+                                               (println (second *command-line-args*))
+                                               (println \"[unfinished\")"
                                (nth args 6) (json/generate-string {:type "thread.started" :thread_id thread})))]
         (is (= message (worker/run {:agent "codex" :repo config/*cwd* :reasoning "high"
                                     :on-session #(reset! session %)} message)))

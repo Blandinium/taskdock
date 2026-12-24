@@ -641,6 +641,17 @@
            (filter #(= (norm-title title) (norm-title (:title %))))
            (mapv #(select-keys % [:id :title :status]))))))
 
+(defn- text-clause
+  "JQL text search for all words of s. Inside its quotes `text ~` has a query syntax of its own,
+  where a stray bracket, quote or colon fails the search with HTTP 400 and escapes are not
+  reliable. Jira does not index those characters, so drop them. Lower case keeps AND, OR and
+  NOT plain words."
+  [s]
+  (let [words (norm-title (str/replace (str s) #"[-+&|!(){}\[\]^\"~*?\\/:;<>=]" " "))]
+    (when-not (re-find #"[\p{L}\p{N}]" words)
+      (u/fail! u/exit-error (str "Jira cannot search for punctuation only: " s)))
+    (str "text ~ " (jql-str words))))
+
 (defn- plan-create [cfg c {:keys [project type parent priority assignee links title components]
                            :as req}]
   (let [types (issue-types cfg c project)
@@ -903,7 +914,7 @@
      :show (fn [ref] (show-issue cfg @c ref))
      :statuses (fn [] (issue-statuses cfg @c))
      :find (fn [text project open?]
-             (search* cfg @c (str "text ~ " (jql-str text)
+             (search* cfg @c (str (text-clause text)
                                   (when project (str " AND project = " (jql-str project)))
                                   (when open? " AND statusCategory != Done")
                                   " ORDER BY updated DESC")))

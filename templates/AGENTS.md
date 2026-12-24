@@ -201,6 +201,8 @@ to filter to `opened`, `merged` or `closed`.
 `taskdock mr show REF` shows a merge request's branches, checks, approvals and mergeability.
 Use `taskdock mr show --brief REF...` for one line per ref and a count of unmerged requests.
 Use `-` for stdin. Check the error rows if it exits 1.
+`taskdock mr diff REF` shows the head SHA and the diff; `--stat` lists only files and line counts.
+To re-review, use `--since-review` (changes since your last review or note) or `--since SHA`.
 `taskdock mr threads REF [--unresolved]` shows review threads, with the thread ids that `reply`
 and `resolve` take. Both only read. Use `taskdock mr checks REF [--failed] [--log JOB] [--tail N]`
 in place of `gh pr checks` or `glab ci trace`. It lists checks and their URLs. Use `--failed`
@@ -214,7 +216,8 @@ on timeout. "No checks yet" counts as pending. Use it in place of `gh pr checks 
 `taskdock mr draft VERB ...` reads the live merge request and prints the draft and its gate;
 `taskdock mr VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
 requests the item names (`link` them first); `mr open --item` records the new one in
-`Related` and `Produced MRs`. Use `link ITEM --produced-mr REF` for an existing MR the
+`Related` and `Produced MRs`. If it warns that it used only `Related`, record every MR the item
+produced with `link ITEM --produced-mr REF,REF`. Use the same command for an existing MR the
 item produced. Once recorded, only produced MRs count in the `mrs` completion summary.
 
 ```sh
@@ -333,12 +336,12 @@ taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
 taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T | --result-file F)
 taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID
 taskdock release ID [--note T | --note-file F]
-taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
+taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
 taskdock edit ID [--title T] [--prompt-file F] [--needs T]... [--done T]...
 taskdock resource ID [--add R]... [--remove R]...
 taskdock depend ID --on IDS | --off IDS
-taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
+taskdock link ID [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]...
 taskdock move draft ID --to WORKSPACE    taskdock move ID --to WORKSPACE
 taskdock ticket statuses [--workspace NAME] [--json]
 taskdock ticket find TEXT... [--project P] [--state open|all] [--limit N] [--json]
@@ -351,6 +354,7 @@ taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened
 taskdock mr show REF    taskdock mr show --brief REF...
 taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
 taskdock mr checks REF [--failed] [--log JOB] [--tail N]
+taskdock mr diff REF [--stat] [--file PATH]... [--since SHA | --since-review]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F

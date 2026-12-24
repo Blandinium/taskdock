@@ -60,11 +60,12 @@
       [srv (constantly [200 {:issues []}])]
       (doseq [deployment [:cloud :datacenter]]
         (let [root (workspace srv {:adapter :jira :deployment deployment :create {:project "IN"}})
-              r (run-cli "ticket" "find" "a\"b" "--root" root "--state" "open")]
+              r (run-cli "ticket" "find" "[Export] a\"b: NOT (v1.2" "--root" root "--state" "open")]
           (is (zero? (:exit r)) (:err r))
           (is (= "No matching tickets." (str/trim (:out r))))
-          (is (= "text ~ \"a\\\"b\" AND project = \"IN\" AND statusCategory != Done ORDER BY updated DESC"
-                 (get-in (last @(:requests srv)) [:json :jql]))))))))
+          (is (= "text ~ \"export a b not v1.2\" AND project = \"IN\" AND statusCategory != Done ORDER BY updated DESC"
+                 (get-in (last @(:requests srv)) [:json :jql])))
+          (is (str/includes? (:err (run-cli "ticket" "find" "(" "--root" root)) "punctuation only")))))))
 
 (deftest find-gitlab-includes-other-authors-and-checks-flags-before-search
   (tu/with-isolated-config

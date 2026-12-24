@@ -23,6 +23,22 @@
   ;; Only runner-generated messages may cross the process boundary into run state.
   (u/fail! u/exit-error message {::failure message}))
 
+(defn- codex-session!
+  "Read all of Codex's stdout and save the session ID. The answer comes from the -o file, so
+  a line that is not JSON must never stop a running worker."
+  [proc {:keys [on-session]}]
+  (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
+    (reduce (fn [recorded? line]
+              ;; Once the ID is saved, only drain: a full pipe would block Codex.
+              (or recorded?
+                  (let [event (try (json/parse-string line true) (catch Exception _ nil))
+                        id (when (and (map? event) (= "thread.started" (:type event))) (:thread_id event))]
+                    (when (and on-session (string? id)
+                               (re-matches #"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}" id))
+                      (on-session id)
+                      true))))
+            false (line-seq reader))))
+
 (defn- events [proc batch step]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
@@ -31,13 +47,8 @@
       (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
         (reduce (fn [state event]
                   (when (and (:on-session batch) (not @recorded))
-                    (let [codex? (= "codex" (:agent batch))
-                          id (if codex?
-                               (when (= "thread.started" (:type event)) (:thread_id event))
-                               (or (:sessionID event) (get-in event [:part :sessionID])))
-                          pattern (if codex? #"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
-                                      #"ses_[A-Za-z0-9]{8,64}")]
-                      (when (and (string? id) (re-matches pattern id))
+                    (let [id (or (:sessionID event) (get-in event [:part :sessionID]))]
+                      (when (and (string? id) (re-matches #"ses_[A-Za-z0-9]{8,64}" id))
                         ((:on-session batch) id)
                         (vreset! recorded true))))
                   (step state event)) nil (json/parsed-seq reader true)))
@@ -52,10 +63,14 @@
                          (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                          ["-o" (str out) "--json" "-"])
             proc (apply p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} args)
-            result (events proc batch (constantly nil))
+            _ (try (codex-session! proc batch)
+                   ;; Without a reader or a checkpoint the run cannot continue. Do not
+                   ;; leave Codex running behind it.
+                   (catch Exception _
+                     (p/destroy-tree proc)
+                     (failure! "could not read codex output or save its session")))
             exit (:exit @proc)]
         (when-not (zero? exit) (failure! (str "codex exec failed with exit " exit)))
-        (when (:failure result) (failure! (:failure result)))
         (str/trim (fsx/read-text out)))
       (finally (fsx/delete! out)))))
 

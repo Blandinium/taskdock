@@ -51,7 +51,7 @@
 
 (def batch-spec
   {:items (many "ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts")
-   :where (many "select matching open items (NAME=VALUE) by priority (high, normal, low) then numeric ID; repeatable; skip deferred items")
+   :where (many "select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items")
    :branch (s "required current Git branch in the checkout")
    :grant (many "required: commit or commit,push (push to origin after verification)")
    :no-mr (b "never open a merge request (already the default)")

@@ -127,19 +127,26 @@
                    pageInfo { hasNextPage endCursor }
                  }
                }"
-        page (fn [cursor]
-               (let [data (graphql! c query {:owner owner :repo project :q q :after cursor})]
-                 (when-not (:repository data)
-                   (u/fail! u/exit-error (str "repository not found: " repo)))
-                 (or (:search data) (u/fail! u/exit-error "GitHub pull request search failed"))))
-        initial (page nil)]
-    (when (> (:issueCount initial) 1000)
-      (u/fail! u/exit-error "GitHub search exceeds 1000 results; narrow the search"))
-    (vec (for [pr (collect-pages initial page)
-               :let [path (get-in pr [:repository :nameWithOwner])]
-               :when (and (= repo (str/lower-case path))
-                          (or (nil? source) (= source (:headRefName pr))))]
-           (pr-row path pr)))))
+        fetch (fn [cursor]
+                (let [data (graphql! c query {:owner owner :repo project :q q :after cursor})]
+                  (when-not (:repository data)
+                    (u/fail! u/exit-error (str "repository not found: " repo)))
+                  (when-not (:search data)
+                    (u/fail! u/exit-error "GitHub pull request search failed"))
+                  data))
+        {initial :search {current :nameWithOwner} :repository} (fetch nil)]
+    (if (not= (str/lower-case repo) (str/lower-case current))
+      ;; The lookup follows a rename or transfer, but the search does not: search again
+      ;; under the current name.
+      (by-text c current source state search)
+      (do
+        (when (> (:issueCount initial) 1000)
+          (u/fail! u/exit-error "GitHub search exceeds 1000 results; narrow the search"))
+        (vec (for [pr (collect-pages initial (comp :search fetch))
+                   :let [path (get-in pr [:repository :nameWithOwner])]
+                   :when (and (= (str/lower-case repo) (str/lower-case path))
+                              (or (nil? source) (= source (:headRefName pr))))]
+               (pr-row path pr)))))))
 
 (defn- by-branch
   "Read PRs by head branch, including PRs from forks with that branch name."

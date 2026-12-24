@@ -770,10 +770,9 @@
   (let [notes (remove :system notes)
         resolvable (filter :resolvable notes)
         root (first resolvable)]
-    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)
-                           ;; GitLab can move a line comment to the latest diff.
-                           :sha (or (get-in n [:original_position :head_sha])
-                                    (get-in n [:position :head_sha]))}) notes)
+    ;; No :sha, even for line comments: GitLab moves their position to the latest diff, so
+    ;; its head can be newer than the one the author saw. See version-at.
+    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)}) notes)
      :resolved (and root (every? :resolved resolvable))
      :resolved-by (get-in root [:resolved_by :id])
      :resolved-at (:resolved_at root)}))
@@ -783,8 +782,8 @@
     (map review-discussion (tg/paged c (str path "/discussions") {}))))
 
 (defn- version-at [c path sha since]
-  ;; A plain note has no position. Use the latest published diff version
-  ;; before the note only if the history reaches the current head.
+  ;; Notes do not say which head they were written on. Use the latest published diff
+  ;; version before the note only if the history reaches the current head.
   (let [versions (tg/paged c (str path "/versions") {})]
     (when (every? :created_at versions)
       (let [by-time (group-by #(java.time.Instant/parse (:created_at %)) versions)

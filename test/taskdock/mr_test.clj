@@ -230,7 +230,7 @@
              (let [{:keys [after repo]} (:variables json)
                    pr {:number 4 :title "Update docs" :state "CLOSED" :headRefName "fix"
                        :baseRefName "main" :repository {:nameWithOwner "Owner/Repo"}}]
-               [200 {:data {:repository (when (= repo "repo") (:repository pr))
+               [200 {:data {:repository (when (#{"repo" "old-name"} (str/lower-case repo)) (:repository pr))
                             :search {:issueCount 2
                                      :nodes [(if after pr (assoc pr :number 3 :headRefName "fix-more"))]
                                      :pageInfo {:hasNextPage (nil? after) :endCursor "next"}}}}]))]
@@ -246,6 +246,9 @@
           (is (= 0 exit))
           (is (= "searched: owner/repo" err))
           (is (= ["Owner/Repo/pull/3" "Owner/Repo/pull/4"] (mapv :ref (json/parse-string out true)))))
+        ;; GitHub finds a renamed repository by its old name, but the search needs the new one.
+        (is (str/includes? (:out (cli "--search" "retry" "--repo" "owner/old-name")) "Owner/Repo/pull/4"))
+        (is (str/includes? (get-in (last @(:requests srv)) [:json :variables :q]) "repo:Owner/Repo "))
         (let [{:keys [exit out err]} (cli "--search" "retry" "--repo" "owner/missing,owner/repo")]
           (is (= 1 exit))
           (is (str/includes? err "owner/missing: repository not found"))
@@ -443,7 +446,9 @@
                 (cond
                   (str/ends-with? uri "/user") [200 gitlab-viewer]
                   (str/ends-with? uri "/discussions")
-                  [200 [{:notes [{:author gitlab-viewer :created_at date}
+                  [200 [{:notes [{:author gitlab-viewer :created_at date :type "DiffNote"
+                                  ;; GitLab moved this line comment to the newest diff.
+                                  :position {:head_sha merge-head}}
                                  {:author gitlab-viewer :system true :created_at "2026-12-13T00:00:00Z"}]}]]
                   (str/ends-with? uri "/versions")
                   [200 [{:head_commit_sha merge-head :created_at (if (:plain @state) date "2026-12-12T00:00:00Z")}
@@ -2033,6 +2038,32 @@
             (when item
               (is (str/includes? (:out (cli "show" item)) "**Related:** group/project!12")))
             (is (= 1 (count (filter remote-write? @(:requests srv)))))))))))
+
+(deftest mr-open-keeps-earlier-mrs-of-an-older-item
+  (doseq [[adapter repo ref earlier]
+          [[:gitlab "group/project" "group/project!12" "group/project!3"]
+           [:github "owner/repo" "owner/repo/pull/12" "owner/repo/pull/3"]]]
+    (tu/with-isolated-config
+      (tu/with-fake-server [srv (partial field-server adapter (atom nil))]
+        (let [cfg (case adapter
+                    :gitlab {:base-url (:url srv)}
+                    :github {:base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+              root (tu/make-ws {:config {:git-host (assoc cfg :adapter adapter)
+                                         :gates {:grantable [:open-mr]}}})
+              item (tu/add! root "Older export")
+              path (str (fs/path root "open" (str item ".md")))
+              cli #(apply run-cli "--root" root "--by" "alice" %&)]
+          ;; Before `Produced MRs` existed, `mr open` recorded its MR only in Related.
+          (spit path (str/replace (slurp path) "**Related:** -" (str "**Related:** " earlier)))
+          (is (zero? (:exit (cli "claim" item))))
+          (is (zero? (:exit (cli "grant" item "open-mr" "--note" "approved"))))
+          (let [r (cli "mr" "open" "--repo" repo "--source" "export" "--title" "Export"
+                       "--text" "Description" "--draft" "--item" item)]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:err r) (str "already mentions " earlier))))
+          (is (= {:related [earlier ref] :produced-mrs nil}
+                 (select-keys (json/parse-string (:out (cli "show" item "--json")) true)
+                              [:related :produced-mrs]))))))))
 
 (deftest mr-open-and-edit
   (doseq [[adapter repo ref]

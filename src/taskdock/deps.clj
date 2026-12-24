@@ -149,6 +149,16 @@
   [items lookup now]
   (claim-order (filter #(ready? % lookup now) items)))
 
+(defn run-order
+  "Order a sequential batch: repeatedly take the first item in claim order whose waits are
+  met, counting the items already taken as finished. Items that can never become ready
+  (a wait outside the batch, or a cycle) come last, for the caller to refuse."
+  [items lookup]
+  (loop [remaining (claim-order items), taken #{}, ordered []]
+    (if-let [it (first (filter (fn [it] (every? #(taken (:id %)) (unmet-waits it lookup))) remaining))]
+      (recur (remove #(= (:id it) (:id %)) remaining) (conj taken (:id it)) (conj ordered it))
+      (into ordered remaining))))
+
 (defn skip-reason
   "Why the filters leave this item out, or nil. opts: {:skip #{ids} :skip-versions #{...}
   :where [[name value]...]}.
