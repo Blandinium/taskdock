@@ -91,9 +91,12 @@
         (is (err-text #(http/request! (http/client {:base "https://example.com"}) {:method :post})))
         (is (= 1 @calls)))))
   (testing "a redirect may follow an accepted write"
-    (tu/with-fake-server [srv (constantly [307 "" {"Location" "/other"}])]
+    (tu/with-fake-server [srv (constantly [307 "" {"Location" "/other?signed=1"}])]
       (let [c (http/client {:base (:url srv)})]
-        (is (str/includes? (err-text #(http/request! c {:method :post :path "/write"})) "HTTP 307"))
+        (let [err (err-text #(http/request! c {:method :post :path "/write"}))]
+          (is (str/includes? err "HTTP 307"))
+          (is (str/includes? err "moved to /other; update the ref"))
+          (is (not (str/includes? err "signed"))))
         (is (= ["/write"] (map :uri @(:requests srv))))))))
 
 ;; ------------------------------------------------------------- Jira
@@ -352,10 +355,10 @@
             :head_pipeline {:id 3 :sha "head" :web_url (str reported "pipelines/3")}}
         issue {:iid 1 :web_url (str reported "issues/1")}
         external "http://gitlab.example.com.ci.example.com/build/7"
+        same-host "http://gitlab.example.com:8080/job/8"
         checks (atom true)]
     ;; Stub the transport so the configured URL can use HTTPS without a local TLS server.
     (with-redefs [http/request!
-        same-host "http://gitlab.example.com:8080/job/8"
                   (fn [_ {:keys [path]}]
                     {:body (case path
                              "/merge_requests" [mr]

@@ -173,6 +173,14 @@
   [url]
   (first (str/split (str url) #"\?")))
 
+(defn- redirect-hint
+  "Say where a refused redirect points. Writes are never repeated at another address."
+  [{:keys [status headers]}]
+  (when (redirect-statuses status)
+    (str "the address has moved"
+         (when-let [location (get headers "location")] (str " to " (u/truncate (short-url location) 200)))
+         "; update the ref or :base-url")))
+
 (defn- error-detail
   "One line from an error body: the server's own message when it sends one (Jira
   `errorMessages`, Redmine and GitLab `errors`/`message`, GitHub `message`), else a snippet."
@@ -250,7 +258,7 @@
                 parsed (when (or error-hint (not omit-error-detail?))
                          (try (json/parse-string (str body) true) (catch Exception _ nil)))
                 detail (when-not omit-error-detail? (error-detail body parsed))
-                hint (when error-hint (error-hint status parsed))]
+                hint (or (when error-hint (error-hint status parsed)) (redirect-hint resp))]
             (u/fail! u/exit-error
                      (scrub c (str (:name c) ": " (str/upper-case (name method)) " " (short-url url)
                                    ": HTTP " status
