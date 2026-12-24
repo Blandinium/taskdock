@@ -48,6 +48,8 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `store.files` | the item store: states, atomic moves, new ids, rewrites |
 | `lock` | locks, all or nothing, waiting (with the fair queue) |
 | `repos` | repo resources: the snapshot of untracked files when a repo lock is taken, the reminder about changes when it is freed |
+| `batch` | `agent run`: sequential runs, one worker per item; claims, grants, pushes, checkpoints for `agent resume` |
+| `worker` | the noninteractive Codex and OpenCode CLIs that `batch` starts; returns the final answer |
 | `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
 | `session` | session files in the user state folder, keep-place queue times |
 | `workspaces` | the registry, ids that pick their workspace, cross-workspace lookups |
@@ -62,6 +64,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `tickets.adf` | Jira's rich text (ADF): Markdown to ADF and back (pure) |
 | `githost.read` | `mr find`, `mr show`, `mr threads`, `mr checks`, `mr wait`, `ticket mrs` |
 | `githost.write` | merge-request write commands: drafts, gates, the write, audit log, verify |
+| `githost.review` | who needs to act on a merge request, for `mrs`: activity since the last note or review (pure) |
 | `githost.diff` | line coordinates in a unified diff, for line comments |
 | `githost.{gitlab,github}` | merge-request adapters: reads and writes |
 | `writes` | shared by ticket and MR writes: text input, item grants, gate checks, audit |

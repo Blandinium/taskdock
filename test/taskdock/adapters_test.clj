@@ -428,6 +428,7 @@
                  "2" [200 [{:path_with_namespace "group/sub/widget"}
                            {:path_with_namespace "group-other/widget"}
                            {:path_with_namespace "group/new"}]])
+               [:get "/api/v4/groups/group/projects"] [200 [{:path_with_namespace "group/sub/widget"}]]
                [:get "/api/v4/projects/group%2Fsub%2Fwidget/merge_requests/12"] [200 {:iid 12}]
                [:get "/api/v4/projects/group%2Fnew/merge_requests/12"] [200 {:iid 12}]
                [404 {}])))]
@@ -450,6 +451,39 @@
       (is (= full (:ref ((:mr-info (githost/adapter (assoc cfg :project-namespace "group"))) "widget!12"))))
       (is (nil? ((:ref-key host) "new!12")) "live discovery never changes offline keys")
       (is (every? #(= :get (:method %)) @(:requests srv))))))
+
+(deftest gitlab-project-search-scope
+  (tu/with-fake-server
+    [srv (fn [{:keys [uri query]}]
+           (let [{:strs [page include_subgroups]} (tu/query-params query)]
+             (case uri
+               ;; Endless matches, as on gitlab.com. Page 1 already has one with the right slug.
+               "/api/v4/projects" [200 [{:path_with_namespace "other/widget"}]
+                                   {"X-Next-Page" (str (inc (parse-long page)))}]
+               "/api/v4/groups/group%2Fsub/projects"
+               [200 (if (= "true" include_subgroups) [{:path_with_namespace "group/sub/deep/widget"}] [])]
+               "/api/v4/users/alice/projects" [200 [{:path_with_namespace "alice/widget"}]]
+               "/api/v4/groups/broken/projects" [500 {}]
+               ("/api/v4/projects/group%2Fsub%2Fdeep%2Fwidget/merge_requests/12"
+                "/api/v4/projects/alice%2Fwidget/merge_requests/12") [200 {:iid 12}]
+               [404 {}])))]
+    (let [lookup (fn [namespace]
+                   (reset! (:requests srv) [])
+                   ((:mr-info (githost/adapter {:adapter :gitlab :base-url (:url srv)
+                                                :project-namespace namespace}))
+                    "widget!12"))
+          searched-all? #(some (fn [r] (= "/api/v4/projects" (:uri r))) @(:requests srv))]
+      (is (= "group/sub/deep/widget!12" (:ref (lookup "group/sub"))))
+      (is (not (searched-all?)))
+      (is (= "alice/widget!12" (:ref (lookup "alice"))) "a user namespace")
+      (is (not (searched-all?)))
+      (is (str/includes? (:error (lookup "missing")) "unknown project widget"))
+      (is (not (searched-all?)))
+      (is (str/includes? (err-text #(lookup "broken")) "HTTP 500"))
+      (let [{:keys [error]} (lookup nil)]
+        (is (str/includes? error "too many GitLab projects match widget"))
+        (is (str/includes? error ":project-namespace"))
+        (is (= 5 (count @(:requests srv))))))))
 
 (deftest query-text-forms
   (is (= {"project_id" "p" "status_id" "open"} (tickets/query-map "project_id=p&status_id=open")))

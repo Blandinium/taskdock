@@ -38,11 +38,31 @@
   (let [{:keys [project num]} (parse-ref cfg ref)]
     (when project (str project "!" num))))
 
+(def ^:private project-search-pages
+  "Pages of 100 projects to read for one short name. gitlab.com has thousands of public
+  matches for a common name, read one page after another."
+  5)
+
+(defn- find-projects
+  "Projects that match slug, from the configured namespace only when there is one. That is
+  usually a group, but it can also be a user, which GitLab serves from another endpoint."
+  [c namespace slug]
+  (let [search #(tg/paged c %1 (merge {:search slug :simple true} %2) {:max-pages project-search-pages})
+        search-in (fn [path params]
+                    (try (search path params)
+                         (catch Exception e (when-not (http/not-found? e) (throw e)))))]
+    (if namespace
+      (or (search-in (str "/groups/" (http/enc namespace) "/projects")
+                     {:include_subgroups true :with_shared false})
+          (when-not (str/includes? namespace "/")
+            (search-in (str "/users/" (http/enc namespace) "/projects") {})))
+      (search "/projects" {}))))
+
 (defn- search-project
-  "GitLab searches names and descriptions too. Check the last path component on every page
+  "GitLab searches names and descriptions too. Check the last path component of every match
   before deciding that a visible project is unique."
   [c {:keys [project-namespace]} slug]
-  (let [projects (tg/paged c "/projects" {:search slug :simple true})
+  (let [projects (find-projects c project-namespace slug)
         paths (into (sorted-set)
                     (for [{:keys [path_with_namespace]} projects
                           :when (and (string? path_with_namespace)
@@ -51,13 +71,17 @@
                                      (or (nil? project-namespace)
                                          (str/starts-with? path_with_namespace (str project-namespace "/"))))]
                       path_with_namespace))]
-    (case (count paths)
-      0 {:error (str "unknown project " slug ": no visible GitLab project with that exact slug"
-                     (when project-namespace (str " under " project-namespace))
-                     ". Give the full ref or set :git-host :project-aliases")}
-      1 {:project (first paths)}
-      {:error (str "ambiguous GitLab project " slug ": " (str/join ", " paths)
-                   ". Give the full ref or set :git-host :project-aliases")})))
+    (if (:truncated? (meta projects))
+      ;; A project on a page we did not read could have the same slug.
+      {:error (str "too many GitLab projects match " slug " to find it by its short name. Give the full ref or set "
+                   ":git-host :project-aliases" (when-not project-namespace " or :project-namespace"))}
+      (case (count paths)
+        0 {:error (str "unknown project " slug ": no visible GitLab project with that exact slug"
+                       (when project-namespace (str " under " project-namespace))
+                       ". Give the full ref or set :git-host :project-aliases")}
+        1 {:project (first paths)}
+        {:error (str "ambiguous GitLab project " slug ": " (str/join ", " paths)
+                     ". Give the full ref or set :git-host :project-aliases")}))))
 
 (defn- resolve-ref
   "Look up unconfigured short names only when the caller provides a live search."

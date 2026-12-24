@@ -2090,7 +2090,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:base-url` | the server; GitHub: only for GitHub Enterprise |
 | `:token-file`, `:token-env`, `:token-cmd` | the token, as for `:tickets` |
 | `:project-aliases` | GitLab short names pinned to projects, e.g. `{"server" "group/server"}`. Aliases take precedence over search. |
-| `:project-namespace` | Optional GitLab namespace, e.g. `"example-group"`. Limit short MR ref searches to this group and its subgroups. |
+| `:project-namespace` | Optional GitLab namespace, e.g. `"example-group"`. Limit short MR ref searches to this group and its subgroups, or to this user's projects. |
 
 **`:gates`.** Leave it empty for the built-in lists, which the workspace `AGENTS.md` prints in
 full. Each key replaces one list:
@@ -2470,9 +2470,12 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 ```
 
 - GitLab needs `:base-url`. Full refs, URLs and configured aliases skip project search.
-  For an unknown short ref such as `'widget!123'`, taskdock searches visible GitLab projects
-  across all pages. Exactly one project must have the slug `widget` (case-sensitive) under
-  the optional `:project-namespace`. If several match, the error lists their full paths.
+  For an unknown short ref such as `'widget!123'`, taskdock searches the projects of the
+  optional `:project-namespace`, or all visible GitLab projects without it. Exactly one
+  must have the slug `widget` (case-sensitive). If several match, the error lists their full
+  paths. GitLab also matches names and descriptions. When it finds more than 500 projects,
+  taskdock stops and asks for the full ref. On a large server such as gitlab.com, set
+  `:project-namespace`.
   Run `taskdock mr show 'widget!123'` and check the `Ref` line. You can use
   `'example-group/widget!123'` directly or pin the name with
   `:project-aliases {"widget" "example-group/widget"}`. A draft and a later write each

@@ -48,13 +48,17 @@
     url))
 
 (defn paged
-  "Every element of a GitLab list endpoint, following X-Next-Page. Accepts extra request options."
-  [c path params & [opts]]
+  "Every element of a GitLab list endpoint, following X-Next-Page. Accepts extra request options.
+  With :max-pages, stop there; the metadata then says :truncated? when there was more."
+  [c path params & [{:keys [max-pages] :as opts}]]
   (loop [page 1 acc []]
-    (let [r (http/request! c (assoc opts :path path :query (merge params {"per_page" 100 "page" page})))
+    (let [r (http/request! c (assoc (dissoc opts :max-pages) :path path :query (merge params {"per_page" 100 "page" page})))
           acc (into acc (:body r))
           nxt (some-> (get-in r [:headers "x-next-page"]) str/trim not-empty parse-long)]
-      (if nxt (recur nxt acc) acc))))
+      (cond
+        (nil? nxt) acc
+        (= page max-pages) (with-meta acc {:truncated? true})
+        :else (recur nxt acc)))))
 
 (defn parse-ref
   "`group/sub/project#12` (or `#12` with default-project) -> {:project :num}, else nil."
