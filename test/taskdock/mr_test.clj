@@ -7,10 +7,24 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.githost.gitlab :as gitlab]
             [taskdock.githost.read :as mr-read]
+            [taskdock.githost.write :as mr-write]
             [taskdock.http :as http]
             [taskdock.test-util :as tu :refer [run-cli]]))
 
 (def ^:private date "2026-12-11T12:00:00Z")
+
+(deftest mr-url-hosts
+  (doseq [[ref live same?] [["https://git.example.com/a" "https://git.example.com:443/a" true]
+                            ["https://GIT.example.com:443/a" "https://git.example.com/a" true]
+                            ["http://git.example.com/a" "https://git.example.com/a" true]
+                            ["https://git.example.com/a" "https://git.example.com:8443/a" true]
+                            ["https://git.example.com:8443/a" "https://git.example.com:8443/a" true]
+                            ["https://git.example.com:9000/a" "https://git.example.com:8443/a" false]
+                            ["https://git.example.com:8443/a" "https://git.example.com/a" false]
+                            ["https://git.example.com.other.example/a" "https://git.example.com/a" false]
+                            ["https://git.example.com@other.example/a" "https://git.example.com/a" false]
+                            ["group/app!1" "https://git.example.com/a" true]]]
+    (is (= same? (boolean (#'mr-write/same-host? ref live))) (str ref " " live))))
 
 (deftest gitlab-checks
   (tu/with-isolated-config

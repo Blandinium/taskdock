@@ -355,6 +355,7 @@
         checks (atom true)]
     ;; Stub the transport so the configured URL can use HTTPS without a local TLS server.
     (with-redefs [http/request!
+        same-host "http://gitlab.example.com:8080/job/8"
                   (fn [_ {:keys [path]}]
                     {:body (case path
                              "/merge_requests" [mr]
@@ -363,7 +364,7 @@
                              "/projects/group%2Fapp/pipelines/3/jobs"
                              (when @checks [{:id 4 :web_url (str reported "jobs/4?file=a%2Fb#L5")}])
                              "/projects/group%2Fapp/repository/commits/head/statuses"
-                             (when @checks [{:id 7 :target_url external}])
+                             (when @checks [{:id 7 :target_url external} {:id 8 :target_url same-host}])
                              "/issues" [issue]
                              "/projects/group%2Fapp/issues/1" issue
                              "/projects/group%2Fapp/issues/1/notes" []
@@ -375,7 +376,7 @@
         (is (= url (:url ((:mr-show h) ref))))
         (is (= url (:url (first ((:my-open-mrs h))))))
         (is (= url (:url ((:apply-write h) {:op :edit :ref ref :fields {:title "Fix"}}))))
-        (is (= [(str public "jobs/4?file=a%2Fb#L5") external] (mapv :url ((:mr-checks h) ref))))
+        (is (= [(str public "jobs/4?file=a%2Fb#L5") external same-host] (mapv :url ((:mr-checks h) ref))))
         (reset! checks false)
         (is (= [(str public "pipelines/3")] (mapv :url ((:mr-checks h) ref)))))
       (let [ref "group/app#1"

@@ -25,20 +25,23 @@
   [threads thread]
   (some #(when (= thread (str (:id %))) %) threads))
 
-(defn- url-authority
-  "Extract the host and port of a web ref, ignoring case."
+(defn- url-host-port
+  "The [host port] of a web ref, ignoring case. The port is nil when it is the scheme's default."
   [ref]
-  (when (re-find #"^https?://" (str ref))
-    (try
-      (some-> (URI. ref) .getAuthority str/lower-case)
-      (catch java.net.URISyntaxException _ nil))))
+  (when-let [[_ scheme] (re-find #"^(https?)://" (str ref))]
+    (when-let [authority (try (some-> (URI. ref) .getAuthority str/lower-case)
+                              (catch java.net.URISyntaxException _ nil))]
+      (let [[_ host port] (re-matches #"(.*?)(?::(\d*))?" authority)]
+        [host (when-not (contains? #{nil "" ({"http" "80" "https" "443"} scheme)} port) port)]))))
 
 (defn- same-host?
-  "Shorthand uses the configured host; full URLs must name the live MR's host."
+  "Shorthand uses the configured host; full URLs must name the live MR's host. The live URL
+  has the configured port, which can be for the API only, so a browser URL may omit it."
   [ref live-url]
   (or (not (re-find #"^https?://" ref))
-      (when-let [authority (url-authority live-url)]
-        (= authority (url-authority ref)))))
+      (when-let [[live-host live-port] (url-host-port live-url)]
+        (let [[host port] (url-host-port ref)]
+          (and (= live-host host) (or (nil? port) (= live-port port)))))))
 
 (defn- username-set [names]
   (into #{} (map str/lower-case) names))

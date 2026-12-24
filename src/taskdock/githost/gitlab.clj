@@ -290,7 +290,8 @@
                              jobs)
                        (for [{:keys [id name status target_url]} statuses
                              :when (not (job-ids id))]
-                         {:id (str id) :name name :state status :url (tg/web-url c target_url)}))]
+                         ;; Another service's own link, which can share GitLab's host name.
+                         {:id (str id) :name name :state status :url target_url}))]
         (if (and pipeline (empty? rows))
           [{:id (str "pipeline:" (:id pipeline)) :name "pipeline"
             :state (:status pipeline) :url (tg/web-url c (:web_url pipeline))}]
