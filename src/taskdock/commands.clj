@@ -132,7 +132,8 @@
 
 (defn check-field-value!
   "Exit 1 unless n may be set to v: not a built-in field, a name that fits the field line
-  syntax, a one-line value, and one of the defined :values if there are any."
+  syntax, a one-line value, and one of the defined :values if there are any. Priority has
+  built-in values, which a workspace's own :values replace."
   [ws n v]
   (when (item/reserved-field? n)
     (let [command (case (item/field-key n)
@@ -147,9 +148,8 @@
     (u/fail! u/exit-error (str "bad field name: " n)))
   (when (re-find #"[\r\n]" (str v))
     (u/fail! u/exit-error "a field value is one line"))
-  (doseq [allowed [(when (= "priority" (str/lower-case n)) (keys deps/priority-rank))
-                   (:values (field-def ws n))]
-          :when allowed]
+  (when-let [allowed (or (:values (field-def ws n))
+                         (when (= "priority" (str/lower-case n)) (keys deps/priority-rank)))]
     (when-not (some #(= (str/lower-case %) (str/lower-case (str/trim v))) allowed)
       (u/fail! u/exit-error (str n " must be one of: " (str/join ", " allowed))))))
 

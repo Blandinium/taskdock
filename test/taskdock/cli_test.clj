@@ -510,6 +510,15 @@
       (is (zero? (:exit (run-cli "unset" "--root" root low "priority"))))
       (is (= [low normal] (mapv :id (data "next" "-n" 2)))))))
 
+(deftest workspace-priority-values
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:fields [{:name "Priority" :required true :values ["P1" "P2"]}]}})
+          id (add! root "ticket" "--field" "Priority=P1")]
+      (is (zero? (:exit (run-cli "set" "--root" root id "priority" "P2"))))
+      (let [r (run-cli "set" "--root" root id "priority" "high")]
+        (is (= 1 (:exit r)))
+        (is (str/includes? (:err r) "must be one of: P1, P2"))))))
+
 (deftest status-sections
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})

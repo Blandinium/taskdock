@@ -551,6 +551,8 @@ the lowest id goes first.
 Use `taskdock set T30 priority high` to put a review ahead of older tickets. Each session
 reads the priority from the item's extra fields. Items without a priority count as normal.
 Use `taskdock set T30 priority normal` or `taskdock unset T30 priority` to reset it.
+If `:fields` defines its own `:values` for Priority, those replace the three built-in values.
+Any value other than high or low then sorts as normal.
 
 ### Resources
 
