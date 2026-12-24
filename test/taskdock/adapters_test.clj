@@ -278,6 +278,7 @@
                                   (= "/api/v4/projects/grp%2Fserver/merge_requests/12" (:uri r))
                                   [200 {:iid 12 :state "merged" :merged_at "2026-12-05T09:00:00Z" :title "Fix" :draft false
                                         :references {:full "grp/server!12"} :web_url "u"}]
+                                  (= "/api/v4/projects" (:uri r)) [200 []]
                                   :else [404 {:message "404 Not found"}])))]
     (let [cfg {:adapter :gitlab :base-url (:url srv) :token-file (token-file "gl-tok")
                :project-aliases {"server" "grp/server"}}
@@ -291,6 +292,41 @@
       (is (= "grp/server!12" ((:ref-key h) (str (:url srv) "/grp/server/-/merge_requests/12"))))
       (is (= "grp/server!12" ((:ref-key h) "server!12")))
       (is (str/includes? (:error ((:mr-info h) "nope!3")) "unknown project nope")))))
+
+(deftest gitlab-project-search
+  (tu/with-fake-server
+    [srv (fn [{:keys [method uri query]}]
+           (let [{:strs [search page]} (tu/query-params query)]
+             (case [method uri]
+               [:get "/api/v4/projects"]
+               (case page
+                 "1" [200 [{:name search :path_with_namespace "group/widget-docs"}
+                           {:path_with_namespace "group/sub/widget"}] {"X-Next-Page" "2"}]
+                 "2" [200 [{:path_with_namespace "group/sub/widget"}
+                           {:path_with_namespace "group-other/widget"}
+                           {:path_with_namespace "group/new"}]])
+               [:get "/api/v4/projects/group%2Fsub%2Fwidget/merge_requests/12"] [200 {:iid 12}]
+               [:get "/api/v4/projects/group%2Fnew/merge_requests/12"] [200 {:iid 12}]
+               [404 {}])))]
+    (let [cfg {:adapter :gitlab :base-url (:url srv)}
+          host (githost/adapter cfg)
+          lookup (:mr-info host)
+          full "group/sub/widget!12"
+          url (str (:url srv) "/group/sub/widget/-/merge_requests/12")
+          alias (githost/adapter (assoc cfg :project-aliases {"widget" "group/new"}))]
+      (is (nil? ((:ref-key host) "widget!12")))
+      (is (empty? @(:requests srv)))
+      (is (= full (:ref (lookup full)) (:ref (lookup url))))
+      (is (= "group/new!12" (:ref ((:mr-info alias) "widget!12"))))
+      (is (not-any? #(= "/api/v4/projects" (:uri %)) @(:requests srv)))
+      (is (str/includes? (:error (lookup "widget!12")) "group-other/widget, group/sub/widget"))
+      (is (= ["widget" "widget"]
+             (mapv #(get (tu/query-params (:query %)) "search") (drop 3 @(:requests srv)))))
+      (is (str/includes? (:error (lookup "docs!12")) "unknown project docs"))
+      (is (= "group/new!12" (:ref (lookup "new!12"))))
+      (is (= full (:ref ((:mr-info (githost/adapter (assoc cfg :project-namespace "group"))) "widget!12"))))
+      (is (nil? ((:ref-key host) "new!12")) "live discovery never changes offline keys")
+      (is (every? #(= :get (:method %)) @(:requests srv))))))
 
 (deftest query-text-forms
   (is (= {"project_id" "p" "status_id" "open"} (tickets/query-map "project_id=p&status_id=open")))

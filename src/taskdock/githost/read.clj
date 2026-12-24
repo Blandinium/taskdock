@@ -144,9 +144,10 @@
 (defn show
   "Show one merge request and its review and merge status."
   [ctx]
-  (let [{:keys [title state source target author assignees reviewers
+  (let [[ref adapter] (target! ctx)
+        {:keys [title state source target author assignees reviewers
                 checks approvals mergeability url description]
-         :as mr} (fetch! ctx :mr-show)
+         :as mr} (lookup! adapter :mr-show ref)
         sha (get-in (meta mr) [:merge :sha])
         reviewer-names (for [{:keys [username state]} reviewers]
                          (str username " (" (name state) ")"))
@@ -157,7 +158,8 @@
                ["Approvals" (str (display (:given approvals)) " / " (display (:required approvals)))]
                ["Mergeability" mergeability] ["URL" url]]]
     {:data (assoc mr :sha sha)
-     :text (str (str/join "\n" (map (fn [[label value]] (str label ": " (display value))) lines))
+     :text (str (when (= :gitlab (:kind adapter)) (str "Ref: " (display (:ref mr)) "\n"))
+                (str/join "\n" (map (fn [[label value]] (str label ": " (display value))) lines))
                 (when (seq description) (str "\n\n" description)))}))
 
 (defn- note-text [{:keys [author date text system]}]

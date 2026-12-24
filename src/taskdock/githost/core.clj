@@ -57,14 +57,21 @@
   [host-cfg s]
   (boolean (re-matches (ref-regex host-cfg) (str/trim (str s)))))
 
+(defn pin-ref!
+  "Expand a ref that relies on live search before storing it or planning a write.
+  Leave explicit refs and configured aliases alone."
+  [adapter ref offline?]
+  (if-let [pin (:pin-ref! adapter)] (pin ref offline?) ref))
+
 (def ^:private constructors
   {:gitlab 'taskdock.githost.gitlab/adapter
    :github 'taskdock.githost.github/adapter})
 
 (defn adapter
-  "The git-host adapter for host-cfg (`:git-host` of a workspace config), or nil for :none."
-  [host-cfg]
+  "The git-host adapter for host-cfg (`:git-host` of a workspace config), or nil for :none.
+  Offline ref checks need only the alias map, even if the server is not configured yet."
+  [host-cfg & [offline?]]
   (when-let [sym (get constructors (:adapter host-cfg))]
-    (when (and (= :gitlab (:adapter host-cfg)) (not (:base-url host-cfg)))
+    (when (and (not offline?) (= :gitlab (:adapter host-cfg)) (not (:base-url host-cfg)))
       (throw (ex-info ":git-host needs :base-url" {:taskdock/exit 1})))
     ((requiring-resolve sym) host-cfg)))

@@ -464,7 +464,8 @@ itself).
 `add` checks them before it takes an id, so a refused `add` makes no item. A ticket or
 merge-request ref must have the right form; with a ticket system or git host configured (and
 without `-q`), a ref that the server says does not exist stops `add`, and a ref that cannot be
-checked gets a warning and is kept. `--related-item` must name an item of this or a registered
+checked gets a warning and is kept. For a short GitLab MR ref without an alias, taskdock
+must first find a unique project. `--related-item` must name an item of this or a registered
 workspace. `--related` text is kept as given, commas included, with no check, but it cannot
 hold a double quote: taskdock puts text that holds a comma in double quotes
 (`Related: PROJ-1, "see thread, from Ann"`), so the line splits back into its entries.
@@ -2009,7 +2010,8 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:adapter` | `:none` (default), `:gitlab` or `:github` |
 | `:base-url` | the server; GitHub: only for GitHub Enterprise |
 | `:token-file`, `:token-env`, `:token-cmd` | the token, as for `:tickets` |
-| `:project-aliases` | GitLab: short names for projects, `{"server" "group/server"}`, so items can say `server!123` |
+| `:project-aliases` | GitLab short names pinned to projects, e.g. `{"server" "group/server"}`. Aliases take precedence over search. |
+| `:project-namespace` | Optional GitLab namespace, e.g. `"example-group"`. Limit short MR ref searches to this group and its subgroups. |
 
 **`:gates`.** Leave it empty for the built-in lists, which the workspace `AGENTS.md` prints in
 full. Each key replaces one list:
@@ -2092,19 +2094,20 @@ link ID --ticket REF --mr REF` adds them there; `--related-item ID` and `--relat
 item ids and free text). The prompt is not searched: it often mentions
 tickets only as background. `link` checks that each ref has the right form, and asks the
 server: a ref it does not know exits 1; a ref it cannot check (server down, no rights) is kept,
-with a warning. With `-q` it asks no server.
+with a warning. For GitLab, `add --mr` and `link --mr` save discovered refs in full and refuse
+unresolved names. With `-q` they ask no server, so give a full ref or a configured alias.
 
 | System | Ticket refs | Merge request refs |
 |---|---|---|
 | Jira | `PROJ-123` | - |
 | Redmine | `#123` | - |
 | GitHub | `owner/repo#123`; `#123` in the repo `:repo` names | `owner/repo/pull/12`, a pull request URL |
-| GitLab | `group/project#12`, `group/sub/project#12`; `#12` in the project `:project` names | `group/project!12`, `server!12` (with `:project-aliases`), a merge request URL |
+| GitLab | `group/project#12`, `group/sub/project#12`; `#12` in the project `:project` names | `group/project!12`, `server!12` (alias or unique slug), a merge request URL |
 
 `ticket` commands and `add` and `link` with `--ticket` also accept `123` for Redmine, or for
 GitHub or GitLab with a default repo or project. Use `#123` in item text.
 
-Two spellings of one ticket or merge request count as the same one, so `server!12` and the merge
+Taskdock matches refs offline, so a configured alias like `server!12` and the merge
 request's URL match. To change the ticket pattern, set `:tickets :ref-regex` to a regex string.
 With `:adapter :none`, any system's pattern is accepted.
 
@@ -2387,8 +2390,14 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
            :token-file "~/tokens/github.token"}          ; :base-url only for GitHub Enterprise
 ```
 
-- GitLab needs `:base-url`. A short name such as `server!12` works only with an alias in
-  `:project-aliases`; otherwise its lookup says so.
+- GitLab needs `:base-url`. Full refs, URLs and configured aliases skip project search.
+  For an unknown short ref such as `'widget!123'`, taskdock searches visible GitLab projects
+  across all pages. Exactly one project must have the slug `widget` (case-sensitive) under
+  the optional `:project-namespace`. If several match, the error lists their full paths.
+  Run `taskdock mr show 'widget!123'` and check the `Ref` line. You can use
+  `'example-group/widget!123'` directly or pin the name with
+  `:project-aliases {"widget" "example-group/widget"}`. A draft and a later write each
+  resolve the name afresh. Use the full ref if project visibility might change.
 - `taskdock mrs` lists your open merge requests: on GitLab the ones you created, on GitHub the
   pull requests you wrote.
 - `taskdock mrs --reviewing` uses the account behind the git-host token. GitLab lists open
@@ -2523,9 +2532,14 @@ the command reports that it posted the text without setting the status.
 On GitLab, comment text and MR descriptions may not hold a line that starts with `/word`:
 GitLab would run it as a quick action (`/merge`, `/approve`, `/close`), outside the gates.
 
+When handing the user a shell command to run manually, prefer a single-quoted short GitLab
+ref, including for approval. Check that the receiving command resolves it to the intended
+project in the user's workspace. Otherwise use the quoted full ref, e.g. `'example-group/widget!123'`.
+
 ```sh
-taskdock mr draft approve 'group/project!12'
-taskdock mr approve 'group/project!12' --sha REVIEWED_SHA
+taskdock mr draft approve 'widget!123'
+# Only the user runs the next command, with their own ID and the reviewed head SHA.
+taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA
 ```
 
 The draft shows the head SHA and lists unresolved review threads. Pass the SHA you reviewed

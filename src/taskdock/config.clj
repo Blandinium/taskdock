@@ -184,6 +184,8 @@
    [[:git-host :token-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
    [[:git-host :project-aliases] #(or (nil? %) (and (map? %) (every? string? (keys %)) (every? string? (vals %))))
     "a map of short name to group/project strings"]
+   [[:git-host :project-namespace] #(or (nil? %) (and (string? %) (re-matches #"[\w.-]+(?:/[\w.-]+)*" %)))
+    "a GitLab namespace such as group or group/subgroup"]
    [[:gates] map? "a map"]
    [[:done-at] #{:mr-open :mr-merged :manual} ":mr-open, :mr-merged or :manual"]
    [[:fairness] #{:fifo :none} ":fifo or :none"]

@@ -1274,6 +1274,58 @@
               (is (approval?))
               (is (:resolved @state)))))))))
 
+(deftest gitlab-offline-refs
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:tickets {:adapter :gitlab}
+                                     :git-host {:adapter :gitlab :project-aliases {"alias" "group/project"}}}})
+          item (tu/add! root "Track review" "--mr" "alias!12,group/project!13" "-q")
+          cli #(apply run-cli "--root" root %&)]
+      (is (str/includes? (:out (cli "show" item)) "**Related:** alias!12, group/project!13"))
+      (is (str/includes? (:err (cli "link" item "--mr" "project!14" "-q")) "unknown project project offline")))))
+
+(deftest gitlab-discovered-refs
+  (tu/with-isolated-config
+    (let [project (atom "group/project")
+          state (atom {})]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri] :as request}]
+               (case uri
+                 "/api/v4/projects" [200 [{:path_with_namespace @project}]]
+                 "/api/v4/projects/group%2Fproject/merge_requests/12/approvals" [200 {:user_has_approved false}]
+                 "/api/v4/projects/other%2Fproject/merge_requests/12" [200 {:iid 12 :title "Other"}]
+                 (gitlab-writes state request)))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}
+                                         :gates {:grantable [:mr-comment]}}})
+              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              short "project!12"
+              full "group/project!12"
+              item (tu/add! root "Track review" "--mr" short)
+              other (tu/add! root "Link later")
+              note #(cli "mr" "note" short "--item" item "--text" "Note")
+              searches #(count (filter (fn [r] (= "/api/v4/projects" (:uri r))) @(:requests srv)))]
+          (is (str/includes? (:out (cli "show" item)) (str "**Related:** " full)))
+          (is (= [full] (:related (as-json (cli "link" other "--mr" short "--json")))))
+          (let [n (count @(:requests srv))]
+            (is (= 1 (:exit (cli "link" other "--mr" short "-q"))))
+            (is (= 0 (:exit (cli "link" other "--mr" full "-q"))))
+            (is (= full (get-in (as-json (cli "refs" item "--json" "-q")) [:mrs 0 :ref])))
+            (is (= n (count @(:requests srv)))))
+          (is (str/includes? (:out (cli "mr" "show" short)) (str "Ref: " full)))
+          (let [draft (:out (cli "mr" "draft" "approve" short))]
+            (is (str/includes? draft full))
+            (is (str/includes? draft (str "Head: " merge-head))))
+          (is (zero? (:exit (cli "claim" item))))
+          (is (zero? (:exit (cli "grant" item "mr-comment" "--note" "review granted"))))
+          (let [before (searches)]
+            (is (= (str full " comment 55") (:out (note))))
+            (is (= (inc before) (searches))))
+          (is (= full (:ref (json/parse-string (slurp (str (fs/path root "writes.log"))) true))))
+          (reset! project "other/project")
+          (is (str/includes? (:err (note)) "missing or forbidden gates"))
+          (reset! project "group/project-docs")
+          (is (= 1 (:exit (cli "link" other "--mr" short))))
+          (is (= 1 (count (filter remote-write? @(:requests srv))))))))))
+
 (deftest mr-comment-writes
   (doseq [[adapter handler ref named-ref thread]
           [[:gitlab gitlab-writes "project!12" "group/project!12" "thread/1"]

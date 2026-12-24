@@ -1,9 +1,8 @@
 (ns taskdock.githost.gitlab
   "GitLab merge requests: live state, discussions and writes.
 
-  Refs: `project!123` (a short name from `:project-aliases`), `group/sub/project!123`, or a
-  full MR URL (`https://gitlab.example.com/group/project/-/merge_requests/123`). A short name
-  with no alias cannot be resolved; its lookup says so."
+  Refs: `project!123`, `group/sub/project!123`, or a full MR URL. Configured aliases work
+  offline. Live lookups can also find a project by its exact slug."
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
             [taskdock.githost.diff :as diff]
@@ -12,10 +11,12 @@
             [taskdock.tickets.gitlab :as tg]
             [taskdock.util :as u]))
 
+(def ^:private full-project #"[\w.-]+(?:/[\w.-]+)+")
+
 (defn- project-path
   "Resolve a GitLab project path or configured short alias."
   [cfg project]
-  (or (when (re-matches #"[\w.-]+(?:/[\w.-]+)+" project) project)
+  (or (re-matches full-project project)
       (get (:project-aliases cfg) project)))
 
 (defn parse-ref
@@ -27,7 +28,8 @@
         (when-let [[_ p n] (re-matches #"([\w.-]+(?:/[\w.-]+)*)!(\d+)" ref)]
           (if-let [project (project-path cfg p)]
             {:project project :num (parse-long n)}
-            {:error (str "unknown project " p ": add it to :git-host :project-aliases")}))
+            {:slug p :num (parse-long n)
+             :error (str "unknown project " p " offline. Give the full ref or set :git-host :project-aliases")}))
         {:error (str "not a GitLab merge request ref: " ref)})))
 
 (defn ref-key
@@ -35,6 +37,42 @@
   [cfg ref]
   (let [{:keys [project num]} (parse-ref cfg ref)]
     (when project (str project "!" num))))
+
+(defn- search-project
+  "GitLab searches names and descriptions too. Check the last path component on every page
+  before deciding that a visible project is unique."
+  [c {:keys [project-namespace]} slug]
+  (let [projects (tg/paged c "/projects" {:search slug :simple true})
+        paths (into (sorted-set)
+                    (for [{:keys [path_with_namespace]} projects
+                          :when (and (string? path_with_namespace)
+                                     (re-matches full-project path_with_namespace)
+                                     (str/ends-with? path_with_namespace (str "/" slug))
+                                     (or (nil? project-namespace)
+                                         (str/starts-with? path_with_namespace (str project-namespace "/"))))]
+                      path_with_namespace))]
+    (case (count paths)
+      0 {:error (str "unknown project " slug ": no visible GitLab project with that exact slug"
+                     (when project-namespace (str " under " project-namespace))
+                     ". Give the full ref or set :git-host :project-aliases")}
+      1 {:project (first paths)}
+      {:error (str "ambiguous GitLab project " slug ": " (str/join ", " paths)
+                   ". Give the full ref or set :git-host :project-aliases")})))
+
+(defn- resolve-ref
+  "Look up unconfigured short names only when the caller provides a live search."
+  [cfg search ref]
+  (let [{:keys [slug num] :as parsed} (parse-ref cfg ref)]
+    (if (and slug search)
+      (assoc (search slug) :slug slug :num num)
+      parsed)))
+
+(defn- pin-ref!
+  "Pin a discovered project. Keep explicit refs intact, including URLs for the write host check."
+  [cfg search ref offline?]
+  (let [{:keys [slug project num error]} (resolve-ref cfg (when-not offline? search) ref)]
+    (when error (u/fail! u/exit-error error))
+    (if slug (str project "!" num) ref)))
 
 (defn ->mr
   "One GitLab merge request as the map `:mr-info` returns (see
@@ -56,14 +94,17 @@
   (str "/projects/" (http/enc project) "/merge_requests/" num))
 
 (defn- fetch
-  "Resolve a ref and map a missing MR to the adapter's lookup result."
-  [cfg ref f]
-  (let [{:keys [error] :as parsed} (parse-ref cfg ref)]
-    (if error
-      {:ref ref :error error}
-      (try (f (mr-path parsed))
-           (catch Exception e
-             (if (http/not-found? e) {:ref ref :missing true} (throw e)))))))
+  "Map a missing MR to the adapter's lookup result. Some GitLab responses omit references.full."
+  [{:keys [project num error] :as parsed} ref f]
+  (if error
+    {:ref ref :error error}
+    (try
+      (let [result (f (mr-path parsed))]
+        (if (some-> (:ref result) (str/starts-with? "!"))
+          (assoc result :ref (str project "!" num))
+          result))
+      (catch Exception e
+        (if (http/not-found? e) {:ref ref :missing true} (throw e))))))
 
 (defn- approvals
   "Read approval counts when the GitLab edition and token expose them."
@@ -184,10 +225,9 @@
 
 (defn- checks
   "List jobs in the current head pipeline and external statuses on the source commit."
-  [c cfg ref]
-  (let [{:keys [project num]} (parse-ref cfg ref)
-        {:keys [sha head_pipeline] :as mr}
-        (fetch cfg ref #(http/json! c {:path %}))]
+  [c {:keys [project num] :as parsed} ref]
+  (let [{:keys [sha head_pipeline] :as mr}
+        (fetch parsed ref #(http/json! c {:path %}))]
     (if (or (:error mr) (:missing mr))
       mr
       (let [project-path (str "/projects/" (http/enc project))
@@ -690,20 +730,25 @@
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
-  (let [c (delay (tg/client cfg))]
+  (let [c (delay (tg/client cfg))
+        ;; One adapter lives for one command. Keep mr wait on the same project across polls.
+        search (memoize #(search-project @c cfg %))
+        parse #(resolve-ref cfg search %)
+        read-ref (fn [ref f] (fetch (parse ref) ref f))]
     {:kind :gitlab
      :validate-text tg/validate-text
      :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (ref-key cfg ref))
-     :mr-info (fn [ref] (fetch cfg ref #(->mr (http/json! @c {:path %}))))
-     :line-plan (fn [ref sha comments] (fetch cfg ref #(line-plan @c % sha comments)))
+     :pin-ref! (fn [ref offline?] (pin-ref! cfg search ref offline?))
+     :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}))))
+     :line-plan (fn [ref sha comments] (read-ref ref #(line-plan @c % sha comments)))
      :verify-inline (fn [{:keys [ref] :as plan} receipt]
                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
      :verify-thread (fn [{:keys [ref text]} receipt]
                       (verify-discussion @c (mr-path (parse-ref cfg ref))
                                          (note-signature {:body text}) true receipt))
-     :mr-fields (fn [ref] (fetch cfg ref #(mr-fields (http/json! @c {:path %}))))
+     :mr-fields (fn [ref] (read-ref ref #(mr-fields (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
      :mr-find (fn [repo source state] (find-mrs @c cfg repo source state))
@@ -711,24 +756,24 @@
      :validate-title (fn [title]
                        (when (re-find draft-prefix title)
                          (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))
-     :mr-detail (fn [ref] (fetch cfg ref #(detail @c % false)))
-     :mr-show (fn [ref] (fetch cfg ref #(detail @c % true)))
-     :mr-checks (fn [ref] (checks @c cfg ref))
+     :mr-detail (fn [ref] (read-ref ref #(detail @c % false)))
+     :mr-show (fn [ref] (read-ref ref #(detail @c % true)))
+     :mr-checks (fn [ref] (checks @c (parse ref) ref))
      :check-log (fn [check]
                   (when-let [trace (:trace (meta check))] (http/log-text! @c trace)))
      :own-approval (fn [ref _sha]
-                     (fetch cfg ref #(let [approved (own-approval @c %)]
-                                       {:approved? approved :approved-head? approved})))
+                     (read-ref ref #(let [approved (own-approval @c %)]
+                                      {:approved? approved :approved-head? approved})))
      :merge-options (fn [ref detail opts] (merge-options @c cfg ref detail opts))
      :confirm-no-checks! (fn [ref detail] (confirm-no-checks! @c (parse-ref cfg ref) detail))
      ;; The head pipeline pointer lags a push: until it moves, its status is the old head's.
      :checks-at-head? (fn [ref detail]
-                        (let [{:keys [project num]} (parse-ref cfg ref)
+                        (let [{:keys [project num]} (parse ref)
                               {:keys [sha pipeline]} (:merge (meta detail))]
                           (boolean (pipeline-at-head? @c (str "/projects/" (http/enc project))
                                                       num sha pipeline))))
      :mr-threads (fn [ref]
-                   (fetch cfg ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
+                   (read-ref ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
      :request-changes-supported? (fn [] (request-changes-supported? @c))
      :apply-write (fn [{:keys [op ref unapprove sha] :as plan}]
                     (case op
@@ -748,8 +793,8 @@
                           (= (not unapprove) (own-approval @c (mr-path parsed)))
                           (or note-only review-error (= event "COMMENT") (change-request-status @c parsed)))))
      :read-note (fn [ref id]
-                  (fetch cfg ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
-                                                             :omit-error-detail? true})]
-                                    {:id (:id note) :text (:body note)})))
+                  (read-ref ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
+                                                            :omit-error-detail? true})]
+                                   {:id (:id note) :text (:body note)})))
      :my-open-mrs (fn [] (mapv ->mr (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
      :my-review-mrs (fn [] (my-review-mrs @c))}))

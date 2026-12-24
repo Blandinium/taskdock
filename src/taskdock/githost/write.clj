@@ -64,6 +64,11 @@
                 (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
               [field (vec (distinct (map lookup names)))])))))
 
+(defn- target-ref!
+  "Resolve once so the draft, item grant, write, audit and read-back use the same project."
+  [adapter ctx]
+  (host/pin-ref! adapter (str/trim (cmd/arg! ctx 0 "REF")) false))
+
 (defn- field-plan!
   "Plan creation or keep only the fields that differ from the live MR."
   [adapter op {:keys [opts] :as ctx}]
@@ -86,7 +91,7 @@
         (when existing
           (u/fail! u/exit-error (str "an open merge request already exists for these branches: " existing)))
         {:op op :repo repo :source source :target target :fields fields :people people})
-      (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
+      (let [ref (target-ref! adapter ctx)
             current (live! adapter :mr-fields ref)
             fields (into {} (remove (fn [[k v]] (same-field? adapter k v (get current k)))) fields)]
         (when-not (same-host? ref (:url current))
@@ -98,7 +103,7 @@
 (defn- comment-plan!
   "Read the MR and check thread membership before building the draft or sending a write."
   [adapter op ctx]
-  (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
+  (let [ref (target-ref! adapter ctx)
         thread (when (#{:reply :resolve} op) (cmd/arg! ctx 1 "THREAD"))
         text (when (#{:note :reply} op) (writes/text-input! ctx))
         {:keys [url title] :as mr} (live! adapter :mr-info ref)
@@ -252,7 +257,7 @@
 (defn- merge-plan!
   "Require an approved, conflict-free head with passing checks or an explicit no-checks choice."
   [adapter apply? {:keys [opts] :as ctx}]
-  (let [ref (str/trim (cmd/arg! ctx 0 "REF"))
+  (let [ref (target-ref! adapter ctx)
         expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
         _ (when (and apply? (nil? expected))
             (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft merge"))

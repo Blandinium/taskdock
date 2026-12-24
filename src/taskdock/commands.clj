@@ -204,19 +204,27 @@
 (defn- check-refs-exist!
   "With a ticket system or git host configured (and without -q), ask it about each new ref:
   exit 1 when it says the ref does not exist, so a typo does not end up in `Related`. A ref
-  that cannot be checked (server down, no rights) gets a warning and is kept."
+  that cannot be checked (server down, no rights) gets a warning and is kept. Return the
+  MR refs to save, expanding any short name that needs live discovery first."
   [ctx ws ts ms]
-  (when-not (get-in ctx [:opts :q])
-    (let [e (lookups/env ws false)
-          check (fn [kind refs states key-fn]
-                  (doseq [r refs :let [v (get states (key-fn r))]]
-                    (cond
-                      (:missing v) (u/fail! u/exit-error (str r ": no such " kind))
-                      (:error v) (u/warn! (str "warning: could not check " r ": " (:error v))))))]
+  (let [offline? (get-in ctx [:opts :q])
+        ;; Offline adds don't require a configured ticket server. Only inspect the git
+        ;; host if there's an MR ref to pin.
+        e (if offline?
+            (when (seq ms) {:host (githost/adapter (get-in ws [:config :git-host]) true)})
+            (lookups/env ws false))
+        ms (mapv #(githost/pin-ref! (:host e) % offline?) ms)
+        check (fn [kind refs states key-fn]
+                (doseq [r refs :let [v (get states (key-fn r))]]
+                  (cond
+                    (:missing v) (u/fail! u/exit-error (str r ": no such " kind))
+                    (:error v) (u/warn! (str "warning: could not check " r ": " (:error v))))))]
+    (when-not offline?
       (when (and (:tickets e) (seq ts))
         (check "ticket" ts (lookups/tickets! e ts) #(lookups/ticket-key e %)))
       (when (and (:host e) (seq ms))
-        (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))))
+        (check "merge request" ms (lookups/mrs! e ms) #(lookups/mr-key e %))))
+    ms))
 
 (defn- related-entries!
   "The checked `Related` entries from the flags of `add` and `link`, or exit 1. Order:
@@ -238,8 +246,8 @@
     (let [items (map (fn [r] [r (ids/canonical (config/prefix ws) r)]) raw-items)]
       (when-let [bad (seq (distinct (keep (fn [[r id]] (when-not (and id (lk id)) r)) items)))]
         (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
-      (check-refs-exist! ctx ws (distinct ts) (distinct ms))
-      (vec (distinct (concat ts ms (map second items) texts))))))
+      (let [pinned (check-refs-exist! ctx ws (distinct ts) (distinct ms))]
+        (vec (distinct (concat ts pinned (map second items) texts)))))))
 
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not

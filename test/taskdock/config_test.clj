@@ -14,6 +14,12 @@
   (is (re-find #"clashes with a built-in" (first (:errors (config/check {:fields [{:name "Waits on"}]})))))
   (is (re-find #"fairness" (first (:errors (config/check {:fairness :random}))))))
 
+(deftest gitlab-project-namespace
+  (let [errors #(:errors (config/check {:git-host {:adapter :gitlab :project-namespace %}}))]
+    (is (empty? (errors "group/subgroup")))
+    (doseq [invalid ["" "group/" "group//sub" ["group"]]]
+      (is (re-find #"project-namespace" (first (errors invalid)))))))
+
 (deftest redmine-ticket-defaults
   (let [errors #(:errors (config/check {:tickets {:adapter :redmine :create {:fields %}}}))]
     (is (empty? (errors {"proj" {"Release channel" "stable"

@@ -488,7 +488,7 @@
             (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
             (is (str/includes? (:out ref) "-Code work is done when its merge request is open"))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
-            (is (str/includes? (:out ref) "taskdock mr approve REF --by alice"))
+            (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
             (is (str/includes? (:out ref) "nothing written; run taskdock refresh to rewrite"))
             (is (= before (slurp agents-path)) "refresh draft writes nothing"))
@@ -503,7 +503,7 @@
         (let [root (tu/make-ws {:config {:user {}}})
               ref (run-cli "refresh" "draft" "--root" root)]
           (is (zero? (:exit ref)))
-          (is (str/includes? (:out ref) "taskdock mr approve REF --by <your id>"))))
+          (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' --by <your id> --sha REVIEWED_SHA"))))
 
       (testing "hand-edited files and missing file"
         (let [orig-agents (slurp agents-path)

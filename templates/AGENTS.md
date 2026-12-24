@@ -216,17 +216,27 @@ and passing checks. In a repository without CI, use `--no-checks` on the draft a
 write. The host must report no checks for that head, and the draft shows that none ran. GitHub
 workflows that are queued or waiting for approval count even before they have check runs. If
 checks may still be starting, wait. Use the head SHA shown by the merge draft as `REVIEWED_SHA`.
-Never run `mr approve`: approving is the user's
-(`approve-mr` is forbidden). Show them `taskdock mr draft approve REF`, then ask them to
-run `{{approve-command}}` themselves (in Claude Code, `! {{approve-command}}`).
-Replace `REF` with the actual ref, `REVIEWED_SHA` with the head from the draft the user
-reviewed, and, if shown, `<your id>` with the user's
-configured `:user :by` from `config.edn`.
+
+When giving the user a shell command to run manually, prefer a single-quoted short GitLab
+ref, including for approval. Check the full ref with `taskdock mr show 'widget!123'`.
+Use the short ref only if the receiving command resolves it to the intended project in
+the user's workspace. Otherwise give the quoted full ref, e.g. `'example-group/widget!123'`.
+
+Never run `mr approve` yourself (`approve-mr` is forbidden). Show the user the output of
+`taskdock mr draft approve 'widget!123'`, then ask them to run this command themselves
+(in Claude Code, prefix it with `! `).
+
+```sh
+taskdock mr approve 'widget!123' --by {{approve-by}} --sha REVIEWED_SHA
+```
+
+Substitute the actual ref, the head SHA from the draft the user reviewed for `REVIEWED_SHA`,
+and the user's configured `:user :by` for `<your id>` if shown.
 
 The identity check is advisory. It catches an agent running `mr approve` under its own ID.
 An agent that deliberately supplies the configured user ID can pass it. The user's tool
 permission rules should deny `taskdock mr approve` to agents while allowing the user to
-run `! {{approve-command}}` themselves in Claude Code. For host-side enforcement, agents
+run it themselves in Claude Code. For host-side enforcement, agents
 should have access only to accounts or tokens without approval rights.
 
 ## Locks outside an item
