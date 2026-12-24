@@ -31,20 +31,31 @@
         (str/trim (fsx/read-text out)))
       (finally (fsx/delete! out)))))
 
-(defn- opencode-event [step {:keys [type part]}]
+(def ^:private opencode-errors
+  ;; Only print known OpenCode error types. Other event fields can contain provider data.
+  #{"aborted" "provider.auth" "provider.budget-limit" "provider.content-filter"
+    "provider.error" "provider.internal" "provider.invalid-output" "provider.invalid-request"
+    "provider.no-route" "provider.quota" "provider.rate-limit" "provider.timeout"
+    "provider.transport" "provider.unknown" "provider.unsupported-operation"})
+
+(defn- opencode-event [step {:keys [type part error]}]
   ;; A tool step can quote READY in its text or output. Only a final assistant
   ;; step that stopped normally can confirm the result.
-  (case type
-    "step_start" {:message (:messageID part)}
-    "text" (when (and (:message step) (= (:message step) (:messageID part))
-                      (string? (:text part)))
-             (update step :text str (:text part)))
-    "step_finish" (when (and (:text step) (= (:message step) (:messageID part))
-                             (= "stop" (:reason part)))
-                    {:answer (:text step)})
-    "error" (u/fail! u/exit-error "opencode run failed")
-    "reasoning" step
-    nil))
+  ;; Drain stdout after an error so the CLI can exit with its own status.
+  (if (:failure step)
+    step
+    (case type
+      "step_start" {:message (:messageID part)}
+      ;; A retry before the first token does not repeat step_start.
+      ("retry" "reasoning") step
+      "text" (when (and (:message step) (= (:message step) (:messageID part))
+                        (string? (:text part)))
+               (update step :text str (:text part)))
+      "step_finish" (when (and (:text step) (= (:message step) (:messageID part))
+                               (= "stop" (:reason part)))
+                      {:answer (:text step)})
+      "error" {:failure (or (opencode-errors (:type error)) "unknown error")}
+      nil)))
 
 (defn- opencode [{:keys [repo]} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
@@ -57,9 +68,14 @@
                  (catch Exception _
                    ;; A JSON parser error may include a fragment of the worker transcript.
                    (when (p/alive? proc) (p/destroy-tree proc))
-                   nil))]
-    (when-not (and (zero? (:exit @proc)) (:answer result))
-      (u/fail! u/exit-error "opencode run failed or missing final answer"))
+                   {:failure "invalid JSON or unreadable output"}))
+        exit (:exit @proc)
+        failure (or (:failure result)
+                    (when (and (zero? exit) (str/blank? (:answer result))) "missing final answer"))]
+    (when (or failure (not (zero? exit)))
+      (u/fail! u/exit-error (str "opencode run failed"
+                                 (when-not (zero? exit) (str " with exit " exit))
+                                 (when failure (str ": " failure)))))
     (str/trim (:answer result))))
 
 (defn run

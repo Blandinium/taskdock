@@ -551,7 +551,8 @@ the lowest id goes first.
 Use `taskdock set T30 priority high` to put a review ahead of older tickets. Each session
 reads the priority from the item's extra fields. Items without a priority count as normal.
 Use `taskdock set T30 priority normal` or `taskdock unset T30 priority` to reset it.
-If `:fields` defines its own `:values` for Priority, those replace the three built-in values.
+If `:fields` defines Priority itself, its `:values` replace the three built-in values. Without
+`:values` it takes any text.
 Any value other than high or low then sorts as normal.
 
 ### Resources
@@ -2158,7 +2159,7 @@ Which rights a token needs:
 | Jira Cloud | an API token of an account that can browse the projects | the same token; the account needs Create, Add Comments, Transition and Assign Issues in the project |
 | Jira Data Center | a personal access token; it has the rights of its owner | same as Cloud |
 | Redmine | the API key from "My account"; the REST API must be enabled (Administration, Settings, API); the user's role needs View issues | the same key; the role needs Add issues, Add notes and Edit issues, and `assign` must be able to list the project's members |
-| GitHub | fine-grained token: Issues and Pull requests, read; classic: `repo` (or `public_repo`). Public repos work without a token, at a low rate limit | fine-grained: Issues and Pull requests, read and write; to delete a branch on merge, also Contents, write. Classic: `repo` or `public_repo` |
+| GitHub | fine-grained token: Issues and Pull requests, read, plus checks and commit statuses, read, for the state of the checks (without it `mrs` shows `checks unknown`); classic: `repo` (or `public_repo`). Public repos work without a token, at a low rate limit | fine-grained: Issues and Pull requests, read and write; to delete a branch on merge, also Contents, write. Classic: `repo` or `public_repo` |
 | GitLab | `read_api` | `api` |
 
 When a server answers HTTP 429, or 503 to anything but a POST, with a `Retry-After` header,
@@ -2484,6 +2485,11 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
     with summary text count as general comments. System notes are ignored.
   - **WAITS ON THE REVIEWERS** lists everything else, including requests with no reviewers
     or with all reviewers approved.
+  - **UNREADABLE** appears when the host refuses the details of a request, with the error. With
+    `--json`, such an entry has `error` and no review fields. The list is then not cached.
+    `--reviewing` has the same block. A bad token, a rate limit or an unreachable host still
+    fails the whole command.
+  - `checks unknown` means that the GitHub token cannot read the checks.
   - The final block lists in-progress and blocked items that mention only merged or closed
     requests. A mention can refer to a dependency, so check the item before closing it.
     Open items still appear alongside open requests they mention. With `--reviewing`, the
@@ -2826,8 +2832,13 @@ taskdock agent run opencode --where Batch=search --branch feat/search --grant co
 ```
 
 Give an ordered list of open IDs or use `--where Batch=search` to select open items in ID
-order. A range includes every ID between its endpoints. Resolve outstanding questions first.
-Items with a future `Not before` are refused. Each unfinished dependency must come earlier in the selection. The runner saves the order
+order. A range includes every ID between its endpoints. Items with text under "Needs from the
+user" are refused. Record your answers with `taskdock answer T1 --text "..."`, then clear the
+field with `taskdock edit T1 --needs "None known"`. The runner checks again before each item
+starts, so a question you add during the run stops it there. Once an item is claimed, clear
+the field in its file.
+The runner checks `Not before` at selection and again before each attempt, including on resume.
+Each unfinished dependency must come earlier in the selection. The runner saves the order
 locally without changing dependencies. Give each item the checkout's shared resource so
 other sessions respect its lock. Future items stay open until their turn.
 
@@ -2851,9 +2862,10 @@ merge requests. The worker follows these instructions on trust.
 The runner claims the item, waits for its resources, records exactly the requested gates and
 checks the worker's final HEAD against a clean checkout. The worker reports its own test results.
 With `--grant commit`, all commits stay local. With `--grant commit,push`, the runner pushes
-the branch to origin and verifies its head before marking each item done. A new remote
-branch includes **all** local commits on that branch. An existing remote branch must match
-the local head at the start. The runner never force-pushes.
+the branch to origin and verifies its head before marking each item done. Origin must have
+one push URL. If it differs from the fetch URL, the runner uses the push URL for all remote
+head checks. A new remote branch includes **all** local commits on that branch. An existing
+remote branch must match the local head at the start. The runner never force-pushes.
 
 ```sh
 taskdock agent runs
@@ -2866,8 +2878,11 @@ current lock wait and worker finish. Resume uses the saved agent, checkout, sele
 on the same machine and workspace. A failed worker leaves the item claimed and its locks
 held for inspection. Check that the worker has exited and resolve any dirty tree or head
 mismatch before resuming. If the worker already committed, the retry continues from those
-commits, so remove any you do not want first. After a verified result, a failed push can be
-retried without repeating the worker, even if you closed the item by hand. Progress goes to stderr, with the final result on stdout.
+commits, so remove any you do not want first. After a verified result, the runner can retry a
+failed push without repeating the worker, even if you closed the item by hand. If the item
+was reclaimed or its instructions or answers changed, the worker reviews the existing commits
+and works from the updated item. A changed item already closed by hand requires inspection.
+Progress goes to stderr, with the final result on stdout.
 
 ## Safety
 

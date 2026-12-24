@@ -133,7 +133,7 @@
 (defn check-field-value!
   "Exit 1 unless n may be set to v: not a built-in field, a name that fits the field line
   syntax, a one-line value, and one of the defined :values if there are any. Priority has
-  built-in values, which a workspace's own :values replace."
+  built-in values unless the workspace defines the field itself, with or without :values."
   [ws n v]
   (when (item/reserved-field? n)
     (let [command (case (item/field-key n)
@@ -148,8 +148,9 @@
     (u/fail! u/exit-error (str "bad field name: " n)))
   (when (re-find #"[\r\n]" (str v))
     (u/fail! u/exit-error "a field value is one line"))
-  (when-let [allowed (or (:values (field-def ws n))
-                         (when (= "priority" (str/lower-case n)) (keys deps/priority-rank)))]
+  (when-let [allowed (if-let [field (field-def ws n)]
+                       (:values field)
+                       (when (= "priority" (str/lower-case n)) (keys deps/priority-rank)))]
     (when-not (some #(= (str/lower-case %) (str/lower-case (str/trim v))) allowed)
       (u/fail! u/exit-error (str n " must be one of: " (str/join ", " allowed))))))
 
@@ -830,14 +831,14 @@
   "The shared part of done, drop, block, unblock and release: check state and holder, move the
   item, then release every lock taken for it, with a reminder for each repo left dirty.
   :text, when given, is called after the checks (it may read stdin) and :update gets its value."
-  [ctx {:keys [from to verb update text]}]
+  [ctx {:keys [from to verb update text check]}]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         it (files/get-item! ws id)]
     (files/check-state! it from verb)
     (files/check-holder! ws it (:by ctx))
     (let [update (if text (update (text)) update)
-          it' (files/transition! ws id {:from from :to to :verb verb :update update})
+          it' (files/transition! ws id {:from from :to to :verb verb :update update :check check})
           ;; Locks go after the move: if the move fails, the session still holds its locks.
           dir (locks-dir ws)
           ;; Read the locks once, straight after the move. The item may be open now, and while
@@ -849,13 +850,15 @@
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
 
 (defn done
-  "Move an item to done/ with `Result: date: text`."
-  [ctx]
-  (let [text (one-line-source! ctx :result)]
-    (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text
-                  :update (fn [r]
-                            #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                                 (item/remove-field "Phase")))})))
+  "Move an item to done/ with `Result: date: text`. A batch can check the verified
+  item under the write lock immediately before the move."
+  ([ctx] (done ctx nil))
+  ([ctx check]
+   (let [text (one-line-source! ctx :result)]
+     (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text :check check
+                   :update (fn [r]
+                             #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
+                                  (item/remove-field "Phase")))}))))
 
 (defn drop-item
   "Move an item to dropped/ with `Result: date: text`. (`drop` is taken in clojure.core.)"

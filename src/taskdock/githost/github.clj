@@ -72,6 +72,11 @@
     (cond
       (empty? errors) (:data result)
       (every? #(= "NOT_FOUND" (:type %)) errors) nil
+      ;; A smaller selection cannot recover a rate-limited query. Keep this
+      ;; separate from the permission errors that allow a fallback.
+      (some #(= "RATE_LIMITED" (:type %)) errors)
+      (u/fail! u/exit-error "GitHub GraphQL rate limit reached. Try again later."
+               {:github/error-type "RATE_LIMITED" :rate-limited true})
       ;; GraphQL can return errors in HTTP 200. Keep request text out of diagnostics.
       :else (u/fail! u/exit-error
                      "GitHub GraphQL query failed (check the token rights and server API version)"
@@ -208,8 +213,9 @@
           unknown
           (throw e))))))
 
-(def ^:private status-fields
-  "title state isDraft baseRefName statusCheckRollup { state } mergeable ")
+(def ^:private pr-fields "title state isDraft baseRefName mergeable ")
+
+(def ^:private status-fields (str pr-fields "statusCheckRollup { state } "))
 
 (defn- pr-status [pr]
   {:title (:title pr)
@@ -575,10 +581,11 @@
 
 (defn- authored-pr
   "Fetch the rollup, reviewers and conversation together. A submitted review can
-  have a summary without any inline comments. Never retain its text in the list."
-  [c ref request-fields]
+  have a summary without any inline comments. Never retain its text in the list.
+  base-fields without the rollup give :checks \"unknown\"."
+  [c ref base-fields request-fields]
   (let [parsed (parse-ref ref)
-        fields (str status-fields "url updatedAt author { login } "
+        fields (str base-fields "url updatedAt author { login } "
                     summary-fields opinionated-reviewers-fields request-fields
                     (:comments activity-fields) (:reviewThreads activity-fields))
         pr (pr-page c parsed fields nil)]
@@ -597,19 +604,37 @@
             threads (map #(review-discussion c %) (pages :reviewThreads (:reviewThreads activity-fields)))]
         (merge (open-pr ref pr)
                (review/author-summary me (reviewer-list (dissoc states me))
-                                      (concat threads plain summaries) (pr-status pr)))))))
+                                      (concat threads plain summaries) (pr-status pr))
+               ;; Say so: failed checks would otherwise go unnoticed.
+               (when-not (contains? pr :statusCheckRollup) {:checks "unknown"}))))))
+
+(defn- search-prs
+  "The PRs that any of the searches finds, once each, as rows with what the search knows."
+  [c & queries]
+  (let [rows (for [q queries
+                   hit (tg/search-issues c q)
+                   :let [{:keys [id title url updated]} (tg/->ticket hit)]]
+               {:ref id :state :opened :merged-at nil :title title :url url
+                :draft (boolean (:draft hit)) :updated updated})]
+    (map (into {} (map (juxt :ref identity)) rows) (distinct (map :ref rows)))))
+
+(defn- authored-pr-with-rights
+  "GraphQL refuses the whole query over one field the token cannot read. Drop the team
+  requests first, then the check rollup too, so the rest of the PR stays visible."
+  [c ref]
+  (let [people (:reviewRequests activity-fields)]
+    (loop [[[base requests] & fallbacks] [[status-fields review-request-fields]
+                                          [status-fields people]
+                                          [pr-fields people]]]
+      (let [pr (try
+                 (authored-pr c ref base requests)
+                 (catch clojure.lang.ExceptionInfo e
+                   (if (and (seq fallbacks) (:github/graphql-error (ex-data e))) ::refused (throw e))))]
+        (if (= ::refused pr) (recur fallbacks) pr)))))
 
 (defn- my-open-mrs [c]
-  (let [refs (distinct (map (comp :id tg/->ticket) (tg/search-issues c "is:pr is:open author:@me")))]
-    (core/open-mrs (fn [ref]
-                     (try
-                       (authored-pr c ref review-request-fields)
-                       (catch clojure.lang.ExceptionInfo e
-                         ;; Some tokens cannot read teams. Keep individual requests visible.
-                         (if (:github/graphql-error (ex-data e))
-                           (authored-pr c ref (:reviewRequests activity-fields))
-                           (throw e)))))
-                   refs)))
+  (core/open-mrs #(authored-pr-with-rights c (:ref %)) identity
+                 (search-prs c "is:pr is:open author:@me")))
 
 (defn- my-review-mrs
   "Find both direct review requests and PRs already reviewed by the authenticated account."
@@ -617,10 +642,9 @@
   (let [{:keys [login]} (review-user c)]
     (when (str/blank? login)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
-    (let [refs (distinct (map (comp :id tg/->ticket)
-                              (concat (tg/search-issues c "is:pr is:open user-review-requested:@me")
-                                      (tg/search-issues c (str "is:pr is:open reviewed-by:" login)))))]
-      (core/open-mrs #(review-mr c login %) refs))))
+    (core/open-mrs #(review-mr c login (:ref %)) identity
+                   (search-prs c "is:pr is:open user-review-requested:@me"
+                               (str "is:pr is:open reviewed-by:" login)))))
 
 (defn- own-approvals
   "Find all approvals the authenticated account can withdraw."

@@ -388,6 +388,100 @@
           ;; One search, one query per distinct PR, two continuations, no calls for -q.
           (is (= 10 (count @(:requests srv)))))))))
 
+(deftest discovered-gitlab-mentions
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [r]
+             (if (= "/api/v4/projects" (:uri r))
+               [200 [{:path_with_namespace "grp/server"}]]
+               (handler r)))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+            id (add! root "Track server!13")
+            both (add! root "Track server!13 and grp/server!13")
+            rows #(let [r (apply run-cli "mrs" "--json" "--root" root %&)]
+                    (is (zero? (:exit r)) r)
+                    (:mrs (json/parse-string (:out r) true)))]
+        (is (= [[id both]] (mapv :items (rows))))
+        (let [requests @(:requests srv)]
+          (is (= [[id both]] (mapv :items (rows "-q"))))
+          (is (= requests @(:requests srv))))))))
+
+(deftest unreadable-mr-keeps-the-list
+  (tu/with-isolated-config
+    (let [status (atom 403)]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri]}]
+               (let [[_ number endpoint] (re-matches #"/api/v4/projects/42/merge_requests/(\d+)(?:/(\w+))?" uri)]
+                 (cond
+                   (= "/api/v4/user" uri) [200 {:id 45}]
+                   (= "/api/v4/merge_requests" uri)
+                   [200 (for [n [1 2]]
+                          {:iid n :project_id 42 :state "opened" :title "Update docs" :author {:id 45}
+                           :references {:full (str "grp/server!" n)} :user_notes_count (dec n)
+                           :head_pipeline nil})]
+                   (= ["2" "discussions"] [number endpoint]) [@status {}]
+                   (= "reviewers" endpoint) [200 [{:user {:id 45} :state "unreviewed"}]]
+                   (= "approvals" endpoint) [200 {:approved_by []}]
+                   :else [404 {}])))]
+        (let [root (ws-with (:url srv))]
+          (add! root "Track docs" "--mr" "server!2" "-q")
+          (doseq [flags [[] ["--reviewing"]]
+                  :let [mrs #(apply run-cli "mrs" "--root" root (concat flags %&))]]
+            (reset! status 403)
+            (let [r (mrs)
+                  rows (:mrs (json/parse-string (:out (mrs "--json")) true))]
+              (is (zero? (:exit r)) (:err r))
+              (is (re-find #"grp/server!1\s+opened" (:out r)))
+              (is (re-find #"UNREADABLE \(1\)\n  grp/server!2\s+T1\s+Update docs\s+\S.*403" (:out r)) (:out r))
+              (is (= [false true] (mapv #(contains? % :error) rows))))
+            (is (= 2 (:exit (mrs "-q"))) "a partial list is not cached")
+            (testing "an error that concerns every MR fails the command"
+              (reset! status 401)
+              (is (not (zero? (:exit (mrs))))))))))))
+
+(deftest github-graphql-rate-limit
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri]}]
+             (case uri
+               "/user" [200 {:id 45 :login "alice"}]
+               "/search/issues" [200 {:items [{:number 1 :title "Update docs"
+                                               :repository_url "https://api.example.com/repos/org/app"}]}]
+               "/graphql" [200 {:errors [{:type "RATE_LIMITED"}]}]
+               [404 {}]))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})]
+        (doseq [flags [[] ["--reviewing"]]]
+          (reset! (:requests srv) [])
+          (let [r (apply run-cli "mrs" "--root" root flags)]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "rate limit"))
+            (is (= 1 (count (filter #(= "/graphql" (:uri %)) @(:requests srv)))))
+            (is (= 2 (:exit (apply run-cli "mrs" "--root" root "-q" flags))))))))))
+
+(deftest github-checks-without-rights
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri json]}]
+             (case uri
+               "/search/issues"
+               [200 {:items (for [n (range 12 0 -1)]
+                              {:number n :title "Update docs" :repository_url "https://api.example.com/repos/org/app"})}]
+               "/graphql"
+               (if (or (= 3 (get-in json [:variables :number]))
+                       (str/includes? (:query json) "statusCheckRollup"))
+                 [200 {:errors [{:type "FORBIDDEN"}]}]
+                 [200 {:data {:repository {:pullRequest {:state "OPEN" :author {:login "alice"} :title "Update docs"
+                                                         :mergeable "MERGEABLE"}}}}])
+               [404 {}]))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})
+            r (run-cli "mrs" "--root" root)
+            rows (:mrs (json/parse-string (:out (run-cli "mrs" "--root" root "--json")) true))]
+        (is (zero? (:exit r)) (:err r))
+        (is (re-find #"org/app#1 .*no reviewers, checks unknown" (:out r)) (:out r))
+        (is (re-find #"UNREADABLE \(1\)\n  org/app#3 .*GraphQL query failed" (:out r)) (:out r))
+        (is (= (map #(str "org/app#" %) (range 12 0 -1)) (map :ref rows)) "in the order of the search")
+        (is (= #{"unknown" nil} (set (map :checks rows))))))))
+
 (deftest gitlab-review-activity
   (tu/with-isolated-config
     (let [before "2026-12-01T09:00:00Z"

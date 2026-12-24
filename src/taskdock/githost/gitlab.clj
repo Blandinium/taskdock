@@ -800,7 +800,7 @@
     (when-not id
       (u/fail! u/exit-error "GitLab did not identify the authenticated user"))
     (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
-      (core/open-mrs #(review-mr c id %) mrs))))
+      (core/open-mrs #(review-mr c id %) #(->mr % c) mrs))))
 
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -874,6 +874,6 @@
                   (read-ref ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
                                                             :omit-error-detail? true})]
                                    {:id (:id note) :text (:body note)})))
-     :my-open-mrs (fn [] (core/open-mrs #(authored-mr @c %)
+     :my-open-mrs (fn [] (core/open-mrs #(authored-mr @c %) #(->mr % @c)
                                         (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
      :my-review-mrs (fn [] (my-review-mrs @c))}))

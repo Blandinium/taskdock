@@ -130,8 +130,10 @@
                            (into {} (map (fn [k] [k {:error (ex-message e)}]) need)))))
         ;; pmap-pool puts the exception next to its message; keep only the message.
         got (update-vals got #(if (map? %) (dissoc % :ex) %))]
-    ;; Store real answers only: an error or a missing adapter is not worth keeping.
-    (write-cache! env kind (into {} (remove (fn [[_ v]] (or (:error v) (:uncached v))) got)))
+    ;; Store real answers only: an error or a missing adapter is not worth keeping, nor is an
+    ;; MR list with an unreadable row.
+    (write-cache! env kind (into {} (remove (fn [[_ v]] (or (:error v) (:uncached v) (some :error (:mrs v))))
+                                            got)))
     (merge hit got)))
 
 ;; ------------------------------------------------------------- lookups
