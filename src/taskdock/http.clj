@@ -11,9 +11,11 @@
             [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
+            [org.httpkit.client :as kit]
+            [org.httpkit.sni-client :as sni]
             [taskdock.fsx :as fsx]
             [taskdock.util :as u])
-  (:import [java.net URI URLEncoder]
+  (:import [java.net InetAddress InetSocketAddress URI URLEncoder]
            [java.util.concurrent Executors TimeUnit]))
 
 ;; ------------------------------------------------------------- secrets
@@ -97,6 +99,68 @@
 
 (def ^:private redirect-statuses #{301 302 303 307 308})
 
+(defn- kit-timeout? [e]
+  (= "org.httpkit.client.TimeoutException" (.getName (class e))))
+
+(defn- connect-failure?
+  "Only failures before the request could have been sent. A read timeout or reset
+  after sending a write must never cause us to send it again."
+  [e]
+  ;; Babashka doesn't expose all these exception classes as symbols.
+  (or (contains? #{"java.net.ConnectException" "java.net.NoRouteToHostException"
+                   "java.net.http.HttpConnectTimeoutException"}
+                 (.getName (class e)))
+      ;; http-kit uses the same class for connect and idle timeouts.
+      (and (kit-timeout? e) (str/starts-with? (ex-message e) "connect timeout:"))))
+
+(defn- other-addresses
+  "The JDK tries the first address. Never bypass a configured proxy on failure."
+  [url]
+  (let [uri (URI/create url)]
+    (when-not (or (Boolean/getBoolean "java.net.useSystemProxies")
+                  (System/getProperty (str (.getScheme uri) ".proxyHost"))
+                  (System/getProperty "socksProxyHost"))
+      (try (next (distinct (seq (InetAddress/getAllByName (.getHost uri)))))
+           (catch java.net.UnknownHostException _ nil)))))
+
+;; http-kit calls the address finder on the calling thread. Share one client (and
+;; its selector thread) across the pool, with a separate address per request.
+(def ^:dynamic ^:private *address* nil)
+(def ^:private alternate-client
+  (delay (kit/make-client {:address-finder (fn [_] *address*)
+                           :ssl-configurer sni/ssl-configurer})))
+
+(defn- send-to-address
+  "Transport for babashka.http-client. Change only the socket destination, keeping
+  the original URI for Host, TLS server name and certificate verification."
+  [address {:keys [uri method headers body timeout]}]
+  (let [port (if (neg? (.getPort uri)) (if (= "https" (.getScheme uri)) 443 80) (.getPort uri))
+        ;; No connection reuse (http-kit can replay on a stale connection), and
+        ;; never use the selected address for a redirect to another host.
+        resp (binding [*address* (InetSocketAddress. address port)]
+               @(kit/request {:client @alternate-client :url (str uri) :method method
+                              :headers headers :body body :timeout timeout :as :raw-byte-array
+                              :keepalive -1 :follow-redirects false}))]
+    (when-let [e (:error resp)] (throw e))
+    ;; Leave decompression and text decoding to babashka.http-client as usual.
+    {:uri uri :status (:status resp)
+     :headers (update-keys (:headers resp) name)
+     :body (some-> (:body resp) java.io.ByteArrayInputStream.)}))
+
+(defn- send-request
+  "Use the standard client first. Resolve alternatives only after a failed connect."
+  [opts]
+  (loop [addresses (lazy-seq (other-addresses (:uri opts)))
+         request opts]
+    (let [result (try (http/request request)
+                      (catch Exception e
+                        (if (connect-failure? e) e (throw e))))]
+      (if (instance? Exception result)
+        (if-let [address (first addresses)]
+          (recur (rest addresses) (assoc opts :client (partial send-to-address address)))
+          (throw result))
+        result))))
+
 (defn- retry-after-ms
   "How long a 429 (or 503) asks us to wait: Retry-After in seconds, else 2 s, capped."
   [resp]
@@ -134,7 +198,7 @@
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
       (let [resp (try
-                   (http/request (cond-> {:method method :uri url
+                   (send-request (cond-> {:method method :uri url
                                           :headers (cond-> (merge (:headers c) headers)
                                                      body (assoc "Content-Type" "application/json"))
                                           :query-params (some->> query (remove (comp nil? val))
@@ -142,7 +206,9 @@
                                           :body (some-> body json/generate-string)
                                           :throw false
                                           :timeout timeout-ms}
-                                   raw-log? (merge @no-redirects)))
+                                   ;; A failed connect after a redirect would look like
+                                   ;; the original write never reached the server.
+                                   (or raw-log? (not= method :get)) (merge @no-redirects)))
                    (catch Exception e
                      ;; A log download URL can be signed. Omit it and the JVM message.
                      ;; For other requests the JVM message helps diagnose the connection;
@@ -153,7 +219,8 @@
                                 (scrub c (str (:name c) ": cannot reach " (short-url url) ": "
                                               (or (ex-message e) (.getName (class e))))))
                               {:http/status :unreachable
-                               :http/timeout? (instance? java.net.http.HttpTimeoutException e)})))
+                               :http/timeout? (or (instance? java.net.http.HttpTimeoutException e)
+                                                  (kit-timeout? e))})))
             status (:status resp)]
         (cond
           ;; A POST may already have taken effect when a server returns 503; retrying could

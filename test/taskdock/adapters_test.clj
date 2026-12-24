@@ -2,8 +2,10 @@
   "Ticket and git-host adapters against fake servers (localhost) and recorded fixtures:
   mapping, paging, auth headers, 429 handling, and that no secret reaches an error message."
   (:require [babashka.fs :as fs]
+            [babashka.http-client :as client]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [org.httpkit.server :as server]
             [taskdock.githost.core :as githost]
             [taskdock.http :as http]
             [taskdock.tickets.core :as tickets]
@@ -21,6 +23,78 @@
   "The message of what f throws, or nil."
   [f]
   (try (f) nil (catch Exception e (ex-message e))))
+
+;; ------------------------------------------------------------- connections
+
+(deftest alternate-address
+  ;; Exercise the real resolver and both transports where localhost is dual stack.
+  ;; Binding only the second address makes the first connection fail in either order.
+  (let [[first-ip second-ip] (distinct (seq (java.net.InetAddress/getAllByName "localhost")))]
+    (when (and second-ip (not= (class first-ip) (class second-ip)))
+      (let [calls (atom 0)
+            srv (server/run-server (fn [_] (swap! calls inc) {:status 200 :body "ok"})
+                                   {:ip (.getHostAddress second-ip) :port 0 :legacy-return-value? false})]
+        (try
+          (let [c (http/client {:base (str "http://localhost:" (server/server-port srv))})]
+            (is (= "ok" (http/json! c {:method :post :path "/write" :body {:text "test"}})))
+            (is (= 1 @calls)))
+          (finally (server/server-stop! srv)))))))
+
+(deftest fallback-preserves-request
+  ;; Simulate the first failure even on IPv4-only machines. The alternate
+  ;; connection goes to a real listener, with the original host and query.
+  (tu/with-fake-server [srv (constantly [201 {:ok true} {"X-Next-Page" "2"}])]
+    (let [base (str/replace (:url srv) "127.0.0.1" "localhost")
+          c (http/client {:base base :headers {"X-Test" "header"}})
+          request client/request
+          attempts (atom 0)]
+      (with-redefs [http/other-addresses (constantly [(java.net.InetAddress/getByName "127.0.0.1")])
+                    client/request (fn [opts]
+                                     (if (= 1 (swap! attempts inc))
+                                       (throw (java.net.ConnectException. "refused"))
+                                       (request opts)))]
+        (let [r (http/request! c {:method :post :path "/write" :query {:q "a b&c"} :body {:text "ok"}})
+              [sent] @(:requests srv)]
+          (is (= 2 @attempts))
+          (is (= 1 (count @(:requests srv))))
+          (is (= [:post "/write" {:text "ok"}] ((juxt :method :uri :json) sent)))
+          (is (= {"q" "a b&c"} (tu/query-params (:query sent))))
+          (is (= (.getAuthority (java.net.URI/create base)) (get-in sent [:headers "host"])))
+          (is (= "header" (get-in sent [:headers "x-test"])))
+          (is (= {:ok true} (:body r)))
+          (is (= "2" (get-in r [:headers "x-next-page"])))
+          (is (not (contains? r :request))))))))
+
+(deftest all-addresses-unreachable
+  (let [c (http/client {:name "git" :secrets ["private"]})
+        url "https://example.com/log?signature=hidden"]
+    (doseq [log? [false true]]
+      (let [attempts (atom 0)]
+        (with-redefs [http/other-addresses (constantly [:second :third])
+                      client/request (fn [_]
+                                       (swap! attempts inc)
+                                       (throw (java.net.ConnectException. "private")))]
+          (let [e (try (http/request! c {:url url :raw-log? log?})
+                       (catch Exception e e))]
+            (is (= 3 @attempts))
+            (is (= :unreachable (http/status-of e)))
+            (is (= (if log? "git: cannot reach job log" "git: cannot reach https://example.com/log: ***")
+                   (ex-message e)))))))))
+
+(deftest never-replay-a-delivered-write
+  (doseq [failure [(java.net.http.HttpTimeoutException. "read timeout")
+                   (java.net.SocketException. "connection reset")
+                   (java.io.IOException. "No route to host")]]
+    (let [calls (atom 0)]
+      (with-redefs [http/other-addresses (constantly [:other])
+                    client/request (fn [_] (swap! calls inc) (throw failure))]
+        (is (err-text #(http/request! (http/client {:base "https://example.com"}) {:method :post})))
+        (is (= 1 @calls)))))
+  (testing "a redirect may follow an accepted write"
+    (tu/with-fake-server [srv (constantly [307 "" {"Location" "/other"}])]
+      (let [c (http/client {:base (:url srv)})]
+        (is (str/includes? (err-text #(http/request! c {:method :post :path "/write"})) "HTTP 307"))
+        (is (= ["/write"] (map :uri @(:requests srv))))))))
 
 ;; ------------------------------------------------------------- Jira
 
