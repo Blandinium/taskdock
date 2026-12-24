@@ -227,7 +227,7 @@
                                                   (str " (" (re-check-text review-reasons) ")")))
     (name review-state)))
 
-(defn- author-text [{:keys [needs-you review-reasons reviewers]}]
+(defn- author-reason [{:keys [needs-you review-reasons reviewers]}]
   (if needs-you
     (let [{:keys [changes-requested open-threads general-comments conflicts failed-checks]} review-reasons]
       (str/join ", " (keep identity [(when changes-requested "changes requested")
@@ -241,8 +241,23 @@
       (some #(= :unreviewed (:state %)) reviewers) "awaiting review"
       :else "no unanswered comments")))
 
-(defn- open-lines [rows reviewing?]
-  (let [line (fn [{:keys [ref draft items title reviewers] :as m}]
+(defn- author-text [{:keys [checks] :as m}]
+  (str (author-reason m) (when (= "unknown" checks) ", checks unknown")))
+
+(defn- unreadable-lines
+  "MRs whose details the host refused, so nobody can tell from here who has to act."
+  [rows]
+  (when (seq rows)
+    (cons (str "UNREADABLE (" (count rows) ")")
+          (report/table (mapv (fn [{:keys [ref items title error]}]
+                                [ref (if (seq items) (str/join "," items) "-") (u/truncate title 80)
+                                 (u/truncate (str/replace error #"\s+" " ") 160)])
+                              rows)
+                        "  "))))
+
+(defn- open-lines [all-rows reviewing?]
+  (let [{unreadable true rows false} (group-by (comp boolean :error) all-rows)
+        line (fn [{:keys [ref draft items title reviewers] :as m}]
                (cond-> [ref (if draft "draft" "opened")]
                  reviewing? (conj (review-text m))
                  true (conj (if (seq items) (str/join "," items) "-") (u/truncate title 80))
@@ -250,13 +265,15 @@
                                         (str/join ", " (for [{:keys [username state]} reviewers]
                                                          (str username " (" (name state) ")"))))))
         table #(report/table (mapv line %) "  ")]
-    (if reviewing?
-      (table rows)
-      (let [groups (group-by :needs-you rows)]
-        (mapcat (fn [[key label]]
-                  (let [ms (groups key)]
-                    (cons (str label " (" (count ms) ")") (table ms))))
-                [[true "NEEDS YOU"] [false "WAITS ON THE REVIEWERS"]])))))
+    (concat
+     (if reviewing?
+       (table rows)
+       (let [groups (group-by :needs-you rows)]
+         (mapcat (fn [[key label]]
+                   (let [ms (groups key)]
+                     (cons (str label " (" (count ms) ")") (table ms))))
+                 [[true "NEEDS YOU"] [false "WAITS ON THE REVIEWERS"]])))
+     (unreadable-lines unreadable))))
 
 (defn- all-closed-items [refs-of]
   ;; Open items can mention earlier work or dependencies before work on the item begins.

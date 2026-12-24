@@ -2159,7 +2159,7 @@ Which rights a token needs:
 | Jira Cloud | an API token of an account that can browse the projects | the same token; the account needs Create, Add Comments, Transition and Assign Issues in the project |
 | Jira Data Center | a personal access token; it has the rights of its owner | same as Cloud |
 | Redmine | the API key from "My account"; the REST API must be enabled (Administration, Settings, API); the user's role needs View issues | the same key; the role needs Add issues, Add notes and Edit issues, and `assign` must be able to list the project's members |
-| GitHub | fine-grained token: Issues and Pull requests, read; classic: `repo` (or `public_repo`). Public repos work without a token, at a low rate limit | fine-grained: Issues and Pull requests, read and write; to delete a branch on merge, also Contents, write. Classic: `repo` or `public_repo` |
+| GitHub | fine-grained token: Issues and Pull requests, read, plus checks and commit statuses, read, for the state of the checks (without it `mrs` shows `checks unknown`); classic: `repo` (or `public_repo`). Public repos work without a token, at a low rate limit | fine-grained: Issues and Pull requests, read and write; to delete a branch on merge, also Contents, write. Classic: `repo` or `public_repo` |
 | GitLab | `read_api` | `api` |
 
 When a server answers HTTP 429, or 503 to anything but a POST, with a `Retry-After` header,
@@ -2485,6 +2485,11 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
     with summary text count as general comments. System notes are ignored.
   - **WAITS ON THE REVIEWERS** lists everything else, including requests with no reviewers
     or with all reviewers approved.
+  - **UNREADABLE** appears when the host refuses the details of a request, with the error. With
+    `--json`, such an entry has `error` and no review fields. The list is then not cached.
+    `--reviewing` has the same block. A bad token, a rate limit or an unreachable host still
+    fails the whole command.
+  - `checks unknown` means that the GitHub token cannot read the checks.
   - The final block lists in-progress and blocked items that mention only merged or closed
     requests. A mention can refer to a dependency, so check the item before closing it.
     Open items still appear alongside open requests they mention. With `--reviewing`, the

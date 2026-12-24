@@ -10,6 +10,7 @@
   adding :review-state (:requested, :approved, :changes-requested, :waiting-on-author,
   :re-check or :unknown) and :review-reasons when :re-check or :changes-requested
   needs attention.
+  In both lists an MR whose details cannot be read has :error and none of those keys.
   `(:mr-find a) repo source state` returns a vector of {:ref :state :title :target}
   for the given source branch, with :all for any state.
   `(:mr-list a) repo state` lists MRs for :opened or :all, adding :source and :description
@@ -47,10 +48,16 @@
 
 (defn open-mrs
   "Fetch activity with bounded concurrency, dropping stale search hits (nil).
-  Propagate errors so a partial list never enters the query cache."
-  [fetch hits]
-  (into [] (keep (fn [m] (if (http/failed? m) (throw (:ex m)) m)))
-        (http/pmap-pool fetch hits)))
+  One unreadable MR must not hide the others: it becomes (basic hit), the row the list alone
+  can give, plus :error. `lookups` keeps a list with such a row out of the cache.
+  A bad token, a rate limit or an unreachable host affects every MR, so it still fails the list."
+  [fetch basic hits]
+  (into [] (keep (fn [[hit m]]
+                   (cond
+                     (not (http/failed? m)) m
+                     (#{401 429 :unreachable} (http/status-of (:ex m))) (throw (:ex m))
+                     :else (assoc (basic hit) :error (or (:error m) "unknown error")))))
+        (map vector hits (http/pmap-pool fetch hits))))
 
 (defn viewer
   "Identify the token owner for brief review status. Public MRs can still be readable
