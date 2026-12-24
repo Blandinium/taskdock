@@ -1,5 +1,5 @@
 (ns taskdock.ticket-read-test
-  "Ticket show through the CLI against fake servers for each ticket adapter."
+  "Ticket reads through the CLI against fake servers for each ticket adapter."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -7,6 +7,58 @@
 
 (defn- workspace [srv config]
   (tu/make-ws {:config {:tickets (assoc config :base-url (:url srv))}}))
+
+(deftest redmine-statuses-use-the-server-flag-and-order
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [200 {:issue_statuses [{:id 8 :name "Work complete" :is_closed false}
+                                              {:id 3 :name "Archived" :is_closed true}]}])]
+      (let [root (tu/make-ws {:name "example" :config {:tickets {:adapter :redmine :base-url (:url srv)}}})
+            {:keys [exit out err]} (run-cli "ticket" "statuses" "--workspace" "example")
+            data (run-cli "ticket" "statuses" "--root" root "--json")]
+        (is (zero? exit) err)
+        (is (= ["8  Work complete  closed=false" "3  Archived       closed=true"]
+               (str/split-lines out)))
+        (is (zero? (:exit data)) (:err data))
+        (is (= [{:id 8 :name "Work complete" :closed false}
+                {:id 3 :name "Archived" :closed true}]
+               (json/parse-string (:out data) true)))
+        (is (= 2 (:exit (run-cli "ticket" "statuses" "--root" root "-q"))))
+        (is (= 1 (:exit (run-cli "ticket" "statuses" "--root" root "extra"))))
+        (is (= (repeat 2 [:get "/issue_statuses.json"])
+               (map (juxt :method :uri) @(:requests srv))))))))
+
+(deftest jira-statuses-use-the-category-key
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [200 [{:id "11" :name "Done" :statusCategory {:key "indeterminate"}}
+                             {:id "12" :name "Archived" :statusCategory {:key "done"}}]])]
+      (doseq [[deployment api] [[:datacenter "2"] [:cloud "3"]]]
+        (let [root (workspace srv {:adapter :jira :deployment deployment})
+              text (run-cli "ticket" "statuses" "--root" root)
+              data (run-cli "ticket" "statuses" "--root" root "--json")]
+          (is (zero? (:exit text)) (:err text))
+          (is (str/includes? (:out text) "closed=false  category=indeterminate"))
+          (is (zero? (:exit data)) (:err data))
+          (is (= [{:id "11" :name "Done" :closed false :category "indeterminate"}
+                  {:id "12" :name "Archived" :closed true :category "done"}]
+                 (json/parse-string (:out data) true)))
+          (is (= (repeat 2 [:get (str "/rest/api/" api "/status")])
+                 (map (juxt :method :uri) @(:requests srv))))
+          (reset! (:requests srv) []))))))
+
+(deftest ticket-statuses-report-unsupported-trackers-and-server-errors
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [403 {:error "denied"}])]
+      (doseq [adapter [:github :gitlab]]
+        (let [r (run-cli "ticket" "statuses" "--root" (workspace srv {:adapter adapter}))]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "Redmine and Jira"))))
+      (is (empty? @(:requests srv)))
+      (let [r (run-cli "ticket" "statuses" "--root" (workspace srv {:adapter :redmine}))]
+        (is (= 1 (:exit r)))
+        (is (str/includes? (:err r) "403"))))))
 
 (defn- show-json [root ref & flags]
   (let [{:keys [exit out err]} (apply run-cli "ticket" "show" "--root" root ref "--json" flags)]

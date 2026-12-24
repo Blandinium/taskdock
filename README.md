@@ -1401,6 +1401,14 @@ taskdock ticket show REF [--json] [--notes N]
 |---|---|
 | `--notes` | show only the latest N notes (0 hides notes; default: all) |
 
+#### `ticket statuses`
+
+List status IDs, names and closed flags on Redmine or Jira (Jira's done category counts as closed).
+
+```text
+taskdock ticket statuses [--workspace NAME] [--json]
+```
+
 #### `ticket mrs`
 
 Find merge requests that mention a ticket in the title, description or source branch.
@@ -2141,6 +2149,13 @@ The `--json` keys stay the same: in project mode, each entry in `versions` has i
 in `version`. The `not-shown` list also holds line names.
 
 ### Statuses, aliases and labels
+
+`taskdock ticket statuses` lists each status's ID, name and closed flag in server order.
+Redmine supplies `is_closed`, so a status can mean work is finished and still show
+`closed=false`. Jira also shows the category key and counts only `done` as closed.
+Use `--workspace NAME` to select another workspace's tracker and `--json` for structured
+output. The list comes from the server and is unavailable with `-q`. A ticket's workflow
+can limit which of these statuses it can move to.
 
 `taskdock ticket status REF STATUS` takes a status name in any letter case, or an alias:
 

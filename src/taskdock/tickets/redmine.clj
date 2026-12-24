@@ -28,11 +28,16 @@
 (defn- in-progress-names [cfg]
   (set (map str/lower-case (or (:in-progress-statuses cfg) ["In Progress"]))))
 
+(defn- issue-statuses [c]
+  (mapv (fn [{:keys [id name is_closed]}]
+          {:id id :name name :closed is_closed})
+        (:issue_statuses (http/json! c {:path "/issue_statuses.json"}))))
+
 (defn- closed-status-ids
   "Ids of the closed statuses, from `/issue_statuses.json`. Older Redmine versions do not put
   `is_closed` on the status of an issue, so this list fills the gap."
   [c]
-  (set (keep #(when (:is_closed %) (:id %)) (:issue_statuses (http/json! c {:path "/issue_statuses.json"})))))
+  (set (keep #(when (:closed %) (:id %)) (issue-statuses c))))
 
 (defn ->ticket
   "One Redmine issue as a ticket map (see taskdock.tickets.core). closed-ids: see
@@ -343,7 +348,7 @@
                               :parent-id (:id p)})))))
 
 (defn- plan-status [cfg c req issue]
-  (let [statuses (:issue_statuses (http/json! c {:path "/issue_statuses.json"}))
+  (let [statuses (issue-statuses c)
         target (resolve-alias (:statuses cfg) (:target req))
         status (some #(when (= (ci target) (ci (:name %))) %) statuses)]
     (when-not status
@@ -562,6 +567,7 @@
      :ops #{:create :note :edit :status :assign :set}
      :create-opts #{:parent}
      :show (fn [ref] (show-issue cfg @c closed ref))
+     :statuses (fn [] (issue-statuses @c))
      :search (fn [q opts]
                (let [q (core/query-map q)]
                  (tickets (cond->> (all-issues @c (into {} (map (fn [[k v]] [(name k) v]) q)))

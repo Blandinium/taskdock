@@ -342,6 +342,9 @@
       :desc "show one ticket's description, details and notes from the server"
       :run ticket-read/show
       :spec {:notes {:coerce :long :desc "show only the latest N notes (0 hides notes; default: all)"}}}
+     {:cmd ["ticket" "statuses"] :group "Tickets" :usage "ticket statuses [--workspace NAME] [--json]"
+      :desc "list status IDs, names and closed flags on Redmine or Jira (Jira's done category counts as closed)"
+      :run ticket-read/statuses}
      {:cmd ["ticket" "mrs"] :max-args 1 :group "Tickets"
       :usage "ticket mrs REF [--repo R]... [--state opened|all]"
       :desc "find merge requests that mention a ticket in the title, description or source branch"

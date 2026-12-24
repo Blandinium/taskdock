@@ -148,7 +148,10 @@ only read.
 Before starting work, read the item's tickets in full with `taskdock ticket show REF`.
 Read every note; a later note may change what the ticket asks for.
 
-An item may name several tickets, and a ticket several items, so each `ticket` command names
+On Redmine and Jira, `taskdock ticket statuses` lists status IDs, names and closed flags.
+Use the name for `ticket status`. Jira's `done` category counts as closed.
+
+An item may name several tickets, and a ticket several items, so each ticket write targets
 one ticket. Each write has two commands with the same arguments. First `taskdock ticket draft
 VERB ...` prints the draft and writes nothing: show it to the user. Then `taskdock ticket VERB
 ...` writes; it refuses when a gate is missing. Run it only when every gate the draft lists
@@ -288,6 +291,7 @@ taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock u
 taskdock depend ID --on IDS | --off IDS
 taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
 taskdock move draft ID --to WORKSPACE    taskdock move ID --to WORKSPACE
+taskdock ticket statuses [--workspace NAME] [--json]
 taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]

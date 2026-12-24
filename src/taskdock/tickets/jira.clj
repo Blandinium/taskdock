@@ -58,6 +58,12 @@
 (def ^:private category
   {"new" :todo "indeterminate" :in-progress "done" :done})
 
+(defn- issue-statuses [cfg c]
+  (mapv (fn [{:keys [id name statusCategory]}]
+          (let [key (:key statusCategory)]
+            {:id id :name name :category key :closed (= :done (category key))}))
+        (http/json! c {:path (str (api cfg) "/status")})))
+
 (defn ->ticket
   "One Jira issue (search or get result) as a ticket map (see taskdock.tickets.core)."
   [cfg issue]
@@ -895,6 +901,7 @@
      :ops #{:create :note :edit :status :assign :set :link}
      :create-opts #{:parent :links :priority :assignee :components}
      :show (fn [ref] (show-issue cfg @c ref))
+     :statuses (fn [] (issue-statuses cfg @c))
      :search (fn [jql _opts] (search* cfg @c jql))
      :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
      :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))
