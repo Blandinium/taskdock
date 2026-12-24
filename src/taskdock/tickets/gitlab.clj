@@ -312,6 +312,10 @@
      :apply-write (fn [plan] (apply-write cfg @c plan))
      :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
      :search (fn [q _opts] (search* @c (core/query-map q)))
+     :find (fn [text project open?]
+             (search* @c (cond-> {"scope" "all" "search" text "in" "title,description"
+                                  "state" (if open? "opened" "all")}
+                           project (assoc "project_id" project))))
      :mine (fn [_opts] (search* @c {"scope" "assigned_to_me" "state" "opened"}))
      :get-tickets (fn [ids]
                     (let [rs (mapv #(parse-ref dp %) ids)

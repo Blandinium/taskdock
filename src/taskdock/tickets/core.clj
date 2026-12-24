@@ -3,6 +3,7 @@
   text, and `adapter`, which builds the adapter a workspace config names.
 
   An adapter is a map of functions:
+  - `(:find a) text project open?`: tickets matching one term, across projects if project is nil.
   - `(:search a) query opts` and `(:mine a) opts`: tickets, in the order the system returns them.
     opts `{:notes? true}` asks for each ticket's last note where that costs extra requests.
   - `(:get-tickets a) refs`: one ticket per ref, in the same order; `{:id :missing true}` for a

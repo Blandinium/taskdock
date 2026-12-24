@@ -306,6 +306,16 @@ Not shown: 9.1 1
 ...
 ```
 
+### Find a ticket
+
+Before `ticket create`, try `taskdock ticket find retry timeout --project PROJ`. It searches
+for either term, includes closed tickets and lists each ticket once. Use `--state open` to
+exclude closed tickets. Quote several words to send them as one search term.
+
+Each tracker searches titles and descriptions. Jira and Redmine can also match notes.
+`--limit` controls how many tickets you see. The remaining count covers distinct results
+returned by the tracker. GitHub returns at most 1,000 results per term.
+
 ### Write to a ticket
 
 Seven commands write to a ticket: `ticket create`, `ticket edit`, `ticket status`,
@@ -1476,6 +1486,20 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 | `--unapprove` | withdraw your approval |
 
 ### Tickets
+
+#### `ticket find`
+
+Search ticket titles and descriptions before creating a ticket; show each ticket once with the terms that matched.
+
+```text
+taskdock ticket find TEXT... [--project P] [--state open|all] [--limit N] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--limit` | maximum tickets to display (default: 20), then a count of the rest |
+| `--project` | project or repository (default: ticket create's project, otherwise all accessible projects) |
+| `--state` | open or all (default: all, including closed tickets) |
 
 #### `ticket show`
 

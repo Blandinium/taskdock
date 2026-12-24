@@ -173,6 +173,9 @@ taskdock ticket draft link REF blocked-by:OTHER --item ITEM        # also blocks
 taskdock ticket note REF --text-file F --item ITEM                 # the write, same arguments
 ```
 
+Before `ticket create`, run `taskdock ticket find TEXT...` to check for existing tickets.
+Try several terms in one call. It searches open and closed tickets by default.
+
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
 the whole team); `--item` adds the new ticket to the item's `Related`. `create` also takes
 `--parent REF`, `--link TYPE:REF`, `--priority P` and `--assignee USER`, and refuses a title
@@ -325,6 +328,7 @@ taskdock depend ID --on IDS | --off IDS
 taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
 taskdock move draft ID --to WORKSPACE    taskdock move ID --to WORKSPACE
 taskdock ticket statuses [--workspace NAME] [--json]
+taskdock ticket find TEXT... [--project P] [--state open|all] [--limit N] [--json]
 taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]

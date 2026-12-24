@@ -359,7 +359,14 @@
       :spec {:timeout (s "give up after 90, 90s, 30m or 2h (exit 2); default: wait until the checks are final")
              :interval (s "ask the host again after this long: 30s by default, at least 10s")}}]
     mr-write-commands
-    [{:cmd ["ticket" "show"] :max-args 1 :group "Tickets" :usage "ticket show REF [--json] [--notes N]"
+    [{:cmd ["ticket" "find"] :max-args :many :group "Tickets"
+      :usage "ticket find TEXT... [--project P] [--state open|all] [--limit N] [--json]"
+      :desc "search ticket titles and descriptions before creating a ticket; show each ticket once with the terms that matched"
+      :run ticket-read/find-tickets
+      :spec {:project (s "project or repository (default: ticket create's project, otherwise all accessible projects)")
+             :state (s "open or all (default: all, including closed tickets)")
+             :limit {:coerce :long :desc "maximum tickets to display (default: 20), then a count of the rest"}}}
+     {:cmd ["ticket" "show"] :max-args 1 :group "Tickets" :usage "ticket show REF [--json] [--notes N]"
       :desc "show one ticket's description, details and notes from the server"
       :run ticket-read/show
       :spec {:notes {:coerce :long :desc "show only the latest N notes (0 hides notes; default: all)"}}}

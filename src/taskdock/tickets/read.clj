@@ -1,5 +1,5 @@
 (ns taskdock.tickets.read
-  "Fetch and display full tickets and status lists through the workspace's adapter."
+  "Search tickets and display full tickets and status lists through the workspace's adapter."
   (:require [cheshire.core :as json]
             [clojure.string :as str]
             [taskdock.commands :as cmd]
@@ -54,6 +54,46 @@
          (str "\n\nDescription:\n" body))
        (when (seq notes)
          (str "\n\nNotes:\n" (str/join "\n\n" (map note-text notes))))))
+
+(defn- matches [search terms project open?]
+  ;; Preserve the tracker's order within each term, even when later terms match earlier hits.
+  (let [hits (for [term terms
+                   ticket (search term project open?)]
+               (assoc (select-keys ticket [:id :status :project :title :url]) :term term))
+        by-id (group-by :id hits)]
+    (for [id (distinct (map :id hits))
+          :let [group (by-id id)]]
+      (assoc (dissoc (first group) :term) :terms (vec (distinct (map :term group)))))))
+
+(defn find-tickets
+  "Search each term separately and limit the combined list of distinct tickets."
+  [{:keys [opts args] :as ctx}]
+  (let [{:keys [state limit project] :or {state "all" limit 20}} opts
+        terms (distinct (map str/trim args))]
+    (when (:q opts)
+      (u/fail! u/exit-unavailable "ticket search is unavailable with -q"))
+    (when (or (empty? terms) (some str/blank? terms))
+      (u/fail! u/exit-error "give one or more non-empty search terms"))
+    (when (and project (str/blank? project))
+      (u/fail! u/exit-error "--project cannot be blank"))
+    (when-not (#{"all" "open"} state)
+      (u/fail! u/exit-error "--state must be open or all"))
+    (when-not (pos? limit)
+      (u/fail! u/exit-error "--limit must be a positive integer"))
+    (let [cfg (get-in (cmd/ws! ctx) [:config :tickets])
+          scope (or project (get-in cfg [:create :project]) (:repo cfg) (:project cfg))
+          results (matches (:find (adapter! cfg)) terms scope (= state "open"))
+          tickets (vec (take limit results))
+          more (- (count results) (count tickets))
+          rows (for [{:keys [id status project title url terms]} tickets]
+                 (cond-> (mapv #(str/replace (display %) #"[\r\n\t]+" " ")
+                               [id status project title url])
+                   (next args) (conj (str "matched: " (str/join ", " (map pr-str terms))))))]
+      {:data {:tickets tickets :more more}
+       :text (if (empty? tickets)
+               "No matching tickets."
+               (str (str/join "\n" (report/table rows ""))
+                    (when (pos? more) (str "\n" more " more"))))})))
 
 (defn show
   "Show a fresh ticket and its notes, optionally limited to the latest N."

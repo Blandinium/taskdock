@@ -8,6 +8,81 @@
 (defn- workspace [srv config]
   (tu/make-ws {:config {:tickets (assoc config :base-url (:url srv))}}))
 
+(deftest find-combines-terms-before-limiting
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [query]}]
+             (let [q (get (tu/query-params query) "q")
+                   ids (if (str/includes? q "\"retry\"") [3 1] [3 2])]
+               [200 {:items (for [n ids]
+                              {:number n :repository_url "https://example.com/repos/org/app"
+                               :state "closed" :title "Export\nfailed" :body "retry on timeout"
+                               :html_url (str "https://example.com/org/app/issues/" n)})}]))]
+      (let [root (workspace srv {:adapter :github :repo "org/app"})
+            search #(apply run-cli "ticket" "find" "--root" root "retry" "timeout" "retry" "--limit" "1" %&)
+            {:keys [exit out err]} (search)
+            data (search "--json")]
+        (is (zero? exit) err)
+        (is (= ["org/app#3  closed  org/app  Export failed  https://example.com/org/app/issues/3  matched: \"retry\", \"timeout\""
+                "2 more"] (str/split-lines out)))
+        (is (= {:tickets [{:id "org/app#3" :status "closed" :project "org/app" :title "Export\nfailed"
+                           :url "https://example.com/org/app/issues/3" :terms ["retry" "timeout"]}]
+                :more 2}
+               (json/parse-string (:out data) true)))
+        (is (= (map #(str "is:issue in:title,body repo:org/app " (pr-str %))
+                    ["retry" "timeout" "retry" "timeout"])
+               (map #(get (tu/query-params (:query %)) "q") @(:requests srv))))
+        (is (every? #(= [:get "/search/issues"] ((juxt :method :uri) %)) @(:requests srv)))))))
+
+(deftest find-redmine-pages-and-restores-search-order
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri query]}]
+             (case uri
+               "/search.json" [200 {:total_count 2
+                                    :results [{:id (if (= "0" (get (tu/query-params query) "offset")) 9 4)}]}]
+               "/issues.json" [200 {:issues (for [n [4 9]]
+                                              {:id n :subject "Export" :project {:name "Demo"}
+                                               :status {:name "Resolved"}})}]
+               "/issue_statuses.json" [200 {:issue_statuses []}]))]
+      (let [root (workspace srv {:adapter :redmine})
+            {:keys [exit out err]} (run-cli "ticket" "find" "retry" "--root" root "--project" "demo")
+            [q _ issues] (map #(tu/query-params (:query %)) @(:requests srv))]
+        (is (zero? exit) err)
+        (is (= (map #(str "#" % "  Resolved  Demo  Export  " (:url srv) "/issues/" %) [9 4])
+               (str/split-lines out)))
+        (is (= {"issues" "1" "q" "retry" "id" "demo"} (select-keys q ["issues" "q" "id" "open_issues"])))
+        (is (= ["9,4" "*" "demo"] (mapv issues ["issue_id" "status_id" "project_id"])))))))
+
+(deftest find-jira-quotes-jql-and-reports-no-matches
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [200 {:issues []}])]
+      (doseq [deployment [:cloud :datacenter]]
+        (let [root (workspace srv {:adapter :jira :deployment deployment :create {:project "IN"}})
+              r (run-cli "ticket" "find" "a\"b" "--root" root "--state" "open")]
+          (is (zero? (:exit r)) (:err r))
+          (is (= "No matching tickets." (str/trim (:out r))))
+          (is (= "text ~ \"a\\\"b\" AND project = \"IN\" AND statusCategory != Done ORDER BY updated DESC"
+                 (get-in (last @(:requests srv)) [:json :jql]))))))))
+
+(deftest find-gitlab-includes-other-authors-and-checks-flags-before-search
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [200 []])]
+      (let [root (workspace srv {:adapter :gitlab :project "org/app"})
+            search #(apply run-cli "ticket" "find" "--root" root %&)]
+        (doseq [args [[] [" "] ["x" "--limit" "0"] ["x" "--state" "closed"] ["x" "--project" ""]]]
+          (is (= 1 (:exit (apply search args)))))
+        (is (= 2 (:exit (search "x" "-q"))))
+        (is (empty? @(:requests srv)))
+        (is (= {:tickets [] :more 0}
+               (json/parse-string (:out (search "a & b" "--project" "42" "--state" "open" "--json")) true)))
+        (let [{:keys [method uri query]} (first @(:requests srv))]
+          (is (= [:get "/api/v4/projects/42/issues"] [method uri]))
+          (is (= ["all" "opened" "title,description" "a & b"]
+                 (mapv (tu/query-params query) ["scope" "state" "in" "search"]))))))))
+
 (deftest redmine-statuses-use-the-server-flag-and-order
   (tu/with-isolated-config
     (tu/with-fake-server

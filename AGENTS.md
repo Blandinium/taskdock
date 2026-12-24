@@ -58,7 +58,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `gates` | approval gate lists |
 | `report` | output of list, next, status, lock list and resources |
 | `tickets.core`, `githost.core` | ref patterns, query parsing, `adapter` from config |
-| `tickets.read` | `ticket show` and `ticket statuses` fetch and display full tickets and tracker statuses |
+| `tickets.read` | `ticket find` searches before `ticket create`; `ticket show` and `ticket statuses` display tickets and tracker statuses |
 | `tickets.write` | ticket write commands: drafts, gates, the write, audit log, verify |
 | `tickets.{jira,redmine,github,gitlab}` | ticket adapters: reads and writes |
 | `tickets.adf` | Jira's rich text (ADF): Markdown to ADF and back (pure) |

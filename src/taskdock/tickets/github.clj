@@ -336,6 +336,14 @@
      :create-opts #{:parent}
      :show (fn [ref] (show-issue cfg @c ref))
      :search (fn [q _opts] (mapv ->ticket (search-issues @c (str q))))
+     :find (fn [text project open?]
+             (when (and project (not (re-matches #"[\w.-]+/[\w.-]+" project)))
+               (u/fail! u/exit-error "GitHub --project must be OWNER/REPO"))
+             (let [q (str "is:issue in:title,body "
+                          (when project (str "repo:" project " "))
+                          (when open? "is:open ")
+                          (pr-str text))]
+               (mapv ->ticket (search-issues @c q))))
      :mine (fn [_opts] (mapv ->ticket (search-issues @c "is:issue is:open assignee:@me")))
      :get-tickets (fn [ids]
                     (let [rs (mapv #(parse-ref default-repo %) ids)

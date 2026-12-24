@@ -902,6 +902,11 @@
      :create-opts #{:parent :links :priority :assignee :components}
      :show (fn [ref] (show-issue cfg @c ref))
      :statuses (fn [] (issue-statuses cfg @c))
+     :find (fn [text project open?]
+             (search* cfg @c (str "text ~ " (jql-str text)
+                                  (when project (str " AND project = " (jql-str project)))
+                                  (when open? " AND statusCategory != Done")
+                                  " ORDER BY updated DESC")))
      :search (fn [jql _opts] (search* cfg @c jql))
      :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
      :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))
