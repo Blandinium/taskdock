@@ -180,8 +180,10 @@ ask the user which one.
 It shows each ref, state, target and title. It searches all states by default; use `--state`
 to filter to `opened`, `merged` or `closed`.
 
-`taskdock mr show REF` shows a merge request's branches, checks, approvals and mergeability;
-`taskdock mr threads REF [--unresolved]` its review threads, with the thread ids that `reply`
+`taskdock mr show REF` shows a merge request's branches, checks, approvals and mergeability.
+Use `taskdock mr show --brief REF...` for one line per ref and a count of unmerged requests.
+Use `-` for stdin. Check the error rows if it exits 1.
+`taskdock mr threads REF [--unresolved]` shows review threads, with the thread ids that `reply`
 and `resolve` take. Both only read. Use `taskdock mr checks REF [--failed] [--log JOB] [--tail N]`
 in place of `gh pr checks` or `glab ci trace`. It lists checks and their URLs. Use `--failed`
 for unsuccessful checks and `--log JOB` with a check ID or exact name for its log. If an
@@ -321,7 +323,8 @@ taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket dr
 taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE:REF
 taskdock ticket VERB ... (same arguments as the draft) [--approved W]
 taskdock mr find --repo R --source BRANCH [--state opened|merged|closed|all]
-taskdock mr show REF    taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
+taskdock mr show REF    taskdock mr show --brief REF...
+taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
 taskdock mr checks REF [--failed] [--log JOB] [--tail N]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]

@@ -186,11 +186,27 @@
             mr))
         mr))))
 
+(defn- mr-status [c mr]
+  (let [m (->mr mr c)
+        status (:detailed_merge_status mr)]
+    (assoc m
+           :state (case (:state mr)
+                    "opened" (if (:draft m) :draft :opened)
+                    "closed" :closed
+                    "merged" :merged
+                    :unknown)
+           :target (:target_branch mr)
+           :checks (get-in mr [:head_pipeline :status])
+           :mergeability (cond
+                           (or (:has_conflicts mr) (= "conflict" status)) "conflicts"
+                           status status
+                           (pending-mergeability? mr) (:merge_status mr)
+                           (= "can_be_merged" (:merge_status mr)) "mergeable"))))
+
 (defn- detail
   "Normalize the detailed MR response and its approvals."
   [c path purpose]
   (let [mr (read-mergeability c path purpose)
-        m (->mr mr c)
         status (:detailed_merge_status mr)
         pending? (pending-mergeability? mr)
         approval (approvals c path)
@@ -205,22 +221,11 @@
         approval-basis (when (and approved? (not (number? approvals_left))
                                   (not (number? approvals_required)))
                          (if (true? approved) "approved flag" (str "merge status " status)))
-        fields (assoc m
-                      :state (case (:state mr)
-                               "opened" (if (:draft m) :draft :opened)
-                               "closed" :closed
-                               "merged" :merged
-                               :unknown)
-                      :source (:source_branch mr) :target (:target_branch mr)
+        fields (assoc (mr-status c mr)
+                      :source (:source_branch mr)
                       :author (get-in mr [:author :username])
-                      :checks (get-in mr [:head_pipeline :status])
                       :approvals (when approval
                                    {:given (some-> (:approved_by approval) count) :required approvals_required})
-                      :mergeability (cond
-                                      (or (:has_conflicts mr) (= "conflict" status)) "conflicts"
-                                      status status
-                                      pending? (:merge_status mr)
-                                      (= "can_be_merged" (:merge_status mr)) "mergeable")
                       :description (:description mr))]
     (with-meta
       (cond-> fields
@@ -734,18 +739,32 @@
 
 (defn- reviewer-state
   "Some GitLab installations hide reviewer states but still expose approvals."
-  [c path id]
-  (or (some #(when (= id (get-in % [:user :id])) (:state %)) (reviewer-rows c path))
+  [c path id reviewer?]
+  (or (when reviewer?
+        (some #(when (= id (get-in % [:user :id])) (:state %)) (reviewer-rows c path)))
       (let [approval (approvals c path)]
         (when (or (:user_has_approved approval)
-                  (some #(= id (get-in % [:user :id])) (:approved_by approval)))
+                  (and id (some #(= id (get-in % [:user :id])) (:approved_by approval))))
           "approved"))))
+
+(defn- brief
+  "Read the current merge status without waiting for a pending check. An approval
+  can belong to the token owner even when they are not an assigned reviewer."
+  [c viewer path]
+  (let [mr (http/json! c {:path path})
+        id (:id @viewer)
+        assigned? (some #(= id (:id %)) (:reviewers mr))
+        state (reviewer-state c path id (and id (or assigned? (nil? (:reviewers mr)))))]
+    (assoc (select-keys (mr-status c mr) [:ref :state :target :checks :mergeability :title])
+           :review-state (cond
+                           state (keyword (str/replace state "_" "-"))
+                           (or (nil? id) assigned?) :unknown))))
 
 (defn- review-mr
   "A fresh request can reset the reviewer state even when we already left notes."
   [c id {:keys [project_id iid user_notes_count] :as mr}]
   (let [path (mr-path {:project project_id :num iid})
-        state (case (reviewer-state c path id)
+        state (case (reviewer-state c path id true)
                 ("unreviewed" "review_started") :requested
                 ("reviewed" "unapproved") :waiting-on-author
                 "requested_changes" :changes-requested
@@ -772,6 +791,7 @@
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
   (let [c (delay (tg/client cfg))
+        viewer (delay (core/viewer @c))
         ;; One adapter lives for one command. Keep mr wait on the same project across polls.
         search (memoize #(search-project @c cfg %))
         parse #(resolve-ref cfg search %)
@@ -798,6 +818,7 @@
                        (when (re-find draft-prefix title)
                          (u/fail! u/exit-error "use --draft or --ready to set GitLab draft status")))
      :mr-detail (fn [ref & [purpose]] (read-ref ref #(detail @c % purpose)))
+     :mr-brief (fn [ref] (read-ref ref #(brief @c viewer %)))
      :mr-show (fn [ref] (read-ref ref #(detail @c % :show)))
      :mr-checks (fn [ref] (checks @c (parse ref) ref))
      :check-log (fn [check]

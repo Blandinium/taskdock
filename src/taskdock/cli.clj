@@ -329,9 +329,10 @@
       :spec {:repo (s "repository path or GitLab project alias")
              :source (s "exact source branch name")
              :state (s "opened, merged, closed or all (default: all)")}}
-     {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
-      :desc "show a merge request's head SHA, assignees, reviewer states, checks, approvals and mergeability"
-      :run mr-read/show :spec {}}
+     {:cmd ["mr" "show"] :max-args :many :group "Merge requests" :usage "mr show [--brief] REF..."
+      :desc "show one merge request in full or summarize several with --brief"
+      :run mr-read/show
+      :spec {:brief (b "one line per ref (use - for stdin) with state, target, checks, mergeability, your review and title, then a count of unmerged requests. Exit 1 if any lookup fails")}}
      {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests"
       :usage "mr threads REF [--unresolved] [--include-system]"
       :desc "show a merge request's review threads and notes" :run mr-read/threads

@@ -19,6 +19,8 @@
   pipeline, or if the adapter cannot confirm that there are none.
   `(:mr-show a) ref` adds :assignees (usernames) and :reviewers ({:username :state} maps),
   or nil for a list the host cannot provide.
+  `(:mr-brief a) ref` returns :ref, :state, :target, :checks, :mergeability, :title and
+  the token owner's :review-state, using the same reviewer states as :mr-show.
   `(:mr-checks a) ref` lists {:id :name :state :url} for the current head. `(:check-log a) row`
   returns scrubbed text for one check row or nil when the host has no log.
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
@@ -32,7 +34,17 @@
   `:checks-at-head?` (optional) takes the MR ref and its `:mr-detail` and says whether the
   reported checks belong to the current head; GitLab needs it, GitHub's rollup always does.
   The adapters live in taskdock.githost.{gitlab,github}."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [taskdock.http :as http]))
+
+(defn viewer
+  "Identify the token owner for brief review status. Public MRs can still be readable
+  when the server does not expose the account."
+  [client]
+  (try
+    (http/json! client {:path "/user"})
+    (catch Exception e
+      (when-not (#{401 403 404} (http/status-of e)) (throw e)))))
 
 ;; GitLab: a merge request URL or `group/project!12`. GitHub: a pull request URL or
 ;; `owner/repo/pull/12`.

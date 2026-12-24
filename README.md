@@ -1102,11 +1102,15 @@ taskdock mr find --repo R --source BRANCH [--state opened|merged|closed|all]
 
 #### `mr show`
 
-Show a merge request's head SHA, assignees, reviewer states, checks, approvals and mergeability.
+Show one merge request in full or summarize several with --brief.
 
 ```text
-taskdock mr show REF
+taskdock mr show [--brief] REF...
 ```
+
+| Flag | What it does |
+|---|---|
+| `--brief` | one line per ref (use - for stdin) with state, target, checks, mergeability, your review and title, then a count of unmerged requests. Exit 1 if any lookup fails |
 
 #### `mr threads`
 
@@ -2477,13 +2481,26 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   result with no text output. An uncached `--state all` search reads the full history
   (one API request per 100 entries; 20,000 pull requests take about 200 calls).
   Results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
-- `taskdock mr show REF` shows branches, the head commit SHA, checks, approvals and mergeability.
+- `taskdock mr show REF` shows branches, the head commit SHA, assignees, reviewer states,
+  checks, approvals and mergeability.
   The `Head` line gives the full SHA, available as `sha` in `--json` output.
   When GitLab reports `unchecked` or `checking` for an open merge request, `mr show`,
   `mr draft merge` and `mr merge` retry for up to three seconds. If GitLab is still checking,
   run the command again shortly. Overviews return without waiting.
-  `taskdock mr threads REF` shows review threads and conversation notes. Use
-  `--unresolved` for unresolved review threads only. Both commands support `--json`.
+- `taskdock mr show --brief 'widget!12' 'widget!15'` prints one line per ref in input order,
+  with up to six lookups at once. Each line gives the full ref, state, target branch, checks,
+  mergeability, your reviewer state and title. Your state comes from the git-host token's
+  account. A dash means no review was reported and `unknown` means the state was unavailable.
+  Brief output shows GitLab's current mergeability without waiting for a pending check.
+  - Pass refs as separate arguments or comma lists. Use `taskdock mr show --brief - < refs.txt`
+    to read refs separated by whitespace or commas from stdin.
+  - The last line counts unmerged requests, including drafts and closed requests.
+    A failed lookup gets its own error line and counts separately. The command finishes
+    the other lookups and exits 1 if any failed.
+  - `--json` returns an object with `rows`, `not-merged` and `failed`. Each row has `ref`,
+    `state`, `target`, `checks`, `mergeability`, `review-state` and `title`, or `ref` and `error`.
+- `taskdock mr threads REF` shows review threads and conversation notes. Use
+  `--unresolved` for unresolved review threads only.
   By default, text output hides GitLab system notes, including events inside review
   threads. Use `--include-system` to show them with a `[system]` label. JSON includes
   all notes in the selected threads and gives each GitLab note a `system` boolean.

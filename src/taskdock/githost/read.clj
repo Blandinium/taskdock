@@ -17,15 +17,20 @@
   (or (host/adapter (get-in (cmd/ws! ctx) [:config :git-host]))
       (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn")))
 
+(defn- live-adapter!
+  "Detail commands have no offline cache."
+  [ctx]
+  (when (get-in ctx [:opts :q])
+    (u/fail! u/exit-error "merge request details, threads and checks are unavailable with -q"))
+  (adapter! ctx))
+
 (defn- target!
   "The ref and the adapter of a command, or a usage error."
-  [{:keys [args opts] :as ctx}]
+  [{:keys [args] :as ctx}]
   (let [ref (cmd/arg! ctx 0 "merge request ref")]
     (when (> (count args) 1)
       (u/fail! u/exit-error "expected one merge request ref"))
-    (when (:q opts)
-      (u/fail! u/exit-error "merge request details, threads and checks are unavailable with -q"))
-    [ref (adapter! ctx)]))
+    [ref (live-adapter! ctx)]))
 
 (defn- lookup!
   "Run an adapter operation for ref, or report a lookup error."
@@ -141,7 +146,7 @@
         error (u/fail! u/exit-error error)
         :else (mr-table rows)))))
 
-(defn show
+(defn- show-one
   "Show one merge request and its review and merge status."
   [ctx]
   (let [[ref adapter] (target! ctx)
@@ -164,6 +169,42 @@
      :text (str (when (= :gitlab (:kind adapter)) (str "Ref: " (display (:ref mr)) "\n"))
                 (str/join "\n" (map (fn [[label value]] (str label ": " (display value))) lines))
                 (when (seq description) (str "\n\n" description)))}))
+
+(defn- brief-refs
+  "Expand stdin in place so the output follows the input, including duplicates."
+  [args]
+  (let [args (u/split-lists args)]
+    (when (> (count (filter #{"-"} args)) 1)
+      (u/fail! u/exit-error "give - only once to read merge request refs from stdin"))
+    (or (seq (mapcat #(if (= "-" %) (u/split-lists (str/split (slurp *in*) #"\s+")) [%]) args))
+        (u/fail! u/exit-error "missing merge request ref"))))
+
+(defn- brief-line [{:keys [ref state target checks mergeability review-state title error]}]
+  (str/join "  " (map display (if error
+                                [ref "error" error]
+                                [ref state target checks mergeability review-state title]))))
+
+(defn- show-brief [{:keys [args] :as ctx}]
+  (let [adapter (live-adapter! ctx)
+        refs (brief-refs args)
+        results (http/pmap-pool #(lookup! adapter :mr-brief %) refs)
+        ;; Keep the input ref on failure and leave the pool's exception out of JSON.
+        rows (mapv (fn [ref result]
+                     (if (http/failed? result)
+                       {:ref ref :error (or (:error result) "lookup failed")}
+                       result))
+                   refs results)
+        failed (count (filter :error rows))
+        unmerged (count (remove #(or (:error %) (= :merged (:state %))) rows))
+        summary (str unmerged " not merged" (when (pos? failed) (str ", " failed " failed")))]
+    {:data {:rows rows :not-merged unmerged :failed failed}
+     :text (str/join "\n" (concat (map brief-line rows) [summary]))
+     :exit (when (pos? failed) u/exit-error)}))
+
+(defn show
+  "Show one merge request in full or a short status for each supplied ref."
+  [ctx]
+  (if (get-in ctx [:opts :brief]) (show-brief ctx) (show-one ctx)))
 
 (defn- note-text [{:keys [author date text system]}]
   (str "\n" (display author) "  " (display date) (when system "  [system]") "\n" text))

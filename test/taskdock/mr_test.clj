@@ -560,6 +560,83 @@
   (is (zero? (:exit r)) (:err r))
   (when (zero? (:exit r)) (json/parse-string (:out r) true)))
 
+(deftest brief-many-pull-requests
+  (tu/with-isolated-config
+    (let [active (atom 0)
+          peak (atom 0)
+          overlap (promise)]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri json]}]
+               (case uri
+                 "/api/v3/user" [200 {:login "bob"}]
+                 "/api/graphql"
+                 (let [n (get-in json [:variables :number])
+                       running (swap! active inc)]
+                   (swap! peak max running)
+                   ;; Hold the first request until another arrives, with a bound for a serial regression.
+                   (if (> running 1) (deliver overlap true) (deref overlap 2000 nil))
+                   (swap! active dec)
+                   [200 {:data {:repository
+                                {:pullRequest {:title (str "Change\n" n) :baseRefName "main"
+                                               :state (if (odd? n) "MERGED" "OPEN")
+                                               :statusCheckRollup {:state "SUCCESS"} :mergeable "MERGEABLE"
+                                               :latestOpinionatedReviews
+                                               {:nodes [{:author {:login "alice"} :state "CHANGES_REQUESTED"}
+                                                        {:author {:login "bob"} :state "APPROVED"}]}}}}}])
+                 [404 {}]))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :github :token-env "PATH"
+                                                    :base-url (str (:url srv) "/api/v3")}}})
+              nums (range 1 31)
+              ref #(str "owner/repo/pull/" %)
+              r (apply run-cli "--root" root "mr" "show" "--brief" (map ref nums))
+              expected (for [n nums]
+                         (str (ref n) "  " (if (odd? n) "merged" "opened")
+                              "  main  success  mergeable  approved  Change " n))]
+          (is (= 0 (:exit r)) (:err r))
+          (is (= (concat expected ["15 not merged"]) (str/split-lines (:out r))))
+          (is (<= 2 @peak http/pool-size))
+          (is (= {"/api/v3/user" 1 "/api/graphql" 30}
+                 (frequencies (map :uri @(:requests srv))))))))))
+
+(deftest brief-mixed-results
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri] :as req}]
+             (case uri
+               "/api/v4/user" [200 {:id 3 :username "carol"}]
+               "/api/v4/projects/group%2Fproject/merge_requests/13" [500 {:message "Read\nfailed"}]
+               "/api/v4/projects/group%2Fproject/merge_requests/14" [200 {:iid 14 :state "merged" :title "Done"}]
+               "/api/v4/projects/group%2Fproject/merge_requests/14/approvals" [200 {:user_has_approved true}]
+               "/api/v4/projects/group%2Fproject/merge_requests/15" [200 {:iid 15 :state "closed" :title "Closed"}]
+               (gitlab req)))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
+                                                  :project-aliases {"project" "group/project"}}}})
+            cli #(apply run-cli "--root" root "mr" "show" %&)]
+        (doseq [args [["project!12" "project!14"] ["--brief"] ["--brief" "-"] ["--brief" "-" "-"]
+                      ["--brief" "-q" "project!12"]]]
+          (is (= 1 (:exit (with-in-str "  \n" (apply cli args))))))
+        (is (empty? @(:requests srv)))
+        (let [r (with-in-str "project!99,project!13\r\n\n bad  project!14\n"
+                  (cli "--brief" "project!12" "-" "project!15"))
+              lines (str/split-lines (:out r))]
+          (is (= 1 (:exit r)))
+          (is (= 7 (count lines)))
+          (is (= "group/project!12  draft  main  running  conflicts  requested-changes  Update export" (first lines)))
+          (is (str/starts-with? (nth lines 1) "project!99  error  merge request not found"))
+          (is (re-find #"project!13  error  .*HTTP 500.*Read failed" (nth lines 2)))
+          (is (str/starts-with? (nth lines 3) "bad  error  not a GitLab"))
+          (is (= ["group/project!14  merged  -  -  -  approved  Done"
+                  "group/project!15  closed  -  -  -  -  Closed"
+                  "2 not merged, 3 failed"] (drop 4 lines))))
+        (let [r (cli "--brief" "--json" "project!14,project!99" "project!14")
+              row {:ref "group/project!14" :state "merged" :title "Done" :review-state "approved"
+                   :checks nil :target nil :mergeability nil}]
+          (is (= 1 (:exit r)))
+          (is (= {:rows [row {:ref "project!99" :error "merge request not found: project!99"} row]
+                  :not-merged 0 :failed 1}
+                 (json/parse-string (:out r) true))))
+        (is (every? #(= :get (:method %)) @(:requests srv)))))))
+
 (deftest gitlab-mr-reads
   (tu/with-isolated-config
     (tu/with-fake-server [srv gitlab]

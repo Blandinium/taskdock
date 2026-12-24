@@ -154,14 +154,13 @@
      pageInfo { hasNextPage endCursor }
    }")
 
-(defn- detail-people
+(defn- reviewer-states
   "On GitHub, a submitted review clears the pending request. List submitted reviews
   as well as current requests; the review alone does not say who requested it."
-  [pages]
-  (let [assignees (pages :assignees assignee-fields)
-        latest (pages :latestReviews latest-reviews-fields)
+  [pages request-fields]
+  (let [latest (pages :latestReviews latest-reviews-fields)
         opinionated (pages :latestOpinionatedReviews opinionated-reviewers-fields)
-        requests (pages :reviewRequests review-request-fields)
+        requests (pages :reviewRequests request-fields)
         ;; A comment does not supersede an approval or a request for changes.
         reviews (into {} (keep (fn [{:keys [author state]}]
                                  (when-let [login (:login author)]
@@ -170,16 +169,20 @@
                                             "CHANGES_REQUESTED" :requested-changes
                                             ("COMMENTED" "DISMISSED") :reviewed
                                             :unknown)])))
-                      (concat latest opinionated))
-        ;; A fresh request calls for another review even if the reviewer already submitted one.
-        states (into reviews (keep (fn [{:keys [requestedReviewer]}]
-                                     (let [{:keys [login slug organization]} requestedReviewer
-                                           username (or login (when slug (str (:login organization) "/" slug)))]
-                                       (when username [username :unreviewed]))))
-                     requests)]
-    {:assignees (mapv :login assignees)
-     :reviewers (mapv (fn [[username state]] {:username username :state state})
-                      (sort-by key states))}))
+                      (concat latest opinionated))]
+    ;; A fresh request calls for another review even if the reviewer already submitted one.
+    (into reviews (keep (fn [{:keys [requestedReviewer]}]
+                          (let [{:keys [login slug organization]} requestedReviewer
+                                username (or login (when slug (str (:login organization) "/" slug)))]
+                            (when username [username :unreviewed]))))
+          requests)))
+
+(defn- people-pages [c parsed pr]
+  (fn [connection selection]
+    (collect-pages (connection pr)
+                   #(or (connection (pr-page c parsed selection %))
+                        (u/fail! u/exit-error "GitHub did not return the next page of PR people"
+                                 {:github/graphql-error true})))))
 
 (defn- show-people
   "Keep display-only lookups separate from the PR details and merge checks."
@@ -189,12 +192,11 @@
       (let [fields (str assignee-fields latest-reviews-fields
                         opinionated-reviewers-fields review-request-fields)]
         (if-let [pr (pr-page c parsed fields nil)]
-          (detail-people
-           (fn [connection selection]
-             (collect-pages (connection pr)
-                            #(or (connection (pr-page c parsed selection %))
-                                 (u/fail! u/exit-error "GitHub did not return the next page of PR people"
-                                          {:github/graphql-error true})))))
+          (let [pages (people-pages c parsed pr)
+                states (reviewer-states pages review-request-fields)]
+            {:assignees (mapv :login (pages :assignees assignee-fields))
+             :reviewers (mapv (fn [[username state]] {:username username :state state})
+                              (sort-by key states))})
           unknown))
       (catch clojure.lang.ExceptionInfo e
         ;; Some GitHub tokens cannot read teams; older servers may lack reviewer types.
@@ -202,11 +204,25 @@
           unknown
           (throw e))))))
 
+(def ^:private status-fields
+  "title state isDraft baseRefName statusCheckRollup { state } mergeable ")
+
+(defn- pr-status [pr]
+  {:title (:title pr)
+   :state (case (:state pr)
+            "OPEN" (if (:isDraft pr) :draft :opened)
+            "CLOSED" :closed
+            "MERGED" :merged
+            :unknown)
+   :target (:baseRefName pr)
+   :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
+   :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")})
+
 (defn- detail
   "Normalize PR detail with the check rollup and latest opinionated review per reviewer."
   [c {:keys [repo num] :as parsed}]
-  (let [fields (str "title state isDraft headRefName baseRefName author { login }
-                     statusCheckRollup { state } mergeable url body
+  (let [fields (str status-fields
+                    "headRefName author { login } url body
                      headRefOid headRepository { id } isCrossRepository
                      baseRepository { deleteBranchOnMerge }
                      reviewDecision mergeStateStatus
@@ -217,19 +233,12 @@
                                    #(:latestOpinionatedReviews (pr-page c parsed reviews-fields %)))
             required (get-in pr [:baseRef :refUpdateRule :requiredApprovingReviewCount])]
         (with-meta
-          {:ref (str repo "#" num)
-           :title (:title pr)
-           :state (case (:state pr)
-                    "OPEN" (if (:isDraft pr) :draft :opened)
-                    "CLOSED" :closed
-                    "MERGED" :merged
-                    :unknown)
-           :source (:headRefName pr) :target (:baseRefName pr) :author (get-in pr [:author :login])
-           :checks (some-> (get-in pr [:statusCheckRollup :state]) str/lower-case)
-           :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
-                       :required required}
-           :mergeability (case (:mergeable pr) "MERGEABLE" "mergeable" "CONFLICTING" "conflicts" "unknown")
-           :url (:url pr) :description (:body pr)}
+          (assoc (pr-status pr)
+                 :ref (str repo "#" num)
+                 :source (:headRefName pr) :author (get-in pr [:author :login])
+                 :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
+                             :required required}
+                 :url (:url pr) :description (:body pr))
           {:merge {:sha (:headRefOid pr)
                    :no-checks? (and (contains? pr :statusCheckRollup) (nil? (:statusCheckRollup pr)))
                    ;; Counts alone cannot establish code-owner or ruleset approval.
@@ -493,6 +502,18 @@
    :commits "commits(first:100,after:$after) {
                nodes { commit { committedDate } } pageInfo { hasNextPage endCursor } }"})
 
+(defn- brief
+  "Fetch status and individual reviews together, without bodies or team permissions."
+  [c viewer {:keys [repo num] :as parsed}]
+  (let [requests (:reviewRequests activity-fields)
+        fields (str status-fields latest-reviews-fields opinionated-reviewers-fields requests)]
+    (when-let [pr (pr-page c parsed fields nil)]
+      (assoc (pr-status pr)
+             :ref (str repo "/pull/" num)
+             :review-state (if-let [login (:login @viewer)]
+                             (get (reviewer-states (people-pages c parsed pr) requests) login)
+                             :unknown)))))
+
 (defn- review-discussion
   "Use publication time for comments drafted before a review was submitted."
   [c thread]
@@ -719,7 +740,8 @@
 (defn adapter
   "The GitHub git-host adapter for cfg (`:git-host` of the workspace config)."
   [cfg]
-  (let [c (delay (tg/client cfg))]
+  (let [c (delay (tg/client cfg))
+        viewer (delay (core/viewer @c))]
     {:kind :github
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
@@ -739,6 +761,7 @@
      :mr-find (fn [repo source state] (find-mrs @c repo source state))
      :mr-list (fn [repo state] (list-mrs @c repo state))
      :mr-detail (fn [ref & [_purpose]] (fetch ref #(detail @c %)))
+     :mr-brief (fn [ref] (fetch ref #(brief @c viewer %)))
      :mr-show (fn [ref] (fetch ref #(when-let [pr (detail @c %)]
                                       (into pr (show-people @c %)))))
      :mr-checks (fn [ref] (fetch ref #(checks @c %)))
