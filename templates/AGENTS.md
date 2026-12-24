@@ -206,12 +206,15 @@ taskdock mr draft resolve REF THREAD [--unresolve] --item ITEM        # mr-comme
 taskdock mr draft review REF (--comment | --request-changes) --text-file F --item ITEM  # mr-comment
 taskdock mr draft merge REF [--no-checks] [--squash] [--delete-source-branch] --item ITEM  # merge
 taskdock mr merge REF --sha REVIEWED_SHA [--no-checks] [--squash] [--delete-source-branch] --item ITEM
-taskdock mr note REF --text-file F --item ITEM                        # the write, same arguments
+taskdock mr note REF --text-file F --item ITEM                        # post a general note
 ```
 
+Posting line comments requires `--sha REVIEWED_SHA` for both `mr note REF --file PATH --line N`
+(also `--old-line N`) and `mr review REF --comments-file F`. Copy the flag and full head SHA
+from the last line of the draft.
+
 On GitLab, `--comments-file F` can replace `--text` or `--text-file` when the file contains at
-least one line comment. GitHub requires overall review text. To post a review with line comments,
-pass `--sha` with the head shown by the draft.
+least one line comment. GitHub requires overall review text.
 
 Push the branch before `mr open`. `mr merge` requires host readiness, all required approvals,
 and passing checks. In a repository without CI, use `--no-checks` on the draft and the approved
@@ -331,7 +334,7 @@ taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
 taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
 taskdock mr draft review REF (--comment | --request-changes) [--text-file F] [--comments-file F]
-taskdock mr VERB ... (same arguments as the draft) [--approved W]   (never mr approve)
+taskdock mr VERB ... [--sha REVIEWED_SHA] [--approved W]   # --sha for line comments and merge (never mr approve)
 taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--reviewing] [--all-workspaces]
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES

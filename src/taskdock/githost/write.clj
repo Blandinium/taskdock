@@ -408,7 +408,8 @@
                                       (str "\n" (diff/location comment)
                                            "\n  | " (:code comment) "\n" (:text comment))))))
                   "\nGates:\n" (name gate) ": "
-                  (cond forbidden "forbidden" granted "granted" :else "not granted")))
+                  (cond forbidden "forbidden" granted "granted" :else "not granted")
+                  (when (seq comments) (str "\nTo post, use --sha " sha))))
      :data {:draft (not noop?) :no-op (boolean noop?)
             :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch :diff-refs
                               :host-deletes-branch?)] :gates checks}}))

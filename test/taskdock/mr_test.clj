@@ -370,10 +370,17 @@
                   review ["--comment" "--text" "Review summary" "--comments-file" batch]]
               (spit batch (json/generate-string [{:file "old.clj" :old-line 10 :text "Keep the old case"}
                                                  {:file "new.clj" :line 51 :text "Check the added line"}]))
-              (let [draft (apply cli "draft" "note" ref pin)]
-                (is (= 0 (:exit draft)))
-                (is (str/includes? (:out draft) "new.clj:new 21, old 11\n  | context\nCheck context")))
-              (is (= 0 (:exit (apply cli "draft" "review" ref review))))
+              (let [note-draft (apply cli "draft" "note" ref pin)
+                    review-draft (apply cli "draft" "review" ref review)]
+                (is (str/includes? (:out note-draft) "new.clj:new 21, old 11\n  | context\nCheck context"))
+                (doseq [draft [note-draft review-draft]]
+                  (is (= 0 (:exit draft)))
+                  (is (str/ends-with? (:out draft) (str "\nTo post, use --sha " merge-head)))))
+              (testing "general comments need no SHA"
+                (doseq [draft [(cli "draft" "note" ref "--text" "Note")
+                               (cli "draft" "review" ref "--comment" "--text" "Summary")]]
+                  (is (= 0 (:exit draft)))
+                  (is (not (str/includes? (:out draft) "--sha")))))
               (testing "a write requires the head from its draft"
                 (doseq [[op args] [["note" pin] ["review" review]]]
                   (let [missing (apply cli op ref "--approved" "post it" args)]
