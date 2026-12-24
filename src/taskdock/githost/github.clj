@@ -540,7 +540,7 @@
         decision (last (remove #(= "COMMENTED" (:state %)) mine))
         requested? (some #(= login (get-in % [:requestedReviewer :login])) (pages :reviewRequests))]
     (when (or requested? latest)
-      (if (= "APPROVED" (:state decision))
+      (if (and (= "APPROVED" (:state decision)) (not requested?))
         {:review-state :approved}
         (let [state (if (= "CHANGES_REQUESTED" (:state decision)) :changes-requested :requested)
               threads (map #(review-discussion c %) (pages :reviewThreads))
@@ -549,7 +549,9 @@
               reasons (review/reasons login (concat threads plain)
                                       {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
                                       #(map (comp :committedDate :commit) (pages :commits)))]
-          (review/summary state reasons))))))
+          ;; Submitting a review clears the request, so one that is open after a review
+          ;; is a re-request: the reviewer must act even when nothing else is new.
+          (review/summary state (if (and requested? latest) (not-empty reasons) reasons)))))))
 
 (defn- open-pr [ref pr]
   {:ref ref :state :opened :merged-at nil :title (:title pr) :url (:url pr)

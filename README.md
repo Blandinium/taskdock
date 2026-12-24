@@ -2492,9 +2492,10 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - `taskdock mrs --reviewing` uses the account behind the git-host token. GitLab lists open
   merge requests assigned to you for review. GitHub lists open pull requests that request
   your review or that you already reviewed. Each row links to the live items that mention it.
-  - `requested` means a first review. After you comment, the row shows `waiting on author`
+  - `requested` means a first review or, on GitHub, a new request after your last review.
+    After you comment on a first request, the row shows `waiting on author`
     until there is something to check. GitLab can show `unknown` when it lacks reviewer information.
-  - `approved` means you approved the request. Use `taskdock mrs --reviewing --hide-approved`
+  - `approved` means you approved the request. On GitHub, a new review request replaces it. Use `taskdock mrs --reviewing --hide-approved`
     to omit those rows.
   - `changes-requested` means you asked for changes and are waiting on the author. When
     there is something to check, the row shows why, as in `changes-requested (re-check: 1 reply)`.

@@ -471,13 +471,14 @@
           resolved (assoc thread :isResolved true :resolvedBy {:login "bob"})
           pr (fn [n]
                {:state (if (= n 4) "CLOSED" "OPEN") :headRefOid "head" :title "Review changes"
-                :reviewRequests {:nodes (when (#{1 2 4 7} n) [{:requestedReviewer {:login "alice"}}])}
+                :reviewRequests {:nodes (when (#{1 2 4 7 11 12} n) [{:requestedReviewer {:login "alice"}}])}
                 :reviews {:nodes (case n
                                    1 [{:author {:login "alice"} :state "PENDING"}]
                                    2 [(assoc (review "old") :state "CHANGES_REQUESTED")
                                       (assoc (review "head") :state "APPROVED" :author {:login "bob"})]
                                    6 [(assoc (review "old") :state "APPROVED") (review "old")]
                                    7 []
+                                   11 [(assoc (review "old") :state "APPROVED")]
                                    (8 9) [(review "old")]
                                    10 [(assoc (review "old") :state "APPROVED")
                                        (assoc (review "head") :state "CHANGES_REQUESTED" :submittedAt after)
@@ -491,14 +492,14 @@
                                             resolved]
                                          (6 9) [thread]
                                          [])}
-                :commits {:nodes [{:commit {:committedDate (if (#{2 6 7} n) after at)}}]}})]
+                :commits {:nodes [{:commit {:committedDate (if (#{2 6 7 11} n) after at)}}]}})]
       (tu/with-fake-server
         [srv (fn [{:keys [uri query json]}]
                (cond
                  (= "/user" uri) [200 {:id 45 :login "alice"}]
                  (= "/search/issues" uri)
                  (case (get (tu/query-params query) "q")
-                   "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4 7])}]
+                   "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4 7 11 12])}]
                    "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3 5 6 8 9 10])}]
                    [400 {:message "wrong search"}])
                  (= "/repos/org/app/pulls/2" uri)
@@ -527,6 +528,9 @@
           (is (= [["org/app#1" "requested" nil []]
                   ["org/app#2" "changes-requested" {:new-commits 1} [item]]
                   ["org/app#7" "re-check" {:new-commits 1} []]
+                  ;; Requested again, after an approval and after a comment.
+                  ["org/app#11" "re-check" {:new-commits 1} []]
+                  ["org/app#12" "requested" nil []]
                   ["org/app#3" "waiting-on-author" nil []]
                   ["org/app#5" "re-check" {:replies 2 :resolved-threads 1} []]
                   ["org/app#6" "approved" nil []]
@@ -534,7 +538,7 @@
                   ["org/app#9" "waiting-on-author" nil []]
                   ["org/app#10" "changes-requested" nil []]]
                  (mapv (juxt :ref :review-state :review-reasons :items) rows)))
-          (is (= 11 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
+          (is (= 13 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
 
 (deftest link-checks-refs-exist
   (tu/with-isolated-config
