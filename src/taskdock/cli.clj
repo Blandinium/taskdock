@@ -55,7 +55,7 @@
    :branch (s "required current Git branch in the checkout")
    :grant (many "required: commit or commit,push (push to origin after verification)")
    :no-mr (b "never open a merge request (already the default)")
-   :reasoning (s "Codex reasoning effort: low, medium, high or xhigh")})
+   :reasoning (s "Codex only: reasoning effort (low, medium, high or xhigh)")})
 
 (def ticket-draft-spec {:item (s "item whose grants the draft checks")})
 
@@ -408,10 +408,10 @@
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
       :usage "agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]"
-      :desc "preview a sequential batch without claiming, launching or pushing" :run batch/draft :spec batch-spec}
+      :desc "preview a sequential batch for codex or opencode without claiming, launching or pushing" :run batch/draft :spec batch-spec}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
       :usage "agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]"
-      :desc "run one fresh Codex session per item on the current branch" :run batch/start :spec batch-spec}
+      :desc "run one fresh Codex or OpenCode session per item on the current branch" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents" :usage "agent resume RUN"

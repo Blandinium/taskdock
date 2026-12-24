@@ -13,6 +13,7 @@
             [taskdock.lock :as lock]
             [taskdock.store.files :as files]
             [taskdock.util :as u]
+            [taskdock.worker :as worker]
             [taskdock.writes :as writes]))
 
 (defn- check! [ok message]
@@ -103,8 +104,7 @@
         repo (git (str (or config/*cwd* (fs/cwd))) "rev-parse" "--show-toplevel")
         branch (cmd/opt! ctx :branch)
         push (contains? grants "push")]
-    (check! (= "codex" agent) "agent run supports codex")
-    (check! (or (nil? effort) (#{"low" "medium" "high" "xhigh"} effort)) "bad --reasoning")
+    (worker/validate! {:agent agent :reasoning effort})
     (check! (or (= grants #{"commit"}) (= grants #{"commit" "push"})) "use --grant commit or --grant commit,push")
     (check-gates! ws push)
     (check! (= branch (git repo "branch" "--show-current")) (str "expected checked-out branch " branch))
@@ -158,20 +158,6 @@
     (check! (= :running status) "run is not active")
     (fsx/create-exclusive! (path id ".stop") "")
     {:text (str id "  pause requested") :data {:id id :stop true}}))
-
-(defn codex
-  "Run one noninteractive Codex session. Keep the final message separate from progress."
-  [{:keys [repo reasoning]} prompt]
-  (let [out (fs/create-temp-file)]
-    (try
-      (let [args (concat ["codex" "exec" "--approve-for-me"]
-                         (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
-                         ["-o" (str out) "-"])
-            r @(apply p/process {:dir repo :in prompt :out :string :err :inherit
-                                 :shutdown p/destroy-tree} args)]
-        (check! (zero? (:exit r)) "codex exec failed")
-        (str/trim (fsx/read-text out)))
-      (finally (fsx/delete! out)))))
 
 (defn- prompt [{:keys [workspace branch by head]} it current-head]
   (str "Handle only " (:id it) " as " by ". Read " (fs/path workspace "AGENTS.md")
@@ -239,7 +225,7 @@
           _ (check! (or (= upstream current) (= current before (get-in batch [:ready :sha])))
                     "remote branch changed since checkpoint")
           batch (save! (-> batch (dissoc :ready) (assoc :attempted true :upstream current)))
-          answer (codex batch (prompt batch it before))
+          answer (worker/run batch (prompt batch it before))
           [_ sha summary] (re-matches #"READY ([a-f0-9]{40,64}) (.+)" answer)]
       (check! (and sha (= sha (head batch))) "worker did not confirm a clean, verified HEAD")
       (check! (descends? repo before sha) "worker rewrote earlier commits")
@@ -298,6 +284,7 @@
           batch (load-run ctx)]
       (check! (not= :done (:status batch)) "run already complete")
       (check! (not (get-in ctx [:opts :q])) "agent execution requires network access")
+      (worker/validate! batch)
       (check-gates! (:ws ctx) (:push batch))
       (fsx/delete! (path id ".stop"))
       (try
@@ -307,7 +294,7 @@
             (if status
               (let [final (save! (assoc b :status status))]
                 {:text (describe-run final) :data final})
-              (let [current (if (:by b) b (save! (assoc b :by (str "codex-" (random-uuid)))))]
+              (let [current (if (:by b) b (save! (assoc b :by (str (:agent b) "-" (random-uuid)))))]
                 (u/warn! (describe-run current) (:by current))
                 (recur (step! ctx current))))))
         (catch Exception e
