@@ -5,6 +5,8 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.githost.core :as githost]
+            [taskdock.lookups :as lookups]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
 
 (defn- issue
@@ -482,6 +484,84 @@
         (is (= (map #(str "org/app#" %) (range 12 0 -1)) (map :ref rows)) "in the order of the search")
         (is (= #{"unknown" nil} (set (map :checks rows))))))))
 
+(deftest github-unreadable-reviewers
+  (let [team {:slug "qa" :organization {:login "org"}}]
+    (doseq [[refused hidden reviewers text]
+            [[["... on Team"] 1 [] "awaiting review.*1 unreadable reviewer"]
+             ;; Only the checks are out of reach, so the team keeps its name.
+             [["statusCheckRollup"] nil ["org/qa"] "awaiting review, checks unknown.*org/qa \\(unreviewed\\)"]
+             [["... on Team" "statusCheckRollup"] 1 [] "awaiting review, checks unknown.*1 unreadable reviewer"]]]
+      (tu/with-isolated-config
+        (tu/with-fake-server
+          [srv (fn [{:keys [uri json]}]
+                 (case uri
+                   "/search/issues" [200 {:items [{:number 1 :title "Update docs"
+                                                   :repository_url "https://api.example.com/repos/org/app"}]}]
+                   "/graphql"
+                   (if (some #(str/includes? (:query json) %) refused)
+                     [200 {:errors [{:type "FORBIDDEN"}]}]
+                     [200 {:data {:repository
+                                  {:pullRequest
+                                   (cond-> {:state "OPEN" :author {:login "alice"} :title "Update docs"
+                                            :mergeable "MERGEABLE"
+                                            :reviewRequests
+                                            {:nodes [{:requestedReviewer
+                                                      (if (str/includes? (:query json) "... on Team") team {})}]}}
+                                     (str/includes? (:query json) "statusCheckRollup")
+                                     (assoc :statusCheckRollup {:state "SUCCESS"}))}}}])
+                   [404 {}]))]
+          (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})
+                r (run-cli "mrs" "--root" root)
+                [row] (:mrs (json/parse-string (:out (run-cli "mrs" "--root" root "-q" "--json")) true))]
+            (is (zero? (:exit r)) (:err r))
+            (is (re-find (re-pattern text) (:out r)) (:out r))
+            (is (= [hidden reviewers] [(:hidden-reviewers row) (map :username (:reviewers row))]))))))))
+
+(deftest github-http-rate-limit
+  (doseq [[body headers] [[{} {"Retry-After" "60"}]
+                          [{} {"X-RateLimit-Remaining" "0"}]
+                          [{:message "You have exceeded a secondary rate limit."} {}]]]
+    (tu/with-isolated-config
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri]}]
+               (case uri
+                 "/user" [200 {:id 45 :login "alice"}]
+                 "/search/issues" [200 {:items [{:number 1 :title "Update docs"
+                                                 :repository_url "https://api.example.com/repos/org/app"}]}]
+                 "/graphql" [403 body headers]
+                 [404 {}]))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})]
+          (doseq [flags [[] ["--reviewing"]]
+                  :let [r (apply run-cli "mrs" "--root" root flags)]]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "rate limit reached"))
+            (is (not (str/includes? (:err r) "lacks rights")))))))))
+
+(deftest forget-discovered-mr
+  (tu/with-isolated-config
+    (let [state (atom "opened")]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri]}]
+               (case uri
+                 "/api/v4/projects" [200 [{:path_with_namespace "grp/widget"}]]
+                 "/api/v4/projects/grp%2Fwidget/merge_requests/12"
+                 [200 {:iid 12 :state @state :title "Fix login" :references {:full "grp/widget!12"}}]
+                 "/api/v4/projects/grp%2Fwidget/merge_requests/13"
+                 [200 {:iid 13 :state @state :title "Speed up" :references {:full "grp/widget!13"}}]
+                 [404 {}]))]
+        (let [hcfg {:adapter :gitlab :base-url (:url srv)}
+              root (tu/make-ws {:config {:git-host hcfg}})
+              id (add! root "Track widget!12 and widget!13")
+              states #(let [r (run-cli "refs" "--root" root id "--json")]
+                        (is (zero? (:exit r)) r)
+                        (map :state (:mrs (json/parse-string (:out r) true))))]
+          (is (= ["opened" "opened"] (states)))
+          (reset! state "merged")
+          (is (= ["opened" "opened"] (states)) "still cached")
+          ;; A write names the MR by its full ref.
+          (lookups/forget-mr! {:ws {:root root} :host (githost/adapter hcfg)} "grp/widget!12")
+          (is (= ["merged" "opened"] (states))))))))
+
 (deftest gitlab-review-activity
   (tu/with-isolated-config
     (let [before "2026-12-01T09:00:00Z"
@@ -565,7 +645,7 @@
           resolved (assoc thread :isResolved true :resolvedBy {:login "bob"})
           pr (fn [n]
                {:state (if (= n 4) "CLOSED" "OPEN") :headRefOid "head" :title "Review changes"
-                :reviewRequests {:nodes (when (#{1 2 4 7 11 12} n) [{:requestedReviewer {:login "alice"}}])}
+                :reviewRequests {:nodes (when (#{1 2 4 7 11 12 13} n) [{:requestedReviewer {:login "alice"}}])}
                 :reviews {:nodes (case n
                                    1 [{:author {:login "alice"} :state "PENDING"}]
                                    2 [(assoc (review "old") :state "CHANGES_REQUESTED")
@@ -573,6 +653,7 @@
                                    6 [(assoc (review "old") :state "APPROVED") (review "old")]
                                    7 []
                                    11 [(assoc (review "old") :state "APPROVED")]
+                                   13 [(assoc (review "head") :state "CHANGES_REQUESTED")]
                                    (8 9) [(review "old")]
                                    10 [(assoc (review "old") :state "APPROVED")
                                        (assoc (review "head") :state "CHANGES_REQUESTED" :submittedAt after)
@@ -593,7 +674,7 @@
                  (= "/user" uri) [200 {:id 45 :login "alice"}]
                  (= "/search/issues" uri)
                  (case (get (tu/query-params query) "q")
-                   "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4 7 11 12])}]
+                   "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4 7 11 12 13])}]
                    "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3 5 6 8 9 10])}]
                    [400 {:message "wrong search"}])
                  (= "/repos/org/app/pulls/2" uri)
@@ -615,16 +696,18 @@
               hidden (run-cli "mrs" "--reviewing" "--hide-approved" "--root" root "-q" "--json")]
           (is (zero? (:exit r)) (:err r))
           (is (re-find #"org/app#6\s+opened\s+approved\s+-" out))
-          (is (str/includes? out "changes-requested (re-check: 1 new commit)"))
+          (is (str/includes? out "changes-requested (re-check: review requested again, 1 new commit)"))
           (is (re-find #"org/app#10\s+opened\s+changes-requested\s+-" out))
           (is (= (remove #(= "org/app#6" (:ref %)) rows)
                  (:mrs (json/parse-string (:out hidden) true))))
           (is (= [["org/app#1" "requested" nil []]
-                  ["org/app#2" "changes-requested" {:new-commits 1} [item]]
+                  ["org/app#2" "changes-requested" {:new-commits 1 :review-requested true} [item]]
                   ["org/app#7" "re-check" {:new-commits 1} []]
                   ;; Requested again, after an approval and after a comment.
                   ["org/app#11" "re-check" {:new-commits 1} []]
                   ["org/app#12" "requested" nil []]
+                  ;; Nothing new except the request itself, after asking for changes.
+                  ["org/app#13" "changes-requested" {:review-requested true} []]
                   ["org/app#3" "waiting-on-author" nil []]
                   ["org/app#5" "re-check" {:replies 2 :resolved-threads 1} []]
                   ["org/app#6" "approved" nil []]
@@ -632,7 +715,7 @@
                   ["org/app#9" "waiting-on-author" nil []]
                   ["org/app#10" "changes-requested" nil []]]
                  (mapv (juxt :ref :review-state :review-reasons :items) rows)))
-          (is (= 13 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
+          (is (= 14 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
 
 (deftest link-checks-refs-exist
   (tu/with-isolated-config

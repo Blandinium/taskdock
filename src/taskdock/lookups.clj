@@ -152,9 +152,13 @@
   (update-cache! env :queries #(select-keys % (vals mr-query-keys))))
 
 (defn forget-mr!
-  "Drop the MR's cached state and any cached lists that might include it."
+  "Drop the MR's cached state and any cached lists that might include it. An unaliased short
+  ref is cached under the short name, so compare the full ref in each answer too."
   [env ref]
-  (update-cache! env :mrs #(dissoc % (mr-key env ref)))
+  (let [k (mr-key env ref)]
+    (update-cache! env :mrs #(into {} (remove (fn [[cached-key {:keys [value]}]]
+                                                (or (= k cached-key) (= k (mr-key env (:ref value))))))
+                                   %)))
   (update-cache! env :queries #(apply dissoc % (vals mr-query-keys)))
   (update-cache! env :ticket-mrs (constantly {})))
 

@@ -2490,6 +2490,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
     `--reviewing` has the same block. A bad token, a rate limit or an unreachable host still
     fails the whole command.
   - `checks unknown` means that the GitHub token cannot read the checks.
+  - `1 unreadable reviewer` means that someone was asked for a review, usually a team, but the
+    GitHub token cannot read who. With `--json`, `hidden-reviewers` has the count.
   - The final block lists in-progress and blocked items that mention only merged or closed
     requests. A mention can refer to a dependency, so check the item before closing it.
     Open items still appear alongside open requests they mention. With `--reviewing`, the
@@ -2507,6 +2509,7 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
     to omit those rows.
   - `changes-requested` means you asked for changes and are waiting on the author. When
     there is something to check, the row shows why, as in `changes-requested (re-check: 1 reply)`.
+    On GitHub, `re-check: review requested again` means the author asked for a new review.
   - For example, `re-check: 2 new commits, 1 reply` counts commits and replies since
     your latest note or review. Replies count only in open threads you joined. System
     notes do not count. GitHub can also show `head changed` if the reviewed commit
@@ -2516,7 +2519,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
     can stay in the count after another review.
   - With `--json`, `review-state` keeps the value `changes-requested` even when a re-check
     is due. For both `changes-requested` and `re-check`, look for `review-reasons` with
-    counts (`new-commits`, `replies`, `resolved-threads`) or the `head-changed` flag.
+    counts (`new-commits`, `replies`, `resolved-threads`) or the
+    `head-changed` and `review-requested` flags.
 - A merge request is opened, merged or closed, and may be a draft.
 - `taskdock mr find --repo R --source BRANCH` lists the repository's merge requests
   for that exact branch name, including requests from forks. It searches all states
@@ -2882,6 +2886,9 @@ commits, so remove any you do not want first. After a verified result, the runne
 failed push without repeating the worker, even if you closed the item by hand. If the item
 was reclaimed or its instructions or answers changed, the worker reviews the existing commits
 and works from the updated item. A changed item already closed by hand requires inspection.
+If you close or drop an item before the runner has a verified result, resume skips it and
+continues with the next one. With `--grant commit,push`, first push its commits or remove them:
+the runner does not push work it has not verified.
 Progress goes to stderr, with the final result on stdout.
 
 ## Safety

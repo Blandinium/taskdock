@@ -74,7 +74,7 @@
       (every? #(= "NOT_FOUND" (:type %)) errors) nil
       ;; A smaller selection cannot recover a rate-limited query. Keep this
       ;; separate from the permission errors that allow a fallback.
-      (some #(= "RATE_LIMITED" (:type %)) errors)
+      (some #(#{"RATE_LIMITED" "RATE_LIMIT"} (:type %)) errors)
       (u/fail! u/exit-error "GitHub GraphQL rate limit reached. Try again later."
                {:github/error-type "RATE_LIMITED" :rate-limited true})
       ;; GraphQL can return errors in HTTP 200. Keep request text out of diagnostics.
@@ -171,12 +171,14 @@
                               :unknown)])))
         (concat reviews opinionated)))
 
+(defn- requested-name
+  "The user or team asked for a review, or nil when the token cannot read who it is."
+  [{:keys [requestedReviewer]}]
+  (let [{:keys [login slug organization]} requestedReviewer]
+    (or login (when slug (str (:login organization) "/" slug)))))
+
 (defn- requested-states [requests]
-  (into {} (keep (fn [{:keys [requestedReviewer]}]
-                   (let [{:keys [login slug organization]} requestedReviewer
-                         username (or login (when slug (str (:login organization) "/" slug)))]
-                     (when username [username :unreviewed]))))
-        requests))
+  (into {} (keep #(when-let [username (requested-name %)] [username :unreviewed])) requests))
 
 (defn- pr-pages [c parsed pr]
   (fn [connection selection]
@@ -548,13 +550,17 @@
     (when (or requested? latest)
       (if (and (= "APPROVED" (:state decision)) (not requested?))
         {:review-state :approved}
-        (let [state (if (= "CHANGES_REQUESTED" (:state decision)) :changes-requested :requested)
+        (let [changes? (= "CHANGES_REQUESTED" (:state decision))
+              state (if changes? :changes-requested :requested)
               threads (map #(review-discussion c %) (pages :reviewThreads))
               ;; Conversation comments set the cutoff but have no thread replies.
               plain (conversation (pages :comments))
               reasons (review/reasons login (concat threads plain)
                                       {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
-                                      #(map (comp :committedDate :commit) (pages :commits)))]
+                                      #(map (comp :committedDate :commit) (pages :commits)))
+              ;; The state keeps the old decision, so the new request needs a reason of its own.
+              reasons (cond-> reasons
+                        (and changes? requested?) (assoc :review-requested true))]
           ;; Submitting a review clears the request, so one that is open after a review
           ;; is a re-request: the reviewer must act even when nothing else is new.
           (review/summary state (if (and requested? latest) (not-empty reasons) reasons)))))))
@@ -594,10 +600,12 @@
             pages (pr-pages c parsed pr)
             reviews (sort-by :submittedAt (filter :submittedAt (pages :reviews summary-fields)))
             decisions (pages :latestOpinionatedReviews opinionated-reviewers-fields)
+            requests (pages :reviewRequests request-fields)
+            hidden (count (remove requested-name requests))
             ;; The author still needs to see an outstanding change request after a re-request.
             states (merge-with #(if (= :requested-changes %1) %1 %2)
                                (submitted-states reviews decisions)
-                               (requested-states (pages :reviewRequests request-fields)))
+                               (requested-states requests))
             summaries (for [r reviews :when (not (str/blank? (:body r)))]
                         {:notes [{:author (get-in r [:author :login]) :date (:submittedAt r)}]})
             plain (conversation (pages :comments (:comments activity-fields)))
@@ -605,6 +613,8 @@
         (merge (open-pr ref pr)
                (review/author-summary me (reviewer-list (dissoc states me))
                                       (concat threads plain summaries) (pr-status pr))
+               ;; Someone was asked, even if the token cannot read who.
+               (when (pos? hidden) {:hidden-reviewers hidden})
                ;; Say so: failed checks would otherwise go unnoticed.
                (when-not (contains? pr :statusCheckRollup) {:checks "unknown"}))))))
 
@@ -620,11 +630,12 @@
 
 (defn- authored-pr-with-rights
   "GraphQL refuses the whole query over one field the token cannot read. Drop the team
-  requests first, then the check rollup too, so the rest of the PR stays visible."
+  requests, then the check rollup, then both, so the rest of the PR stays visible."
   [c ref]
   (let [people (:reviewRequests activity-fields)]
     (loop [[[base requests] & fallbacks] [[status-fields review-request-fields]
                                           [status-fields people]
+                                          [pr-fields review-request-fields]
                                           [pr-fields people]]]
       (let [pr (try
                  (authored-pr c ref base requests)

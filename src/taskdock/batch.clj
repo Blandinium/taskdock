@@ -242,7 +242,27 @@
           (git repo "push" "--no-follow-tags" "origin" (str sha ":refs/heads/" branch)))
         (check! (= sha (remote batch)) "remote HEAD verification failed")))))
 
-(defn- step! [{:keys [ws] :as ctx} {:keys [index items by] :as batch}]
+(defn- advance!
+  "Checkpoint the next item, with the local and remote heads that it starts from."
+  [batch sha upstream]
+  (save! (-> batch (dissoc :ready :by :attempted)
+             (assoc :head sha :upstream upstream) (update :index inc))))
+
+(defn- skip!
+  "Move past an item that was closed or dropped outside this run. Its commits were never
+  verified here, so the runner does not push them: that is up to whoever closed the item."
+  [{:keys [repo push upstream] :as batch} {:keys [id state]}]
+  (let [sha (head batch)
+        current (remote batch)]
+    (check! (descends? repo (:head batch) sha) "local HEAD changed since checkpoint")
+    (when push
+      (check! (or (= sha current) (and (= sha (:head batch)) (= upstream current)))
+              (str id " is " (name state) ", but local and remote branch heads differ. "
+                   "Push its commits or remove them before resuming")))
+    (u/warn! (str id " is already " (name state) ", skipped"))
+    (advance! batch sha current)))
+
+(defn- finish-item! [{:keys [ws] :as ctx} {:keys [index items by] :as batch}]
   (let [id (items index)
         c (assoc ctx :by by :args [id])
         it (files/get-item! ws id)
@@ -269,8 +289,16 @@
                         (partial check-result! (:ready verified)))]
         (u/warn! (:text r))))
     (cmd/session-end c)
-    (save! (-> verified (dissoc :ready :by :attempted)
-               (assoc :head sha :upstream (when (:push batch) sha)) (update :index inc)))))
+    (advance! verified sha (when (:push batch) sha))))
+
+(defn- step! [{:keys [ws] :as ctx} {:keys [index items by ready] :as batch}]
+  (let [{:keys [state] :as it} (files/get-item! ws (items index))]
+    ;; A done item with a verified result may still need its push, see finish-item!.
+    (if (or (= :dropped state) (and (= :done state) (not ready)))
+      (let [skipped (skip! batch it)]
+        (cmd/session-end (assoc ctx :by by :args []))
+        skipped)
+      (finish-item! ctx batch))))
 
 (defn- execute! [ctx id]
   ;; An OS lock also releases on a crash. Re-read inside it so concurrent resumes

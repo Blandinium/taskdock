@@ -218,9 +218,10 @@
 
 (defn- re-check-text
   "Show reasons in a stable order even after a cache round trip."
-  [{:keys [new-commits head-changed replies resolved-threads]}]
+  [{:keys [review-requested new-commits head-changed replies resolved-threads]}]
   (str "re-check: "
-       (str/join ", " (keep identity [(counted new-commits "new commit" "new commits")
+       (str/join ", " (keep identity [(when review-requested "review requested again")
+                                      (counted new-commits "new commit" "new commits")
                                       (when head-changed "head changed")
                                       (counted replies "reply" "replies")
                                       (counted resolved-threads "resolved thread" "resolved threads")]))))
@@ -233,7 +234,7 @@
                                                   (str " (" (re-check-text review-reasons) ")")))
     (name review-state)))
 
-(defn- author-reason [{:keys [needs-you review-reasons reviewers]}]
+(defn- author-reason [{:keys [needs-you review-reasons reviewers hidden-reviewers]}]
   (if needs-you
     (let [{:keys [changes-requested open-threads general-comments conflicts failed-checks]} review-reasons]
       (str/join ", " (keep identity [(when changes-requested "changes requested")
@@ -242,6 +243,7 @@
                                      (when conflicts "merge conflict")
                                      (when failed-checks "failed checks")])))
     (cond
+      hidden-reviewers "awaiting review"
       (empty? reviewers) "no reviewers"
       (every? #(= :approved (:state %)) reviewers) "all approved"
       (some #(= :unreviewed (:state %)) reviewers) "awaiting review"
@@ -263,13 +265,17 @@
 
 (defn- open-lines [all-rows reviewing?]
   (let [{unreadable true rows false} (group-by (comp boolean :error) all-rows)
-        line (fn [{:keys [ref draft items title reviewers] :as m}]
+        line (fn [{:keys [ref draft items title reviewers hidden-reviewers] :as m}]
                (cond-> [ref (if draft "draft" "opened")]
                  reviewing? (conj (review-text m))
                  true (conj (if (seq items) (str/join "," items) "-") (u/truncate title 80))
                  (not reviewing?) (conj (author-text m)
-                                        (str/join ", " (for [{:keys [username state]} reviewers]
-                                                         (str username " (" (name state) ")"))))))
+                                        (str/join ", " (concat
+                                                        (for [{:keys [username state]} reviewers]
+                                                          (str username " (" (name state) ")"))
+                                                        (when hidden-reviewers
+                                                          [(counted hidden-reviewers "unreadable reviewer"
+                                                                    "unreadable reviewers")]))))))
         table #(report/table (mapv line %) "  ")]
     (concat
      (if reviewing?

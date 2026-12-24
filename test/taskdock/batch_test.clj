@@ -314,6 +314,54 @@
             (is (= "done" (:status (latest root))))
             (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature")))))))))
 
+(deftest finished-by-hand-without-result
+  (when (fs/which "git")
+    (doseq [finish [["done" "T1" "--result" "closed by hand"] ["drop" "T1" "--result" "not needed"]]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              prompts (atom [])]
+          (with-redefs [worker/run (fn [_ _]
+                                     (git "commit" "--allow-empty" "-qm" "partial")
+                                     "BLOCKED needs a decision")]
+            (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+          (let [{:keys [id by]} (latest root)
+                r (apply run-cli (concat finish ["--root" root "--by" by]))]
+            (is (zero? (:exit r)) r)
+            (with-redefs [worker/run (fn [_ prompt] (swap! prompts conj prompt) (ready))]
+              (git "checkout" "-qb" "wrong")
+              (is (str/includes? (:err (command root "resume" id)) "expected checked-out branch feature"))
+              (git "checkout" "-q" "feature")
+              (let [r (command root "resume" id)]
+                (is (zero? (:exit r)) r)
+                (is (str/includes? (:err r) "skipped"))))
+            (is (= ["done" 2] ((juxt :status :index) (latest root))))
+            (is (= 1 (count @prompts)))
+            (is (str/starts-with? (first @prompts) "Handle only T2"))
+            (is (not (str/includes? (first @prompts) "left commits after")))))))))
+
+(deftest finished-by-hand-with-unpushed-commits
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (tu/temp-dir)]
+        (git "init" "--bare" "-q" remote)
+        (git "remote" "add" "origin" remote)
+        (with-redefs [worker/run (fn [_ _]
+                                   (git "commit" "--allow-empty" "-qm" "partial")
+                                   "BLOCKED needs a decision")]
+          (is (= 1 (:exit (start root "codex" "--grant" "commit,push")))))
+        (let [{:keys [id by]} (latest root)]
+          (is (zero? (:exit (run-cli "done" "--root" root "--by" by "T1" "--result" "closed by hand"))))
+          (with-redefs [worker/run (fn [_ _] (git "commit" "--allow-empty" "-qm" "change") (ready))]
+            (is (str/includes? (:err (command root "resume" id)) "Push its commits or remove them"))
+            (is (= 0 (:index (latest root))))
+            (is (empty? (git "ls-remote" "origin" "refs/heads/feature")) "never pushes unverified work")
+            (git "push" "-q" "origin" "feature")
+            (let [r (command root "resume" id)]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status (latest root))))
+              (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))))
+
 (deftest retry-push
   (when (fs/which "git")
     (doseq [agent ["codex" "opencode"]]

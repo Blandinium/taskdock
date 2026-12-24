@@ -168,6 +168,16 @@
         secs (some-> v str/trim parse-long)]
     (min *max-retry-wait-ms* (* 1000 (or secs 2)))))
 
+(defn- rate-limited?
+  "Whether an error response is a rate limit. GitHub also reports one as HTTP 403, and a
+  secondary limit does not always come with a header."
+  [{:keys [status headers body]}]
+  (or (= 429 status)
+      (and (= 403 status)
+           (or (contains? headers "retry-after")
+               (= "0" (get headers "x-ratelimit-remaining"))
+               (str/includes? (str/lower-case (str body)) "rate limit")))))
+
 (defn- short-url
   "The URL for an error message: the path only, no query (a query may hold a long JQL)."
   [url]
@@ -257,6 +267,7 @@
           (let [body (:body resp)
                 parsed (when (or error-hint (not omit-error-detail?))
                          (try (json/parse-string (str body) true) (catch Exception _ nil)))
+                limited? (rate-limited? resp)
                 detail (when-not omit-error-detail? (error-detail body parsed))
                 hint (or (when error-hint (error-hint status parsed)) (redirect-hint resp))]
             (u/fail! u/exit-error
@@ -264,12 +275,12 @@
                                    ": HTTP " status
                                    (case (int status)
                                      401 (if (= "jira" (:name c)) " (check the token and, for Jira Cloud, the email)" " (check the token)")
-                                     403 " (the token lacks rights)"
+                                     403 (if limited? " (rate limit reached, try again later)" " (the token lacks rights)")
                                      404 " (not found)"
                                      "")
                                    (when-not (str/blank? detail) (str ": " detail))
                                    (when hint (str ". " hint))))
-                     {:http/status status})))))))
+                     (cond-> {:http/status status} limited? (assoc :rate-limited true)))))))))
 
 (defn json!
   "request! and return only the parsed body."
