@@ -168,7 +168,7 @@ taskdock ticket draft assign REF USER --note "..." --item ITEM     # hand the re
 taskdock ticket draft status REF STATUS --item ITEM                # finished: then post the Result
 taskdock ticket draft note REF --text-file F --item ITEM
 taskdock ticket draft edit REF --text-file F --item ITEM           # the description is out of date
-taskdock ticket draft set REF priority High --item ITEM           # also parent, labels +a,-b, fix-versions, component
+taskdock ticket draft set REF priority High --item ITEM
 taskdock ticket draft link REF blocked-by:OTHER --item ITEM        # also blocks:REF, relates:REF
 taskdock ticket note REF --text-file F --item ITEM                 # the write, same arguments
 ```
@@ -176,12 +176,18 @@ taskdock ticket note REF --text-file F --item ITEM                 # the write, 
 Before `ticket create`, run `taskdock ticket find TEXT...` to check for existing tickets.
 Try several terms in one call. It searches open and closed tickets by default.
 
-`ticket link` and `ticket create --link` work on Jira and Redmine. Both are unavailable on
-GitHub and GitLab.
+`ticket set`, `ticket link`, `ticket create --link` and `ticket create --priority` work on
+Jira and Redmine. GitHub and GitLab support none of these.
+
+- Jira: set `parent` by ref and `priority` by name. Use `+a,-b` for `labels`, `fix-versions`
+  and `component`.
+- Redmine: set `priority` by name, `fix-versions` by one target version name, and `parent`
+  by ref or exact subject in the same project. Set custom fields by name or ID. Use the ID
+  when the name matches a built-in field.
 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
 the whole team); `--item` adds the new ticket to the item's `Related`. `create` also takes
-`--parent REF`, `--link TYPE:REF`, `--priority P` and `--assignee USER`, and refuses a title
+`--parent REF` on Jira, Redmine and GitHub, and `--assignee USER` on Jira. Jira refuses a title
 that an open ticket in the project already has unless you give `--allow-duplicate`. If the user also wants a
 taskdock item for it, `add` it on their word. When `assign` matches no one or several people,
 ask the user which one.

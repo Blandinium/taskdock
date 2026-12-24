@@ -1555,7 +1555,7 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 | `--link` | links from the new ticket: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab), comma list; repeatable; changes no item |
 | `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
-| `--priority` | priority, e.g. High (Jira) |
+| `--priority` | priority by name, e.g. High (Jira and Redmine) |
 | `--project` | project |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -1620,7 +1620,7 @@ taskdock ticket draft assign REF USER [--note T] [--item ID]
 
 #### `ticket draft set`
 
-Show the draft of a field change (Jira fields or a Redmine custom field by name or ID); writes nothing.
+Show the draft of a Jira or Redmine field change (including Redmine custom fields by name or ID); writes nothing.
 
 ```text
 taskdock ticket draft set REF FIELD VALUE [--field NAME=VALUE]... [--item ID]
@@ -1665,7 +1665,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--link` | links from the new ticket: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab), comma list; repeatable; changes no item |
 | `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
-| `--priority` | priority, e.g. High (Jira) |
+| `--priority` | priority by name, e.g. High (Jira and Redmine) |
 | `--project` | project |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -1734,7 +1734,7 @@ taskdock ticket assign REF USER [--note T] [--item ID] [--approved WORDS]
 
 #### `ticket set`
 
-Change a Redmine custom field by name or ID, or a Jira ticket's parent, priority, labels, fix-versions or component; labels, fix-versions and component take +x,-y (start with + or put -- before a first -y); checks the gates first.
+Change parent, priority or fix-versions on Jira or Redmine. Redmine takes one target version and also supports custom fields by name or ID. On Jira, labels, fix-versions and component take +x,-y (start with + or put -- before a first -y); checks the gates first.
 
 ```text
 taskdock ticket set REF FIELD VALUE [--field NAME=VALUE]... [--item ID] [--approved WORDS]
@@ -2400,7 +2400,12 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
 - **Assign.** taskdock matches the members of the ticket's project, by login or full name.
   Listing all users would need admin rights.
 - **Create.** `--project` is the project identifier (`proj`), `--type` the tracker (`Bug`),
-  required. Redmine has no labels: `--label` exits 1. `--parent #N` sets the parent issue.
+  required. Redmine has no labels: `--label` exits 1. `--parent 123` sets the parent issue.
+  `--priority High` sets the priority by name.
+- **Set.** Use `ticket set 123 priority High`, `ticket set 123 fix-versions 'Release 2'`
+  or `ticket set 123 parent 456`. Redmine accepts one target version. A parent can also be
+  identified by its exact subject in the same project. Names ignore case. Use the numeric
+  ID for a custom field whose name matches a built-in field.
 - **Link.** `ticket link 123 blocked-by:124` and `ticket create --link blocked-by:124`
   require the Manage issue relations permission. Both accept `blocks`, `blocked-by` and
   `relates`. Taskdock skips existing links and checks the direction on read-back. If a link

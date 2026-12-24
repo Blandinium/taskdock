@@ -365,7 +365,26 @@
                 false)))
           relations)))
 
-(defn- plan-create [cfg c {:keys [project type labels custom-fields] :as req}]
+(defn- named-choice [kind choices target]
+  (let [matches (filter #(= (ci target) (ci (:name %))) choices)]
+    (when-not (= 1 (count matches))
+      (u/fail! u/exit-error
+               (str (if (seq matches) "ambiguous" "unknown") " Redmine " kind ": " target
+                    "; valid names: " (or (not-empty (str/join ", " (map :name choices))) "none"))))
+    (first matches)))
+
+(defn- priority! [c target]
+  (let [choices (:issue_priorities (http/json! c {:path "/enumerations/issue_priorities.json"}))]
+    (named-choice "priority" (remove #(false? (:active %)) choices) target)))
+
+(defn- parent! [c ref]
+  (try (issue! c ref nil)
+       (catch Exception e
+         (if (http/not-found? e)
+           (u/fail! u/exit-error (str "Redmine issue not found: " ref))
+           (throw e)))))
+
+(defn- plan-create [cfg c {:keys [project type labels custom-fields priority] :as req}]
   (when (seq labels)
     (u/fail! u/exit-error "Redmine does not support issue labels"))
   (let [live (project! c project project-field-includes)
@@ -382,12 +401,9 @@
                 (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker))
                 (merge (plan-create-fields cfg c live tracker custom-fields)))
       (seq (:links req)) (update :links #(plan-links c %))
-      (:parent req) (merge (let [p (try (issue! c (:parent req) nil)
-                                        (catch Exception e
-                                          (if (http/not-found? e)
-                                            (u/fail! u/exit-error (str "Redmine issue not found: "
-                                                                       (:parent req)))
-                                            (throw e))))]
+      priority (merge (let [p (priority! c priority)]
+                        {:priority (:name p) :priority-id (:id p)}))
+      (:parent req) (merge (let [p (parent! c (:parent req))]
                              {:parent (str "#" (:id p)) :parent-title (:subject p)
                               :parent-id (:id p)})))))
 
@@ -487,6 +503,43 @@
       text? (assoc :after-text text)
       (not (or title? text?)) (assoc :noop? true))))
 
+(defn- parent-choice [cfg c issue target]
+  (when (str/blank? target)
+    (u/fail! u/exit-error "give a Redmine parent issue number or subject"))
+  (let [parent (if (re-matches #"#?\d+" target)
+                 (parent! c (core/check-ref! cfg target))
+                 (let [issues (all-issues c {"project_id" (get-in issue [:project :id])
+                                             "subproject_id" "!*" "status_id" "*"
+                                             "subject" (str "~" target)})]
+                   (named-choice "parent" (map #(assoc % :name (:subject %)) issues) target)))]
+    (when (= (:id issue) (:id parent))
+      (u/fail! u/exit-error "a Redmine issue cannot be its own parent"))
+    {:id (:id parent) :name (str "#" (:id parent))}))
+
+(defn- version-choice [c issue target]
+  (when (str/includes? target ",")
+    (u/fail! u/exit-error "Redmine takes one target version"))
+  (let [path (str "/projects/" (get-in issue [:project :id]) "/versions.json")
+        versions (:versions (http/json! c {:path path}))]
+    (named-choice "target version" versions target)))
+
+(defn- plan-set [cfg c {:keys [field value custom-fields] :as req} issue]
+  (let [same-custom? (fields-unchanged? custom-fields (:custom_fields issue))]
+    (if-not field
+      (assoc req :after (:value (first custom-fields)) :noop? same-custom?)
+      ;; Redmine accepts scalar IDs but returns nested objects on read-back.
+      (let [[read-key write-key choice]
+            (case field
+              :priority [:priority :priority_id (priority! c value)]
+              :fix-versions [:fixed_version :fixed_version_id (version-choice c issue value)]
+              :parent [:parent :parent_issue_id (parent-choice cfg c issue value)])
+            current (read-key issue)
+            before (if (= field :parent) (some->> (:id current) (str "#")) (:name current))]
+        (assoc req :before before :after (:name choice)
+               :read-key read-key :field-id (:id choice)
+               :issue-fields {write-key (:id choice)}
+               :noop? (and same-custom? (= (:id current) (:id choice))))))))
+
 (defn- plan-write [cfg c {:keys [op ref custom-fields] :as req}]
   (if (= :create op)
     (plan-create cfg c req)
@@ -506,8 +559,7 @@
         :note req
         :edit (plan-edit req issue)
         :status (plan-status cfg c req issue)
-        :set (assoc req :after (get-in req [:custom-fields 0 :value])
-                    :noop? (fields-unchanged? (:custom-fields req) current))
+        :set (plan-set cfg c req issue)
         :assign (plan-assign cfg c req issue)))))
 
 (defn- blank-field-hint [{:keys [field-info required-cache]} status body]
@@ -548,7 +600,8 @@
       :create
       (let [fields (cond-> {:project_id project-id :tracker_id tracker-id
                             :subject title :description text}
-                     parent-id (assoc :parent_issue_id parent-id))
+                     parent-id (assoc :parent_issue_id parent-id)
+                     (:priority-id plan) (assoc :priority_id (:priority-id plan)))
             id (get-in (http/json! c {:method :post :path "/issues.json" :error-hint hint
                                       :body {:issue (merge fields custom)}})
                        [:issue :id])]
@@ -568,7 +621,7 @@
                              (contains? plan :after-title) (assoc :subject after-title)
                              (contains? plan :after-text) (assoc :description after-text))
                      :status (when-not same-status? {:status_id status-id})
-                     :set nil
+                     :set (:issue-fields plan)
                      :assign {:assigned_to_id assignee-id})]
         (http/json! c {:method :put :path (issue-path ref) :error-hint hint
                        :body {:issue (merge fields custom)}})
@@ -604,11 +657,15 @@
           current (:custom_fields issue)
           {defaults true explicit false} (group-by #(= :default (:source %)) custom-fields)
           result {:ref ref :url url}]
-      (when (fields-unchanged? explicit current)
+      (when (and (fields-unchanged? explicit current)
+                 (or (nil? (:read-key plan))
+                     (= (:field-id plan) (get-in issue [(:read-key plan) :id]))))
         (case op
           :link (assoc result :links links)
           :create (when (and (= (num-of ref) (:id issue))
-                             (or (nil? parent-id) (= parent-id (get-in issue [:parent :id]))))
+                             (or (nil? parent-id) (= parent-id (get-in issue [:parent :id])))
+                             (or (nil? (:priority-id plan))
+                                 (= (:priority-id plan) (get-in issue [:priority :id]))))
                     (let [unsaved (seq (unsaved-defaults defaults current))]
                       (cond-> result
                         unsaved (assoc :warnings
@@ -625,7 +682,10 @@
           ;; Redmine may accept a PUT and silently ignore a disallowed workflow transition.
           :status (when (= status-id (get-in issue [:status :id]))
                     (assoc result :status (get-in issue [:status :name])))
-          :set (let [fields (mapv (fn [{:keys [name value]}] {:field name :value value}) custom-fields)]
+          :set (let [fields (into (if-let [field (:field plan)]
+                                    [{:field field :value (:after plan)}] [])
+                                  (map (fn [{:keys [name value]}] {:field name :value value}))
+                                  custom-fields)]
                  (cond-> (merge result (first fields))
                    (< 1 (count fields)) (assoc :fields fields)))
           :assign (when (= assignee-id (get-in issue [:assigned_to :id]))
@@ -639,7 +699,7 @@
         tickets (fn [issues] (mapv #(->ticket cfg @closed %) issues))]
     {:kind :redmine
      :ops #{:create :note :edit :status :assign :set :link}
-     :create-opts #{:parent :links}
+     :create-opts #{:parent :links :priority}
      :show (fn [ref] (show-issue cfg @c closed ref))
      :statuses (fn [] (issue-statuses @c))
      :find (fn [text project open?] (tickets (find-issues @c text project open?)))

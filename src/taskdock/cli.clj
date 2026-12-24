@@ -100,7 +100,7 @@
                   :mention (many "related ticket refs, named in the description, comma list; repeatable")
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
                   :link (many "links from the new ticket: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab), comma list; repeatable; changes no item")
-                  :priority (s "priority, e.g. High (Jira)")
+                  :priority (s "priority by name, e.g. High (Jira and Redmine)")
                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
                   :field (many "custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")
                   :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
@@ -122,10 +122,10 @@
     :what "an assignee change" :draft ticket-write/draft-assign :write ticket-write/assign
     :write-desc "change a ticket's assignee" :spec {:note (s "comment to post after the change")}}
    {:verb "set" :max-args 3 :args "REF FIELD VALUE [--field NAME=VALUE]..."
-    :what "a field change (Jira fields or a Redmine custom field by name or ID)"
+    :what "a Jira or Redmine field change (including Redmine custom fields by name or ID)"
     :draft ticket-write/draft-set :write ticket-write/set-field
-    :write-desc (str "change a Redmine custom field by name or ID, or a Jira ticket's parent, priority, labels, fix-versions or component; "
-                     "labels, fix-versions and component take +x,-y (start with + or put -- before a first -y)")
+    :write-desc (str "change parent, priority or fix-versions on Jira or Redmine. Redmine takes one target version and also supports custom fields by name or ID. "
+                     "On Jira, labels, fix-versions and component take +x,-y (start with + or put -- before a first -y)")
     :spec {:field (many "additional custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")}}
    {:verb "link" :max-args 2 :args "REF TYPE:REF"
     :what "a new ticket link (Jira and Redmine; unavailable on GitHub and GitLab)" :draft ticket-write/draft-link :write ticket-write/link

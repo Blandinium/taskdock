@@ -19,10 +19,21 @@
   (let [statuses [{:id 1 :name "New"} {:id 2 :name "In Progress"}
                   {:id 5 :name "Closed" :is_closed true}]
         trackers [{:id 4 :name "Bug"} {:id 6 :name "Feature"}]
+        priorities [{:id 3 :name "Normal"} {:id 4 :name "High"}]
+        versions [{:id 8 :name "Release 2"}]
+        by-id (fn [choices id] (some #(when (= id (:id %)) %) choices))
         users {1 {:id 1 :name "Alice Example" :login "alice"}
                2 {:id 2 :name "Bob Example" :login "bob"}
                3 {:id 3 :name "Bob Exampleton" :login "bobby"}}]
     (cond
+      (= uri "/enumerations/issue_priorities.json") [200 {:issue_priorities priorities}]
+      (= uri "/projects/7/versions.json") [200 {:versions versions}]
+      (= uri "/issues/41.json") [200 {:issue {:id 41 :subject "Other issue"}}]
+      (and (= uri "/issues.json") (= method :get))
+      (if (= "7" (get (tu/query-params query) "project_id"))
+        [200 {:issues [{:id 41 :subject "Other issue"}]}]
+        [400 nil])
+
       (and (= uri "/projects/7.json") (:project-forbidden? @state))
       [403 nil]
 
@@ -53,6 +64,8 @@
       (let [{:keys [tracker_id] :as created} (:created @state)
             saved (into {} (map (juxt :id :value)) (:custom_fields created))]
         [200 {:issue (assoc created :id 43
+                            :priority (when-not (:ignore-fields? @state)
+                                        (by-id priorities (:priority_id created)))
                             :custom_fields
                             (vec (for [{:keys [id name trackers]} custom-fields
                                        :when (some #(= tracker_id (:id %)) trackers)]
@@ -80,6 +93,7 @@
       (= uri "/issues/42.json")
       (if (= method :put)
         (let [{:keys [notes status_id assigned_to_id] :as fields} (:issue json)]
+          (swap! state assoc :last-put fields)
           (when (and notes (not (:ignore-note? @state)))
             (swap! state update :journals conj {:id 101 :notes notes}))
           (when (or (= 2 status_id)
@@ -87,6 +101,7 @@
                     (and (= 5 status_id) (some #(= {:id 11 :value "stable"} %) (:custom_fields fields))))
             (swap! state assoc :status-id status_id))
           (when-not (:ignore-fields? @state)
+            (swap! state merge (select-keys fields [:priority_id :fixed_version_id :parent_issue_id]))
             (doseq [{:keys [id value]} (:custom_fields fields)]
               (swap! state assoc-in [:field-values id] value)))
           (when (contains? fields :assigned_to_id)
@@ -99,6 +114,9 @@
                                  (assoc :description (str/replace (:description fields) "\n" "\r\n")))))
           [204 nil])
         [200 {:issue {:id 42 :project {:id 7} :subject (:subject @state "Example issue")
+                      :priority (by-id priorities (:priority_id @state 3))
+                      :fixed_version (by-id versions (:fixed_version_id @state))
+                      :parent (when-let [id (:parent_issue_id @state)] {:id id})
                       :tracker (some #(when (= (:tracker-id @state 4) (:id %)) %) trackers)
                       :description (:description @state)
                       :status (some #(when (= (:status-id @state) (:id %)) %) statuses)
@@ -107,7 +125,7 @@
                                                     :value (get-in @state [:field-values id])))
                                            (filter #(some (fn [t] (= (:tracker-id @state 4) (:id t)))
                                                           (:trackers %))
-                                                   custom-fields))
+                                                   (into custom-fields (:extra-fields @state))))
                       :assigned_to (some-> (users (:assignee-id @state)) (dissoc :login))
                       :journals (when (= "journals" ((tu/query-params query) "include"))
                                   (:journals @state))}}])
@@ -118,6 +136,53 @@
   "Run `ticket WORDS... ARGS... OPTIONS...`; words is [\"draft\" op] for a draft, [op] for a write."
   [root words args & options]
   (apply tu/run-cli (concat ["ticket"] words ["--by" "redmine-test" "--root" root] args options)))
+
+(deftest redmine-built-in-fields
+  (tu/with-isolated-config
+    (let [state (atom {:extra-fields [{:id 14 :name "Priority" :trackers [{:id 4}]}]})]
+      (tu/with-fake-server [srv #(handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}}})
+              write! #(run-ticket root [%1] %2 "--approved" "Write test issues")
+              create ["--title" "Example" "--text" "Details" "--priority" "high"]
+              changes [[["42" "priority" "high"] {:priority_id 4} "Priority: Normal -> High"]
+                       [["42" "fix-versions" "release 2"] {:fixed_version_id 8} "Release 2"]
+                       [["42" "parent" "41"] {:parent_issue_id 41} "#41"]]]
+          (testing "drafts resolve names and show the current and proposed values"
+            (doseq [[args _ text] changes]
+              (is (str/includes? (:out (run-ticket root ["draft" "set"] args)) text)))
+            (is (str/includes? (:out (run-ticket root ["draft" "create"] create)) "Priority: High"))
+            (doseq [[field value text] [["priority" "Unknown" "Normal, High"]
+                                        ["fix-versions" "Unknown" "Release 2"]
+                                        ["fix-versions" "A,B" "one target version"]
+                                        ["parent" "Other" "Other issue"]
+                                        ["parent" "42" "own parent"]
+                                        ["parent" "99" "not found"]]]
+              (let [r (write! "set" ["42" field value])]
+                (is (= 1 (:exit r)))
+                (is (str/includes? (:err r) text))))
+            (is (nil? (:last-put @state)))
+            (is (nil? (:created @state))))
+          (testing "a successful HTTP response alone cannot confirm a change"
+            (swap! state assoc :ignore-fields? true)
+            (doseq [[args] changes]
+              (is (= 4 (:exit (write! "set" args)))))
+            (is (= 4 (:exit (write! "create" create))))
+            (swap! state dissoc :ignore-fields?))
+          (testing "send only the requested ID and skip unchanged values"
+            (doseq [[args fields] changes]
+              (is (= 0 (:exit (write! "set" args))))
+              (is (= fields (:last-put @state)))
+              (is (str/includes? (:out (write! "set" args)) "Nothing to do")))
+            (is (str/includes? (:out (write! "set" ["42" "parent" "Other issue"])) "Nothing to do"))
+            (is (= 0 (:exit (write! "create" create))))
+            (is (= 4 (:priority_id (:created @state)))))
+          (testing "a custom field can share a name and a PUT with a built-in"
+            (is (= 0 (:exit (write! "set" ["42" "14" "custom"]))))
+            (is (= "custom" (get-in @state [:field-values 14])))
+            (is (= 0 (:exit (write! "set" ["42" "Priority" "High" "--field" "14=other"]))))
+            (is (= {:priority_id 4 :custom_fields [{:id 14 :value "other"}]}
+                   (:last-put @state)))))))))
 
 (defn- relation-handler [state {:keys [uri method json query] :as request}]
   (cond
@@ -137,7 +202,6 @@
                    (assoc relation :issue_id source)))
           [201 {}])))
 
-    (= uri "/issues/41.json") [200 {:issue {:id 41 :subject "Other issue"}}]
     :else
     (let [[status body] (handler state request)]
       [status (cond-> body

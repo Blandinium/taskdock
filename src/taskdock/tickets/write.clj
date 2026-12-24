@@ -68,12 +68,14 @@
            fields)}))
 
 (defn- set-request [ctx tcfg]
-  (let [field-name (cmd/arg! ctx 1 "FIELD")
+  (let [field-name (str/trim (cmd/arg! ctx 1 "FIELD"))
         field (get set-fields (str/lower-case field-name))
         value (cmd/arg! ctx 2 "VALUE")
         extra-fields (:custom-fields (custom-field-args tcfg (get-in ctx [:opts :field])))]
     (if (= :redmine (:adapter tcfg))
-      {:custom-fields (into [[(str/trim field-name) value]] extra-fields)}
+      (if (#{:priority :parent :fix-versions} field)
+        {:field field :value (str/trim value) :custom-fields extra-fields}
+        {:custom-fields (into [[field-name value]] extra-fields)})
       (do
         (when-not field
           (u/fail! u/exit-error (str "ticket set changes one of: parent, priority, labels, fix-versions, component; got: "
@@ -353,7 +355,7 @@
 (defn assign "Change a ticket's assignee." [ctx]
   (run-write ctx :assign :write))
 
-(defn set-field "Change one standard Jira field or Redmine custom field."
+(defn set-field "Change Jira or Redmine ticket fields."
   [ctx]
   (run-write ctx :set :write))
 
