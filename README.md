@@ -1137,15 +1137,16 @@ taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
 
 #### `mr find`
 
-List merge requests by source branch: ref, state, target and title.
+Find merge requests by text, exact source branch or both. Exit 1 if any repository fails.
 
 ```text
-taskdock mr find --repo R --source BRANCH [--state opened|merged|closed|all]
+taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--repo` | repository path or GitLab project alias |
+| `--repo` | paths or aliases, comma list; repeatable (default: GitLab alias projects or GitHub ticket repository) |
+| `--search` | text in the title or description |
 | `--source` | exact source branch name |
 | `--state` | opened, merged, closed or all (default: all) |
 
@@ -2574,8 +2575,13 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
     `head-changed` and `review-requested` flags.
 - A merge request is opened, merged or closed, and may be a draft.
 - `taskdock mr find --repo R --source BRANCH` lists the repository's merge requests
-  for that exact branch name, including requests from forks. It searches all states
-  by default. If none match, it exits 0 and prints
+  for that exact branch name, including requests from forks. Use `--search TEXT` alone
+  or with `--source` to search titles and descriptions. GitHub limits text searches
+  to 1,000 matches per repository. Repeat `--repo` or give a comma list. Without it,
+  the command lists and searches the GitLab `:project-aliases` projects or the GitHub
+  `:tickets :repo`. With `--json`, the repository list goes to stderr. If a repository
+  fails, the command reports the error on stderr, keeps other results and exits 1.
+  It searches all states by default. If none match, it exits 0 and prints
   `no merge requests for source BRANCH in R (state: all)` or `[]` with `--json`.
 - `taskdock ticket mrs REF` checks merge request titles, descriptions and source branches
   for ticket refs such as `PROJ-123`, `#123` or `owner/repo#123`, even when no item

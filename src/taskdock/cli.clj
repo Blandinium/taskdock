@@ -331,10 +331,11 @@
              :hide-approved (b "omit merge requests you approved (only with --reviewing)")
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
      {:cmd ["mr" "find"] :group "Merge requests"
-      :usage "mr find --repo R --source BRANCH [--state opened|merged|closed|all]"
-      :desc "list merge requests by source branch: ref, state, target and title"
+      :usage "mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]"
+      :desc "find merge requests by text, exact source branch or both. Exit 1 if any repository fails"
       :run mr-read/find-mrs
-      :spec {:repo (s "repository path or GitLab project alias")
+      :spec {:repo (many "paths or aliases, comma list; repeatable (default: GitLab alias projects or GitHub ticket repository)")
+             :search (s "text in the title or description")
              :source (s "exact source branch name")
              :state (s "opened, merged, closed or all (default: all)")}}
      {:cmd ["mr" "show"] :max-args :many :group "Merge requests" :usage "mr show [--brief] REF..."

@@ -192,8 +192,10 @@ that an open ticket in the project already has unless you give `--allow-duplicat
 taskdock item for it, `add` it on their word. When `assign` matches no one or several people,
 ask the user which one.
 
-`taskdock mr find --repo R --source BRANCH` lists merge requests by exact source branch name.
-It shows each ref, state, target and title. It searches all states by default; use `--state`
+`taskdock mr find` takes `--search TEXT` for titles and descriptions, `--source BRANCH`
+for an exact branch name, or both. Repeat `--repo R` to choose repositories or omit it
+to search the GitLab alias projects or GitHub ticket repository. If any lookup fails,
+check stderr and the partial results (exit 1). It searches all states by default; use `--state`
 to filter to `opened`, `merged` or `closed`.
 
 `taskdock mr show REF` shows a merge request's branches, checks, approvals and mergeability.
@@ -343,7 +345,7 @@ taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket dra
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
 taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE:REF
 taskdock ticket VERB ... (same arguments as the draft) [--approved W]
-taskdock mr find --repo R --source BRANCH [--state opened|merged|closed|all]
+taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
 taskdock mr show REF    taskdock mr show --brief REF...
 taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
 taskdock mr checks REF [--failed] [--log JOB] [--tail N]

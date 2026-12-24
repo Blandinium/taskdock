@@ -437,10 +437,16 @@
           (tg/paged c path (assoc params :scope "all")))))
 
 (defn- find-mrs
-  "Read all pages for a source branch in a GitLab project."
-  [c cfg repo source state]
-  (mapv #(dissoc % :source :description)
-        (list-mrs c cfg repo {:state (name state) :source_branch source})))
+  "Filter a project's merge requests by branch and/or title and description."
+  [c cfg repo source state search]
+  (let [repo (if (and (re-matches #"[\w.-]+" repo) (not (project-path cfg repo)))
+               (let [{:keys [project error]} (search-project c cfg repo)]
+                 (or project (u/fail! u/exit-error error)))
+               repo)
+        params (cond-> {:state (name state)}
+                 source (assoc :source_branch source)
+                 search (assoc :search search))]
+    (mapv #(dissoc % :source :description) (list-mrs c cfg repo params))))
 
 (defn- title-body
   "Encode GitLab draft state only when the title or draft state changes."
@@ -851,7 +857,7 @@
      :mr-fields (fn [ref] (read-ref ref #(mr-fields @c (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
-     :mr-find (fn [repo source state] (find-mrs @c cfg repo source state))
+     :mr-find (fn [repo source state search] (find-mrs @c cfg repo source state search))
      :mr-list (fn [repo state] (list-mrs @c cfg repo {:state (name state)}))
      :validate-title (fn [title]
                        (when (re-find draft-prefix title)

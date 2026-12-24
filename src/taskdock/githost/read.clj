@@ -60,23 +60,6 @@
                    (for [{:keys [ref state target title]} rows]
                      (str/join "  " (map display [ref state target title]))))})
 
-(defn find-mrs
-  "List a repository's merge requests for the exact source branch name."
-  [{:keys [opts] :as ctx}]
-  (let [repo (cmd/opt! ctx :repo)
-        source (cmd/opt! ctx :source)
-        state (get opts :state "all")]
-    (when-not (#{"opened" "merged" "closed" "all"} state)
-      (u/fail! u/exit-error "--state must be opened, merged, closed or all"))
-    (when (:q opts)
-      (u/fail! u/exit-error "merge request search is unavailable with -q"))
-    (let [rows ((:mr-find (adapter! ctx)) repo source (keyword state))]
-      (if (seq rows)
-        (mr-table rows)
-        {:data rows
-         :text (str "no merge requests for source " (display source) " in " (display repo)
-                    " (state: " state ")")}))))
-
 (defn- ticket-patterns
   "Match ticket refs in text. Only source branches can also match a bare number."
   [ref]
@@ -96,8 +79,8 @@
   [hcfg tcfg ref repos]
   (let [aliases (:project-aliases hcfg)
         gitlab? (= :gitlab (:adapter hcfg))
-        repo (or (second (re-matches #"([\w.-]+/[\w.-]+)#\d+" ref))
-                 (when (and (= :github (:adapter tcfg)) (re-matches #"#\d+" ref))
+        repo (or (second (re-matches #"([\w.-]+/[\w.-]+)#\d+" (or ref "")))
+                 (when (and (= :github (:adapter tcfg)) (or (nil? ref) (re-matches #"#\d+" ref)))
                    (tickets/default-project tcfg)))
         selected (or (seq (u/split-lists repos))
                      (if gitlab? (vals aliases) (when repo [repo])))]
@@ -106,6 +89,40 @@
     (->> selected
          (map #(if gitlab? (get aliases % %) (str/lower-case %)))
          distinct sort vec)))
+
+(defn find-mrs
+  "Search by exact branch and/or text. Keep matches even when another repo fails."
+  [{:keys [opts] :as ctx}]
+  (let [{:keys [source search repo state] :or {state "all"}} opts]
+    (when (or (not (or source search)) (and source (str/blank? source)) (and search (str/blank? search)))
+      (u/fail! u/exit-error "give --source BRANCH or --search TEXT or both"))
+    (when (and repo (empty? (u/split-lists repo)))
+      (u/fail! u/exit-error "give a repository with --repo"))
+    (when-not (#{"opened" "merged" "closed" "all"} state)
+      (u/fail! u/exit-error "--state must be opened, merged, closed or all"))
+    (when (:q opts)
+      (u/fail! u/exit-error "merge request search is unavailable with -q"))
+    (let [adapter (adapter! ctx)
+          {:keys [git-host tickets]} (:config (cmd/ws! ctx))
+          repos (search-repos git-host tickets nil repo)
+          results (http/pmap-pool #((:mr-find adapter) % source (keyword state) search) repos)
+          failed? (some http/failed? results)
+          rows (into [] cat (remove http/failed? results))
+          scope (str/join ", " repos)
+          heading (when (or (nil? repo) (> (count repos) 1)) (str "searched: " scope))]
+      (doseq [[r result] (map vector repos results) :when (http/failed? result)]
+        (u/warn! (str (display r) ": " (display (:error result)))))
+      (when (and heading (:json opts)) (u/warn! heading))
+      {:data rows
+       :exit (when failed? u/exit-error)
+       :text (cond
+               (seq rows) (str (when heading (str heading "\n")) (:text (mr-table rows)))
+               failed? heading
+               :else (str "no merge requests for "
+                          (str/join " and " (keep identity [(when source (str "source " (display source)))
+                                                            (when search (str "text " (display search)))]))
+                          " in " (display (if heading scope (first (u/split-lists repo))))
+                          " (state: " state ")"))})))
 
 (defn ticket-mrs
   "Find MRs that mention a ticket, whether or not a taskdock item names them."

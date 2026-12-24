@@ -101,11 +101,49 @@
         (recur (more (:endCursor pageInfo)) acc)
         acc))))
 
-(defn- find-mrs
+(defn- pr-row
+  "The common result columns for both GraphQL searches."
+  [repo {:keys [number state title baseRefName]}]
+  {:ref (str repo "/pull/" number)
+   :state (case state "OPEN" :opened "MERGED" :merged "CLOSED" :closed)
+   :title title
+   :target baseRefName})
+
+(defn- by-text
+  "GitHub head: can match a branch prefix, so also check the exact name."
+  [c repo source state search]
+  (let [[owner project] (str/split repo #"/")
+        q (str "is:pr repo:" repo " in:title,body " (pr-str search)
+               (case state :opened " is:open" :merged " is:merged" :closed " is:closed is:unmerged" :all "")
+               (when source (str " head:" (pr-str source))))
+        ;; Search alone can return no hits for an inaccessible repository.
+        query "query($owner:String!,$repo:String!,$q:String!,$after:String) {
+                 repository(owner:$owner,name:$repo) { nameWithOwner }
+                 search(query:$q,type:ISSUE,first:100,after:$after) {
+                   issueCount
+                   nodes { ... on PullRequest {
+                     number state title baseRefName headRefName repository { nameWithOwner }
+                   } }
+                   pageInfo { hasNextPage endCursor }
+                 }
+               }"
+        page (fn [cursor]
+               (let [data (graphql! c query {:owner owner :repo project :q q :after cursor})]
+                 (when-not (:repository data)
+                   (u/fail! u/exit-error (str "repository not found: " repo)))
+                 (or (:search data) (u/fail! u/exit-error "GitHub pull request search failed"))))
+        initial (page nil)]
+    (when (> (:issueCount initial) 1000)
+      (u/fail! u/exit-error "GitHub search exceeds 1000 results; narrow the search"))
+    (vec (for [pr (collect-pages initial page)
+               :let [path (get-in pr [:repository :nameWithOwner])]
+               :when (and (= repo (str/lower-case path))
+                          (or (nil? source) (= source (:headRefName pr))))]
+           (pr-row path pr)))))
+
+(defn- by-branch
   "Read PRs by head branch, including PRs from forks with that branch name."
   [c repo source state]
-  (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
-    (u/fail! u/exit-error "give --repo as owner/repo"))
   (let [[owner project] (str/split repo #"/")
         query "query($owner:String!,$repo:String!,$source:String!,$states:[PullRequestState!],$after:String) {
                  repository(owner:$owner,name:$repo) {
@@ -121,12 +159,17 @@
                (:repository (graphql! c query {:owner owner :repo project :source source
                                                :states states :after cursor})))
         first-page (or (page nil) (u/fail! u/exit-error (str "repository not found: " repo)))]
-    (mapv (fn [{:keys [number state title baseRefName]}]
-            {:ref (str (:nameWithOwner first-page) "/pull/" number)
-             :state (case state "OPEN" :opened "MERGED" :merged "CLOSED" :closed)
-             :title title
-             :target baseRefName})
+    (mapv #(pr-row (:nameWithOwner first-page) %)
           (collect-pages (:pullRequests first-page) #(:pullRequests (page %))))))
+
+(defn- find-mrs
+  "Use the repository's branch index unless text search is needed."
+  [c repo source state search]
+  (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
+    (u/fail! u/exit-error "give --repo as owner/repo"))
+  (if search
+    (by-text c repo source state search)
+    (by-branch c repo source state)))
 
 (def ^:private reviews-fields
   "latestOpinionatedReviews(first:100,after:$after) {
@@ -846,7 +889,7 @@
                                        :reviewers (mapv :login (:requested_reviewers pr))))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
-     :mr-find (fn [repo source state] (find-mrs @c repo source state))
+     :mr-find (fn [repo source state search] (find-mrs @c repo source state search))
      :mr-list (fn [repo state] (list-mrs @c repo state))
      :mr-detail (fn [ref & [_purpose]] (fetch ref #(detail @c %)))
      :mr-brief (fn [ref] (fetch ref #(brief @c viewer %)))

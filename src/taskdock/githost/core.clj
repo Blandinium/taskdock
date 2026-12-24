@@ -11,8 +11,8 @@
   :re-check or :unknown) and :review-reasons when :re-check or :changes-requested
   needs attention.
   In both lists an MR whose details cannot be read has :error and none of those keys.
-  `(:mr-find a) repo source state` returns a vector of {:ref :state :title :target}
-  for the given source branch, with :all for any state.
+  `(:mr-find a) repo source state search` returns a vector of {:ref :state :title :target}
+  matching the source branch and/or title and description search, with :all for any state.
   `(:mr-list a) repo state` lists MRs for :opened or :all, adding :source and :description
   for ticket searches.
   `(:mr-detail a) ref` returns the status and merge fields used by `mr wait`. Pass a second

@@ -193,6 +193,64 @@
                 (is (= 1 (:exit (cli))))
                 (is (= n (count @calls)))))))))))
 
+(deftest find-across-gitlab-projects
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri query]}]
+             (let [{:strs [search state source_branch]} (tu/query-params query)]
+               (cond
+                 (= uri "/api/v4/projects") [200 [{:path_with_namespace "team/widget"}]]
+                 (str/includes? uri "broken") [403 {}]
+                 (str/includes? uri "empty") [200 []]
+                 (or (= [search state source_branch] [nil "all" "fix"])
+                     (= [search state source_branch] ["retry + delay" "opened" "fix"])
+                     (= [search state source_branch] ["retry" "all" nil]))
+                 [200 [{:iid 7 :state "opened" :title "Update docs"
+                        :description "retry + delay" :target_branch "main"}]]
+                 :else [200 []])))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
+                                                  :project-aliases {"docs" "team/docs" "empty" "team/empty"}}}})
+            cli #(apply run-cli "--root" root "mr" "find" %&)
+            row "team/docs!7  opened  main  Update docs"]
+        (is (= {:exit 0 :out (str "searched: team/docs, team/empty\n" row) :err ""}
+               (cli "--source" "fix")))
+        (is (= row (:out (cli "--repo" "docs" "--search" "retry + delay" "--source" "fix" "--state" "opened"))))
+        (is (str/includes? (:out (cli "--repo" "widget" "--search" "retry")) "team/widget!7"))
+        (is (= "no merge requests for text absent in team/docs, team/empty (state: all)"
+               (:out (cli "--search" "absent"))))
+        (let [{:keys [exit out err]} (cli "--repo" "team/broken,docs" "--repo" "team/docs" "--search" "retry" "--json")]
+          (is (= 1 exit))
+          (is (= ["team/docs!7"] (mapv :ref (json/parse-string out true))))
+          (is (re-find #"team/broken: .*403" err)))))))
+
+(deftest find-github-text
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [json]}]
+             (let [{:keys [after repo]} (:variables json)
+                   pr {:number 4 :title "Update docs" :state "CLOSED" :headRefName "fix"
+                       :baseRefName "main" :repository {:nameWithOwner "Owner/Repo"}}]
+               [200 {:data {:repository (when (= repo "repo") (:repository pr))
+                            :search {:issueCount 2
+                                     :nodes [(if after pr (assoc pr :number 3 :headRefName "fix-more"))]
+                                     :pageInfo {:hasNextPage (nil? after) :endCursor "next"}}}}]))]
+      (let [root (tu/make-ws {:config {:tickets {:adapter :github :repo "owner/repo"}
+                                       :git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})
+            cli #(apply run-cli "--root" root "mr" "find" %&)]
+        (is (= 1 (:exit (cli "--search" " "))))
+        (is (= {:exit 0 :out "searched: owner/repo\nOwner/Repo/pull/4  closed  main  Update docs" :err ""}
+               (cli "--search" "retry delay" "--source" "fix" "--state" "closed")))
+        (is (= ["is:pr repo:owner/repo in:title,body \"retry delay\" is:closed is:unmerged head:\"fix\""]
+               (distinct (map #(get-in % [:json :variables :q]) @(:requests srv)))))
+        (let [{:keys [exit out err]} (cli "--search" "retry" "--json")]
+          (is (= 0 exit))
+          (is (= "searched: owner/repo" err))
+          (is (= ["Owner/Repo/pull/3" "Owner/Repo/pull/4"] (mapv :ref (json/parse-string out true)))))
+        (let [{:keys [exit out err]} (cli "--search" "retry" "--repo" "owner/missing,owner/repo")]
+          (is (= 1 exit))
+          (is (str/includes? err "owner/missing: repository not found"))
+          (is (str/includes? out "Owner/Repo/pull/4")))))))
+
 (deftest ticket-mrs-search
   (doseq [kind [:gitlab :github]]
     (testing (name kind)
