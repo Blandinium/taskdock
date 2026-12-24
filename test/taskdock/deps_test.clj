@@ -4,6 +4,8 @@
 
 (defn- lookup [items] (let [m (into {} (map (juxt :id identity) items))] #(get m %)))
 
+(def ^:private now (java.time.LocalDateTime/of 2030 1 7 9 30))
+
 (deftest readiness
   (let [items [{:id "T1" :state :done}
                {:id "T2" :state :dropped}
@@ -13,12 +15,22 @@
                {:id "T6" :state :open :waits ["T6"]}
                {:id "T7" :state :in-progress}]
         l (lookup items)]
-    (is (deps/ready? (l "T3") l) "done and dropped both count as finished")
-    (is (not (deps/ready? (l "T4") l)))
+    (is (deps/ready? (l "T3") l now) "done and dropped both count as finished")
+    (is (not (deps/ready? (l "T4") l now)))
     (is (= [{:id "T3" :state :open}] (deps/unmet-waits (l "T4") l)))
-    (is (deps/ready? (l "T5") l) "a missing id holds nothing back")
-    (is (deps/ready? (l "T6") l) "an item never waits on itself")
-    (is (not (deps/ready? (l "T7") l)) "only open items are ready")))
+    (is (deps/ready? (l "T5") l now) "a missing id holds nothing back")
+    (is (deps/ready? (l "T6") l now) "an item never waits on itself")
+    (is (not (deps/ready? (l "T7") l now)) "only open items are ready")))
+
+(deftest start-time-and-dependencies
+  (let [it {:id "T1" :state :open :not-before "2030-01-07T09:30:00" :waits ["T2"]}
+        done {"T2" {:state :done}}]
+    (is (not (deps/ready? it done (.minusSeconds now 1))))
+    (is (deps/ready? it done now))
+    (is (deps/ready? it done (.plusSeconds now 1)))
+    (is (not (deps/ready? it {"T2" {:state :open}} now)))
+    (is (not (deps/ready? (assoc it :not-before "2030-01-07 25:00") done now))
+        "a bad time entered by hand must not turn into midnight")))
 
 (deftest priority-and-numeric-id-order
   (let [items [{:id "T10" :state :open :extra [["priority" "high"]]}
@@ -27,7 +39,7 @@
                {:id "T1" :state :open :extra [["priority" "low"]]}
                {:id "T3" :state :open}]]
     (is (= ["T9" "T10" "T2" "T3" "T1"]
-           (mapv :id (deps/ready-items items (lookup items)))))))
+           (mapv :id (deps/ready-items items (lookup items) now))))))
 
 (deftest waits-follow-moves
   (let [items [{:id "T1" :state :dropped :moved-to "OPS4"}

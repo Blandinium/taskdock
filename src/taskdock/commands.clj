@@ -125,12 +125,18 @@
   [ws n]
   (first (filter #(= (str/lower-case (:name %)) (str/lower-case n)) (field-defs ws))))
 
+(defn- check-not-before! [v]
+  (when-not (u/parse-not-before v)
+    (u/fail! u/exit-error "Not before must be a local date or timestamp (YYYY-MM-DD or YYYY-MM-DD HH:MM)"))
+  v)
+
 (defn check-field-value!
   "Exit 1 unless n may be set to v: not a built-in field, a name that fits the field line
   syntax, a one-line value, and one of the defined :values if there are any."
   [ws n v]
   (when (item/reserved-field? n)
-    (let [command (case (str/lower-case (str/trim n))
+    (let [command (case (item/field-key n)
+                    "not before" "add --not-before D"
                     "resources" "resource ID --add R or --remove R"
                     "needs from the user" "edit ID --needs T"
                     "done when" "edit ID --done T"
@@ -265,6 +271,8 @@
   (let [ws (ws! ctx)
         {:keys [opts]} ctx
         title (read-title! ctx)
+        not-before (when (contains? opts :not-before)
+                     (check-not-before! (str/trim (opt! ctx :not-before))))
         items (files/load-all ws)
         lk (lookup ctx ws items)
         known (comp some? lk)
@@ -308,8 +316,9 @@
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
                                 ["Related" (or (not-empty (item/render-related related)) "-")]
-                                ["Waits on" (ids/render-list waits)]
-                                ["Resources" (render-resources resources)]
+                                ["Waits on" (ids/render-list waits)]]
+                               (when not-before [["Not before" not-before]])
+                               [["Resources" (render-resources resources)]
                                 ["Needs from the user" needs]
                                 ["Done when" done]]
                                extra)})
@@ -368,8 +377,15 @@
     ;; The same session can release and reclaim the item within the same minute.
     (item/set-field doc "Claimed" (str by ", " (u/stamp-str) ", " (random-uuid)))))
 
-(defn- claim-one! [ws id by]
-  (files/transition! ws id {:from #{:open} :to :in-progress :verb "claim" :update (claim-update by)}))
+(defn- claim-one! [ws id by deferred-exit]
+  ;; A concurrent set can postpone a candidate after we read the queue. Check again
+  ;; under the item write lock. Only a plain claim by id overrides the date.
+  (files/transition! ws id
+                     {:from #{:open} :to :in-progress :verb "claim" :update (claim-update by)
+                      :check (when deferred-exit
+                               (fn [it]
+                                 (when (deps/deferred? it (u/now))
+                                   (u/fail! deferred-exit (str id " is not ready: not before " (:not-before it))))))}))
 
 (defn- check-claim!
   "Exit 3 if the original claim no longer owns the item."
@@ -604,14 +620,15 @@
           (let [unmet (not-empty (deps/unmet-waits it lk))]
             (when (and start? unmet)
               (u/fail! u/exit-unavailable (str id " is not ready: waits on " (report/waits-text unmet))))
-            (let [it (claim-one! ws id by)]
+            (let [it (claim-one! ws id by (when start? u/exit-unavailable))]
               (if-not start?
-                (let [r (ok it nil)]
-                  (if unmet
-                    (do (when-not (:json opts)
-                          (u/warn! (str id " waits on " (report/waits-text unmet))))
-                        (assoc-in r [:data :waits] unmet))
-                    r))
+                (let [deferred (deps/deferred? it (u/now))]
+                  (when-not (:json opts)
+                    (when unmet (u/warn! (str id " waits on " (report/waits-text unmet))))
+                    (when deferred (u/warn! (str id " not before " (:not-before it)))))
+                  (cond-> (ok it nil)
+                    unmet (assoc-in [:data :waits] unmet)
+                    deferred (assoc-in [:data :not-before] (:not-before it))))
                 (let [r (start-claim! ws it by wo)]
                   (cond
                     (:ok r) (ok it r)
@@ -620,12 +637,12 @@
                     (:timeout r) (not-locked id r (str "\nthe claim stays: run taskdock start " id " --wait --timeout ..."))
                     :else (not-locked id r (str "\ngave " id " back"))))))))
         (let [fl (filters ws opts)
-              cands (remove #(deps/skip-reason % fl (versions-cfg ws)) (deps/ready-items items lk))]
+              cands (remove #(deps/skip-reason % fl (versions-cfg ws)) (deps/ready-items items lk (u/now)))]
           ;; Another session may claim a candidate between our read and our rename; that is
           ;; exit 3 from transition!, and we try the next one. With --start, a candidate whose
           ;; resources are held is given back, and we try the next one too.
           (or (some (fn [c]
-                      (when-let [it (try (claim-one! ws (:id c) by)
+                      (when-let [it (try (claim-one! ws (:id c) by u/exit-conflict)
                                          (catch clojure.lang.ExceptionInfo e
                                            (if (= u/exit-conflict (u/exit-code e)) nil (throw e))))]
                         (if-not start?
@@ -897,7 +914,7 @@
         lk (lookup ctx ws items)
         it (or (some #(when (= id (:id %)) %) items) (u/fail! u/exit-error (str "no item " id)))]
     {:text (str/trimr (item/render (:doc it)))
-     :data (assoc (report/item-data it lk) :prompt (item/prompt (:doc it)))}))
+     :data (assoc (report/item-data it lk (u/now)) :prompt (item/prompt (:doc it)))}))
 
 (defn path
   "The item's file path, wherever it is now."
@@ -1056,24 +1073,26 @@
         {:text (:path it) :data {:id id :path (:path it)}}))))
 
 (defn set-field
-  "Set an extra field: `taskdock set ID NAME VALUE`."
+  "Set an extra field or the optional Not before date."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         n (str/trim (arg! ctx 1 "NAME"))
         v (str/trim (arg! ctx 2 "VALUE"))
-        _ (check-field-value! ws n v)
-        n (canonical-field-name ws n)
+        n (if (= "not before" (item/field-key n))
+            (do (check-not-before! v) "Not before")
+            (do (check-field-value! ws n v) (canonical-field-name ws n)))
         it (files/rewrite! ws id {:update #(item/set-field % n v)})]
     {:text (:path it) :data {:id id :field n :value v :path (:path it)}}))
 
 (defn unset-field
-  "Remove an extra field. Built-in and required fields cannot be removed this way."
+  "Remove an extra field or the optional Not before date."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
-        n (str/trim (arg! ctx 1 "NAME"))]
-    (when (item/reserved-field? n)
+        n (str/trim (arg! ctx 1 "NAME"))
+        n (if (= "not before" (item/field-key n)) "Not before" n)]
+    (when (and (item/reserved-field? n) (not= n "Not before"))
       (u/fail! u/exit-error (str "\"" n "\" is a built-in field")))
     (when (:required (field-def ws n))
       (u/fail! u/exit-error (str "field " n " is required")))
@@ -1112,6 +1131,7 @@
   [ctx]
   (let [{:keys [opts]} ctx
         all? (:all-workspaces opts)
+        now (u/now)
         states (if-let [s (:state opts)]
                  (set (map #(or (files/parse-state %) (u/fail! u/exit-error (str "bad state: " %)))
                            (u/split-lists s)))
@@ -1123,7 +1143,7 @@
                         :when (and (states (:state it)) (not (deps/skip-reason it fl (versions-cfg ws))))]
                     [it lookup]))]
     {:text (str/join "\n" (report/table (mapv (fn [[it lk]] (report/item-row it lk all?)) rows) ""))
-     :data (mapv (fn [[it lk]] (report/item-data it lk)) rows)}))
+     :data (mapv (fn [[it lk]] (report/item-data it lk now)) rows)}))
 
 (defn next-items
   "The first n ready items, in claim order, without claiming them. Exit 2 when there are none.
@@ -1132,11 +1152,12 @@
   [ctx]
   (let [{:keys [opts]} ctx
         all? (:all-workspaces opts)
+        now (u/now)
         n (let [n (or (:n opts) 1)] (if (and (integer? n) (pos? n)) n (u/fail! u/exit-error "-n must be a positive number")))
         cands (for [{:keys [ws items lookup]} (scope ctx)
                     :let [_ (cycle-warnings! items lookup)
                           fl (filters ws opts)]
-                    it (deps/ready-items items lookup)]
+                    it (deps/ready-items items lookup now)]
                 [it lookup (deps/skip-reason it fl (versions-cfg ws))])
         picked (loop [[[it lk why :as c] & more] cands acc []]
                  (if (or (nil? c) (>= (count acc) n))
@@ -1147,7 +1168,7 @@
     (if (empty? picked)
       {:text "nothing ready" :data [] :exit u/exit-unavailable :to-err true}
       {:text (str/join "\n" (report/table (mapv (fn [[it lk]] (report/item-row it lk all?)) picked) ""))
-       :data (mapv (fn [[it lk]] (report/item-data it lk)) picked)})))
+       :data (mapv (fn [[it lk]] (report/item-data it lk now)) picked)})))
 
 (defn status
   "The overview screen: what needs the user, what runs, what is ready, waiting, blocked, and

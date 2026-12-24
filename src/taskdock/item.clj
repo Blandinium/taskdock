@@ -21,14 +21,21 @@
             [taskdock.util :as u]))
 
 ;; Fields a person writes and the tool reads.
-(def builtin-fields ["Added" "Related" "Waits on" "Resources" "Needs from the user" "Done when"])
+(def builtin-fields ["Added" "Related" "Waits on" "Not before" "Resources" "Needs from the user" "Done when"])
 ;; Fields the tool writes itself as an item moves through its states.
 (def managed-fields ["Claimed" "Blocked by" "Result" "Phase" "Granted" "Moved to" "Moved from"])
 
 (def ^:private reserved (set (map str/lower-case (concat builtin-fields managed-fields))))
 
+(defn field-key
+  "Case-insensitive field name for comparisons. The CLI spelling not-before and
+  the Markdown label Not before refer to the same field, including in config checks."
+  [name]
+  (let [k (str/lower-case (str/trim (str name)))]
+    (if (= k "not-before") "not before" k)))
+
 ;; Extra fields are kept, shown and filterable with --where. Priority also sets claim order.
-(defn reserved-field? [name] (contains? reserved (str/lower-case (str/trim (str name)))))
+(defn reserved-field? [name] (contains? reserved (field-key name)))
 
 ;; `- **Name:** value`. The name is matched lazily so a value may contain `:**`.
 (def field-re #"^- \*\*(.+?):\*\*\s?(.*)$")
@@ -102,7 +109,7 @@
                                (seq bullets) (assoc :bullets bullets))))))
          vec)))
 
-(defn- same-name? [a b] (= (str/lower-case (str/trim a)) (str/lower-case (str/trim b))))
+(defn- same-name? [a b] (= (field-key a) (field-key b)))
 
 (defn field
   "Value of a field (case-insensitive name), or nil when the line is absent."

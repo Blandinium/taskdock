@@ -178,7 +178,7 @@ IN PROGRESS (2)
   T2  waiting-locks  0m  codex-20261210-1552-0616   Check upgrade path
       waits for staging-1, held by claude-20261210-1552-e5db for T1 (0m)
 READY (0)
-WAITING ON ITEMS (0)
+WAITING ON ITEMS OR DATES (0)
 BLOCKED (0)
 LOCKS (1)
   staging-1  T1  0m  claude-20261210-1552-e5db  (Run migration tests)
@@ -207,7 +207,7 @@ NEEDS YOU (0)
 IN PROGRESS (1)
   T2  working  0m  codex-20261210-1552-0616  Check upgrade path
 READY (0)
-WAITING ON ITEMS (0)
+WAITING ON ITEMS OR DATES (0)
 BLOCKED (0)
 LOCKS (1)
   staging-1  T2  0m  codex-20261210-1552-0616  (Check upgrade path)
@@ -446,8 +446,9 @@ approval gates or prohibitions in `AGENTS.md`.
 An item is one piece of work for one agent session: a Markdown file with a title, a few fields
 and a prompt. The prompt must stand on its own, since the session that runs it shares neither
 your context nor the memory of the session that wrote it. The fields are `Added`, `Related`,
-`Waits on`, `Resources`, `Needs from the user` and `Done when`; taskdock adds lines such as
-`Claimed`, `Phase` and `Result` as the item moves. `taskdock answer` adds your answers to an
+`Waits on`, an optional `Not before`, `Resources`, `Needs from the user` and `Done when`.
+Taskdock adds lines such as `Claimed`, `Phase` and `Result` as the item moves.
+`taskdock answer` adds your answers to an
 agent's questions at the end, as a dated `**Answers:**` block, so the next session that takes the
 item reads them. You may edit an item's text by hand, but never move, rename or create item files
 by hand.
@@ -510,9 +511,36 @@ even when its item is dropped. You may type an id without the prefix or in any c
 ### Waits
 
 `Waits on` lists the items that must be done or dropped before this one can start: `T52, T53`
-or a range `T73-T80`. An open item whose waits are all met is ready.
+or a range `T73-T80`. An open item is ready once its waits are met and its start date has arrived.
 `Related` is context and never holds an item back. Set
 waits with `depend`, or with `add --waits-on` and `add --blocks`. taskdock warns about cycles.
+
+### Start dates
+
+If a weekly job runs on Monday, schedule the check when you add the item.
+
+```sh
+taskdock add --title "Check the weekly job" --prompt-file check.md --not-before 2030-01-07
+taskdock set T12 not-before "2030-01-07 09:30"
+```
+
+The second command changes the start time, assuming the new item is T12. A date alone
+means midnight. Times are local to the machine running taskdock. You can use a `T` between
+the date and time and include seconds, as in `2030-01-07T09:30:15`.
+
+Until then, `claim` without an id, `claim --start` and `next` skip the item. `claim T12 --start`
+exits 2 and leaves it open. `claim T12` lets you take it early and warns you. The item becomes
+eligible automatically at the specified time, with the usual dependency and priority rules.
+To remove the date, run `taskdock unset T12 not-before`.
+
+`list` adds `[not before 2030-01-07 09:30]` to the title. `status --section waiting` shows
+the date alongside any unfinished dependencies. Both expose `not-before` in JSON.
+
+```text
+WAITING ON ITEMS OR DATES (1)
+  T12  Check the weekly job
+       not before 2030-01-07 09:30
+```
 
 ### Priority
 
@@ -732,7 +760,7 @@ Global flags work with every command, before, inside or after it:
 New open item with a fresh id.
 
 ```text
-taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
+taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
 ```
 
 | Flag | What it does |
@@ -743,6 +771,7 @@ taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [-
 | `--include` | append blocks/&lt;name>.md to the prompt, comma list; repeatable |
 | `--mr` | merge request refs for Related, comma list, checked on the server unless -q; repeatable |
 | `--needs` | input to ask the user for first; repeatable |
+| `--not-before` | earliest time for automatic claims, local YYYY-MM-DD or YYYY-MM-DD HH:MM |
 | `--prompt-file` | file with the prompt, or - for stdin |
 | `--related` | any text for Related, one entry per flag, no double quote; repeatable |
 | `--related-item` | ids of items of this or a registered workspace, for Related, comma list; repeatable |
@@ -753,7 +782,7 @@ taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [-
 
 #### `claim`
 
-Claim the first ready item by priority then ID, or name an open ID. Prints its path.
+Claim the first ready item by priority then ID. Naming an open ID without --start allows an early claim with a warning. Prints its path.
 
 ```text
 taskdock claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]
@@ -986,7 +1015,7 @@ taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--relat
 
 #### `set`
 
-Set an extra field. For priority use high, normal (default) or low.
+Set not-before to a local date or timestamp, or set an extra field. For priority use high, normal (default) or low.
 
 ```text
 taskdock set ID NAME VALUE
@@ -994,7 +1023,7 @@ taskdock set ID NAME VALUE
 
 #### `unset`
 
-Remove an extra field.
+Remove not-before or an extra field.
 
 ```text
 taskdock unset ID NAME

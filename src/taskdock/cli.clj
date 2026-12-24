@@ -225,7 +225,7 @@
   (vec
    (concat
     [;; items: lifecycle
-     {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+     {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
       :desc "new open item with a fresh id" :run cmd/add
       :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
                     :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
@@ -233,13 +233,14 @@
                     :related (many "any text for Related, one entry per flag, no double quote; repeatable")
                     :resources (many "resource names, comma list; repeatable")
                     :waits-on (many "ids that must be done or dropped first, comma list or ranges; repeatable")
+                    :not-before (s "earliest time for automatic claims, local YYYY-MM-DD or YYYY-MM-DD HH:MM")
                     :blocks (many "make these items wait on the new one, comma list or ranges; repeatable")
                     :needs (many "input to ask the user for first; repeatable") :done (many "a check that tells the item is finished; repeatable")
                     :field (many "extra field NAME=VALUE; repeatable")
                     :prompt-file (s "file with the prompt, or - for stdin")
                     :include (many "append blocks/<name>.md to the prompt, comma list; repeatable")})}
      {:cmd ["claim"] :max-args 1 :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
-      :desc "claim the first ready item by priority then ID, or name an open ID. Prints its path" :run cmd/claim :id-arg true
+      :desc "claim the first ready item by priority then ID. Naming an open ID without --start allows an early claim with a warning. Prints its path" :run cmd/claim :id-arg true
       :spec (merge filter-spec wait-spec
                    {:start (b "also lock its resources (start) in the same call")
                     :why (s "why, for the lock bodies")})}
@@ -301,9 +302,9 @@
              :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
              :related (many "any text, one entry per flag, no double quote; repeatable")}}
      {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE"
-      :desc "set an extra field. For priority use high, normal (default) or low"
+      :desc "set not-before to a local date or timestamp, or set an extra field. For priority use high, normal (default) or low"
       :run cmd/set-field :id-arg true :spec {}}
-     {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"
+     {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove not-before or an extra field"
       :run cmd/unset-field :id-arg true :spec {}}
    ;; views
      {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"

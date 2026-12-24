@@ -6,6 +6,7 @@
             [taskdock.admin :as admin]
             [taskdock.cli :as cli]
             [taskdock.item :as item]
+            [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]))
 
@@ -387,6 +388,100 @@
       (is (= 2 (:exit (run-cli "claim" "--root" root b "--by" "s-1" "--start"))) "still skips unmet waits with --start")
       (is (str/ends-with? (:out (run-cli "claim" "--root" root "--by" "s-1")) "T1.md"))
       (is (= 2 (:exit (run-cli "claim" "--root" root "--by" "s-1"))) "nothing ready"))))
+
+(deftest not-before-date
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          midnight (java.time.LocalDateTime/of 2030 1 7 0 0)
+          run #(apply run-cli "--root" root "--by" "alice" %&)
+          data #(json/parse-string (:out (apply run "--json" %&)) true)
+          id (add! root "Check the weekly job" "--not-before" "2030-01-07" "--field" "priority=high")]
+      (binding [u/*now* (.minusSeconds midnight 1)]
+        (is (str/includes? (:out (run "show" id)) "- **Not before:** 2030-01-07"))
+        (is (str/includes? (:out (run "list")) "[not before 2030-01-07]"))
+        (is (= {:not-before "2030-01-07" :ready false}
+               (select-keys (first (data "list")) [:not-before :ready])))
+        (is (= (str "WAITING ON ITEMS OR DATES (1)\n  T1  Check the weekly job\n"
+                    "      not before 2030-01-07")
+               (:out (run "status" "--section" "waiting"))))
+        (is (= "2030-01-07" (get-in (data "status") [:waiting 0 :not-before])))
+        (is (empty? (:ready (data "status"))))
+        (doseq [args [["next"] ["claim"] ["claim" "--start"] ["claim" id "--start" "--wait"]]]
+          (is (= 2 (:exit (apply run args))) (str args)))
+        (let [a (add! root "available") b (add! root "also available")]
+          (is (= [a b] (mapv :id (data "next" "-n" 3))))
+          (is (= a (:id (data "claim"))))
+          (is (= b (:id (data "claim" "--start"))))))
+      (binding [u/*now* midnight]
+        (is (= [id] (mapv :id (:ready (data "status")))))
+        (is (empty? (:waiting (data "status"))))
+        (is (= id (:id (first (data "next")))))
+        (is (= id (:id (data "claim" "--start"))))
+        (is (zero? (:exit (run "release" id)))))
+      (binding [u/*now* (.plusDays midnight 1)]
+        (is (true? (:ready (data "show" id))))
+        (is (= id (:id (data "claim"))))))))
+
+(deftest not-before-timestamp
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          run #(apply run-cli "--root" root "--by" "alice" %&)
+          stamp "2030-01-07 09:30"
+          start (java.time.LocalDateTime/of 2030 1 7 9 30)
+          id (add! root "check" "--not-before" stamp)
+          waiting (add! root "follow up" "--waits-on" id)]
+      (binding [u/*now* (.minusSeconds start 1)]
+        (is (zero? (:exit (run "set" waiting "not-before" stamp))))
+        (is (= 2 (:exit (run "next"))))
+        (is (= 2 (:exit (run "claim" id "--start"))))
+        (let [r (run "claim" waiting)]
+          (is (zero? (:exit r)))
+          (is (str/ends-with? (:out r) "T2.md"))
+          (is (str/includes? (:err r) "waits on T1 (open)"))
+          (is (str/includes? (:err r) (str "not before " stamp))))
+        (let [r (run "claim" id "--json")]
+          (is (= stamp (:not-before (json/parse-string (:out r) true))))
+          (is (empty? (:err r))))
+        (is (zero? (:exit (run "release" id)))))
+      (binding [u/*now* start]
+        (let [r (run "claim" id "--start")]
+          (is (zero? (:exit r)))
+          (is (empty? (:err r))))))))
+
+(deftest postponed-during-claim
+  (tu/with-isolated-config
+    (binding [u/*now* (java.time.LocalDateTime/of 2030 1 6 12 0)]
+      (let [root (tu/make-ws)
+            id (add! root "postponed")
+            other (add! root "available")
+            transition! files/transition!]
+        ;; Postpone the first candidate after selection, just before the atomic move.
+        (with-redefs [files/transition!
+                      (fn [ws candidate opts]
+                        (when (= id candidate)
+                          (is (zero? (:exit (run-cli "set" "--root" root id "not-before" "2030-01-07")))))
+                        (transition! ws candidate opts))]
+          (let [r (run-cli "claim" "--root" root "--by" "alice" "--json")]
+            (is (= other (:id (json/parse-string (:out r) true))))))
+        (is (= 2 (:exit (run-cli "next" "--root" root))))))))
+
+(deftest not-before-validation
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          run #(apply run-cli "--root" root %&)]
+      (doseq [args [["--not-before" "2030-02-29"] ["--not-before" "2030-01-07 24:00"]
+                    ["--not-before" "2030-01-07" "--not-before" "2030-01-08"]
+                    ["--field" "Not before=tomorrow"] ["--field" "not-before=tomorrow"]]]
+        (is (= 1 (:exit (with-in-str "Check" (apply run "add" "--title" "Check" "--prompt-file" "-" args))))))
+      (let [id (add! root "check")]
+        (is (= "T1" id) "invalid dates do not use up ids")
+        (is (zero? (:exit (run "set" id "Not before" "2099-01-07T09:30:15"))))
+        (let [before (:out (run "show" id))]
+          (is (= 1 (:exit (run "set" id "not-before" "2030-01-07 09:30 later"))))
+          (is (= before (:out (run "show" id)))))
+        (is (zero? (:exit (run "unset" id "not-before"))))
+        (is (not (str/includes? (:out (run "show" id)) "Not before")))
+        (is (zero? (:exit (run "next"))))))))
 
 (deftest stored-priority
   (tu/with-isolated-config

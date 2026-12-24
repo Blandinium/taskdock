@@ -73,6 +73,7 @@
   (let [{hid :id title :title} (item/header doc)
         f #(item/field doc %)
         claimed (f "Claimed")
+        not-before (f "Not before")
         phase (f "Phase")]
     {:id (or (ids/canonical (config/prefix ws) file-id) file-id)
      :file-id file-id
@@ -84,6 +85,7 @@
      :workspace (:name ws)
      :doc doc
      :added (f "Added")
+     :not-before (when-not (u/no-value? not-before) not-before)
      :waits (:ids (ids/parse-list (waits-ctx ws) (f "Waits on")))
      :waits-bad (:bad (ids/parse-list (waits-ctx ws) (f "Waits on")))
      :resources (split-names (f "Resources"))

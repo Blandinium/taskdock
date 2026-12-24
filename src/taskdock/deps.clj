@@ -1,12 +1,13 @@
 (ns taskdock.deps
   "Waits, readiness, claim order, cycles, filters. Pure.
 
-  An item here is a map {:id :state :title :waits [ids] :resources [names] :moved-to id
+  An item here is a map {:id :state :title :waits [ids] :not-before :resources [names] :moved-to id
   :extra [[name value]...]}. A lookup is a function id -> item (or nil when unknown); it may reach
   items of other workspaces."
   (:require [clojure.string :as str]
             [taskdock.ids :as ids]
-            [taskdock.item :as item]))
+            [taskdock.item :as item]
+            [taskdock.util :as u]))
 
 ;; Live items can still change; a wait on one holds its waiter back.
 (def live-states #{:open :in-progress :blocked})
@@ -39,10 +40,19 @@
   [item lookup]
   (filterv #(and (:state %) (not (finished-states (:state %)))) (wait-states item lookup)))
 
+(defn deferred?
+  "Whether Not before still holds this item back. A malformed hand edit must
+  never cause an early claim."
+  [{:keys [not-before]} now]
+  (when not-before
+    (if-let [start (u/parse-not-before not-before)]
+      (.isBefore now start)
+      true)))
+
 (defn ready?
-  "true when item is open and every wait is met: it can be claimed."
-  [item lookup]
-  (and (= :open (:state item)) (empty? (unmet-waits item lookup))))
+  "True when the item is open, its start time has arrived and every wait is met."
+  [item lookup now]
+  (and (= :open (:state item)) (not (deferred? item now)) (empty? (unmet-waits item lookup))))
 
 ;; ------------------------------------------------------------- cycles
 
@@ -128,11 +138,11 @@
 (defn ready-items
   "Ready items in claim order, by priority then numeric id. Missing and unrecognized
   priorities sort as normal so older items with a custom field still participate."
-  [items lookup]
+  [items lookup now]
   (sort-by (fn [it]
              (let [p (some-> (extra-value it "priority") str/trim str/lower-case)]
                [(get priority-rank p (priority-rank "normal")) (ids/sort-key (:id it))]))
-           (filter #(ready? % lookup) items)))
+           (filter #(ready? % lookup now) items)))
 
 (defn skip-reason
   "Why the filters leave this item out, or nil. opts: {:skip #{ids} :skip-versions #{...}

@@ -54,6 +54,14 @@
 (defn stamp-str ([] (stamp-str (now))) ([t] (fmt t "yyyy-MM-dd HH:mm")))
 (defn month-str ([] (month-str (now))) ([t] (fmt t "yyyy-MM")))
 
+(defn parse-not-before
+  "Parse a whole local date (midnight) or timestamp. Unlike parse-stamp, never fall
+  back to midnight on a bad time or ignore trailing text."
+  [s]
+  (when-let [[_ date time] (re-matches #"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}(?::\d{2})?))?" s)]
+    (try (LocalDateTime/parse (str date "T" (or time "00:00")))
+         (catch java.time.format.DateTimeParseException _ nil))))
+
 (defn parse-stamp
   "Parse `YYYY-MM-DD HH:MM` (or a bare date) at the start of s; nil if it does not parse.
   Only the start is read, so a field like `2026-01-05 10:00 by alice` works as is."
