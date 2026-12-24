@@ -208,20 +208,23 @@
 
 ;; ------------------------------------------------------------- mrs
 
-(defn- review-text
-  "The review column, with reasons in a stable order even after a cache round trip."
-  [{:keys [review-state review-reasons]}]
-  (let [{:keys [new-commits head-changed replies resolved-threads]} review-reasons
-        counted (fn [n one many] (when n (str n " " (if (= n 1) one many))))]
-    (cond
-      (= :waiting-on-author review-state) "waiting on author"
-      (seq review-reasons)
-      (str "re-check: "
-           (str/join ", " (keep identity [(counted new-commits "new commit" "new commits")
-                                          (when head-changed "head changed")
-                                          (counted replies "reply" "replies")
-                                          (counted resolved-threads "resolved thread" "resolved threads")])))
-      :else (name review-state))))
+(defn- re-check-text
+  "Show reasons in a stable order even after a cache round trip."
+  [{:keys [new-commits head-changed replies resolved-threads]}]
+  (let [counted (fn [n one many] (when n (str n " " (if (= n 1) one many))))]
+    (str "re-check: "
+         (str/join ", " (keep identity [(counted new-commits "new commit" "new commits")
+                                        (when head-changed "head changed")
+                                        (counted replies "reply" "replies")
+                                        (counted resolved-threads "resolved thread" "resolved threads")])))))
+
+(defn- review-text [{:keys [review-state review-reasons]}]
+  (case review-state
+    :waiting-on-author "waiting on author"
+    :re-check (re-check-text review-reasons)
+    :changes-requested (str "changes-requested" (when review-reasons
+                                                  (str " (" (re-check-text review-reasons) ")")))
+    (name review-state)))
 
 (defn- mrs-of
   "Open merge requests authored or reviewed by the user, with covering items from the group."
@@ -229,6 +232,7 @@
   (let [e (env ctx (first group))
         reviewing? (boolean (get-in ctx [:opts :reviewing]))
         {ms :mrs cached-at :cached-at} (lk/my-mrs! e reviewing?)
+        ms (if (get-in ctx [:opts :hide-approved]) (remove #(= :approved (:review-state %)) ms) ms)
         ;; Each workspace reads its items' refs with its own config, as `refs` would.
         refs-of (into {} (for [w group
                                :let [ew (env ctx w)]
@@ -262,10 +266,12 @@
      :data {:mrs rows :all-closed closed :cached-at cached-at}}))
 
 (defn mrs
-  "`taskdock mrs [--reviewing] [--all-workspaces]`: open merge requests you authored or review,
+  "`taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]`: open merge requests you authored or review,
   with the items that mention them, then the live items whose MR refs are all merged or closed.
   --all-workspaces groups workspaces by git host and skips those without one."
   [ctx]
+  (when (and (get-in ctx [:opts :hide-approved]) (not (get-in ctx [:opts :reviewing])))
+    (u/fail! u/exit-error "--hide-approved only with --reviewing"))
   (let [hkey (fn [w] (let [c (get-in w [:config :git-host])]
                        (when (not= :none (:adapter c :none)) c)))]
     (in-blocks ctx (grouped ctx hkey)

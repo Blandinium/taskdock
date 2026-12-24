@@ -502,7 +502,7 @@
             {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))})})
 
 (defn- review-activity
-  "Only submitted reviews count. A later comment leaves an approval in effect."
+  "Only submitted reviews count. A later comment leaves the last decision in effect."
   [c login head pages]
   (let [mine (->> (pages :reviews)
                   (filter #(and (:submittedAt %) (= login (get-in % [:author :login]))))
@@ -512,15 +512,16 @@
         requested? (some #(= login (get-in % [:requestedReviewer :login])) (pages :reviewRequests))]
     (when (or requested? latest)
       (if (= "APPROVED" (:state decision))
-        {:review-state :reviewed}
-        (let [threads (map #(review-discussion c %) (pages :reviewThreads))
+        {:review-state :approved}
+        (let [state (if (= "CHANGES_REQUESTED" (:state decision)) :changes-requested :requested)
+              threads (map #(review-discussion c %) (pages :reviewThreads))
               ;; Conversation comments set the cutoff but have no thread replies.
               plain (for [n (pages :comments) :when (= login (get-in n [:author :login]))]
-                      {:notes [{:author login :date (:createdAt n)}]})]
-          (or (review/summary login (concat threads plain)
-                              {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
-                              #(map (comp :committedDate :commit) (pages :commits)))
-              {:review-state :requested}))))))
+                      {:notes [{:author login :date (:createdAt n)}]})
+              reasons (review/reasons login (concat threads plain)
+                                      {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
+                                      #(map (comp :committedDate :commit) (pages :commits)))]
+          (review/summary state reasons))))))
 
 (defn- review-mr
   "Check current PR state because GitHub's search index can lag behind a review or close."

@@ -22,8 +22,8 @@
                            notes))]
       (when (pos? n) {:replies n}))))
 
-(defn summary
-  "Return review state and reason counts, or nil before the first note or submitted review.
+(defn reasons
+  "Return re-check counts, {} while waiting, or nil before the first note or submitted review.
   Fetch commit dates only once there is a timestamp to compare them with."
   [me threads {:keys [date sha head]} commit-dates]
   (let [submitted (instant date)
@@ -35,11 +35,20 @@
             commits (if (and reviewed-head? (= sha head))
                       0
                       (count (filter #(.isAfter % since) (keep instant (commit-dates)))))
-            reasons (cond-> (reduce #(merge-with + %1 (thread-counts me since %2)) {} threads)
-                      (pos? commits) (assoc :new-commits commits)
-                      ;; A force push or a late push of old commits can change the head
-                      ;; without leaving any later commit dates to count.
-                      (and (zero? commits) reviewed-head? (not= sha head)) (assoc :head-changed true))]
-        (if (seq reasons)
-          {:review-state :re-check :review-reasons reasons}
-          {:review-state :waiting-on-author})))))
+            counts (reduce #(merge-with + %1 (thread-counts me since %2)) {} threads)]
+        (cond-> counts
+          (pos? commits) (assoc :new-commits commits)
+          ;; A force push or a late push of old commits can change the head
+          ;; without leaving any later commit dates to count.
+          (and (zero? commits) reviewed-head? (not= sha head)) (assoc :head-changed true))))))
+
+(defn summary
+  "Keep a request for changes visible even when there is something to re-check.
+  Without a decision, activity can supersede a fresh review request."
+  [state counts]
+  (cond-> {:review-state (cond
+                           (= :changes-requested state) state
+                           (seq counts) :re-check
+                           counts :waiting-on-author
+                           :else state)}
+    (seq counts) (assoc :review-reasons counts)))

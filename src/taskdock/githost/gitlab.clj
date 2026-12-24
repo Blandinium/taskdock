@@ -704,17 +704,17 @@
   "A fresh request can reset the reviewer state even when we already left notes."
   [c id {:keys [project_id iid user_notes_count] :as mr}]
   (let [path (mr-path {:project project_id :num iid})
-        state (reviewer-state c path id)
-        fallback (case state
-                   ("unreviewed" "review_started") :requested
-                   ("reviewed" "requested_changes" "unapproved") :waiting-on-author
-                   "approved" :reviewed
-                   :unknown)
-        activity (when-not (or (= "approved" state) (= 0 user_notes_count))
-                   (review/summary id (map review-discussion (tg/paged c (str path "/discussions") {}))
-                                   nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
-                                             (tg/paged c (str path "/commits") {}))))]
-    (merge (->mr mr) (or activity {:review-state fallback}))))
+        state (case (reviewer-state c path id)
+                ("unreviewed" "review_started") :requested
+                ("reviewed" "unapproved") :waiting-on-author
+                "requested_changes" :changes-requested
+                "approved" :approved
+                :unknown)
+        reasons (when-not (or (= :approved state) (= 0 user_notes_count))
+                  (review/reasons id (map review-discussion (tg/paged c (str path "/discussions") {}))
+                                  nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
+                                            (tg/paged c (str path "/commits") {}))))]
+    (merge (->mr mr) (review/summary state reasons))))
 
 (defn- my-review-mrs
   "List open MRs assigned for review to the authenticated user."

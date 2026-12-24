@@ -137,7 +137,8 @@
 ;; ------------------------------------------------------------- lookups
 
 (def ^:private mr-query-keys
-  {false "my-open-mrs" true "my-review-mrs"})
+  ;; Older review lists lost the distinction between approvals and change requests.
+  {false "my-open-mrs" true "my-review-mrs-v2"})
 
 (defn forget-ticket!
   "Drop what the cache knows about ticket ref, after a write to it: its own entry, and every

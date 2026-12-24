@@ -317,8 +317,9 @@
      {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by target version or project line, with the items that cover them"
       :run views/tickets :spec {:versions (many "whole version or project line names to show, comma list; repeatable") :query (s "a native query, instead of :tickets :query")
                                 :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket config and query")}}
-     {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing] [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
-      :spec {:reviewing (b "show which open merge requests need a first review or a re-check, why, and which wait on the author")
+     {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing [--hide-approved]] [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
+      :spec {:reviewing (b "show first reviews, approvals, changes requested, reasons to re-check and requests waiting on the author")
+             :hide-approved (b "omit merge requests you approved (only with --reviewing)")
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
      {:cmd ["mr" "find"] :group "Merge requests"
       :usage "mr find --repo R --source BRANCH [--state opened|merged|closed|all]"

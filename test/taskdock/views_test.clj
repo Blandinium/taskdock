@@ -219,12 +219,19 @@
           (let [r (run-cli "mrs" "--reviewing" "--root" root)]
             (is (zero? (:exit r)) (:err r))
             (is (re-find #"grp/lib!7\s+opened\s+requested\s+-\s+Review docs" (:out r)))
-            (is (re-find #"grp/server!13\s+draft\s+reviewed\s+T1\s+Speed up" (:out r))))
+            (is (re-find #"grp/server!13\s+draft\s+approved\s+T1\s+Speed up" (:out r))))
           (let [before (count @(:requests srv))
+                hidden (run-cli "mrs" "--reviewing" "--hide-approved" "--root" root "-q")
+                invalid (run-cli "mrs" "--hide-approved" "--root" root)
                 r (run-cli "mrs" "--reviewing" "--root" root "-q" "--json")
                 rows (:mrs (json/parse-string (:out r) true))]
+            (is (= 1 (:exit invalid)))
+            (is (str/includes? (:err invalid) "--hide-approved only with --reviewing"))
+            (is (str/includes? (:out hidden) "OPEN MERGE REQUESTS FOR REVIEW (1)"))
+            (is (str/includes? (:out hidden) "grp/lib!7"))
+            (is (not (str/includes? (:out hidden) "grp/server!13")))
             (is (zero? (:exit r)) (:err r))
-            (is (= [["grp/lib!7" "requested" []] ["grp/server!13" "reviewed" [item]]]
+            (is (= [["grp/lib!7" "requested" []] ["grp/server!13" "approved" [item]]]
                    (mapv (juxt :ref :review-state :items) rows)))
             (is (= before (count @(:requests srv))))))))))
 
@@ -261,7 +268,11 @@
                    (case endpoint
                      "reviewers" (if (= n 6)
                                    [403 {}]
-                                   [200 [{:user {:id 45} :state (if (#{1 2 3} n) "reviewed" "unreviewed")}]])
+                                   [200 [{:user {:id 45} :state (case n
+                                                                  (2 7) "requested_changes"
+                                                                  (1 3) "reviewed"
+                                                                  8 "unapproved"
+                                                                  "unreviewed")}]])
                      "approvals" [200 {:user_has_approved true}]
                      "discussions" [200 (discussions n)]
                      "commits" (cond
@@ -278,16 +289,19 @@
               rows (:mrs (json/parse-string (:out cached) true))]
           (is (zero? (:exit r)) (:err r))
           (is (re-find #"grp/lib!1\s+opened\s+re-check: 2 new commits, 1 reply\s+-\s+Review docs" (:out r)))
-          (is (str/includes? (:out r) "re-check: 1 resolved thread"))
+          (is (str/includes? (:out r) "changes-requested (re-check: 1 resolved thread)"))
+          (is (re-find #"grp/lib!7\s+opened\s+changes-requested\s+-" (:out r)))
           (is (str/includes? (:out r) "waiting on author"))
           (is (= 40 (count rows)))
           (is (= [["re-check" {:new-commits 2 :replies 1}]
-                  ["re-check" {:resolved-threads 1}]
+                  ["changes-requested" {:resolved-threads 1}]
                   ["waiting-on-author" nil]
                   ["requested" nil]
+                  ["waiting-on-author" nil]
+                  ["approved" nil]
+                  ["changes-requested" nil]
                   ["waiting-on-author" nil]]
-                 (mapv (juxt :review-state :review-reasons) (take 5 rows))))
-          (is (= "reviewed" (:review-state (nth rows 5))))
+                 (mapv (juxt :review-state :review-reasons) (take 8 rows))))
           ;; User and list, reviewers, one approval fallback, five discussions, four commit lists and one extra page.
           (is (= (+ 2 40 1 5 4 1) calls (count @(:requests srv)))))))))
 
@@ -307,10 +321,14 @@
                 :reviewRequests {:nodes (when (#{1 2 4 7} n) [{:requestedReviewer {:login "alice"}}])}
                 :reviews {:nodes (case n
                                    1 [{:author {:login "alice"} :state "PENDING"}]
-                                   2 [(review "old") (assoc (review "head") :author {:login "bob"})]
+                                   2 [(assoc (review "old") :state "CHANGES_REQUESTED")
+                                      (assoc (review "head") :state "APPROVED" :author {:login "bob"})]
                                    6 [(assoc (review "old") :state "APPROVED") (review "old")]
                                    7 []
                                    (8 9) [(review "old")]
+                                   10 [(assoc (review "old") :state "APPROVED")
+                                       (assoc (review "head") :state "CHANGES_REQUESTED" :submittedAt after)
+                                       (assoc (review "head") :submittedAt after)]
                                    [(review "head")])}
                 :comments {:nodes (when (#{7 9} n) [{:author {:login "alice"} :createdAt (if (= n 9) after at)}])}
                 :reviewThreads {:nodes (case n
@@ -328,7 +346,7 @@
                  (= "/search/issues" uri)
                  (case (get (tu/query-params query) "q")
                    "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4 7])}]
-                   "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3 5 6 8 9])}]
+                   "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3 5 6 8 9 10])}]
                    [400 {:message "wrong search"}])
                  (= "/repos/org/app/pulls/2" uri)
                  [200 {:number 2 :state "open" :base {:repo {:full_name "org/app"}}}]
@@ -344,18 +362,26 @@
         (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})
               item (add! root "Track review" "--mr" "org/app/pull/2")
               r (run-cli "mrs" "--reviewing" "--root" root "--json")
-              rows (:mrs (json/parse-string (:out r) true))]
+              rows (:mrs (json/parse-string (:out r) true))
+              out (:out (run-cli "mrs" "--reviewing" "--root" root "-q"))
+              hidden (run-cli "mrs" "--reviewing" "--hide-approved" "--root" root "-q" "--json")]
           (is (zero? (:exit r)) (:err r))
+          (is (re-find #"org/app#6\s+opened\s+approved\s+-" out))
+          (is (str/includes? out "changes-requested (re-check: 1 new commit)"))
+          (is (re-find #"org/app#10\s+opened\s+changes-requested\s+-" out))
+          (is (= (remove #(= "org/app#6" (:ref %)) rows)
+                 (:mrs (json/parse-string (:out hidden) true))))
           (is (= [["org/app#1" "requested" nil []]
-                  ["org/app#2" "re-check" {:new-commits 1} [item]]
+                  ["org/app#2" "changes-requested" {:new-commits 1} [item]]
                   ["org/app#7" "re-check" {:new-commits 1} []]
                   ["org/app#3" "waiting-on-author" nil []]
                   ["org/app#5" "re-check" {:replies 2 :resolved-threads 1} []]
-                  ["org/app#6" "reviewed" nil []]
+                  ["org/app#6" "approved" nil []]
                   ["org/app#8" "re-check" {:head-changed true} []]
-                  ["org/app#9" "waiting-on-author" nil []]]
+                  ["org/app#9" "waiting-on-author" nil []]
+                  ["org/app#10" "changes-requested" nil []]]
                  (mapv (juxt :ref :review-state :review-reasons :items) rows)))
-          (is (= 10 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
+          (is (= 11 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
 
 (deftest link-checks-refs-exist
   (tu/with-isolated-config
