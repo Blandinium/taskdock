@@ -1900,7 +1900,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
-| `--where` | select matching open items (NAME=VALUE); repeatable; skip deferred items |
+| `--where` | select matching open items (NAME=VALUE) by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent run`
 
@@ -1917,7 +1917,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
-| `--where` | select matching open items (NAME=VALUE); repeatable; skip deferred items |
+| `--where` | select matching open items (NAME=VALUE) by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent runs`
 
@@ -2838,8 +2838,10 @@ taskdock agent run draft opencode --where Batch=search --branch feat/search --gr
 taskdock agent run opencode --where Batch=search --branch feat/search --grant commit
 ```
 
-Give an ordered list of open IDs or use `--where Batch=search` to select open items in ID
-order. A range includes every ID between its endpoints. Items with text under "Needs from the
+`--items` keeps the order you give. A range includes every ID between its endpoints.
+`--where Batch=search` selects matching open items by priority (high, normal, low), then
+by numeric ID. `agent resume` keeps the saved order even if priorities change.
+Items with text under "Needs from the
 user" are refused. Record your answers with `taskdock answer T1 --text "..."`, then clear the
 field with `taskdock edit T1 --needs "None known"`. The runner checks again before each item
 starts, so a question you add during the run stops it there. Once an item is claimed, clear

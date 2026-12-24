@@ -135,14 +135,19 @@
 
 (def priority-rank {"high" 0 "normal" 1 "low" 2})
 
-(defn ready-items
-  "Ready items in claim order, by priority then numeric id. Missing and unrecognized
+(defn claim-order
+  "Sort items by priority then numeric id. Missing and unrecognized
   priorities sort as normal so older items with a custom field still participate."
-  [items lookup now]
+  [items]
   (sort-by (fn [it]
              (let [p (some-> (extra-value it "priority") str/trim str/lower-case)]
                [(get priority-rank p (priority-rank "normal")) (ids/sort-key (:id it))]))
-           (filter #(ready? % lookup now) items)))
+           items))
+
+(defn ready-items
+  "Ready items in claim order."
+  [items lookup now]
+  (claim-order (filter #(ready? % lookup now) items)))
 
 (defn skip-reason
   "Why the filters leave this item out, or nil. opts: {:skip #{ids} :skip-versions #{...}

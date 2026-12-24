@@ -54,6 +54,33 @@
         (is (= 1 (:exit (start root "codex" "--grant" "commit" "-q"))))
         (is (nil? (latest root)))))))
 
+(deftest filtered-priority-order
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            draft #(apply command root "run" "draft" "codex" "--branch" "feature" "--grant" "commit" %&)
+            priority #(is (zero? (:exit (run-cli "set" "--root" root %1 "priority" %2))))
+            expected ["T3" "T10" "T1" "T4" "T2"]
+            calls (atom [])]
+        (priority "T2" "high")
+        (is (str/includes? (:err (draft "--where" "Batch=test")) "T2 needs T1 earlier in the batch"))
+        (priority "T2" "low")
+        (doseq [n (range 3 11)]
+          (add! root (str "item " n) "--field" (if (#{3 4 10} n) "Batch=test" "Batch=other")
+                "--field" (if (= n 4) "priority=normal" "priority=high")))
+        (is (= expected (:items (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))))
+        (is (= ["T1" "T2" "T3"] (:items (json/parse-string (:out (draft "--items" "T1-T3" "--json")) true))))
+        (with-redefs [worker/run (fn [{:keys [id items index]} _]
+                                   (swap! calls conj (nth items index))
+                                   (when (zero? index)
+                                     (is (zero? (:exit (command root "stop" id)))))
+                                   (ready))]
+          (is (zero? (:exit (command root "run" "codex" "--branch" "feature" "--grant" "commit" "--where" "Batch=test"))))
+          (is (= ["T3"] @calls))
+          (priority "T2" "high")
+          (is (zero? (:exit (command root "resume" (:id (latest root))))))
+          (is (= expected @calls)))))))
+
 (deftest deferred-selection
   (when (fs/which "git")
     (doseq [date ["2099-01-01" "2099-01-01T09:30:15"]]
