@@ -133,13 +133,68 @@
   (fsx/atomic-write! (path (:id batch) ".edn") (pr-str batch))
   batch)
 
+(defn- with-history [{:keys [items index status by ready] :as batch}]
+  ;; Old checkpoints cannot distinguish skipped items from successful ones.
+  ;; Keep these gaps visible even after resuming with this version.
+  (if (:history batch)
+    batch
+    (assoc batch :history
+           (cond-> (zipmap (take index items) (repeat [{:outcome :unknown}]))
+             (and by (get items index))
+             (assoc (items index) [{:by by :outcome status :sha (:sha ready)}])))))
+
 (defn- load-run [ctx]
   (let [id (cmd/arg! ctx 0 "RUN")]
     (check! (re-matches #"[a-f0-9-]{36}" id) "invalid run id")
     (let [batch (config/read-edn-file (path id ".edn"))]
       (check! (and (= id (:id batch)) (= (str (:root (cmd/ws! ctx))) (:workspace batch)))
               (str "unknown run in this workspace: " id))
+      (with-history batch))))
+
+(defn- visible-status [batch]
+  (if (and (= :running (:status batch)) (not (u/pid-alive? (:pid batch))))
+    :interrupted (:status batch)))
+
+(defn- update-attempt [{:keys [items index history] :as batch} fields]
+  (let [id (get items index)
+        attempts (history id)]
+    (if (= :running (:outcome (peek attempts)))
+      (assoc-in batch [:history id] (conj (pop attempts) (merge (peek attempts) fields)))
       batch)))
+
+(defn- begin-attempt [{:keys [items index by agent] :as batch}]
+  (let [owner (or by (str agent "-" (random-uuid)))]
+    (-> batch
+        (assoc :by owner)
+        (update-in [:history (items index)] (fnil conj [])
+                   {:by owner :started (u/epoch-ms) :outcome :running}))))
+
+(defn- attempt-rows [id attempts]
+  (let [known? (:started (first attempts))]
+    (map-indexed
+     (fn [n {:keys [by session started ended outcome sha verification failure]}]
+       {:item id :retry (when known? n) :by by :session session
+        :started started :ended ended :outcome outcome :sha sha
+        :verification verification :failure failure})
+     (or attempts [{:outcome :pending}]))))
+
+(defn- timestamp [ms]
+  (when ms (str (java.time.Instant/ofEpochMilli ms))))
+
+(defn report
+  "Read one workspace checkpoint without consulting Git, items or worker logs."
+  [ctx]
+  (let [run (load-run ctx)
+        status (visible-status run)
+        batch (if (= :interrupted status) (update-attempt run {:outcome status}) run)
+        rows (vec (mapcat #(attempt-rows % (get-in batch [:history %])) (:items batch)))
+        lines (for [{:keys [item retry by session started ended outcome sha verification failure]} rows]
+                (str/join "  " (map #(or % "-") [item retry (name outcome) by session
+                                                 (timestamp started) (timestamp ended) sha verification failure])))]
+    {:data (assoc (select-keys batch [:id :agent :branch :created]) :status status :attempts rows)
+     :text (str/join "\n" (concat [(str (:id batch) "  " (:agent batch) "  " (name status))
+                                   "ITEM  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"]
+                                  lines))}))
 
 (defn- describe-run [{:keys [id status branch index items failure]}]
   (str id "  " (name status) "  " index "/" (count items) "  " branch
@@ -152,10 +207,7 @@
   (let [root (str (:root (cmd/ws! ctx)))
         batches (->> (fsx/list-files (folder) ".edn") (map config/read-edn-file)
                      (filter #(= root (:workspace %))) (sort-by :created)
-                     (mapv (fn [b]
-                             (cond-> (dissoc b :ready)
-                               (and (= :running (:status b)) (not (u/pid-alive? (:pid b))))
-                               (assoc :status :interrupted)))))]
+                     (mapv #(assoc (dissoc % :ready :history) :status (visible-status %))))]
     {:text (str/join "\n" (map describe-run batches)) :data batches}))
 
 (defn stop
@@ -179,6 +231,7 @@
        "Only local scoped commits are authorized for you. No other remote writes. "
        "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
        "On success reply on one line READY <full HEAD SHA> <summary and verification>. "
+       "End with 'tests passed' if the tests passed or 'tests not run' if you skipped them. "
        "If blocked reply BLOCKED <reason>. Choose one exact reason: "
        (str/join ", " blockers) ". Never include credentials.\n"
        (when (not= head current-head)
@@ -248,7 +301,12 @@
       (catch Exception e
         (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
                       "Inspect the branch, commits and working tree")))
-    {:sha sha :summary summary}))
+    ;; The free-form item result may contain private data. Only retain fixed
+    ;; verification labels in the history.
+    {:sha sha :summary summary
+     :verification (str "clean HEAD"
+                        (when-let [tests (re-find #"\btests (?:passed|not run)$" summary)]
+                          (str "; worker: " tests)))}))
 
 (defn- work! [{:keys [repo upstream] :as batch} it]
   (let [before (head batch)]
@@ -263,9 +321,13 @@
           _ (check! (or (= upstream current) (= current before (get-in batch [:ready :sha])))
                     "remote branch changed since checkpoint")
           batch (save! (-> batch (dissoc :ready) (assoc :attempted true :upstream current)))
-          result (worker-result batch (prompt batch it before) before)]
+          checkpoint (volatile! batch)
+          record! #(vreset! checkpoint (save! (update-attempt batch {:session %})))
+          result (worker-result (assoc batch :on-session record!) (prompt batch it before) before)]
       ;; On retry we can distinguish an interrupted push from an unfinished worker.
-      (save! (assoc batch :ready (assoc result :item-digest (item-digest it)))))))
+      (save! (-> @checkpoint
+                 (update-attempt (select-keys result [:sha :verification]))
+                 (assoc :ready (assoc result :item-digest (item-digest it))))))))
 
 (defn- publish! [{:keys [repo branch push upstream ready] :as batch}]
   (let [sha (:sha ready)]
@@ -279,8 +341,10 @@
 
 (defn- advance!
   "Checkpoint the next item, with the local and remote heads that it starts from."
-  [batch sha upstream]
-  (save! (-> batch (dissoc :ready :by :attempted)
+  [batch sha upstream outcome]
+  (save! (-> batch
+             (update-attempt {:outcome outcome :ended (u/epoch-ms)})
+             (dissoc :ready :by :attempted)
              (assoc :head sha :upstream upstream) (update :index inc))))
 
 (defn- skip!
@@ -295,20 +359,20 @@
               (str id " is " (name state) ", but local and remote branch heads differ. "
                    "Push its commits or remove them before resuming")))
     (u/warn! (str id " is already " (name state) ", skipped"))
-    (advance! batch sha current)))
+    (advance! batch sha current :skipped)))
 
 (defn- finish-item! [{:keys [ws] :as ctx} {:keys [index items by] :as batch}]
   (let [id (items index)
         c (assoc ctx :by by :args [id])
         it (files/get-item! ws id)
         finished? (and (:ready batch) (= :done (:state it)))
-        verified (if finished? batch
-                     (let [claimed (acquire! ctx batch id)]
-                       ;; A release and reclaim changes the claim UUID even for the same
-                       ;; session. Re-run the worker for any new claim or changed input.
-                       (if (= (get-in batch [:ready :item-digest]) (item-digest claimed))
-                         batch
-                         (work! batch claimed))))
+        claimed (when-not finished? (acquire! ctx batch id))
+        ;; A release and reclaim changes the claim UUID even for the same
+        ;; session. Re-run the worker for any new claim or changed input.
+        verified (if (or finished? (= (get-in batch [:ready :item-digest]) (item-digest claimed)))
+                   (save! (update-attempt batch {:sha (get-in batch [:ready :sha])
+                                                 :verification "reused verified result"}))
+                   (work! batch claimed))
         {:keys [sha summary]} (:ready verified)]
     ;; Someone can close the item by hand after a failed push. Its commit still has to
     ;; reach the remote before the checkpoint says that it did.
@@ -324,7 +388,7 @@
                         (partial check-result! (:ready verified)))]
         (u/warn! (:text r))))
     (cmd/session-end c)
-    (advance! verified sha (when (:push batch) sha))))
+    (advance! verified sha (when (:push batch) sha) :done)))
 
 (defn- step! [{:keys [ws] :as ctx} {:keys [index items by ready] :as batch}]
   (let [{:keys [state] :as it} (files/get-item! ws (items index))]
@@ -351,17 +415,25 @@
       (check-gates! (:ws ctx) (:push batch))
       (fsx/delete! (path id ".stop"))
       (try
-        (loop [b (save! (assoc (dissoc batch :failure) :status :running :pid (u/pid)))]
+        (loop [b (save! (-> batch
+                            (update-attempt {:outcome :interrupted})
+                            (dissoc :failure)
+                            (assoc :status :running :pid (u/pid))))]
           (let [status (cond (= (:index b) (count (:items b))) :done
                              (fs/exists? (path id ".stop")) :paused)]
             (if status
               (let [final (save! (assoc b :status status))]
-                {:text (describe-run final) :data final})
-              (let [current (if (:by b) b (save! (assoc b :by (str (:agent b) "-" (random-uuid)))))]
+                {:text (describe-run final) :data (dissoc final :history)})
+              (let [current (save! (begin-attempt b))]
                 (u/warn! (describe-run current) (:by current))
                 (recur (step! ctx current))))))
         (catch Exception e
-          (let [failed (assoc (load-run ctx) :status :failed)]
+          (let [saved (load-run ctx)
+                reason (or (::failure (ex-data e))
+                           (when (str/starts-with? (or (ex-message e) "") "git push failed in ") "git push failed")
+                           (if (:ready saved) "completion failed" "item setup failed"))
+                failed (-> saved (assoc :status :failed)
+                           (update-attempt {:outcome :failed :ended (u/epoch-ms) :failure reason}))]
             (if-let [reason (::failure (ex-data e))]
               (let [failure (str reason ", then run taskdock agent resume " id)]
                 (save! (assoc failed :failure failure))

@@ -414,6 +414,8 @@
       :desc "run one fresh Codex or OpenCode session per item on the current branch" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
+     {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
+      :desc "show each item's attempts, sessions, timing, verification and outcome" :run batch/report :spec {}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents" :usage "agent resume RUN"
       :desc "continue a stopped batch from its saved progress" :run batch/resume :spec {}}
      {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"

@@ -35,6 +35,11 @@
 (defn- latest [root]
   (first (json/parse-string (:out (command root "runs" "--json")) true)))
 
+(defn- report [root id]
+  (let [r (command root "report" id "--json" "-q")]
+    (is (zero? (:exit r)) r)
+    (json/parse-string (:out r) true)))
+
 (defn- ready []
   (str "READY " (git "rev-parse" "HEAD") " verified"))
 
@@ -159,6 +164,7 @@
               (is (zero? (:exit r)) r)
               (is (= agent (:agent (latest root))))
               (is (= ["paused" 1] [status index]))
+              (is (= ["done" "pending"] (mapv :outcome (:attempts (report root id)))))
               (is (= 1 (count @workers)))
               (git "checkout" "-qb" "wrong")
               (is (str/includes? (:err (command root "resume" id)) "expected checked-out branch feature"))
@@ -167,8 +173,53 @@
               (is (zero? (:exit (command root "resume" id))))
               (is (= "done" (:status (latest root))))
               (is (= 2 (count (set @workers))))
+              (let [{:keys [status attempts]} (report root id)]
+                (is (= "done" status))
+                (is (= ["T1" "T2" "T2"] (mapv :item attempts)))
+                (is (= ["done" "failed" "done"] (mapv :outcome attempts)))
+                (is (= [0 0 1] (mapv :retry attempts)))
+                (is (= @workers (distinct (map :by attempts))))
+                (is (every? #(<= (:started %) (:ended %)) attempts)))
               (is (= 1 (:exit (command root "resume" id))))
               (is (= 2 (count @workers))))))))))
+
+(deftest old-report
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          dir (fs/create-dirs (fs/path (config/state-dir) "runs"))
+          path (str (fs/path dir (str id ".edn")))
+          old (pr-str {:workspace root :id id :agent "codex" :items ["T1" "T2"]
+                       :index 1 :status :failed :by "alice" :ready {:summary "private"}})]
+      (spit path old)
+      (let [[past current] (:attempts (report root id))]
+        (is (= ["unknown" "failed"] (mapv :outcome [past current])))
+        (is (= "alice" (:by current)))
+        (is (every? nil? (map current [:retry :session :started :ended :verification])))
+        (is (not (str/includes? (str current) "private"))))
+      (is (= old (slurp path)))
+      (is (= 1 (:exit (command (tu/make-ws {}) "report" id)))))))
+
+(deftest interrupted-report
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            snapshot (atom nil)
+            path #(str (fs/path (config/state-dir) "runs" (str % ".edn")))]
+        (with-redefs [worker/run (fn [{:keys [id]} _]
+                                   (reset! snapshot (slurp (path id)))
+                                   "BLOCKED tests failed")]
+          (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+        (let [id (:id (latest root))]
+          ;; Restore the checkpoint left by an abrupt exit during the worker.
+          (spit (path id) @snapshot)
+          (with-redefs [u/pid-alive? (constantly false)]
+            (is (= "interrupted" (:status (report root id)))))
+          (with-redefs [worker/run (fn [_ _] (ready))]
+            (is (zero? (:exit (command root "resume" id)))))
+          (let [rows (:attempts (report root id))]
+            (is (= ["interrupted" "done" "done"] (mapv :outcome rows)))
+            (is (nil? (:ended (first rows))))))))))
 
 (deftest open-questions
   (when (fs/which "git")
@@ -504,11 +555,18 @@
             (let [r (command root "resume" (:id (latest root)))]
               (is (zero? (:exit r)) r)
               (is (= 2 @sessions))
+              (let [[failed resumed] (:attempts (report root (:id (latest root))))]
+                (is (= "git push failed" (:failure failed)))
+                (is (= (:sha failed) (:sha resumed)))
+                (is (= "reused verified result" (:verification resumed)))
+                (is (nil? (:session resumed))))
               (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))))
 
 (deftest codex-command
   (tu/with-isolated-config
     (let [process p/process
+          thread (str (random-uuid))
+          session (atom nil)
           message "Work on this item only.\nNo questions."]
       (with-redefs [p/process
                     (fn [opts & args]
@@ -517,8 +575,13 @@
                              (take 6 args)))
                       (is (= "-" (last args)))
                       ;; Exercise stdin and the final-message file without starting Codex.
-                      (process opts "bb" "-e" "(spit (first *command-line-args*) (slurp *in*))" (nth args 6)))]
-        (is (= message (worker/run {:agent "codex" :repo config/*cwd* :reasoning "high"} message)))))))
+                      (is (= "--json" (nth args 7)))
+                      (process opts "bb" "-e" "(spit (first *command-line-args*) (slurp *in*))
+                                               (println (second *command-line-args*))"
+                               (nth args 6) (json/generate-string {:type "thread.started" :thread_id thread})))]
+        (is (= message (worker/run {:agent "codex" :repo config/*cwd* :reasoning "high"
+                                    :on-session #(reset! session %)} message)))
+        (is (= thread @session))))))
 
 (defn- step [id text reason]
   (str/join "\n" (map json/generate-string
@@ -608,13 +671,15 @@
             (let [r (start root "opencode" "--grant" "commit,push")
                   {:keys [id failure status index]} (latest root)
                   state (slurp (str (fs/path (config/state-dir) "runs" (str id ".edn"))))
-                  listing (:out (command root "runs"))]
+                  listing (:out (command root "runs"))
+                  detail (report root id)]
               (is (= [1 "failed" 0 1] [(:exit r) status index @calls]))
               (is (str/includes? (:err r) (str "T1: " failure)))
               (is (str/includes? listing (str "T1  " failure)))
               (is (str/includes? failure expected))
               (is (str/includes? failure (str "agent resume " id)))
-              (is (not (str/includes? (str r state listing) "private")))
+              (is (str/includes? (-> detail :attempts first :failure) expected))
+              (is (not (str/includes? (str r state listing detail) "private")))
               (is (empty? (git "ls-remote" "origin")))
               (is (fs/exists? (fs/path root "in-progress" "T1.md")))
               (is (fs/exists? (fs/path root "open" "T2.md"))))))))))
@@ -626,9 +691,11 @@
             calls (atom [])
             reply (fn [prompt]
                     (swap! calls conj prompt)
-                    [(str (step "progress" (ready) "tool-calls") "\n"
+                    [(str (json/generate-string {:type "step_start" :sessionID (str "ses_example0" (count @calls))}) "\n"
+                          (step "progress" (ready) "tool-calls") "\n"
                           (json/generate-string {:type "tool_use" :part {:output (ready)}}) "\n"
-                          (step "final" (if (= 1 (count @calls)) "BLOCKED tests failed" (ready)) "stop")) 0])]
+                          (step "final" (if (= 1 (count @calls)) "BLOCKED tests failed"
+                                            (str (ready) " private tests passed")) "stop")) 0])]
         (with-redefs [p/process (fake-opencode reply)]
           (is (= 1 (:exit (start root "opencode" "--grant" "commit"))))
           (let [{:keys [id by status]} (latest root)]
@@ -640,6 +707,16 @@
             (is (= "done" (:status (latest root))))
             (is (nil? (:failure (latest root))))
             (is (= 3 (count @calls)))
+            (let [detail (report root id)
+                  text (:out (command root "report" id))
+                  [failed resumed] (:attempts detail)]
+              (is (= "ses_example01" (:session failed)))
+              (is (= "ses_example02" (:session resumed)))
+              (is (= (git "rev-parse" "HEAD") (:sha resumed)))
+              (is (= "clean HEAD; worker: tests passed" (:verification resumed)))
+              (is (str/includes? text "BLOCKED: tests failed"))
+              (is (str/includes? text "ses_example02"))
+              (is (not (str/includes? (str detail text) "private"))))
             (is (every? #(str/starts-with? % (str "Handle only T1 as " by)) (take 2 @calls)))
             (is (str/starts-with? (last @calls) "Handle only T2 as opencode-"))))))))
 

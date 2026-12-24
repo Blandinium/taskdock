@@ -23,15 +23,39 @@
   ;; Only runner-generated messages may cross the process boundary into run state.
   (u/fail! u/exit-error message {::failure message}))
 
-(defn- codex [{:keys [repo reasoning]} prompt]
+(defn- events [proc batch step]
+  ;; Save the first native session ID as soon as it arrives, even if the worker
+  ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
+  (let [recorded (volatile! false)]
+    (try
+      (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
+        (reduce (fn [state event]
+                  (when (and (:on-session batch) (not @recorded))
+                    (let [codex? (= "codex" (:agent batch))
+                          id (if codex?
+                               (when (= "thread.started" (:type event)) (:thread_id event))
+                               (or (:sessionID event) (get-in event [:part :sessionID])))
+                          pattern (if codex? #"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+                                      #"ses_[A-Za-z0-9]{8,64}")]
+                      (when (and (string? id) (re-matches pattern id))
+                        ((:on-session batch) id)
+                        (vreset! recorded true))))
+                  (step state event)) nil (json/parsed-seq reader true)))
+      (catch Exception _
+        (when (p/alive? proc) (p/destroy-tree proc))
+        {:failure "invalid JSON or unreadable output"}))))
+
+(defn- codex [{:keys [repo reasoning] :as batch} prompt]
   (let [out (fs/create-temp-file)]
     (try
       (let [args (concat ["codex" "exec" "--approve-for-me"]
                          (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
-                         ["-o" (str out) "-"])
-            r @(apply p/process {:dir repo :in prompt :out :discard :err :discard
-                                 :shutdown p/destroy-tree} args)]
-        (when-not (zero? (:exit r)) (failure! (str "codex exec failed with exit " (:exit r))))
+                         ["-o" (str out) "--json" "-"])
+            proc (apply p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} args)
+            result (events proc batch (constantly nil))
+            exit (:exit @proc)]
+        (when-not (zero? exit) (failure! (str "codex exec failed with exit " exit)))
+        (when (:failure result) (failure! (:failure result)))
         (str/trim (fsx/read-text out)))
       (finally (fsx/delete! out)))))
 
@@ -61,18 +85,12 @@
       "error" {:failure (or (opencode-errors (:type error)) "unknown error")}
       nil)))
 
-(defn- opencode [{:keys [repo]} prompt]
+(defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
   ;; both it and permission diagnostics on stderr may contain private data.
   (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                         "opencode" "run" "--standalone" "--format" "json")
-        result (try
-                 (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
-                   (reduce opencode-event nil (json/parsed-seq reader true)))
-                 (catch Exception _
-                   ;; A JSON parser error may include a fragment of the worker transcript.
-                   (when (p/alive? proc) (p/destroy-tree proc))
-                   {:failure "invalid JSON or unreadable output"}))
+        result (events proc batch opencode-event)
         exit (:exit @proc)
         failure (or (:failure result)
                     (when (and (zero? exit) (str/blank? (:answer result))) "missing final answer"))]

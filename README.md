@@ -1927,6 +1927,14 @@ Show local batches for this workspace.
 taskdock agent runs
 ```
 
+#### `agent report`
+
+Show each item's attempts, sessions, timing, verification and outcome.
+
+```text
+taskdock agent report RUN [--json]
+```
+
 #### `agent resume`
 
 Continue a stopped batch from its saved progress.
@@ -2880,11 +2888,24 @@ remote branch must match the local head at the start. The runner never force-pus
 
 ```sh
 taskdock agent runs
+taskdock agent report RUN [--json]
 taskdock agent stop RUN
 taskdock agent resume RUN
 ```
 
-Use the run ID printed at startup. Stop takes effect between items, including after any
+Use the run ID printed at startup. `agent report` reads only the local checkpoint. It lists
+items in run order, with a row for each attempt. Retry 0 is the first attempt. `BY` is the
+Taskdock owner, retained on retry. `SESSION` is the Codex thread or OpenCode session ID
+when the worker supplied one. Attempts include lock waits and completion; a retry that
+reuses a verified result launches no worker. Times are UTC in text and Unix milliseconds
+in JSON (`attempts`). An interrupted attempt has no known end time.
+
+The SHA is the verified HEAD, which may be unchanged. Verification shows the runner's
+check and any recognized test result reported by the worker. The report omits free-form
+worker replies and logs. Missing values appear as `-` or JSON `null`. Older checkpoints
+cannot distinguish completed and skipped items (`unknown`) or count earlier retries.
+
+Stop takes effect between items, including after any
 current lock wait and worker finish. Resume uses the saved agent, checkout, selection and grants
 on the same machine and workspace. A failed worker leaves the item claimed and its locks
 held for inspection. Check that the worker has exited and resolve any dirty tree or head
