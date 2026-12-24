@@ -35,7 +35,8 @@
   :version :project :updated :url :last-note {:author :at}}`. `:project` is the project name
   or key as a string, when known. The adapters live in
   taskdock.tickets.{jira,redmine,github,gitlab}; they are loaded only when a workspace uses one."
-  (:require [clojure.edn :as edn]
+  (:require [cheshire.core :as json]
+            [clojure.edn :as edn]
             [clojure.string :as str]
             [taskdock.util :as u]))
 
@@ -99,17 +100,36 @@
       (valid-ref? tcfg ref) ref
       :else (u/fail! u/exit-error (str "not a ticket ref: " ref "; use " (ref-forms tcfg))))))
 
+(defn- invalid-query! []
+  (u/fail! u/exit-error
+           "--query: use a JSON object, an EDN map or key=value pairs such as 'status_id=open&project_id=proj-a'"))
+
+(defn- read-query-map [s]
+  ;; Both readers can stop after one value. Reject trailing input so no filter is lost.
+  (or (try
+        (let [values (json/parsed-seq (java.io.StringReader. s))]
+          (when-not (next values) (first values)))
+        (catch Exception _ nil))
+      (try
+        (let [r (java.io.PushbackReader. (java.io.StringReader. s))
+              m (edn/read r)]
+          (when (= ::eof (edn/read {:eof ::eof} r)) m))
+        (catch Exception _ nil))
+      (invalid-query!)))
+
 (defn query-map
-  "A query for the map-based adapters (Redmine, GitLab): a map as is; text as EDN when it starts
-  with `{`, else `key=value&key=value` (how `--query` gives it on the command line)."
+  "Keep a Redmine or GitLab query map as is, or parse a JSON object, EDN map or key=value pairs."
   [q]
-  (cond
-    (map? q) q
-    (str/starts-with? (str/trim (str q)) "{") (edn/read-string (str q))
-    :else (into {} (for [part (str/split (str q) #"&")
-                         :let [[k v] (str/split part #"=" 2)]
-                         :when (not (str/blank? k))]
-                     [(str/trim k) (str/trim (str v))]))))
+  (if (map? q)
+    q
+    (let [s (str/trim (str q))]
+      (if (str/starts-with? s "{")
+        (read-query-map s)
+        (into {} (for [part (str/split s #"&" -1)
+                       :let [[k v] (str/split part #"=" 2)]]
+                   (if (or (str/blank? k) (nil? v))
+                     (invalid-query!)
+                     [(str/trim k) (str/trim v)])))))))
 
 ;; Adapter constructors by keyword. Resolved lazily, so a workspace without a ticket system
 ;; loads no adapter code.

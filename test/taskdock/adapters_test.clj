@@ -486,8 +486,19 @@
         (is (= 5 (count @(:requests srv))))))))
 
 (deftest query-text-forms
+  (is (= {"assigned_to_id" "me" "status_id" "2"}
+         (tickets/query-map " {\"assigned_to_id\":\"me\",\"status_id\":\"2\"} ")))
+  (is (= {"query_id" 12} (tickets/query-map "{\"query_id\":12}")))
+  (is (= {:state "opened"} (tickets/query-map "{:state \"opened\"}")))
+  (is (= {"search" "a=b" "labels" ""} (tickets/query-map "search=a=b&labels=")))
   (is (= {"project_id" "p" "status_id" "open"} (tickets/query-map "project_id=p&status_id=open")))
   (is (= {"query_id" 12} (tickets/query-map "{\"query_id\" 12}"))))
+
+(deftest invalid-query-text
+  (doseq [q ["{" "{\"state\":}" "{:state}" "{} extra" "{} {}" "[]" "broken" "state=open&bad" "=open" ""]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                          #"--query.*JSON object.*EDN map.*key=value.*status_id=open&project_id=proj-a"
+                          (tickets/query-map q)) q)))
 
 (deftest redmine-recorded-fixtures
   ;; Responses recorded from a real Redmine by `bb it redmine --record`.

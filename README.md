@@ -1106,7 +1106,7 @@ taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 | Flag | What it does |
 |---|---|
 | `--all-workspaces` | every registered workspace that has a ticket system: one block per ticket config and query |
-| `--query` | a native query, instead of :tickets :query |
+| `--query` | override :tickets :query: Jira: JQL; GitHub: search qualifiers; Redmine and GitLab: key=value&key=value, JSON object or EDN map |
 | `--versions` | whole version or project line names to show, comma list; repeatable |
 
 #### `mrs`
@@ -2217,9 +2217,9 @@ language:
 | System | `:query` in config | `--query` |
 |---|---|---|
 | Jira | JQL, a string | JQL |
-| Redmine | a map of `/issues.json` parameters, or `{"query_id" 12}` for a saved query | `key=value&key=value`, or an EDN map |
+| Redmine | a map of `/issues.json` parameters, or `{"query_id" 12}` for a saved query | `key=value&key=value`, a JSON object or an EDN map |
 | GitHub | search qualifiers, a string | the same |
-| GitLab | a map of `/issues` parameters | `key=value&key=value`, or an EDN map |
+| GitLab | a map of `/issues` parameters | `key=value&key=value`, a JSON object or an EDN map |
 
 `refs`, `tickets`, `mrs` and `status` reuse an answer for `:cache {:max-age "2m"}`. With `-q`
 they use the cached answer whatever its age, and never touch the network.
