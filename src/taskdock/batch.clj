@@ -74,9 +74,11 @@
         lookup (cmd/lookup ctx ws all)
         local (cmd/lookup-fn all)
         fl (cmd/filters ws opts)
+        now (u/now)
         selected (if (:items opts)
                    (cmd/id-list ws (u/split-lists (:items opts)))
                    (mapv :id (filter #(and (= :open (:state %))
+                                           (not (deps/deferred? % now))
                                            (not (deps/skip-reason % fl (cmd/versions-cfg ws)))) all)))]
     (check! (seq selected) "no items selected")
     (reduce (fn [earlier id]

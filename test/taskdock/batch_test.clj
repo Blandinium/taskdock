@@ -51,10 +51,48 @@
         (is (= 1 (:exit (draft "--grant" "push" "--items" "T1"))))
         (is (= 1 (:exit (draft "--grant" "commit,deploy" "--items" "T1"))))
         (is (= 1 (:exit (start root "codex" "--grant" "commit" "-q"))))
-        (add! root "later" "--not-before" "2099-01-01" "--field" "Batch=later")
-        (doseq [selection [["--items" "T3"] ["--where" "Batch=later"]]]
-          (is (str/includes? (:err (apply draft "--grant" "commit" selection)) "T3 is not ready: not before 2099-01-01")))
         (is (nil? (latest root)))))))
+
+(deftest deferred-selection
+  (when (fs/which "git")
+    (doseq [date ["2099-01-01" "2099-01-01T09:30:15"]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              calls (atom 0)
+              set-date #(is (zero? (:exit (run-cli "set" "--root" root %1 "not-before" %2))))
+              draft #(apply command root "run" "draft" "codex" "--branch" "feature" "--grant" "commit" %&)
+              filtered #(command root "run" "codex" "--branch" "feature" "--grant" "commit" "--where" "Batch=test")]
+          (with-redefs [worker/run (fn [_ _] (swap! calls inc) (ready))]
+            (set-date "T1" date)
+            (is (str/includes? (:err (filtered)) "T2 needs T1 earlier in the batch"))
+            (set-date "T2" date)
+            (doseq [r [(draft "--where" "Batch=test") (filtered)]]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "no items selected")))
+            (set-date "T1" "2000-01-01")
+            (doseq [r [(draft "--items" "T1-T2") (start root "codex" "--grant" "commit")]]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) (str "T2 is not ready: not before " date))))
+            (is (zero? @calls))
+            (is (nil? (latest root)))
+            (is (= ["T1"] (:items (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))))
+            (is (zero? (:exit (filtered))))
+            (is (= 1 @calls))
+            (is (fs/exists? (fs/path root "open" "T2.md")))))))))
+
+(deftest postponed-during-run
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom 0)]
+        (with-redefs [worker/run (fn [_ _]
+                                   (when (= 1 (swap! calls inc))
+                                     (is (zero? (:exit (run-cli "set" "--root" root "T2" "not-before" "2099-01-01")))))
+                                   (ready))]
+          (let [r (command root "run" "codex" "--branch" "feature" "--grant" "commit" "--where" "Batch=test")]
+            (is (str/includes? (:err r) "T2 is not ready: not before 2099-01-01"))
+            (is (= [1 1] [@calls (:index (latest root))]))
+            (is (fs/exists? (fs/path root "open" "T2.md")))))))))
 
 (deftest opencode-preview
   (when (fs/which "git")

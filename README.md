@@ -1897,10 +1897,10 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant
 |---|---|
 | `--branch` | required current Git branch in the checkout |
 | `--grant` | required: commit or commit,push (push to origin after verification) |
-| `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5) |
+| `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
-| `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
+| `--where` | select matching open items (NAME=VALUE); repeatable; skip deferred items |
 
 #### `agent run`
 
@@ -1914,10 +1914,10 @@ taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES
 |---|---|
 | `--branch` | required current Git branch in the checkout |
 | `--grant` | required: commit or commit,push (push to origin after verification) |
-| `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5) |
+| `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex only: reasoning effort (low, medium, high or xhigh) |
-| `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
+| `--where` | select matching open items (NAME=VALUE); repeatable; skip deferred items |
 
 #### `agent runs`
 
@@ -2844,7 +2844,9 @@ user" are refused. Record your answers with `taskdock answer T1 --text "..."`, t
 field with `taskdock edit T1 --needs "None known"`. The runner checks again before each item
 starts, so a question you add during the run stops it there. Once an item is claimed, clear
 the field in its file.
-The runner checks `Not before` at selection and again before each attempt, including on resume.
+`--where` skips items whose `Not before` time has not arrived. If none remain, the runner
+reports `no items selected`. With `--items`, a single deferred item prevents the batch from
+starting. The runner checks `Not before` again before each attempt, including on resume.
 Each unfinished dependency must come earlier in the selection. The runner saves the order
 locally without changing dependencies. Give each item the checkout's shared resource so
 other sessions respect its lock. Future items stay open until their turn.
