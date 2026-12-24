@@ -208,15 +208,16 @@
 
 ;; ------------------------------------------------------------- mrs
 
+(defn- counted [n one many] (when n (str n " " (if (= n 1) one many))))
+
 (defn- re-check-text
   "Show reasons in a stable order even after a cache round trip."
   [{:keys [new-commits head-changed replies resolved-threads]}]
-  (let [counted (fn [n one many] (when n (str n " " (if (= n 1) one many))))]
-    (str "re-check: "
-         (str/join ", " (keep identity [(counted new-commits "new commit" "new commits")
-                                        (when head-changed "head changed")
-                                        (counted replies "reply" "replies")
-                                        (counted resolved-threads "resolved thread" "resolved threads")])))))
+  (str "re-check: "
+       (str/join ", " (keep identity [(counted new-commits "new commit" "new commits")
+                                      (when head-changed "head changed")
+                                      (counted replies "reply" "replies")
+                                      (counted resolved-threads "resolved thread" "resolved threads")]))))
 
 (defn- review-text [{:keys [review-state review-reasons]}]
   (case review-state
@@ -226,16 +227,48 @@
                                                   (str " (" (re-check-text review-reasons) ")")))
     (name review-state)))
 
+(defn- author-text [{:keys [needs-you review-reasons reviewers]}]
+  (if needs-you
+    (let [{:keys [changes-requested open-threads general-comments conflicts failed-checks]} review-reasons]
+      (str/join ", " (keep identity [(when changes-requested "changes requested")
+                                     (counted open-threads "open thread" "open threads")
+                                     (counted general-comments "general comment" "general comments")
+                                     (when conflicts "merge conflict")
+                                     (when failed-checks "failed checks")])))
+    (cond
+      (empty? reviewers) "no reviewers"
+      (every? #(= :approved (:state %)) reviewers) "all approved"
+      (some #(= :unreviewed (:state %)) reviewers) "awaiting review"
+      :else "no unanswered comments")))
+
+(defn- open-lines [rows reviewing?]
+  (let [line (fn [{:keys [ref draft items title reviewers] :as m}]
+               (cond-> [ref (if draft "draft" "opened")]
+                 reviewing? (conj (review-text m))
+                 true (conj (if (seq items) (str/join "," items) "-") (u/truncate title 80))
+                 (not reviewing?) (conj (author-text m)
+                                        (str/join ", " (for [{:keys [username state]} reviewers]
+                                                         (str username " (" (name state) ")"))))))
+        table #(report/table (mapv line %) "  ")]
+    (if reviewing?
+      (table rows)
+      (let [groups (group-by :needs-you rows)]
+        (mapcat (fn [[key label]]
+                  (let [ms (groups key)]
+                    (cons (str label " (" (count ms) ")") (table ms))))
+                [[true "NEEDS YOU"] [false "WAITS ON THE REVIEWERS"]])))))
+
 (defn- mrs-of
   "Open merge requests authored or reviewed by the user, with covering items from the group."
   [ctx group]
   (let [e (env ctx (first group))
         reviewing? (boolean (get-in ctx [:opts :reviewing]))
         {ms :mrs cached-at :cached-at} (lk/my-mrs! e reviewing?)
+        known (into {} (map (fn [m] [(lk/mr-key e (:ref m)) m])) ms)
         ms (if (get-in ctx [:opts :hide-approved]) (remove #(= :approved (:review-state %)) ms) ms)
         ;; Each workspace reads its items' refs with its own config, as `refs` would.
         refs-of (into {} (for [w group
-                               :let [ew (env ctx w)]
+                               :let [ew (assoc (env ctx w) :open-mrs known)]
                                it (live-items w)]
                            [it (:mrs (item-refs ew it))]))
         ment (reduce (fn [acc [it rs]] (reduce #(update %1 (:key %2) (fnil conj []) (:id it)) acc rs))
@@ -251,13 +284,7 @@
                       (when-let [h (cache-header cached-at)] [h])
                       [(str (if reviewing? "OPEN MERGE REQUESTS FOR REVIEW (" "OPEN MERGE REQUESTS (")
                             (count rows) ")")]
-                      (report/table (mapv (fn [m]
-                                            (cond-> [(:ref m) (if (:draft m) "draft" "opened")]
-                                              reviewing? (conj (review-text m))
-                                              true (conj (if (seq (:items m)) (str/join "," (:items m)) "-")
-                                                         (u/truncate (:title m) 80))))
-                                          rows)
-                                    "  ")
+                      (open-lines rows reviewing?)
                       [(str "ITEMS WHOSE MRS ARE ALL MERGED OR CLOSED (" (count closed) ")")]
                       (report/table (mapv (fn [c] [(:id c) (u/truncate (:title c) 60)
                                                    (str/join ", " (map #(str (:ref %) " " (:state %)) (:mrs c)))])

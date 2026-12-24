@@ -137,8 +137,8 @@
 ;; ------------------------------------------------------------- lookups
 
 (def ^:private mr-query-keys
-  ;; Older review lists lost the distinction between approvals and change requests.
-  {false "my-open-mrs" true "my-review-mrs-v2"})
+  ;; Older lists lack author activity or the distinction between approvals and change requests.
+  {false "my-open-mrs-v2" true "my-review-mrs-v2"})
 
 (defn forget-ticket!
   "Drop what the cache knows about ticket ref, after a write to it: its own entry, and every
@@ -179,11 +179,16 @@
 (defn mrs!
   "Live state of merge-request refs: {canonical-key mr}. An mr is the adapter's map, or
   {:missing true}, {:error msg}, {:uncached true}."
-  [{:keys [host] :as env} refs & [{:keys [github-prs]}]]
-  (let [ks (distinct (map #(mr-key env %) refs))
+  [{:keys [host open-mrs] :as env} refs & [{:keys [github-prs]}]]
+  (let [;; Reuse the open list when matching items, even across workspaces on the same host.
+        ks (distinct (map #(mr-key env %) refs))
         ;; github-prs: refs that the GitHub issues API said are pull requests.
-        prs (distinct github-prs)]
+        prs (distinct github-prs)
+        known (select-keys open-mrs (concat ks prs))
+        ks (remove known ks)
+        prs (remove known prs)]
     (merge
+     known
      (if-not host
        (into {} (map (fn [k] [k {:error "no git host configured (:git-host :adapter)"}]) ks))
        (cached env :mrs ks

@@ -273,7 +273,8 @@
         t (tickets/adapter cfg)
         reported "http://gitlab.example.com/gitlab/group/app/-/"
         public (str (:base-url cfg) "group/app/-/")
-        mr {:iid 12 :title "Fix" :sha "head" :web_url (str reported "merge_requests/12")
+        mr {:iid 12 :project_id 2 :state "opened" :user_notes_count 0
+            :title "Fix" :sha "head" :web_url (str reported "merge_requests/12")
             :head_pipeline {:id 3 :sha "head" :web_url (str reported "pipelines/3")}}
         issue {:iid 1 :web_url (str reported "issues/1")}
         external "http://gitlab.example.com.ci.example.com/build/7"
@@ -406,7 +407,8 @@
   ;; Responses recorded from a real GitLab CE by `bb it gitlab --record`. The fake serves the
   ;; recorded file for a path, whatever the query.
   (tu/with-fake-server [srv (fn [r]
-                              (let [f (str "gitlab/get-" (str/replace (subs (:uri r) 1) #"[^A-Za-z0-9]+" "-") ".json")]
+                              (let [uri (str/replace (:uri r) "/projects/2/" "/projects/grp%2Fserver/")
+                                    f (str "gitlab/get-" (str/replace (subs uri 1) #"[^A-Za-z0-9]+" "-") ".json")]
                                 (if (fs/exists? (fs/path tu/repo-root "test" "resources" "fixtures" f))
                                   [200 (tu/fixture f) {"X-Next-Page" ""}]
                                   [404 {:message "404 Not found"}])))]

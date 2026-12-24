@@ -227,10 +227,6 @@
                             (when file (str "  " file (when line (str ":" line))))
                             (apply str (map note-text visible)))))}))
 
-(def ^:private failed-check-states
-  #{"failure" "failed" "error" "timed_out" "cancelled" "canceled" "stale"
-    "action_required" "startup_failure"})
-
 (defn- selected-check
   "Resolve the displayed ID first, then an exact name. Refuse ambiguous names."
   [rows job]
@@ -256,7 +252,7 @@
       (u/fail! u/exit-error "--tail needs --log and a positive line count"))
     (let [[ref adapter] (target! ctx)
           rows (lookup! adapter :mr-checks ref)
-          rows (if failed (filterv #(failed-check-states (:state %)) rows) rows)]
+          rows (if failed (filterv #(host/failed-check-states (:state %)) rows) rows)]
       (if (nil? log)
         {:data rows :text (str/join "\n" (map check-line rows))}
         (let [check (selected-check rows log)

@@ -137,15 +137,15 @@
 
 (defn- reviewers
   "List assigned reviewers with their states. Approval data can fill in missing states."
-  [c path mr approval]
+  [c path mr get-approval]
   (if (seq (:reviewers mr))
     (let [states (into {} (map (juxt (comp :id :user) :state)) (reviewer-rows c path))
-          approved (into #{} (keep (comp :id :user)) (:approved_by approval))]
+          approved (delay (into #{} (keep (comp :id :user)) (:approved_by (get-approval))))]
       (mapv (fn [{:keys [id username]}]
               {:username username
                :state (if-let [state (get states id)]
                         (keyword (str/replace state "_" "-"))
-                        (if (contains? approved id) :approved :unknown))})
+                        (if (contains? @approved id) :approved :unknown))})
             (:reviewers mr)))
     []))
 
@@ -229,7 +229,7 @@
                       :description (:description mr))]
     (with-meta
       (cond-> fields
-        (= :show purpose) (assoc :assignees (assignees mr) :reviewers (reviewers c path mr approval))
+        (= :show purpose) (assoc :assignees (assignees mr) :reviewers (reviewers c path mr (constantly approval)))
         (and purpose pending?) (assoc :mergeability-hint "Run the command again shortly."))
       {:merge {:sha (:sha mr) :approved? approved? :approval-basis approval-basis
                :pipeline (:head_pipeline mr)
@@ -737,6 +737,22 @@
      :resolved-by (get-in root [:resolved_by :id])
      :resolved-at (:resolved_at root)}))
 
+(defn- discussions [c path mr]
+  (when-not (= 0 (:user_notes_count mr))
+    (map review-discussion (tg/paged c (str path "/discussions") {}))))
+
+(defn- authored-mr
+  "The list usually omits the head pipeline. Read the detail once in that case,
+  without waiting for mergeability or fetching individual jobs."
+  [c {:keys [project_id iid] :as hit}]
+  (let [path (mr-path {:project project_id :num iid})
+        mr (if (contains? hit :head_pipeline) hit (merge hit (http/json! c {:path path})))]
+    (when (= "opened" (:state mr))
+      (merge (->mr mr c)
+             (review/author-summary (get-in mr [:author :id])
+                                    (reviewers c path mr #(approvals c path))
+                                    (discussions c path mr) (mr-status c mr))))))
+
 (defn- reviewer-state
   "Some GitLab installations hide reviewer states but still expose approvals."
   [c path id reviewer?]
@@ -762,7 +778,7 @@
 
 (defn- review-mr
   "A fresh request can reset the reviewer state even when we already left notes."
-  [c id {:keys [project_id iid user_notes_count] :as mr}]
+  [c id {:keys [project_id iid] :as mr}]
   (let [path (mr-path {:project project_id :num iid})
         state (case (reviewer-state c path id true)
                 ("unreviewed" "review_started") :requested
@@ -770,8 +786,8 @@
                 "requested_changes" :changes-requested
                 "approved" :approved
                 :unknown)
-        reasons (when-not (or (= :approved state) (= 0 user_notes_count))
-                  (review/reasons id (map review-discussion (tg/paged c (str path "/discussions") {}))
+        reasons (when-not (= :approved state)
+                  (review/reasons id (discussions c path mr)
                                   nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
                                             (tg/paged c (str path "/commits") {}))))]
     (merge (->mr mr c) (review/summary state reasons))))
@@ -783,9 +799,7 @@
     (when-not id
       (u/fail! u/exit-error "GitLab did not identify the authenticated user"))
     (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
-      (mapv (fn [m]
-              (if (http/failed? m) (throw (:ex m)) m))
-            (http/pmap-pool #(review-mr c id %) mrs)))))
+      (core/open-mrs #(review-mr c id %) mrs))))
 
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -858,6 +872,6 @@
                   (read-ref ref #(let [note (http/json! @c {:path (str % "/notes/" (http/enc id))
                                                             :omit-error-detail? true})]
                                    {:id (:id note) :text (:body note)})))
-     :my-open-mrs (fn [] (mapv #(->mr % @c)
-                               (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
+     :my-open-mrs (fn [] (core/open-mrs #(authored-mr @c %)
+                                        (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
      :my-review-mrs (fn [] (my-review-mrs @c))}))

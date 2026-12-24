@@ -1072,7 +1072,7 @@ taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 
 #### `mrs`
 
-Your open merge requests, with the items that mention them.
+Your open merge requests grouped by who needs to act, with reasons, reviewers and items.
 
 ```text
 taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
@@ -2445,8 +2445,17 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   `'example-group/widget!123'` directly or pin the name with
   `:project-aliases {"widget" "example-group/widget"}`. A draft and a later write each
   resolve the name afresh. Use the full ref if project visibility might change.
-- `taskdock mrs` lists your open merge requests: on GitLab the ones you created, on GitHub the
-  pull requests you wrote.
+- `taskdock mrs` groups your open GitLab merge requests or GitHub pull requests by who
+  needs to act. Each row shows the items that mention it, the reason and each reviewer's state.
+  - **NEEDS YOU** lists requests with changes requested, a merge conflict, failed checks,
+    an open thread where someone else spoke last, or a general comment since your last
+    comment. A general comment also counts if you haven't replied yet. GitHub reviews
+    with summary text count as general comments. System notes are ignored.
+  - **WAITS ON THE REVIEWERS** lists everything else, including requests with no reviewers
+    or with all reviewers approved.
+  - With `--json`, each entry in `mrs` includes `needs-you`, `reviewers` and `review-reasons`.
+    Reasons include counts for `open-threads` and `general-comments` and flags for
+    `changes-requested`, `conflicts` and `failed-checks`.
 - `taskdock mrs --reviewing` uses the account behind the git-host token. GitLab lists open
   merge requests assigned to you for review. GitHub lists open pull requests that request
   your review or that you already reviewed. Each row links to the live items that mention it.

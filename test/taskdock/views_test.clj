@@ -1,6 +1,6 @@
 (ns taskdock.views-test
   "refs, tickets, mrs, link checks, MR states in status, the lookup cache and -q, agent spawn:
-  through the CLI, against a fake Jira and a fake GitLab on localhost."
+  through the CLI, against fake Jira, GitLab and GitHub servers on localhost."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.string :as str]
@@ -24,7 +24,8 @@
 
 (def mrs
   {"grp/server!12" {:iid 12 :state "merged" :merged_at "2026-12-05T09:00:00Z" :title "Fix login" :references {:full "grp/server!12"}}
-   "grp/server!13" {:iid 13 :state "opened" :draft true :title "Speed up" :references {:full "grp/server!13"}}})
+   "grp/server!13" {:iid 13 :project_id 43 :state "opened" :user_notes_count 0 :head_pipeline nil
+                    :draft true :title "Speed up" :references {:full "grp/server!13"}}})
 
 (defn- handler
   "A fake Jira (search by `key in (...)` or by any other JQL) and a fake GitLab on one port."
@@ -234,6 +235,132 @@
             (is (= [["grp/lib!7" "requested" []] ["grp/server!13" "approved" [item]]]
                    (mapv (juxt :ref :review-state :items) rows)))
             (is (= before (count @(:requests srv))))))))))
+
+(deftest gitlab-authored-mrs
+  (tu/with-isolated-config
+    (let [mine {:author {:id 45} :created_at "2026-12-01T10:00:00Z"}
+          old {:author {:id 46} :created_at "2026-12-01T11:00:00+02:00"}
+          new-note (assoc old :created_at "2026-12-01T11:00:00Z")
+          event (assoc new-note :system true)
+          thread (fn [& notes] {:notes (mapv #(assoc % :resolvable true :resolved false) notes)})
+          discussions {1 [(thread old mine event) {:notes [old]} {:notes [event]}
+                          {:notes [(assoc new-note :resolvable true :resolved true)]}]
+                       2 [(thread old) (thread mine new-note (assoc mine :system true)) {:notes [mine]}]
+                       3 [{:notes [new-note]} {:notes [mine]} {:notes [event]}]
+                       4 [{:notes [old]}]}
+          hit (fn [n]
+                {:iid n :project_id 42 :state "opened" :title "Update docs" :author {:id 45}
+                 :references {:full (str "grp/server!" n)}
+                 :reviewers (when (#{1 5 6} n) [{:id 46 :username "bob"} {:id 47 :username "carol"}])
+                 :user_notes_count (if (discussions n) 4 0)})]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri query]}]
+               (if (= "/api/v4/merge_requests" uri)
+                 (if (= {"scope" "created_by_me" "state" "opened"}
+                        (select-keys (tu/query-params query) ["scope" "state"]))
+                   [200 (mapv hit (range 1 9))]
+                   [400 {}])
+                 (let [[_ number endpoint] (re-matches #"/api/v4/projects/42/merge_requests/(\d+)(?:/(\w+))?" uri)
+                       n (some-> number parse-long)]
+                   (case endpoint
+                     nil [200 {:has_conflicts (= n 7)
+                               :head_pipeline {:status (if (= n 8) "failed" "running")}}]
+                     "reviewers" (if (= n 6)
+                                   [403 {}]
+                                   [200 [{:user {:id 46} :state (if (= n 5) "requested_changes" "unreviewed")}
+                                         {:user {:id 47} :state "approved"}]])
+                     "approvals" [200 {:approved_by [{:user {:id 46}}]}]
+                     "discussions" [200 (discussions n)]
+                     [404 {}]))))]
+        (let [root (ws-with (:url srv))
+              item (add! root "Track docs" "--mr" "server!2" "-q")
+              r (run-cli "mrs" "--root" root)
+              out (:out r)
+              cached (run-cli "mrs" "--root" root "--json" "-q")
+              rows (:mrs (json/parse-string (:out cached) true))]
+          (is (zero? (:exit r)) (:err r))
+          (is (re-find #"NEEDS YOU \(6\)\n  grp/server!2\s+opened\s+T1\s+Update docs\s+2 open threads" out) out)
+          (is (re-find #"changes requested\s+bob \(requested-changes\), carol \(approved\)" out))
+          (is (re-find #"WAITS ON THE REVIEWERS \(2\)\n  grp/server!1.*awaiting review.*\n  grp/server!6.*bob \(approved\), carol \(unknown\)" out))
+          (is (= [item] (:items (second rows))))
+          (is (= [[false {}] [true {:open-threads 2}] [true {:general-comments 1}]
+                  [true {:general-comments 1}] [true {:changes-requested true}] [false {}]
+                  [true {:conflicts true}] [true {:failed-checks true}]]
+                 (mapv (juxt :needs-you :review-reasons) rows)))
+          ;; List, details, assigned reviewers, one approval fallback and only nonempty discussions.
+          (is (= (+ 1 8 3 1 4) (count @(:requests srv)))))))))
+
+(deftest github-authored-mrs
+  (tu/with-isolated-config
+    (let [mine {:author {:login "alice"} :createdAt "2026-12-01T10:00:00Z"}
+          other {:author {:login "bob"} :createdAt "2026-12-01T11:00:00Z"}
+          summary {:author {:login "bob"} :submittedAt (:createdAt other) :state "COMMENTED" :body "Review details"}
+          thread {:id "thread" :isResolved false :comments {:nodes [mine other]}}
+          pr (fn [n]
+               {:state (if (= n 6) "MERGED" "OPEN") :author {:login "alice"} :title "Update docs"
+                :mergeable (if (= n 1) "CONFLICTING" "MERGEABLE")
+                :statusCheckRollup {:state (if (= n 1) "FAILURE" "PENDING")}
+                :reviewRequests {:nodes (case n
+                                          1 [{:requestedReviewer {:login "carol"}}]
+                                          7 [{:requestedReviewer {:login "bob"}}]
+                                          [])}
+                :latestOpinionatedReviews {:nodes (case n
+                                                    (1 7) [{:author {:login "bob"} :state "CHANGES_REQUESTED"}]
+                                                    2 [{:author {:login "bob"} :state "APPROVED"}]
+                                                    [])}
+                :reviews {:nodes (case n
+                                   2 [(assoc summary :state "APPROVED" :body "") (dissoc summary :submittedAt)]
+                                   3 [summary]
+                                   7 [(assoc summary :body "")]
+                                   [])}
+                :comments (case n
+                            2 {:nodes [mine (assoc other :createdAt (:createdAt mine))]}
+                            4 {:nodes [mine] :pageInfo {:hasNextPage true :endCursor "more"}}
+                            {:nodes []})
+                :reviewThreads {:nodes (case n
+                                         1 [thread]
+                                         2 [(assoc thread :isResolved true)
+                                            (assoc-in thread [:comments :pageInfo] {:hasNextPage true :endCursor "reply"})]
+                                         5 [(assoc-in thread [:comments :nodes] [other (assoc mine :state "PENDING")])]
+                                         [])}})
+          result #(vector 200 {:data {:repository {:pullRequest %}}})]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri query json]}]
+               (case uri
+                 "/search/issues"
+                 (if (= "is:pr is:open author:@me" (get (tu/query-params query) "q"))
+                   [200 {:items (for [n [1 2 3 4 5 6 7 1]]
+                                  {:number n :repository_url "https://api.example.com/repos/org/app"})}]
+                   [400 {}])
+                 "/graphql"
+                 (let [{:keys [number after]} (:variables json)]
+                   (case after
+                     "reply" [200 {:data {:node {:comments {:nodes [mine]}}}}]
+                     "more" (result {:comments {:nodes [other]}})
+                     (if (every? #(str/includes? (:query json) %)
+                                 ["reviewThreads" "reviewRequests" "comments" "submittedAt" "body"
+                                  "latestOpinionatedReviews" "mergeable" "statusCheckRollup"])
+                       (result (pr number))
+                       [400 {}])))
+                 [404 {}]))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})
+              r (run-cli "mrs" "--root" root "--json")
+              rows (:mrs (json/parse-string (:out r) true))
+              out (:out (run-cli "mrs" "--root" root "-q"))]
+          (is (zero? (:exit r)) (:err r))
+          (is (= [[true {:changes-requested true :open-threads 1 :conflicts true :failed-checks true}]
+                  [false {}] [true {:general-comments 1}] [true {:general-comments 1}] [true {:open-threads 1}]
+                  [true {:changes-requested true}]]
+                 (mapv (juxt :needs-you :review-reasons) rows)))
+          (is (= [{:username "bob" :state "requested-changes"}] (:reviewers (last rows)))
+              "requesting another review does not dismiss an outstanding request for changes")
+          (is (= [{:username "bob" :state "requested-changes"} {:username "carol" :state "unreviewed"}]
+                 (:reviewers (first rows))))
+          (is (re-find #"changes requested, 1 open thread, merge conflict, failed checks" out))
+          (is (re-find #"WAITS ON THE REVIEWERS \(1\)\n  org/app#2.*all approved.*bob \(approved\)" out))
+          (is (not (str/includes? (:out r) "Review details")))
+          ;; One search, one query per distinct PR, two continuations, no calls for -q.
+          (is (= 10 (count @(:requests srv)))))))))
 
 (deftest gitlab-review-activity
   (tu/with-isolated-config

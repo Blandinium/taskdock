@@ -5,7 +5,8 @@
   An adapter is a map of functions: `(:mr-info a) ref` ->
   `{:ref :state (:opened :merged :closed) :merged-at :title :url :draft}` (or `{:missing true}`,
   `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
-  `(:my-open-mrs a)`. `(:my-review-mrs a)` lists open MRs for the token's reviewer account,
+  `(:my-open-mrs a)` for the author's open MRs with :needs-you, :review-reasons and :reviewers.
+  `(:my-review-mrs a)` lists open MRs for the token's reviewer account,
   adding :review-state (:requested, :approved, :changes-requested, :waiting-on-author,
   :re-check or :unknown) and :review-reasons when :re-check or :changes-requested
   needs attention.
@@ -36,6 +37,18 @@
   The adapters live in taskdock.githost.{gitlab,github}."
   (:require [clojure.string :as str]
             [taskdock.http :as http]))
+
+(def failed-check-states
+  "Unsuccessful check states for both individual checks and the host's rollup."
+  #{"failure" "failed" "error" "timed_out" "cancelled" "canceled" "stale"
+    "action_required" "startup_failure"})
+
+(defn open-mrs
+  "Fetch activity with bounded concurrency, dropping stale search hits (nil).
+  Propagate errors so a partial list never enters the query cache."
+  [fetch hits]
+  (into [] (keep (fn [m] (if (http/failed? m) (throw (:ex m)) m)))
+        (http/pmap-pool fetch hits)))
 
 (defn viewer
   "Identify the token owner for brief review status. Public MRs can still be readable

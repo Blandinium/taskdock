@@ -154,35 +154,40 @@
      pageInfo { hasNextPage endCursor }
    }")
 
-(defn- reviewer-states
-  "On GitHub, a submitted review clears the pending request. List submitted reviews
-  as well as current requests; the review alone does not say who requested it."
-  [pages request-fields]
-  (let [latest (pages :latestReviews latest-reviews-fields)
-        opinionated (pages :latestOpinionatedReviews opinionated-reviewers-fields)
-        requests (pages :reviewRequests request-fields)
-        ;; A comment does not supersede an approval or a request for changes.
-        reviews (into {} (keep (fn [{:keys [author state]}]
-                                 (when-let [login (:login author)]
-                                   [login (case state
-                                            "APPROVED" :approved
-                                            "CHANGES_REQUESTED" :requested-changes
-                                            ("COMMENTED" "DISMISSED") :reviewed
-                                            :unknown)])))
-                      (concat latest opinionated))]
-    ;; A fresh request calls for another review even if the reviewer already submitted one.
-    (into reviews (keep (fn [{:keys [requestedReviewer]}]
-                          (let [{:keys [login slug organization]} requestedReviewer
-                                username (or login (when slug (str (:login organization) "/" slug)))]
-                            (when username [username :unreviewed]))))
-          requests)))
+(defn- submitted-states
+  "A comment does not supersede an approval or a request for changes."
+  [reviews opinionated]
+  (into {} (keep (fn [{:keys [author state]}]
+                   (when-let [login (:login author)]
+                     [login (case state
+                              "APPROVED" :approved
+                              "CHANGES_REQUESTED" :requested-changes
+                              ("COMMENTED" "DISMISSED") :reviewed
+                              :unknown)])))
+        (concat reviews opinionated)))
 
-(defn- people-pages [c parsed pr]
+(defn- requested-states [requests]
+  (into {} (keep (fn [{:keys [requestedReviewer]}]
+                   (let [{:keys [login slug organization]} requestedReviewer
+                         username (or login (when slug (str (:login organization) "/" slug)))]
+                     (when username [username :unreviewed]))))
+        requests))
+
+(defn- pr-pages [c parsed pr]
   (fn [connection selection]
     (collect-pages (connection pr)
                    #(or (connection (pr-page c parsed selection %))
-                        (u/fail! u/exit-error "GitHub did not return the next page of PR people"
+                        (u/fail! u/exit-error "GitHub did not return the next page of PR data"
                                  {:github/graphql-error true})))))
+
+(defn- latest-states [pages request-fields]
+  ;; A fresh request calls for another review even if the reviewer already submitted one.
+  (merge (submitted-states (pages :latestReviews latest-reviews-fields)
+                           (pages :latestOpinionatedReviews opinionated-reviewers-fields))
+         (requested-states (pages :reviewRequests request-fields))))
+
+(defn- reviewer-list [states]
+  (mapv (fn [[username state]] {:username username :state state}) (sort-by key states)))
 
 (defn- show-people
   "Keep display-only lookups separate from the PR details and merge checks."
@@ -192,11 +197,10 @@
       (let [fields (str assignee-fields latest-reviews-fields
                         opinionated-reviewers-fields review-request-fields)]
         (if-let [pr (pr-page c parsed fields nil)]
-          (let [pages (people-pages c parsed pr)
-                states (reviewer-states pages review-request-fields)]
+          (let [pages (pr-pages c parsed pr)
+                states (latest-states pages review-request-fields)]
             {:assignees (mapv :login (pages :assignees assignee-fields))
-             :reviewers (mapv (fn [[username state]] {:username username :state state})
-                              (sort-by key states))})
+             :reviewers (reviewer-list states)})
           unknown))
       (catch clojure.lang.ExceptionInfo e
         ;; Some GitHub tokens cannot read teams; older servers may lack reviewer types.
@@ -511,7 +515,7 @@
       (assoc (pr-status pr)
              :ref (str repo "/pull/" num)
              :review-state (if-let [login (:login @viewer)]
-                             (get (reviewer-states (people-pages c parsed pr) requests) login)
+                             (get (latest-states (pr-pages c parsed pr) requests) login)
                              :unknown)))))
 
 (defn- review-discussion
@@ -521,6 +525,10 @@
    :notes (for [n (thread-comments c thread activity-comments)
                 :when (not= "PENDING" (:state n))]
             {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))})})
+
+(defn- conversation [comments]
+  (for [n comments]
+    {:notes [{:author (get-in n [:author :login]) :date (:createdAt n)}]}))
 
 (defn- review-activity
   "Only submitted reviews count. A later comment leaves the last decision in effect."
@@ -537,12 +545,15 @@
         (let [state (if (= "CHANGES_REQUESTED" (:state decision)) :changes-requested :requested)
               threads (map #(review-discussion c %) (pages :reviewThreads))
               ;; Conversation comments set the cutoff but have no thread replies.
-              plain (for [n (pages :comments) :when (= login (get-in n [:author :login]))]
-                      {:notes [{:author login :date (:createdAt n)}]})
+              plain (conversation (pages :comments))
               reasons (review/reasons login (concat threads plain)
                                       {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
                                       #(map (comp :committedDate :commit) (pages :commits)))]
           (review/summary state reasons))))))
+
+(defn- open-pr [ref pr]
+  {:ref ref :state :opened :merged-at nil :title (:title pr) :url (:url pr)
+   :draft (boolean (:isDraft pr)) :updated (:updatedAt pr)})
 
 (defn- review-mr
   "Check current PR state because GitHub's search index can lag behind a review or close."
@@ -550,12 +561,53 @@
   (let [parsed (parse-ref ref)
         fields (str "state title url isDraft updatedAt headRefOid " (str/join " " (vals activity-fields)))
         pr (pr-page c parsed fields nil)
-        pages (fn [k] (collect-pages (k pr) #(k (pr-page c parsed (activity-fields k) %))))]
+        pages (pr-pages c parsed pr)]
     (when (= "OPEN" (:state pr))
-      (when-let [activity (review-activity c login (:headRefOid pr) pages)]
-        (merge {:ref ref :state :opened :merged-at nil :title (:title pr) :url (:url pr)
-                :draft (boolean (:isDraft pr)) :updated (:updatedAt pr)}
-               activity)))))
+      (when-let [activity (review-activity c login (:headRefOid pr) #(pages % (activity-fields %)))]
+        (merge (open-pr ref pr) activity)))))
+
+(def ^:private summary-fields
+  "reviews(first:100,after:$after) {
+     nodes { author { login } submittedAt state body } pageInfo { hasNextPage endCursor }
+   }")
+
+(defn- authored-pr
+  "Fetch the rollup, reviewers and conversation together. A submitted review can
+  have a summary without any inline comments. Never retain its text in the list."
+  [c ref request-fields]
+  (let [parsed (parse-ref ref)
+        fields (str status-fields "url updatedAt author { login } "
+                    summary-fields opinionated-reviewers-fields request-fields
+                    (:comments activity-fields) (:reviewThreads activity-fields))
+        pr (pr-page c parsed fields nil)]
+    (when (= "OPEN" (:state pr))
+      (let [me (get-in pr [:author :login])
+            pages (pr-pages c parsed pr)
+            reviews (sort-by :submittedAt (filter :submittedAt (pages :reviews summary-fields)))
+            decisions (pages :latestOpinionatedReviews opinionated-reviewers-fields)
+            ;; The author still needs to see an outstanding change request after a re-request.
+            states (merge-with #(if (= :requested-changes %1) %1 %2)
+                               (submitted-states reviews decisions)
+                               (requested-states (pages :reviewRequests request-fields)))
+            summaries (for [r reviews :when (not (str/blank? (:body r)))]
+                        {:notes [{:author (get-in r [:author :login]) :date (:submittedAt r)}]})
+            plain (conversation (pages :comments (:comments activity-fields)))
+            threads (map #(review-discussion c %) (pages :reviewThreads (:reviewThreads activity-fields)))]
+        (merge (open-pr ref pr)
+               (review/author-summary me (reviewer-list (dissoc states me))
+                                      (concat threads plain summaries) (pr-status pr)))))))
+
+(defn- my-open-mrs [c]
+  (let [refs (distinct (map (comp :id tg/->ticket) (tg/search-issues c "is:pr is:open author:@me")))]
+    (core/open-mrs (fn [ref]
+                     (try
+                       (authored-pr c ref review-request-fields)
+                       (catch clojure.lang.ExceptionInfo e
+                         ;; Some tokens cannot read teams. Keep individual requests visible.
+                         (if (:github/graphql-error (ex-data e))
+                           (authored-pr c ref (:reviewRequests activity-fields))
+                           (throw e)))))
+                   refs)))
 
 (defn- my-review-mrs
   "Find both direct review requests and PRs already reviewed by the authenticated account."
@@ -566,8 +618,7 @@
     (let [refs (distinct (map (comp :id tg/->ticket)
                               (concat (tg/search-issues c "is:pr is:open user-review-requested:@me")
                                       (tg/search-issues c (str "is:pr is:open reviewed-by:" login)))))]
-      (into [] (keep (fn [m] (if (http/failed? m) (throw (:ex m)) m)))
-            (http/pmap-pool #(review-mr c login %) refs)))))
+      (core/open-mrs #(review-mr c login %) refs))))
 
 (defn- own-approvals
   "Find all approvals the authenticated account can withdraw."
@@ -805,11 +856,5 @@
                                    (or (nil? text)
                                        (= (str/replace text #"\r\n?" "\n")
                                           (some-> (:body review) (str/replace #"\r\n?" "\n"))))))))))
-     ;; Search results are issue-shaped: no merged_at and no base repo, so the ref is rebuilt
-     ;; from repository_url. Open PRs are never merged, so :opened is right.
-     :my-open-mrs (fn []
-                    (mapv (fn [it] (let [t (tg/->ticket it)]
-                                     {:ref (:id t) :state :opened :title (:title it) :url (:html_url it)
-                                      :draft (boolean (:draft it)) :updated (:updated_at it)}))
-                          (tg/search-issues @c "is:pr is:open author:@me")))
+     :my-open-mrs (fn [] (my-open-mrs @c))
      :my-review-mrs (fn [] (my-review-mrs @c))}))
