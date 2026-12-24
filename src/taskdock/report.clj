@@ -94,6 +94,7 @@
      :added (:added it)
      :not-before (:not-before it)
      :related (item/related-entries (:related it))
+     :produced-mrs (item/produced-mrs (:doc it))
      :waits-on (:waits it)
      :unmet-waits (mapv :id unmet)
      :ready (deps/ready? it lookup now)

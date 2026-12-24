@@ -21,7 +21,7 @@
             [taskdock.util :as u]))
 
 ;; Fields a person writes and the tool reads.
-(def builtin-fields ["Added" "Related" "Waits on" "Not before" "Resources" "Needs from the user" "Done when"])
+(def builtin-fields ["Added" "Related" "Produced MRs" "Waits on" "Not before" "Resources" "Needs from the user" "Done when"])
 ;; Fields the tool writes itself as an item moves through its states.
 (def managed-fields ["Claimed" "Blocked by" "Result" "Phase" "Granted" "Moved to" "Moved from"])
 
@@ -315,3 +315,13 @@
                    %))
            (remove str/blank?)
            vec))))
+
+(defn produced-mrs
+  "Recorded output refs, [] for explicitly none, or nil for legacy items."
+  [doc]
+  (some-> (field doc "Produced MRs") related-entries))
+
+(defn render-produced
+  "Merge new MR refs into the recorded outputs, preserving their order."
+  [existing refs]
+  (or (not-empty (render-related (distinct (concat existing refs)))) "-"))

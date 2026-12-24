@@ -243,8 +243,8 @@
     ms))
 
 (defn- related-entries!
-  "The checked `Related` entries from the flags of `add` and `link`, or exit 1. Order:
-  --ticket, --mr, --related-item, --related, each in the order given, without duplicates.
+  "Return checked Related entries and the subset produced by this item (nil if unspecified).
+  Order: --ticket, --mr, --produced-mr, --related-item, --related, without duplicates.
   Tickets and MRs must match the adapter patterns and exist on the server (see
   check-refs-exist!). Item ids are made canonical and must name an item of this or a
   registered workspace (lk). --ticket, --mr and --related-item also take comma lists.
@@ -254,7 +254,9 @@
   (let [tcfg (get-in ws [:config :tickets])
         hcfg (get-in ws [:config :git-host])
         ts (mapv #(tickets/check-ref! tcfg %) (u/split-lists (one-line-values! opts :ticket)))
-        ms (u/split-lists (one-line-values! opts :mr))
+        raw-produced (u/split-lists (one-line-values! opts :produced-mr))
+        produced (if (= ["-"] raw-produced) [] raw-produced)
+        ms (distinct (concat (u/split-lists (one-line-values! opts :mr)) produced))
         raw-items (u/split-lists (one-line-values! opts :related-item))
         texts (one-line-values! opts :related)]
     (doseq [m ms] (when-not (githost/valid-ref? hcfg m) (u/fail! u/exit-error (str "not a merge request ref: " m))))
@@ -262,8 +264,10 @@
     (let [items (map (fn [r] [r (ids/canonical (config/prefix ws) r)]) raw-items)]
       (when-let [bad (seq (distinct (keep (fn [[r id]] (when-not (and id (lk id)) r)) items)))]
         (u/fail! u/exit-error (str "no such item: " (str/join ", " bad))))
-      (let [pinned (check-refs-exist! ctx ws (distinct ts) (distinct ms))]
-        (vec (distinct (concat ts pinned (map second items) texts)))))))
+      (let [pinned (check-refs-exist! ctx ws (distinct ts) ms)]
+        {:related (vec (distinct (concat ts pinned (map second items) texts)))
+         :produced (when (seq raw-produced)
+                     (vec (distinct (map (zipmap ms pinned) produced))))}))))
 
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
@@ -308,7 +312,7 @@
         extra (concat from-defs (remove #(def-names (str/lower-case (first %))) given))
         prompt (read-prompt opts ws)
         ;; Related: every check runs before the id is taken, as `link` runs them.
-        related (related-entries! ctx ws lk opts)
+        {:keys [related produced]} (related-entries! ctx ws lk opts)
         needs (list-field-value! opts :needs)
         done (list-field-value! opts :done)
         ;; Only now take the id: every check above has passed.
@@ -316,8 +320,9 @@
         text (item/new-item-text
               {:id id :title title :prompt prompt
                :fields (concat [["Added" (u/date-str)]
-                                ["Related" (or (not-empty (item/render-related related)) "-")]
-                                ["Waits on" (ids/render-list waits)]]
+                                ["Related" (or (not-empty (item/render-related related)) "-")]]
+                               (when produced [["Produced MRs" (item/render-produced nil produced)]])
+                               [["Waits on" (ids/render-list waits)]]
                                (when not-before [["Not before" not-before]])
                                [["Resources" (render-resources resources)]
                                 ["Needs from the user" needs]
@@ -1027,8 +1032,8 @@
   "Append already checked entries to an item's Related field in one atomic rewrite. The current
   value is kept as it is. An entry equal to a whole entry already in it is skipped
   (item/related-entries splits the value). Returns the rewritten item, with :skipped, the
-  entries that were already there."
-  [ws id entries]
+  entries that were already there. Record produced MRs even for existing links."
+  [ws id entries & [produced]]
   (let [skipped (volatile! [])
         it (files/rewrite!
             ws id
@@ -1042,7 +1047,10 @@
                              v (cond (nil? add) cur
                                      (str/blank? cur) add
                                      :else (str cur ", " add))]
-                         (item/set-field doc "Related" (or v "-") {:after "Added"})))})]
+                         (cond-> (item/set-field doc "Related" (or v "-") {:after "Added"})
+                           produced (item/set-field "Produced MRs"
+                                                    (item/render-produced (item/produced-mrs doc) produced)
+                                                    {:after "Related"}))))})]
     (assoc it :skipped @skipped)))
 
 (defn link
@@ -1055,14 +1063,15 @@
         self? (some #(= id (ids/canonical (config/prefix ws) %))
                     (u/split-lists (get opts :related-item)))
         _ (when self? (u/fail! u/exit-error (str "--related-item " id ": no item can name itself")))
-        entries (related-entries! ctx ws (lookup ctx ws (files/load-all ws)) opts)]
-    (when (empty? entries)
-      (u/fail! u/exit-error "give --ticket REF, --mr REF, --related-item ID or --related TEXT"))
-    (let [it (add-related! ws id entries)]
+        {:keys [related produced]} (related-entries! ctx ws (lookup ctx ws (files/load-all ws)) opts)]
+    (when (and (empty? related) (nil? produced))
+      (u/fail! u/exit-error "give --ticket REF, --mr REF, --produced-mr REF, --related-item ID or --related TEXT"))
+    (let [it (add-related! ws id related produced)]
       (doseq [e (:skipped it)] (u/warn! (str e ": already in Related")))
       ;; Print the path like every changing command; --json has the Related entries as a list.
       {:text (:path it)
-       :data {:id id :related (item/related-entries (item/field (:doc it) "Related")) :path (:path it)}})))
+       :data {:id id :related (item/related-entries (item/field (:doc it) "Related"))
+              :produced-mrs (item/produced-mrs (:doc it)) :path (:path it)}})))
 
 (defn edit
   "Replace the supplied parts of an open item. Each list replaces all its previous entries."

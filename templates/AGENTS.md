@@ -213,7 +213,9 @@ on timeout. "No checks yet" counts as pending. Use it in place of `gh pr checks 
 `glab ci status` or a loop of your own. The `mr` writes work like the ticket writes:
 `taskdock mr draft VERB ...` reads the live merge request and prints the draft and its gate;
 `taskdock mr VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
-requests the item names (`link` them first); `mr open --item` adds the new one to the item.
+requests the item names (`link` them first); `mr open --item` records the new one in
+`Related` and `Produced MRs`. Use `link ITEM --produced-mr REF` for an existing MR the
+item produced. Once recorded, only produced MRs count in the `mrs` completion summary.
 
 ```sh
 taskdock mr draft open --repo R --source BRANCH --title T --text-file F --item ITEM   # open-mr

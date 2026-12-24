@@ -287,18 +287,27 @@
                  [[true "NEEDS YOU"] [false "WAITS ON THE REVIEWERS"]])))
      (unreadable-lines unreadable))))
 
+(defn- completion-refs [it rows]
+  ;; item-refs scans every field, including Produced MRs. Match the stored spelling
+  ;; so a second mention under another alias cannot enter the summary.
+  (if-let [produced (item/produced-mrs (:doc it))]
+    (let [by-ref (into {} (map (juxt :ref identity)) rows)]
+      (mapv by-ref produced))
+    rows))
+
 (defn- all-closed-items [refs-of]
   ;; Open items can mention earlier work or dependencies before work on the item begins.
   ;; Keep them in the open MR rows, but leave them out of this summary.
-  (let [items (for [[it rs] refs-of
-                    :when (and (#{:in-progress :blocked} (:state it))
-                               (seq rs) (every? #(lk/mr-closed? (:mr %)) rs))]
+  (let [items (for [[it rows] refs-of
+                    :when (#{:in-progress :blocked} (:state it))
+                    :let [rs (completion-refs it rows)]
+                    :when (and (seq rs) (every? #(lk/mr-closed? (:mr %)) rs))]
                 {:id (:id it) :state (:state it) :title (:title it)
                  :mrs (mapv (fn [{:keys [ref mr]}] {:ref ref :state (lk/mr-state-text mr)}) rs)})]
     (vec (sort-by #(ids/sort-key (:id %)) items))))
 
 (defn- all-closed-lines [items]
-  (cons (str "ITEMS THAT MENTION ONLY MERGED OR CLOSED MRS (" (count items) ")")
+  (cons (str "ITEMS WITH ALL MRS MERGED OR CLOSED (" (count items) ")")
         (report/table (mapv (fn [{:keys [id state title mrs]}]
                               [id (name state) (u/truncate title 60)
                                (str/join ", " (map #(str (:ref %) " " (:state %)) mrs))])
@@ -335,7 +344,7 @@
 (defn mrs
   "`taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]`: open merge requests you authored or review,
   with the items that mention them. Unless reviewing, also list in-progress and blocked items
-  that mention only merged or closed MRs.
+  whose produced MRs (all mentions for legacy items) are merged or closed.
   --all-workspaces groups workspaces by git host and skips those without one."
   [ctx]
   (when (and (get-in ctx [:opts :hide-approved]) (not (get-in ctx [:opts :reviewing])))

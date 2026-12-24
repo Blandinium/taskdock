@@ -125,12 +125,40 @@
         (is (zero? (:exit (run-cli "claim" mixed "--start" "--root" root "--by" "bob"))))
         (let [out (:out (run-cli "mrs" "--root" root))
               data (json/parse-string (:out (run-cli "mrs" "--root" root "-q" "--json")) true)]
-          (is (str/includes? out "ITEMS THAT MENTION ONLY MERGED OR CLOSED MRS (2)") out)
+          (is (str/includes? out "ITEMS WITH ALL MRS MERGED OR CLOSED (2)") out)
           (is (not (str/includes? out "Add export page")) out)
           (is (re-find #"T2\s+in-progress\s+Fix login\s+server!12 MERGED 2026-12-05" out) out)
           (is (re-find #"T3\s+blocked\s+Check deployment\s+server!14 closed" out) out)
           (is (= [[active "in-progress"] [blocked "blocked"]]
                  (mapv (juxt :id :state) (:all-closed data)))))))))
+
+(deftest mrs-use-produced-refs-for-completion
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv handler]
+      (let [root (ws-with (:url srv))
+            cli #(apply run-cli "--root" root %&)
+            data #(json/parse-string (:out (apply cli "--json" %&)) true)
+            active (add! root "Export" "--mr" "server!13,server!12")
+            blocked (add! root "Wait for server!13" "--produced-mr" "server!14")
+            pending (add! root "Pending" "--mr" "server!12" "--produced-mr" "server!13")
+            prerequisite (add! root "Planning" "--mr" "server!12" "--produced-mr" "-")]
+        (is (zero? (:exit (cli "claim" active "--start" "--by" "alice"))))
+        (doseq [id [blocked pending prerequisite]]
+          (is (zero? (:exit (cli "block" id "--reason" "Waiting" "--by" "alice")))))
+        (is (= [] (:produced-mrs (data "show" prerequisite))))
+        (is (= 1 (:exit (cli "link" active "--produced-mr" "server!99"))))
+        (is (nil? (:produced-mrs (data "show" active))))
+        (is (= ["server!12"] (:produced-mrs (data "link" active "--produced-mr" "server!12"))))
+        (is (= ["server!12" "server!14"]
+               (:produced-mrs (data "link" active "--produced-mr" "server!12,server!14"
+                                    "--produced-mr" "server!14"))))
+        (is (= ["server!13" "server!12" "server!14"] (:related (data "show" active))))
+        (let [result (data "mrs")
+              summary (:all-closed result)]
+          (is (= [active blocked] (mapv :id summary)))
+          (is (= [["server!12" "server!14"] ["server!14"]]
+                 (mapv #(mapv :ref (:mrs %)) summary)))
+          (is (= #{active blocked pending} (set (get-in result [:mrs 0 :items])))))))))
 
 (deftest tickets-and-mrs-over-workspaces
   (tu/with-isolated-config
@@ -237,8 +265,8 @@
                  [200 [{:user {:id 46} :state "unreviewed"} {:user {:id 45} :state "approved"}]]
                  (handler r)))]
         (let [root (ws-with (:url srv))
-              item (add! root "Track review" "--mr" "server!13")
-              active (add! root "Fix login" "--mr" "server!12")]
+              item (add! root "Track review" "--mr" "server!13" "--produced-mr" "-")
+              active (add! root "Fix login" "--produced-mr" "server!12")]
           (is (zero? (:exit (run-cli "claim" active "--start" "--root" root "--by" "alice"))))
           (is (str/includes? (:out (run-cli "mrs" "--root" root)) "OPEN MERGE REQUESTS (0)"))
           (is (= 2 (:exit (run-cli "mrs" "--reviewing" "--root" root "-q"))))

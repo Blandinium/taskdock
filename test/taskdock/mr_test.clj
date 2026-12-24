@@ -2075,7 +2075,8 @@
             (let [opened (as-json (apply mr "open" "--json" open-args))]
               (is (= ref (:ref opened)))
               (is (str/starts-with? (:url opened) "https://example.com/"))
-              (is (str/includes? (slurp (:path opened)) (str "**Related:** " ref))))
+              (is (str/includes? (slurp (:path opened)) (str "**Related:** " ref)))
+              (is (str/includes? (slurp (:path opened)) (str "**Produced MRs:** " ref))))
             (let [duplicate (apply mr "draft" "open" open-args)]
               (is (= 1 (:exit duplicate)))
               (is (str/includes? (:err duplicate) ref)))

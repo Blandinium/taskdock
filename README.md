@@ -471,9 +471,9 @@ item, `edit` replaces each list you supply and keeps the others. For example,
 `taskdock edit T1 --done "Tests pass" --done "Docs match" --needs ""` replaces the checks
 and clears the questions.
 
-Four repeatable flags fill the `Related` line,
-in this order and without duplicates: `--ticket REF`, `--mr REF`, `--related-item ID` and
-`--related TEXT`. The first three also take comma lists (`--ticket PROJ-1,PROJ-2`); `--related`
+Five repeatable flags fill the `Related` line,
+in this order and without duplicates: `--ticket REF`, `--mr REF`, `--produced-mr REF`,
+`--related-item ID` and `--related TEXT`. The first four also take comma lists (`--ticket PROJ-1,PROJ-2`); `--related`
 is one entry per flag. `link` takes the same flags, with the same checks.
 `link` compares whole entries: it skips an entry that is already in `Related` and prints a
 message for it on stderr. It refuses `--related-item` with the item's own id (no item can name
@@ -488,6 +488,12 @@ hold a double quote: taskdock puts text that holds a comma in double quotes
 (`Related: PROJ-1, "see thread, from Ann"`), so the line splits back into its entries.
 With `--json`, `show`, `list`, `next` and `link` give `related` as a list of entries. A comma
 outside double quotes separates entries, also in a `Related` line written by hand.
+
+Use `taskdock link T1 --produced-mr 'widget!12'` to record an MR the item produced,
+even if it already appears in `Related`. This appends it to `Produced MRs` and adds it to
+`Related` if needed. If all mentions are background, use `--produced-mr -` to start an
+empty list. This keeps any outputs already recorded. In `show`, `list`, `next` and `link`
+JSON, `produced-mrs` is `null` for an absent field and `[]` for an empty list.
 
 ### Tickets and refs
 
@@ -775,7 +781,7 @@ Global flags work with every command, before, inside or after it:
 New open item with a fresh id.
 
 ```text
-taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
+taskdock add --title T [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
 ```
 
 | Flag | What it does |
@@ -787,6 +793,7 @@ taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [-
 | `--mr` | merge request refs for Related, comma list, checked on the server unless -q; repeatable |
 | `--needs` | input to ask the user for first; repeatable |
 | `--not-before` | earliest time for automatic claims, local YYYY-MM-DD or YYYY-MM-DD HH:MM |
+| `--produced-mr` | MRs this item produced, also added to Related; comma list, repeatable; - for none |
 | `--prompt-file` | file with the prompt, or - for stdin |
 | `--related` | any text for Related, one entry per flag, no double quote; repeatable |
 | `--related-item` | ids of items of this or a registered workspace, for Related, comma list; repeatable |
@@ -1023,12 +1030,13 @@ taskdock depend ID --on IDS | --off IDS
 Add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket.
 
 ```text
-taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
+taskdock link ID [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]...
 ```
 
 | Flag | What it does |
 |---|---|
 | `--mr` | merge request refs, comma list, checked on the server unless -q; repeatable |
+| `--produced-mr` | record MRs this item produced, also adding them to Related; comma list, repeatable; - initializes an empty list |
 | `--related` | any text, one entry per flag, no double quote; repeatable |
 | `--related-item` | ids of items of this or a registered workspace, comma list; repeatable |
 | `--ticket` | ticket refs, comma list, checked on the server unless -q; repeatable |
@@ -2559,8 +2567,9 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   - `checks unknown` means that the GitHub token cannot read the checks.
   - `1 unreadable reviewer` means that someone was asked for a review, usually a team, but the
     GitHub token cannot read who. With `--json`, `hidden-reviewers` has the count.
-  - The final block lists in-progress and blocked items that mention only merged or closed
-    requests. A mention can refer to a dependency, so check the item before closing it.
+  - The final block lists in-progress and blocked items with at least one produced MR
+    and all produced MRs merged or closed. If `Produced MRs` is absent, `mrs` checks
+    every mention in the title and fields as before. An empty list excludes the item.
     Open items still appear alongside open requests they mention. With `--reviewing`, the
     final block is hidden and the JSON list `all-closed` is empty.
   - With `--json`, each entry in `mrs` includes `needs-you`, `reviewers` and `review-reasons`.
@@ -2660,7 +2669,8 @@ On GitLab and GitHub, `mr open` opens a merge request from a branch already push
 repository. Use a project path or a configured project alias on GitLab, and `owner/repo` on
 GitHub. If you omit `--target`, taskdock asks the host for the default branch. If the branch
 pair already has an open merge request, the command prints its ref and refuses. On success
-it prints the new ref and URL. With `--item ID`, it also adds the ref to the claimed item.
+it prints the new ref and URL. With `--item ID`, it also adds the ref to the claimed
+item's `Related` and `Produced MRs` fields.
 
 ```sh
 taskdock mr draft open --repo group/project --source export --title "Update export" --draft --assignee alice --reviewer bob

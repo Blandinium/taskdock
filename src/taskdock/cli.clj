@@ -225,10 +225,11 @@
   (vec
    (concat
     [;; items: lifecycle
-     {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+     {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
       :desc "new open item with a fresh id" :run cmd/add
       :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
                     :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
+                    :produced-mr (many "MRs this item produced, also added to Related; comma list, repeatable; - for none")
                     :related-item (many "ids of items of this or a registered workspace, for Related, comma list; repeatable")
                     :related (many "any text for Related, one entry per flag, no double quote; repeatable")
                     :resources (many "resource names, comma list; repeatable")
@@ -298,10 +299,11 @@
      {:cmd ["depend"] :max-args 1 :group "Items: content" :usage "depend ID --on IDS | --off IDS"
       :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
       :spec {:on (many "ids to wait on, comma list or ranges; repeatable") :off (many "ids to stop waiting on, comma list or ranges; repeatable")}}
-     {:cmd ["link"] :max-args 1 :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]..."
+     {:cmd ["link"] :max-args 1 :group "Items: content" :usage "link ID [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]..."
       :desc "add tickets, MRs, items or text to the item's Related field, skipping entries already there; changes no ticket" :run cmd/link :id-arg true
       :spec {:ticket (many "ticket refs, comma list, checked on the server unless -q; repeatable")
              :mr (many "merge request refs, comma list, checked on the server unless -q; repeatable")
+             :produced-mr (many "record MRs this item produced, also adding them to Related; comma list, repeatable; - initializes an empty list")
              :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
              :related (many "any text, one entry per flag, no double quote; repeatable")}}
      {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE"

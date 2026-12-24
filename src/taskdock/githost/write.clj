@@ -499,7 +499,7 @@
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
     ;; The create response identifies the new MR even if the follow-up read fails.
     (let [linked (when (and it (= :open op))
-                   (try (cmd/add-related! ws (:id it) [ref])
+                   (try (cmd/add-related! ws (:id it) [ref] [ref])
                         (catch Exception e
                           (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
                                                      (:id it) " failed: " (ex-message e))))))
