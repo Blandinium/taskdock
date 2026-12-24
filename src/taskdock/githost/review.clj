@@ -1,7 +1,8 @@
 (ns taskdock.githost.review
   "Activity for authors and reviewers, shared by both git hosts for `mrs`.
   Adapters supply only human notes and submitted reviews."
-  (:require [taskdock.githost.core :as host]))
+  (:require [taskdock.githost.core :as host]
+            [taskdock.util :as u]))
 
 (defn- instant [date]
   ;; In particular, GitLab commit dates can carry a different offset than note dates.
@@ -10,6 +11,19 @@
 (defn- last-activity [me threads submitted]
   (let [mine (for [n (mapcat :notes threads) :when (= me (:author n))] (instant (:date n)))]
     (last (sort (keep identity (cons submitted mine))))))
+
+(defn last-head
+  "Use the same cutoff as `mrs`. Never infer a push time from a commit date.
+  GitLab can supply the diff version in effect at a plain note's timestamp."
+  [me threads reviews version-at]
+  (let [mine (concat reviews (filter #(= me (:author %)) (mapcat :notes threads)))
+        submitted (last (sort (keep (comp instant :date) reviews)))
+        since (last-activity me threads submitted)
+        heads (set (for [n mine :when (= since (instant (:date n)))] (:sha n)))
+        sha (when (and me since (every? :date mine) (= 1 (count heads)))
+              (or (first heads) (when version-at (version-at since))))]
+    (or (when (and sha (re-matches #"(?i)[0-9a-f]{7,64}" sha)) sha)
+        (u/fail! u/exit-error "cannot determine the head at your last review or note; use --since SHA"))))
 
 (defn- later-note? [me since {:keys [author date]}]
   (and author (not= author me) date (or (nil? since) (.isAfter (instant date) since))))

@@ -427,6 +427,75 @@
          {"Link" "<https://example.com/comments?page=2>; rel=\"next\""}]))
     [404 {}]))
 
+(deftest mr-diff
+  (doseq [[adapter ref handler] [[:gitlab "group/project!12" gitlab-inline-server]
+                                 [:github "owner/repo/pull/12" github-inline-server]]]
+    (tu/with-isolated-config
+      (let [state (atom {})
+            lab? (= adapter :gitlab)
+            before "abcdef1234567890abcdef1234567890abcdef12"
+            patch "@@ -1 +1 @@\n-old\n+updated"
+            compared (if lab? {:old_path "one" :new_path "one" :diff patch}
+                         {:filename "one" :patch patch :additions 1 :deletions 1})
+            respond
+            (fn [{:keys [uri query] :as req}]
+              (let [params (tu/query-params query)]
+                (cond
+                  (str/ends-with? uri "/user") [200 gitlab-viewer]
+                  (str/ends-with? uri "/discussions")
+                  [200 [{:notes [{:author gitlab-viewer :created_at date}
+                                 {:author gitlab-viewer :system true :created_at "2026-12-13T00:00:00Z"}]}]]
+                  (str/ends-with? uri "/versions")
+                  [200 [{:head_commit_sha merge-head :created_at (if (:plain @state) date "2026-12-12T00:00:00Z")}
+                        {:head_commit_sha before :created_at "2026-12-10T00:00:00Z"}]]
+                  (str/ends-with? uri "/merge_base")
+                  (if (= query (str "refs%5B%5D=" before "&refs%5B%5D=" merge-head))
+                    [200 {:id (if (:rebased @state) "different" before)}] [400 {}])
+                  (str/ends-with? uri "/compare")
+                  (if (= {"from" before "to" merge-head "straight" "true"} params)
+                    [200 {:diffs [compared] :compare_timeout (:cut @state)}] [400 {}])
+                  (str/ends-with? uri "/reviews")
+                  [200 [{:user gitlab-viewer :submitted_at date :commit_id before}]]
+                  (str/ends-with? uri "/comments")
+                  [200 (if (and (:plain @state) (str/includes? uri "/issues/"))
+                         [{:user gitlab-viewer :created_at "2026-12-12T00:00:00Z"}] [])]
+                  (str/ends-with? uri (str "/compare/" before "..." merge-head))
+                  [200 {:status (if (:rebased @state) "diverged" "ahead")
+                        :files [(cond-> compared (:cut @state) (assoc :deletions 20))]}]
+                  (or (str/ends-with? uri "/diffs") (str/ends-with? uri "/files"))
+                  (if (= "1" (get params "page"))
+                    (conj (handler state req) (if lab? {"X-Next-Page" "2"} {"Link" "<next>; rel=\"next\""}))
+                    (do (when (:race @state) (swap! state assoc :head before))
+                        [200 [(if lab? {:old_path "large" :new_path "large" :too_large true}
+                                  {:filename "large"})]]))
+                  :else (handler state req))))]
+        (tu/with-fake-server [srv respond]
+          (let [cfg {:adapter adapter :base-url (str (:url srv) (when-not lab? "/api/v3"))}
+                root (tu/make-ws {:config {:git-host cfg}})
+                cli #(apply run-cli "--root" root "mr" "diff" ref %&)]
+            (is (= (str merge-head "\ndiff --git a/old.clj b/new.clj\n--- a/old.clj\n+++ b/new.clj\n" line-patch)
+                   (:out (cli "--file" "old.clj"))))
+            (let [stat (:out (cli "--stat" "--file" "new.clj" "--file" "large"))]
+              (is (str/includes? stat "+2  -1  old.clj => new.clj"))
+              (is (str/includes? stat "large  WARNING"))
+              (is (not (str/includes? stat "@@"))))
+            (let [r (json/parse-string (:out (cli "--json")) true)]
+              (is (= merge-head (:sha r)))
+              (is (= line-patch (get-in r [:files 0 :patch])))
+              (is (string? (get-in r [:files 1 :warning]))))
+            (is (= 1 (:exit (cli "--since" before "--since-review"))))
+            (let [explicit (:out (cli "--since" before))]
+              (is (= (str merge-head "\ndiff --git a/one b/one\n--- a/one\n+++ b/one\n" patch) explicit))
+              (is (= explicit (:out (cli "--since-review")))))
+            (swap! state assoc :cut true :plain true)
+            (is (str/includes? (:out (cli "--since" before)) "WARNING"))
+            (is (str/includes? (:err (cli "--since-review")) "cannot determine"))
+            (swap! state assoc :rebased true)
+            (is (str/includes? (:err (cli "--since" before)) "no longer in the branch"))
+            (swap! state assoc :race true)
+            (is (str/includes? (:err (cli)) "changed"))
+            (is (every? #(= :get (:method %)) @(:requests srv)))))))))
+
 (deftest inline-comments
   (doseq [[adapter ref handler] [[:gitlab "group/project!12" gitlab-inline-server]
                                  [:github "owner/repo/pull/12" github-inline-server]]

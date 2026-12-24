@@ -342,6 +342,14 @@
       :desc "show one merge request in full or summarize several with --brief"
       :run mr-read/show
       :spec {:brief (b "one line per ref (use - for stdin) with state, target, checks, mergeability, your review and title, then a count of unmerged requests. Exit 1 if any lookup fails")}}
+     {:cmd ["mr" "diff"] :max-args 1 :group "Merge requests"
+      :usage "mr diff REF [--stat] [--file PATH]... [--since SHA | --since-review] [--json]"
+      :desc "show the head SHA and unified diff; warnings flag incomplete results"
+      :run mr-read/show-diff
+      :spec {:stat (b "list paths and added and removed line counts only")
+             :file (many "exact old or new path; repeatable")
+             :since (s "compare an ancestor commit to the head")
+             :since-review (b "compare from your last review or note; fails if its head is unknown")}}
      {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests"
       :usage "mr threads REF [--unresolved] [--include-system]"
       :desc "show a merge request's review threads and notes" :run mr-read/threads

@@ -1,7 +1,75 @@
 (ns taskdock.githost.diff
-  "Resolve old and new file coordinates against the lines in a unified diff."
+  "Display unified diffs and resolve old and new coordinates for line comments."
   (:require [clojure.string :as str]
+            [taskdock.http :as http]
             [taskdock.util :as u]))
+
+(defn ancestor!
+  "Reject comparisons across a rebase, including a commit the host no longer has."
+  [sha compare!]
+  (let [result (try (compare!)
+                    (catch Exception e (when-not (http/not-found? e) (throw e))))]
+    (or result (u/fail! u/exit-error
+                        (str sha " is unknown or no longer in the branch (rebased?); review the full diff")))))
+
+(defn incomplete?
+  "Check the host's changed-file count, including GitLab's capped counts."
+  [expected files]
+  (and (some? expected) (not= (str expected) (str (count files)))))
+
+(def ^:private hunk-header #"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+(defn- stats [patch]
+  ;; Check hunk lengths too: a patch can stop mid-hunk without a truncation flag.
+  (reduce
+   (fn [s row]
+     (if-let [[_ _ a _ b] (re-find hunk-header row)]
+       (assoc s :old (parse-long (or a "1")) :new (parse-long (or b "1"))
+              :cut (or (:cut s) (not= 0 (:old s) (:new s))))
+       (case (first row)
+         \+ (-> s (update :additions inc) (update :new dec))
+         \- (-> s (update :deletions inc) (update :old dec))
+         \space (-> s (update :old dec) (update :new dec))
+         \\ s
+         (assoc s :cut true))))
+   {:old 0 :new 0 :additions 0 :deletions 0} (str/split-lines (or patch ""))))
+
+(defn- file-data [c {:keys [old-path new-path patch additions deletions omitted] :as file}]
+  (let [{:keys [old new cut] :as counts} (stats patch)
+        partial (or omitted cut (not= 0 old new) (str/blank? patch)
+                    (and additions (not= additions (:additions counts)))
+                    (and deletions (not= deletions (:deletions counts))))]
+    (cond-> {:old-path (http/clean-log c old-path) :new-path (http/clean-log c new-path)
+             :status (:status file) :patch (http/clean-log c patch)
+             :additions (or additions (when-not partial (:additions counts)))
+             :deletions (or deletions (when-not partial (:deletions counts)))}
+      partial (assoc :warning (or omitted "patch missing or incomplete (possibly binary or metadata only)")))))
+
+(defn result
+  "Keep host-wide warnings even when filtering the result to specific paths."
+  [c sha since files partial? {:keys [file stat]}]
+  (let [paths (set file)
+        selected (filter #(or (empty? paths) (paths (:old-path %)) (paths (:new-path %))) files)
+        rows (mapv #(file-data c %) selected)]
+    {:sha sha :since since
+     :warnings (cond-> []
+                 partial? (conj "diff may be incomplete: the host limited the comparison or omitted files"))
+     :files (if stat (mapv #(dissoc % :patch) rows) rows)}))
+
+(defn render
+  "Render file headers around host-provided hunks, or one count row per file."
+  [{:keys [sha files warnings]} stat]
+  (str/join "\n"
+            (concat [sha] (map #(str "WARNING: " %) warnings)
+                    (for [{:keys [old-path new-path status additions deletions patch warning]} files]
+                      (str (if stat
+                             (str "+" (or additions "?") "  -" (or deletions "?") "  "
+                                  (when (not= old-path new-path) (str old-path " => ")) new-path)
+                             (str "diff --git a/" old-path " b/" new-path
+                                  "\n--- " (if (= status :added) "/dev/null" (str "a/" old-path))
+                                  "\n+++ " (if (= status :removed) "/dev/null" (str "b/" new-path))))
+                           (when warning (str (if stat "  " "\n") "WARNING: " warning))
+                           (when (seq patch) (str "\n" (str/replace patch #"\n$" ""))))))))
 
 (defn- hunk-lines
   "Index text lines by their old and new coordinates, ignoring file headers and EOF markers."
@@ -12,7 +80,7 @@
   ;; moves neither counter.
   (loop [[row & more] (str/split-lines (or patch "")), old nil, new nil, lines []]
     (if row
-      (if-let [[_ a b] (re-find #"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@" row)]
+      (if-let [[_ a _ b] (re-find hunk-header row)]
         (recur more (parse-long a) (parse-long b) lines)
         (if (and old new)
           (case (first row)

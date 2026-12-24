@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.githost.core :as host]
+            [taskdock.githost.diff :as diff]
             [taskdock.http :as http]
             [taskdock.lookups :as lookups]
             [taskdock.tickets.core :as tickets]
@@ -34,8 +35,8 @@
 
 (defn- lookup!
   "Run an adapter operation for ref, or report a lookup error."
-  [adapter operation ref]
-  (let [result ((operation adapter) ref)]
+  [adapter operation ref & args]
+  (let [result (apply (operation adapter) ref args)]
     (cond
       (:error result) (u/fail! u/exit-error (:error result))
       (:missing result) (u/fail! u/exit-error (str "merge request not found: " ref))
@@ -222,6 +223,18 @@
   "Show one merge request in full or a short status for each supplied ref."
   [ctx]
   (if (get-in ctx [:opts :brief]) (show-brief ctx) (show-one ctx)))
+
+(defn show-diff
+  "Read the pinned diff once for both text and JSON."
+  [{:keys [opts] :as ctx}]
+  (let [[ref adapter] (target! ctx)
+        {:keys [since since-review stat]} opts]
+    (when (and since since-review)
+      (u/fail! u/exit-error "use either --since or --since-review"))
+    (when (and since (not (re-matches #"(?i)[0-9a-f]{7,64}" since)))
+      (u/fail! u/exit-error "--since needs a commit SHA (7 to 64 hex digits)"))
+    (let [result (lookup! adapter :mr-diff ref opts)]
+      {:data result :text (diff/render result stat)})))
 
 (defn- note-text [{:keys [author date text system]}]
   (str "\n" (display author) "  " (display date) (when system "  [system]") "\n" text))

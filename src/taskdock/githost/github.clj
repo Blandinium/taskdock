@@ -721,6 +721,52 @@
   (when-not (= sha (get-in (rest-pull c parsed) [:head :sha]))
     (u/fail! u/exit-conflict "the merge request head changed; review the new head before commenting")))
 
+(defn- diff-file [{:keys [filename previous_filename patch status additions deletions]}]
+  {:old-path (or previous_filename filename) :new-path filename :patch patch
+   :status (keyword status) :additions additions :deletions deletions})
+
+(defn- review-head [c {:keys [repo num] :as parsed}]
+  (let [id (:id (review-user c))
+        mine #(filter (fn [n] (= id (get-in n [:user :id]))) (tg/paged c %))
+        submitted (filter :submitted_at (user-reviews c parsed id))
+        by-id (into {} (keep #(when (:id %) [(:id %) %]) submitted))
+        reviews (for [r submitted] {:date (:submitted_at r) :sha (:commit_id r)})
+        notes (concat
+               ;; A comment drafted before submission becomes visible with
+               ;; its review. Its current line can move after a later push.
+               (for [n (mine (str (pull-path repo num) "/comments"))
+                     :let [r (by-id (:pull_request_review_id n))]]
+                 {:author id :date (or (:submitted_at r) (:created_at n))
+                  :sha (or (:commit_id r) (:original_commit_id n))})
+               ;; Issue comments have no associated commit. A newer one must
+               ;; invalidate the earlier review instead of silently reusing it.
+               (for [n (mine (str "/repos/" repo "/issues/" num "/comments"))]
+                 {:author id :date (:created_at n)}))]
+    (review/last-head id [{:notes notes}] reviews nil)))
+
+(defn- mr-diff [c {:keys [repo num] :as parsed} opts]
+  (when-let [pr (rest-pull c parsed)]
+    (let [sha (or (get-in pr [:head :sha]) (u/fail! u/exit-error "GitHub did not return the head SHA"))
+          since (if (:since-review opts) (review-head c parsed) (:since opts))
+          ;; GitHub compares from the merge base. Only an ancestor makes that
+          ;; the same comparison as a direct diff from the requested commit.
+          files (if since
+                  (diff/ancestor!
+                   since
+                   #(let [r (http/json! c {:path (str "/repos/" repo "/compare/" since "..." sha)
+                                           :query {:per_page 1}})]
+                      (when (#{"ahead" "identical"} (:status r))
+                        (or (:files r) (u/fail! u/exit-error "GitHub omitted the comparison files")))))
+                  (tg/paged c (str (pull-path repo num) "/files")))
+          after (rest-pull c parsed)]
+      (when-not (= (mapv #(get-in pr [% :sha]) [:head :base])
+                   (mapv #(get-in after [% :sha]) [:head :base]))
+        (u/fail! u/exit-conflict "the pull request changed while reading the diff; retry"))
+      (diff/result c sha since (map diff-file files)
+                   (if since (>= (count files) 300)
+                       (or (>= (count files) 3000) (diff/incomplete? (:changed_files pr) files)))
+                   opts))))
+
 (defn- line-plan
   "Fetch changed files, using the previous name to resolve deletions in renames."
   [c {:keys [repo num] :as parsed} sha comments]
@@ -728,9 +774,7 @@
     ;; Check the head after the paged read, so a push during the read is caught.
     (check-head! c parsed sha)
     {:comments (diff/resolve-lines
-                (map (fn [{:keys [filename previous_filename patch]}]
-                       {:old-path (or previous_filename filename) :new-path filename :patch patch})
-                     files)
+                (map diff-file files)
                 comments (partial http/clean-log c))}))
 
 (defn- inline-body
@@ -877,6 +921,7 @@
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
+     :mr-diff (fn [ref opts] (fetch ref #(mr-diff @c % opts)))
      :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
      :verify-inline (fn [{:keys [ref] :as plan} {:keys [id]}]
                       (verify-inline @c (parse-ref ref) plan id))

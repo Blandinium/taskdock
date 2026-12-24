@@ -1162,6 +1162,21 @@ taskdock mr show [--brief] REF...
 |---|---|
 | `--brief` | one line per ref (use - for stdin) with state, target, checks, mergeability, your review and title, then a count of unmerged requests. Exit 1 if any lookup fails |
 
+#### `mr diff`
+
+Show the head SHA and unified diff; warnings flag incomplete results.
+
+```text
+taskdock mr diff REF [--stat] [--file PATH]... [--since SHA | --since-review] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--file` | exact old or new path; repeatable |
+| `--since` | compare an ancestor commit to the head |
+| `--since-review` | compare from your last review or note; fails if its head is unknown |
+| `--stat` | list paths and added and removed line counts only |
+
 #### `mr threads`
 
 Show a merge request's review threads and notes.

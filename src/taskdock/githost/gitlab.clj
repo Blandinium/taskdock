@@ -483,11 +483,10 @@
 
 (def ^:private diff-shas [:base_sha :start_sha :head_sha])
 
-(defn- current-diff-refs
+(defn- diff-refs!
   "Read all three refs used by a GitLab text position, requiring them to match the MR head."
-  [c path sha]
-  (let [mr (http/json! c {:path path :omit-error-detail? true})
-        refs (select-keys (:diff_refs mr) diff-shas)]
+  [mr sha]
+  (let [refs (select-keys (:diff_refs mr) diff-shas)]
     (when-not (= sha (:sha mr))
       (u/fail! u/exit-conflict "the merge request head changed; review the new head before commenting"))
     ;; GitLab computes diff_refs in the background after a push, so for a moment they can
@@ -497,6 +496,9 @@
       (u/fail! u/exit-error "GitLab's diff refs are not ready for the current head; retry shortly"))
     refs))
 
+(defn- current-diff-refs [c path sha]
+  (diff-refs! (http/json! c {:path path :omit-error-detail? true}) sha))
+
 (defn- check-diff-refs!
   "Reject a changed diff even when the head SHA stayed the same."
   [c path {:keys [sha diff-refs]}]
@@ -505,23 +507,28 @@
   (when-not (= diff-refs (current-diff-refs c path sha))
     (u/fail! u/exit-conflict "the merge request diff changed; review the new diff before commenting")))
 
-(defn- line-plan
-  "Resolve pins against GitLab's paged diff and confirm it was stable during the read."
-  [c path sha comments]
-  (let [refs (current-diff-refs c path sha)
+(defn- diff-file [{:keys [old_path new_path collapsed too_large diff new_file deleted_file]}]
+  {:old-path old_path :new-path new_path
+   :status (cond new_file :added deleted_file :removed (not= old_path new_path) :renamed :else :modified)
+   :omitted (cond too_large "GitLab omitted a large patch" collapsed "GitLab collapsed the patch")
+   :patch (when-not (or collapsed too_large) diff)})
+
+(defn- stable-diff [c path mr sha]
+  (let [refs (diff-refs! mr sha)
         files (tg/paged c (str path "/diffs") {})
         plan {:sha sha :diff-refs refs}]
     ;; The diff comes in pages. Reading the refs again afterwards catches a push between
     ;; pages, which would mix two diffs.
     (check-diff-refs! c path plan)
-    (assoc plan :comments
-           ;; GitLab leaves out the text of collapsed and very large files; a pin there is
-           ;; refused as outside the available diff.
-           (diff/resolve-lines (map (fn [{:keys [old_path new_path collapsed too_large diff]}]
-                                      {:old-path old_path :new-path new_path
-                                       :patch (when-not (or collapsed too_large) diff)})
-                                    files)
-                               comments (partial http/clean-log c)))))
+    (assoc plan :files (map diff-file files))))
+
+(defn- line-plan
+  "Resolve pins against GitLab's paged diff and confirm it was stable during the read."
+  [c path sha comments]
+  (let [mr (http/json! c {:path path :omit-error-detail? true})
+        {:keys [files] :as plan} (stable-diff c path mr sha)]
+    (assoc (dissoc plan :files) :comments
+           (diff/resolve-lines files comments (partial http/clean-log c)))))
 
 (defn- position
   "Build the host position; absent coordinates stay absent on added and deleted lines."
@@ -763,7 +770,10 @@
   (let [notes (remove :system notes)
         resolvable (filter :resolvable notes)
         root (first resolvable)]
-    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)}) notes)
+    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)
+                           ;; GitLab can move a line comment to the latest diff.
+                           :sha (or (get-in n [:original_position :head_sha])
+                                    (get-in n [:position :head_sha]))}) notes)
      :resolved (and root (every? :resolved resolvable))
      :resolved-by (get-in root [:resolved_by :id])
      :resolved-at (:resolved_at root)}))
@@ -771,6 +781,42 @@
 (defn- discussions [c path mr]
   (when-not (= 0 (:user_notes_count mr))
     (map review-discussion (tg/paged c (str path "/discussions") {}))))
+
+(defn- version-at [c path sha since]
+  ;; A plain note has no position. Use the latest published diff version
+  ;; before the note only if the history reaches the current head.
+  (let [versions (tg/paged c (str path "/versions") {})]
+    (when (every? :created_at versions)
+      (let [by-time (group-by #(java.time.Instant/parse (:created_at %)) versions)
+            times (sort (keys by-time))
+            head-at #(when (= 1 (count (by-time %))) (:head_commit_sha (first (by-time %))))]
+        (when (and (= sha (head-at (last times))) (not (by-time since)))
+          (head-at (last (take-while #(.isBefore % since) times))))))))
+
+(defn- compare-files [c path since sha]
+  (let [repo (str (first (str/split path #"/merge_requests/")) "/repository")
+        base (diff/ancestor!
+              since
+              #(let [r (http/json! c {:path (str repo "/merge_base?refs%5B%5D=" (http/enc since)
+                                                 "&refs%5B%5D=" (http/enc sha))})]
+                 (when (some-> (:id r) (str/starts-with? (str/lower-case since))) (:id r))))]
+    (http/json! c {:path (str repo "/compare") :query {:from base :to sha :straight true}})))
+
+(defn- mr-diff [c path opts]
+  (let [mr (http/json! c {:path path})
+        sha (or (:sha mr) (u/fail! u/exit-error "GitLab did not return the head SHA"))
+        since (if (:since-review opts)
+                (review/last-head (:id (http/json! c {:path "/user"})) (discussions c path mr)
+                                  [] #(version-at c path sha %))
+                (:since opts))]
+    (if since
+      (let [r (compare-files c path since sha)]
+        (when-not (= sha (:sha (http/json! c {:path path})))
+          (u/fail! u/exit-conflict "the merge request head changed while reading the diff; retry"))
+        (diff/result c sha since (map diff-file (:diffs r))
+                     (or (:compare_timeout r) (:overflow r) (nil? (:diffs r))) opts))
+      (let [files (:files (stable-diff c path mr sha))]
+        (diff/result c sha nil files (or (:overflow mr) (diff/incomplete? (:changes_count mr) files)) opts)))))
 
 (defn- authored-mr
   "The list usually omits the head pipeline. Read the detail once in that case,
@@ -848,6 +894,7 @@
      :ref-key (fn [ref] (ref-key cfg ref))
      :pin-ref! (fn [ref offline?] (pin-ref! cfg search ref offline?))
      :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}) @c)))
+     :mr-diff (fn [ref opts] (read-ref ref #(mr-diff @c % opts)))
      :line-plan (fn [ref sha comments] (read-ref ref #(line-plan @c % sha comments)))
      :verify-inline (fn [{:keys [ref] :as plan} receipt]
                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
