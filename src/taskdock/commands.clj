@@ -831,14 +831,14 @@
   "The shared part of done, drop, block, unblock and release: check state and holder, move the
   item, then release every lock taken for it, with a reminder for each repo left dirty.
   :text, when given, is called after the checks (it may read stdin) and :update gets its value."
-  [ctx {:keys [from to verb update text]}]
+  [ctx {:keys [from to verb update text check]}]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         it (files/get-item! ws id)]
     (files/check-state! it from verb)
     (files/check-holder! ws it (:by ctx))
     (let [update (if text (update (text)) update)
-          it' (files/transition! ws id {:from from :to to :verb verb :update update})
+          it' (files/transition! ws id {:from from :to to :verb verb :update update :check check})
           ;; Locks go after the move: if the move fails, the session still holds its locks.
           dir (locks-dir ws)
           ;; Read the locks once, straight after the move. The item may be open now, and while
@@ -850,13 +850,15 @@
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
 
 (defn done
-  "Move an item to done/ with `Result: date: text`."
-  [ctx]
-  (let [text (one-line-source! ctx :result)]
-    (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text
-                  :update (fn [r]
-                            #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                                 (item/remove-field "Phase")))})))
+  "Move an item to done/ with `Result: date: text`. A batch can check the verified
+  item under the write lock immediately before the move."
+  ([ctx] (done ctx nil))
+  ([ctx check]
+   (let [text (one-line-source! ctx :result)]
+     (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text :check check
+                   :update (fn [r]
+                             #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
+                                  (item/remove-field "Phase")))}))))
 
 (defn drop-item
   "Move an item to dropped/ with `Result: date: text`. (`drop` is taken in clojure.core.)"

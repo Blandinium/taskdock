@@ -388,6 +388,24 @@
           ;; One search, one query per distinct PR, two continuations, no calls for -q.
           (is (= 10 (count @(:requests srv)))))))))
 
+(deftest discovered-gitlab-mentions
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [r]
+             (if (= "/api/v4/projects" (:uri r))
+               [200 [{:path_with_namespace "grp/server"}]]
+               (handler r)))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+            id (add! root "Track server!13")
+            both (add! root "Track server!13 and grp/server!13")
+            rows #(let [r (apply run-cli "mrs" "--json" "--root" root %&)]
+                    (is (zero? (:exit r)) r)
+                    (:mrs (json/parse-string (:out r) true)))]
+        (is (= [[id both]] (mapv :items (rows))))
+        (let [requests @(:requests srv)]
+          (is (= [[id both]] (mapv :items (rows "-q"))))
+          (is (= requests @(:requests srv))))))))
+
 (deftest unreadable-mr-keeps-the-list
   (tu/with-isolated-config
     (let [status (atom 403)]
@@ -420,6 +438,25 @@
             (testing "an error that concerns every MR fails the command"
               (reset! status 401)
               (is (not (zero? (:exit (mrs))))))))))))
+
+(deftest github-graphql-rate-limit
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri]}]
+             (case uri
+               "/user" [200 {:id 45 :login "alice"}]
+               "/search/issues" [200 {:items [{:number 1 :title "Update docs"
+                                               :repository_url "https://api.example.com/repos/org/app"}]}]
+               "/graphql" [200 {:errors [{:type "RATE_LIMITED"}]}]
+               [404 {}]))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})]
+        (doseq [flags [[] ["--reviewing"]]]
+          (reset! (:requests srv) [])
+          (let [r (apply run-cli "mrs" "--root" root flags)]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "rate limit"))
+            (is (= 1 (count (filter #(= "/graphql" (:uri %)) @(:requests srv)))))
+            (is (= 2 (:exit (apply run-cli "mrs" "--root" root "-q" flags))))))))))
 
 (deftest github-checks-without-rights
   (tu/with-isolated-config

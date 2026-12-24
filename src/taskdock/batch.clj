@@ -9,6 +9,7 @@
             [taskdock.deps :as deps]
             [taskdock.fsx :as fsx]
             [taskdock.gates :as gates]
+            [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.store.files :as files]
             [taskdock.util :as u]
@@ -17,11 +18,15 @@
 (defn- check! [ok message]
   (when-not ok (u/fail! u/exit-error message)))
 
-(defn- git [repo & args]
+(defn- run-git [repo env options command & args]
   ;; Never echo remote URLs or Git's authentication errors.
-  (let [r (apply p/sh {:dir repo :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}} "git" args)]
-    (check! (zero? (:exit r)) (str "git " (first args) " failed in " repo))
+  (let [env (merge {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"} env)
+        r (apply p/sh {:dir repo :extra-env env} "git" (concat options [command] args))]
+    (check! (zero? (:exit r)) (str "git " command " failed in " repo))
     (str/trim (:out r))))
+
+(defn- git [repo & args]
+  (apply run-git repo nil nil args))
 
 (defn- descends?
   "Whether sha is ancestor itself or builds on it."
@@ -35,12 +40,25 @@
 
 (defn- remote [{:keys [repo branch push]}]
   (when push
-    (first (str/split (git repo "ls-remote" "origin" (str "refs/heads/" branch)) #"\s+"))))
+    ;; Git pushes to every push URL, but a checkpoint tracks a single upstream.
+    (let [[url & others] (str/split-lines (git repo "remote" "get-url" "--push" "--all" "origin"))
+          _ (check! (and (seq url) (empty? others)) "origin must have exactly one push URL")
+          ref (str "refs/heads/" branch)
+          ;; ls-remote origin reads the fetch URL. When it differs, give Git a
+          ;; temporary remote via the environment so credentials stay out of argv.
+          rows (if (= url (git repo "remote" "get-url" "origin"))
+                 (git repo "ls-remote" "origin" ref)
+                 (let [alias (str "taskdock-" (random-uuid))]
+                   (run-git repo {"TASKDOCK_PUSH_URL" url}
+                            [(str "--config-env=remote." alias ".url=TASKDOCK_PUSH_URL")]
+                            "ls-remote" alias ref)))]
+      (first (str/split rows #"\s+")))))
 
-(defn- check-answered!
-  "Refuse an item with open questions: its worker is told not to ask any. `answer` leaves the
-  field alone, and an answer can be older than the question, so only the user can clear it."
-  [{:keys [id needs state path]}]
+(defn- check-ready!
+  "Refuse deferred items and open questions. An answer can be older than the question,
+  so only the user can clear it."
+  [{:keys [id needs state path not-before] :as it}]
+  (check! (not (deps/deferred? it (u/now))) (str id " is not ready: not before " not-before))
   (check! (not needs)
           (str id " has questions under \"Needs from the user\". Answer them (taskdock answer " id
                "), then "
@@ -63,9 +81,7 @@
     (reduce (fn [earlier id]
               (let [it (local id)]
                 (check! (= :open (:state it)) (str id " is not open in this workspace"))
-                (check-answered! it)
-                ;; The claim would refuse it halfway through the batch.
-                (check! (not (deps/deferred? it (u/now))) (str id " is not ready: not before " (:not-before it)))
+                (check-ready! it)
                 (config/check-resources! ws (:resources it))
                 (doseq [wait (deps/unmet-waits it lookup)]
                   (check! (earlier (:id wait)) (str id " needs " (:id wait) " earlier in the batch")))
@@ -168,7 +184,18 @@
        "If blocked reply BLOCKED <reason>. Never include credentials.\n"
        (when (not= head current-head)
          (str "An earlier attempt left commits after " head ". Review them and continue from there.\n"))
-       (fsx/read-text (:path it))))
+       (item/render (:doc it))))
+
+(defn- item-digest [{:keys [doc]}]
+  ;; Hash exactly the worker's snapshot, including the claim UUID and grants.
+  ;; A retry refreshes Phase and a manual close adds Result. Neither changes the work.
+  (let [text (-> doc (item/remove-field "Phase") (item/remove-field "Result") item/render)]
+    (.encodeToString (java.util.Base64/getEncoder)
+                     (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes text "UTF-8")))))
+
+(defn- check-result! [ready it]
+  (check! (= (:item-digest ready) (item-digest it))
+          (str (:id it) " changed since verification. Inspect the item and commits before resuming.")))
 
 (defn- check-owner! [ws {:keys [by push]} id]
   (let [it (files/get-item! ws id)
@@ -182,8 +209,8 @@
 
 (defn- acquire! [{:keys [ws] :as ctx} {:keys [by push] :as batch} id]
   (let [it (files/get-item! ws id)
-        ;; The user can add a question while earlier items run. Leave the item unclaimed.
-        _ (when (= :open (:state it)) (check-answered! it))
+        ;; Check before waiting for locks, including on an already claimed retry.
+        _ (check-ready! it)
         c (assoc ctx :by by :args [id] :opts {:start true :wait true})
         result (case (:state it)
                  :open (cmd/claim c)
@@ -194,25 +221,30 @@
     (when (:exit result) (u/fail! (:exit result) (:text result)))
     (when (u/no-value? (:granted (files/get-item! ws id)))
       (cmd/grant (assoc c :args [id grants] :opts {:note (str "agent run --grant " grants)})))
-    (check-owner! ws batch id)))
+    (let [claimed (check-owner! ws batch id)]
+      ;; The item may have changed during a long wait.
+      (check-ready! claimed)
+      claimed)))
 
 (defn- work! [{:keys [repo upstream] :as batch} it]
-  ;; Again after the claim: the wait for locks can be long, and a resume skips the first check.
-  (check-answered! it)
   (let [before (head batch)]
     ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
     ;; continues from those commits. Before the first attempt nobody may have added any.
     (check! (or (= before (:head batch))
                 (and (:attempted batch) (descends? repo (:head batch) before)))
             "local HEAD changed since checkpoint")
-    (check! (= upstream (remote batch)) "remote branch changed since checkpoint")
-    (let [batch (save! (assoc batch :attempted true))
+    ;; An edit can invalidate a result after the push but before closing the item.
+    ;; In that case the verified commit is the starting point for the new work.
+    (let [current (remote batch)
+          _ (check! (or (= upstream current) (= current before (get-in batch [:ready :sha])))
+                    "remote branch changed since checkpoint")
+          batch (save! (-> batch (dissoc :ready) (assoc :attempted true :upstream current)))
           answer (codex batch (prompt batch it before))
           [_ sha summary] (re-matches #"READY ([a-f0-9]{40,64}) (.+)" answer)]
       (check! (and sha (= sha (head batch))) "worker did not confirm a clean, verified HEAD")
       (check! (descends? repo before sha) "worker rewrote earlier commits")
       ;; On retry we can distinguish an interrupted push from an unfinished worker.
-      (save! (assoc batch :ready {:sha sha :summary summary})))))
+      (save! (assoc batch :ready {:sha sha :summary summary :item-digest (item-digest it)})))))
 
 (defn- publish! [{:keys [repo branch push upstream ready] :as batch}]
   (let [sha (:sha ready)]
@@ -231,17 +263,24 @@
         finished? (and (:ready batch) (= :done (:state it)))
         verified (if finished? batch
                      (let [claimed (acquire! ctx batch id)]
-                       (if (:ready batch) batch (work! batch claimed))))
+                       ;; A release and reclaim changes the claim UUID even for the same
+                       ;; session. Re-run the worker for any new claim or changed input.
+                       (if (= (get-in batch [:ready :item-digest]) (item-digest claimed))
+                         batch
+                         (work! batch claimed))))
         {:keys [sha summary]} (:ready verified)]
     ;; Someone can close the item by hand after a failed push. Its commit still has to
     ;; reach the remote before the checkpoint says that it did.
-    (when (and finished? (:push verified))
-      (publish! verified))
+    (when finished?
+      (check-result! (:ready verified) it)
+      (when (:push verified) (publish! verified)))
     (when-not finished?
-      (check-owner! ws verified id)
+      (check-result! (:ready verified) (check-owner! ws verified id))
       (publish! verified)
       (check! (= sha (head verified)) "local HEAD changed while publishing")
-      (let [r (cmd/done (assoc c :opts {:result (str sha " " summary)}))]
+      ;; Recheck under the item write lock in case an edit raced the push.
+      (let [r (cmd/done (assoc c :opts {:result (str sha " " summary)})
+                        (partial check-result! (:ready verified)))]
         (u/warn! (:text r))))
     (cmd/session-end c)
     (save! (-> verified (dissoc :ready :by :attempted)

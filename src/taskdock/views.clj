@@ -38,7 +38,13 @@
         prs (filter #(get-in % [:ticket :pull-request]) trows)
         ms (lk/mrs! e mrefs {:github-prs (map :key prs)})]
     {:tickets (vec (remove #(get-in % [:ticket :pull-request]) trows))
-     :mrs (vec (concat (map (fn [r] (let [k (lk/mr-key e r)] {:ref r :key k :mr (get ms k)})) mrefs)
+     :mrs (vec (concat (map (fn [r]
+                              (let [k (lk/mr-key e r)
+                                    mr (get ms k)]
+                                 ;; An unaliased GitLab slug gets its full path only from
+                                 ;; the live or cached result. Keep the original display ref.
+                                {:ref r :key (if-let [full (:ref mr)] (lk/mr-key e full) k) :mr mr}))
+                            mrefs)
                        (map (fn [{:keys [ref key]}] {:ref ref :key key :mr (get ms key)}) prs)))}))
 
 (defn refs
@@ -306,7 +312,8 @@
                                :let [ew (assoc (env ctx w) :open-mrs known)]
                                it (live-items w)]
                            [it (:mrs (item-refs ew it))]))
-        ment (reduce (fn [acc [it rs]] (reduce #(update %1 (:key %2) (fnil conj []) (:id it)) acc rs))
+        ment (reduce (fn [acc [it rs]]
+                       (reduce #(update %1 %2 (fnil conj []) (:id it)) acc (distinct (map :key rs))))
                      {} refs-of)
         rows (mapv (fn [m] (assoc (dissoc m :cached-at) :items (get ment (lk/mr-key e (:ref m)) []))) ms)
         closed (if reviewing? [] (all-closed-items refs-of))]

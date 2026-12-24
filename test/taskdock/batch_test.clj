@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
             [taskdock.batch :as batch]
+            [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
 
@@ -141,6 +142,21 @@
             (is (zero? (:exit r)) r)
             (is (= "done" (:status (latest root))))))))))
 
+(deftest deferred-after-failure
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom 0)]
+        (with-redefs [batch/codex (fn [_ _] (if (= 1 (swap! calls inc)) "BLOCKED service down" (ready)))]
+          (is (= 1 (:exit (start root "--grant" "commit"))))
+          (let [resume #(command root "resume" (:id (latest root)))]
+            (is (zero? (:exit (run-cli "set" "--root" root "T1" "not-before" "2099-01-01"))))
+            (is (str/includes? (:err (resume)) "not before 2099-01-01"))
+            (is (= [1 0] [@calls (:index (latest root))]))
+            (is (zero? (:exit (run-cli "unset" "--root" root "T1" "not-before"))))
+            (is (zero? (:exit (resume))))
+            (is (= 3 @calls))))))))
+
 (deftest retry-after-commit
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -167,14 +183,99 @@
               (is (= "done" (:status (latest root))))
               (is (= [true false] (mapv #(str/includes? % (str "left commits after " checkpoint)) @prompts))))))))))
 
+(defn- failing-origin! []
+  ;; Allow ls-remote on the actual destination, failing only the push.
+  (let [remote (tu/temp-dir)]
+    (git "init" "--bare" "-q" remote)
+    (git "remote" "add" "origin" remote)
+    (git "config" "remote.origin.receivepack" "missing-receive-pack")
+    remote))
+
+(deftest push-destination
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            fetch (tu/temp-dir)
+            push (tu/temp-dir)
+            calls (atom 0)]
+        (doseq [repo [fetch push]] (git "init" "--bare" "-q" repo))
+        (git "remote" "add" "origin" fetch)
+        (git "remote" "set-url" "--push" "origin" push)
+        (git "remote" "set-url" "--push" "--add" "origin" fetch)
+        (with-redefs [batch/codex (fn [_ _] (swap! calls inc) (git "commit" "--allow-empty" "-qm" "change") (ready))]
+          (is (str/includes? (:err (start root "--grant" "commit,push")) "exactly one push URL"))
+          (is (zero? @calls))
+          (git "config" "--replace-all" "remote.origin.pushurl" push)
+          (let [r (start root "--grant" "commit,push")]
+            (is (zero? (:exit r)) r)
+            (is (= 2 @calls))
+            (is (= (git "rev-parse" "HEAD") (git "--git-dir" push "rev-parse" "refs/heads/feature")))
+            (is (empty? (git "ls-remote" "origin" "refs/heads/feature"))))
+          ;; The fetch repo still has no branch. The push repo now has a
+          ;; different head, which must stop the run before claiming T3.
+          (git "commit" "--allow-empty" "-qm" "local only")
+          (add! root "third" "--resources" "repo")
+          (let [r (command root "run" "codex" "--branch" "feature" "--items" "T3" "--grant" "commit,push")]
+            (is (str/includes? (:err r) "local and remote branch heads differ") r)
+            (is (= 2 @calls))
+            (is (fs/exists? (fs/path root "open" "T3.md")))))))))
+
+(deftest changed-item-after-failed-push
+  (when (fs/which "git")
+    (doseq [change [:reclaim :edit :answer]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              remote (failing-origin!)
+              prompts (atom [])]
+          (with-redefs [batch/codex (fn [_ prompt]
+                                      (swap! prompts conj prompt)
+                                      (git "commit" "--allow-empty" "-qm" "change")
+                                      (ready))]
+            (is (str/includes? (:err (command root "run" "codex" "--branch" "feature"
+                                              "--items" "T1" "--grant" "commit,push")) "git push failed"))
+            (let [{:keys [id by]} (latest root)]
+              (if (= :answer change)
+                (is (zero? (:exit (run-cli "answer" "--root" root "--by" by "T1" "--text" "Use v2"))))
+                (do
+                  (is (zero? (:exit (run-cli "release" "--root" root "--by" by "T1"))))
+                  (when (= :edit change)
+                    (is (zero? (:exit (run-cli "edit" "--root" root "T1" "--done" "Use v2")))))))
+              (git "config" "--unset" "remote.origin.receivepack")
+              (let [r (command root "resume" id)]
+                (is (zero? (:exit r)) r)
+                (is (= 2 (count @prompts)) change)
+                (when (not= :reclaim change)
+                  (is (str/includes? (last @prompts) "Use v2")))
+                (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature")))))))))))
+
+(deftest changed-item-after-successful-push
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (tu/temp-dir)
+            done cmd/done
+            calls (atom 0)]
+        (git "init" "--bare" "-q" remote)
+        (git "remote" "add" "origin" remote)
+        (with-redefs [batch/codex (fn [_ _] (swap! calls inc) (git "commit" "--allow-empty" "-qm" "change") (ready))]
+          ;; An answer arrives after the push, just before done takes its write lock.
+          (with-redefs [cmd/done (fn [ctx check]
+                                   (is (zero? (:exit (run-cli "answer" "--root" root "--by" (:by ctx)
+                                                              "T1" "--text" "Use v2"))))
+                                   (done ctx check))]
+            (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit,push")]
+              (is (str/includes? (:err r) "changed since verification") r)
+              (is (fs/exists? (fs/path root "in-progress" "T1.md")))))
+          (let [r (command root "resume" (:id (latest root)))]
+            (is (zero? (:exit r)) r)
+            (is (= 2 @calls))
+            (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature")))))))))
+
 (deftest closed-by-hand-before-push
   (when (fs/which "git")
     (tu/with-isolated-config
       (let [root (setup!)
-            remote (tu/temp-dir)]
-        (git "init" "--bare" "-q" remote)
-        (git "remote" "add" "origin" remote)
-        (git "remote" "set-url" "--push" "origin" (str (fs/path remote "missing")))
+            remote (failing-origin!)]
         (with-redefs [batch/codex (fn [_ _]
                                     (git "commit" "-qm" "change" "--allow-empty")
                                     (ready))]
@@ -183,7 +284,7 @@
           (is (zero? (:exit (run-cli "done" "--root" root "--by" by "T1" "--result" "closed by hand"))))
           (is (str/includes? (:err (command root "resume" id)) "git push failed"))
           (is (= 0 (:index (latest root))))
-          (git "remote" "set-url" "--push" "origin" remote)
+          (git "config" "--unset" "remote.origin.receivepack")
           (let [r (command root "resume" id)]
             (is (zero? (:exit r)) r)
             (is (= "done" (:status (latest root))))
@@ -193,11 +294,8 @@
   (when (fs/which "git")
     (tu/with-isolated-config
       (let [root (setup!)
-            remote (tu/temp-dir)
+            remote (failing-origin!)
             sessions (atom 0)]
-        (git "init" "--bare" "-q" remote)
-        (git "remote" "add" "origin" remote)
-        (git "remote" "set-url" "--push" "origin" (str (fs/path remote "missing")))
         (with-redefs [batch/codex (fn [_ prompt]
                                     (is (str/includes? prompt "Granted:** commit, push ("))
                                     (swap! sessions inc)
@@ -207,7 +305,7 @@
             (is (str/includes? (:err r) "git push failed") r)
             (is (= 1 @sessions))
             (is (= 0 (:index (latest root)))))
-          (git "remote" "set-url" "--push" "origin" remote)
+          (git "config" "--unset" "remote.origin.receivepack")
           (let [r (command root "resume" (:id (latest root)))]
             (is (zero? (:exit r)) r)
             (is (= 2 @sessions))

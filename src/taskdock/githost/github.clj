@@ -72,6 +72,11 @@
     (cond
       (empty? errors) (:data result)
       (every? #(= "NOT_FOUND" (:type %)) errors) nil
+      ;; A smaller selection cannot recover a rate-limited query. Keep this
+      ;; separate from the permission errors that allow a fallback.
+      (some #(= "RATE_LIMITED" (:type %)) errors)
+      (u/fail! u/exit-error "GitHub GraphQL rate limit reached. Try again later."
+               {:github/error-type "RATE_LIMITED" :rate-limited true})
       ;; GraphQL can return errors in HTTP 200. Keep request text out of diagnostics.
       :else (u/fail! u/exit-error
                      "GitHub GraphQL query failed (check the token rights and server API version)"

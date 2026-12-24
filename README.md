@@ -2830,7 +2830,8 @@ user" are refused. Record your answers with `taskdock answer T1 --text "..."`, t
 field with `taskdock edit T1 --needs "None known"`. The runner checks again before each item
 starts, so a question you add during the run stops it there. Once an item is claimed, clear
 the field in its file.
-Items with a future `Not before` are refused. Each unfinished dependency must come earlier in the selection. The runner saves the order
+The runner checks `Not before` at selection and again before each attempt, including on resume.
+Each unfinished dependency must come earlier in the selection. The runner saves the order
 locally without changing dependencies. Give each item the checkout's shared resource so
 other sessions respect its lock. Future items stay open until their turn.
 
@@ -2843,9 +2844,10 @@ are cooperative, not a sandbox. Review the items and your Codex permissions befo
 The runner claims the item, waits for its resources, records exactly the requested gates and
 checks the worker's final HEAD against a clean checkout. Codex reports test results itself.
 With `--grant commit`, all commits stay local. With `--grant commit,push`, the runner pushes
-the branch to origin and verifies its head before marking each item done. A new remote
-branch includes **all** local commits on that branch. An existing remote branch must match
-the local head at the start. The runner never force-pushes.
+the branch to origin and verifies its head before marking each item done. Origin must have
+one push URL. If it differs from the fetch URL, the runner uses the push URL for all remote
+head checks. A new remote branch includes **all** local commits on that branch. An existing
+remote branch must match the local head at the start. The runner never force-pushes.
 
 ```sh
 taskdock agent runs
@@ -2858,8 +2860,11 @@ current lock wait and worker finish. Resume uses the saved checkout, selection a
 on the same machine and workspace. A failed worker leaves the item claimed and its locks
 held for inspection. Check that the worker has exited and resolve any dirty tree or head
 mismatch before resuming. If the worker already committed, the retry continues from those
-commits, so remove any you do not want first. After a verified result, a failed push can be
-retried without repeating the worker, even if you closed the item by hand. Progress goes to stderr, with the final result on stdout.
+commits, so remove any you do not want first. After a verified result, the runner can retry a
+failed push without repeating the worker, even if you closed the item by hand. If the item
+was reclaimed or its instructions or answers changed, the worker reviews the existing commits
+and works from the updated item. A changed item already closed by hand requires inspection.
+Progress goes to stderr, with the final result on stdout.
 
 ## Safety
 

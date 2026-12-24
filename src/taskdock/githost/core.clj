@@ -55,7 +55,8 @@
   (into [] (keep (fn [[hit m]]
                    (cond
                      (not (http/failed? m)) m
-                     (#{401 429 :unreachable} (http/status-of (:ex m))) (throw (:ex m))
+                     (or (:rate-limited (ex-data (:ex m)))
+                         (#{401 429 :unreachable} (http/status-of (:ex m)))) (throw (:ex m))
                      :else (assoc (basic hit) :error (or (:error m) "unknown error")))))
         (map vector hits (http/pmap-pool fetch hits))))
 
