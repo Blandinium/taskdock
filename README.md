@@ -510,9 +510,19 @@ even when its item is dropped. You may type an id without the prefix or in any c
 ### Waits
 
 `Waits on` lists the items that must be done or dropped before this one can start: `T52, T53`
-or a range `T73-T80`. An open item whose waits are all met is ready; `claim` without an id takes
-the first ready item, oldest id first. `Related` is context and never holds an item back. Set
+or a range `T73-T80`. An open item whose waits are all met is ready.
+`Related` is context and never holds an item back. Set
 waits with `depend`, or with `add --waits-on` and `add --blocks`. taskdock warns about cycles.
+
+### Priority
+
+`claim` without an id takes the first ready item. `next` and the READY section of `status`
+show the same order. High priority comes first, then normal, then low. Within each group
+the lowest id goes first.
+
+Use `taskdock set T30 priority high` to put a review ahead of older tickets. Each session
+reads the priority from the item's extra fields. Items without a priority count as normal.
+Use `taskdock set T30 priority normal` or `taskdock unset T30 priority` to reset it.
 
 ### Resources
 
@@ -743,7 +753,7 @@ taskdock add --title T [--ticket REF]... [--mr REF]... [--related-item ID]... [-
 
 #### `claim`
 
-Claim the first ready item or name an open ID; prints its path.
+Claim the first ready item by priority then ID, or name an open ID. Prints its path.
 
 ```text
 taskdock claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]
@@ -976,7 +986,7 @@ taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--relat
 
 #### `set`
 
-Set an extra field.
+Set an extra field. For priority use high, normal (default) or low.
 
 ```text
 taskdock set ID NAME VALUE
@@ -1024,7 +1034,7 @@ taskdock list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N
 
 #### `next`
 
-The next N ready items, without claiming.
+The next N ready items in claim order, without claiming.
 
 ```text
 taskdock next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]
@@ -2865,8 +2875,6 @@ never judged by its process; `doctor` reports it for you to remove.
   sessions could both get one lock. taskdock warns when the locks folder is on one. All
   sessions must run on the machine that holds the files. Several machines cannot share a
   workspace.
-- **No priority field, by design.** Items are claimed in id order, oldest first. To run an item
-  sooner, claim it by id (`taskdock claim T12`), or make other items wait on it.
 - **No import from other formats.** `taskdock import` copies only another taskdock workspace.
   To move a list from another tool, ask an agent to turn it into items once, with
   `taskdock add`.

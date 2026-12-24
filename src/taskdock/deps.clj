@@ -1,5 +1,5 @@
 (ns taskdock.deps
-  "Waits, readiness, cycles, filters. Pure.
+  "Waits, readiness, claim order, cycles, filters. Pure.
 
   An item here is a map {:id :state :title :waits [ids] :resources [names] :moved-to id
   :extra [[name value]...]}. A lookup is a function id -> item (or nil when unknown); it may reach
@@ -122,6 +122,17 @@
   "Value of an extra field (case-insensitive name), or nil."
   [it name]
   (some (fn [[n v]] (when (= (str/lower-case n) (str/lower-case name)) v)) (:extra it)))
+
+(def priority-rank {"high" 0 "normal" 1 "low" 2})
+
+(defn ready-items
+  "Ready items in claim order, by priority then numeric id. Missing and unrecognized
+  priorities sort as normal so older items with a custom field still participate."
+  [items lookup]
+  (sort-by (fn [it]
+             (let [p (some-> (extra-value it "priority") str/trim str/lower-case)]
+               [(get priority-rank p (priority-rank "normal")) (ids/sort-key (:id it))]))
+           (filter #(ready? % lookup) items)))
 
 (defn skip-reason
   "Why the filters leave this item out, or nil. opts: {:skip #{ids} :skip-versions #{...}

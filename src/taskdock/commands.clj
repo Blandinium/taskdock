@@ -141,7 +141,9 @@
     (u/fail! u/exit-error (str "bad field name: " n)))
   (when (re-find #"[\r\n]" (str v))
     (u/fail! u/exit-error "a field value is one line"))
-  (when-let [allowed (:values (field-def ws n))]
+  (doseq [allowed [(when (= "priority" (str/lower-case n)) (keys deps/priority-rank))
+                   (:values (field-def ws n))]
+          :when allowed]
     (when-not (some #(= (str/lower-case %) (str/lower-case (str/trim v))) allowed)
       (u/fail! u/exit-error (str n " must be one of: " (str/join ", " allowed))))))
 
@@ -618,7 +620,7 @@
                     (:timeout r) (not-locked id r (str "\nthe claim stays: run taskdock start " id " --wait --timeout ..."))
                     :else (not-locked id r (str "\ngave " id " back"))))))))
         (let [fl (filters ws opts)
-              cands (filter #(and (deps/ready? % lk) (not (deps/skip-reason % fl (versions-cfg ws)))) items)]
+              cands (remove #(deps/skip-reason % fl (versions-cfg ws)) (deps/ready-items items lk))]
           ;; Another session may claim a candidate between our read and our rename; that is
           ;; exit 3 from transition!, and we try the next one. With --start, a candidate whose
           ;; resources are held is given back, and we try the next one too.
@@ -1134,8 +1136,7 @@
         cands (for [{:keys [ws items lookup]} (scope ctx)
                     :let [_ (cycle-warnings! items lookup)
                           fl (filters ws opts)]
-                    it items
-                    :when (deps/ready? it lookup)]
+                    it (deps/ready-items items lookup)]
                 [it lookup (deps/skip-reason it fl (versions-cfg ws))])
         picked (loop [[[it lk why :as c] & more] cands acc []]
                  (if (or (nil? c) (>= (count acc) n))

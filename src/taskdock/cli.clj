@@ -236,7 +236,7 @@
                     :prompt-file (s "file with the prompt, or - for stdin")
                     :include (many "append blocks/<name>.md to the prompt, comma list; repeatable")})}
      {:cmd ["claim"] :max-args 1 :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
-      :desc "claim the first ready item or name an open ID; prints its path" :run cmd/claim :id-arg true
+      :desc "claim the first ready item by priority then ID, or name an open ID. Prints its path" :run cmd/claim :id-arg true
       :spec (merge filter-spec wait-spec
                    {:start (b "also lock its resources (start) in the same call")
                     :why (s "why, for the lock bodies")})}
@@ -297,7 +297,8 @@
              :mr (many "merge request refs, comma list, checked on the server unless -q; repeatable")
              :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
              :related (many "any text, one entry per flag, no double quote; repeatable")}}
-     {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE" :desc "set an extra field"
+     {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE"
+      :desc "set an extra field. For priority use high, normal (default) or low"
       :run cmd/set-field :id-arg true :spec {}}
      {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove an extra field"
       :run cmd/unset-field :id-arg true :spec {}}
@@ -311,7 +312,7 @@
       :desc "one line per item" :run cmd/list-items
       :spec (merge filter-spec {:state (many "only these states, comma list; repeatable") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
      {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
-      :desc "the next N ready items, without claiming" :run cmd/next-items
+      :desc "the next N ready items in claim order, without claiming" :run cmd/next-items
       :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
      {:cmd ["refs"] :max-args 1 :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
      {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by target version or project line, with the items that cover them"

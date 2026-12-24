@@ -388,6 +388,33 @@
       (is (str/ends-with? (:out (run-cli "claim" "--root" root "--by" "s-1")) "T1.md"))
       (is (= 2 (:exit (run-cli "claim" "--root" root "--by" "s-1"))) "nothing ready"))))
 
+(deftest stored-priority
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          low (add! root "later")
+          plain (add! root "ticket")
+          waiting (add! root "waiting" "--waits-on" low "--field" "priority=high")
+          normal (add! root "another ticket")
+          first-review (add! root "review")
+          second-review (add! root "another review" "--field" "Priority=High")
+          order [first-review second-review plain normal low]
+          data #(json/parse-string (:out (apply run-cli "--root" root "--json" %&)) true)]
+      (doseq [[id priority] [[low "low"] [normal "normal"] [first-review "high"]]]
+        (is (zero? (:exit (run-cli "set" "--root" root id "priority" priority)))))
+      (testing "a bad value leaves the stored priority alone"
+        (let [r (run-cli "set" "--root" root low "Priority" "urgent")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "high, normal, low"))))
+      (is (= order (mapv :id (data "next" "-n" 10))))
+      (is (= order (mapv :id (:ready (data "status")))))
+      (is (= [waiting] (mapv :id (:waiting (data "status")))))
+      (is (= [second-review] (mapv :id (data "next" "--where" "priority=high" "--skip" first-review))))
+      (is (= first-review (:id (data "claim" "--by" "alice-1"))))
+      (is (= second-review (:id (data "claim" "--by" "alice-2"))))
+      (is (= plain (:id (data "claim" "--by" "alice-3"))))
+      (is (zero? (:exit (run-cli "unset" "--root" root low "priority"))))
+      (is (= [low normal] (mapv :id (data "next" "-n" 2)))))))
+
 (deftest status-sections
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})

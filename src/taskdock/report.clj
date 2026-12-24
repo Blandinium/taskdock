@@ -147,7 +147,7 @@
      :ready (mapv (fn [it] {:id (:id it) :workspace (:workspace it) :title (:title it)
                             :needs (json-field it "Needs from the user" (:needs it))
                             :resources (:resources it)})
-                  (filter #(deps/ready? % lookup) items))
+                  (deps/ready-items items lookup))
      :waiting (vec (keep (fn [it]
                            (when (#{:open :blocked} (:state it))
                              (let [unmet (waits it)]

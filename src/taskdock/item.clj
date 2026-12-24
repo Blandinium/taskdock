@@ -27,7 +27,7 @@
 
 (def ^:private reserved (set (map str/lower-case (concat builtin-fields managed-fields))))
 
-;; Any other field is an "extra" field: kept, shown, filterable with --where, never interpreted.
+;; Extra fields are kept, shown and filterable with --where. Priority also sets claim order.
 (defn reserved-field? [name] (contains? reserved (str/lower-case (str/trim (str name)))))
 
 ;; `- **Name:** value`. The name is matched lazily so a value may contain `:**`.

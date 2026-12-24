@@ -20,6 +20,15 @@
     (is (deps/ready? (l "T6") l) "an item never waits on itself")
     (is (not (deps/ready? (l "T7") l)) "only open items are ready")))
 
+(deftest priority-and-numeric-id-order
+  (let [items [{:id "T10" :state :open :extra [["priority" "high"]]}
+               {:id "T2" :state :open :extra [["Priority" "custom"]]}
+               {:id "T9" :state :open :extra [["Priority" "HIGH"]]}
+               {:id "T1" :state :open :extra [["priority" "low"]]}
+               {:id "T3" :state :open}]]
+    (is (= ["T9" "T10" "T2" "T3" "T1"]
+           (mapv :id (deps/ready-items items (lookup items)))))))
+
 (deftest waits-follow-moves
   (let [items [{:id "T1" :state :dropped :moved-to "OPS4"}
                {:id "OPS4" :state :open}
