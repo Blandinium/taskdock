@@ -36,7 +36,9 @@
       (u/fail! u/exit-error (str id " must be in progress and claimed by " by)))
     it))
 
-(defn- item-grants [it]
+(defn item-grants
+  "The gates explicitly recorded on this item, excluding words in approval notes."
+  [it]
   ;; Each entry starts with gate names, followed by its dated note. Words in the note
   ;; are approval context, so they do not count as additional gates.
   (let [entry #"\G\s*(?:;\s*)?([\w:, -]+) \(\d{4}-\d{2}-\d{2}(?:: .*?)?\)(?=;|$)"]

@@ -9,6 +9,7 @@
             [clojure.string :as str]
             [taskdock.admin :as admin]
             [taskdock.agents :as agents]
+            [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.read :as mr-read]
@@ -47,6 +48,14 @@
 (def wait-spec
   {:wait (b "if a resource is held, block until you have it")
    :timeout (s "with --wait: give up after 90, 90s, 30m or 2h (exit 2)")})
+
+(def batch-spec
+  {:items (many "ordered ids or ranges, comma lists or repeated (T1,T3-T5)")
+   :where (:where filter-spec)
+   :branch (s "required current Git branch in the checkout")
+   :grant (many "required: commit or commit,push (push to origin after verification)")
+   :no-mr (b "never open a merge request (already the default)")
+   :reasoning (s "Codex reasoning effort: low, medium, high or xhigh")})
 
 (def ticket-draft-spec {:item (s "item whose grants the draft checks")})
 
@@ -377,6 +386,18 @@
       :run admin/import-root :spec {}}
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
+     {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
+      :usage "agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]"
+      :desc "preview a sequential batch without claiming, launching or pushing" :run batch/draft :spec batch-spec}
+     {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
+      :usage "agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]"
+      :desc "run one fresh Codex session per item on the current branch" :run batch/start :spec batch-spec}
+     {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
+      :desc "show local batches for this workspace" :run batch/runs :spec {}}
+     {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents" :usage "agent resume RUN"
+      :desc "continue a stopped batch from its saved progress" :run batch/resume :spec {}}
+     {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"
+      :desc "request a pause before the next item" :run batch/stop :spec {}}
      {:cmd ["agent" "spawn"] :max-args 1 :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
       :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
       :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])))

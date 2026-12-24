@@ -90,7 +90,7 @@
    (doseq [c (deps/cycles items lookup)]
      (u/warn! (deps/cycle-warning c)))))
 
-(defn- id-list
+(defn id-list
   "Ids from a flag that is repeatable and takes comma lists and ranges, such as
   `--waits-on T1-T3 --waits-on T7`. Exit 1 on anything that is not an id."
   [ws vals]

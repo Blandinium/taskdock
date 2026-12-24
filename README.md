@@ -1796,6 +1796,64 @@ Lines for that agent's global instructions.
 taskdock agent docs AGENT
 ```
 
+#### `agent run draft`
+
+Preview a sequential batch without claiming, launching or pushing.
+
+```text
+taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
+```
+
+| Flag | What it does |
+|---|---|
+| `--branch` | required current Git branch in the checkout |
+| `--grant` | required: commit or commit,push (push to origin after verification) |
+| `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5) |
+| `--no-mr` | never open a merge request (already the default) |
+| `--reasoning` | Codex reasoning effort: low, medium, high or xhigh |
+| `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
+
+#### `agent run`
+
+Run one fresh Codex session per item on the current branch.
+
+```text
+taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
+```
+
+| Flag | What it does |
+|---|---|
+| `--branch` | required current Git branch in the checkout |
+| `--grant` | required: commit or commit,push (push to origin after verification) |
+| `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5) |
+| `--no-mr` | never open a merge request (already the default) |
+| `--reasoning` | Codex reasoning effort: low, medium, high or xhigh |
+| `--where` | keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable |
+
+#### `agent runs`
+
+Show local batches for this workspace.
+
+```text
+taskdock agent runs
+```
+
+#### `agent resume`
+
+Continue a stopped batch from its saved progress.
+
+```text
+taskdock agent resume RUN
+```
+
+#### `agent stop`
+
+Request a pause before the next item.
+
+```text
+taskdock agent stop RUN
+```
+
 #### `agent spawn`
 
 Start N agent sessions (tmux windows or Windows Terminal tabs).
@@ -2572,6 +2630,48 @@ foreground wait with `--timeout`.
 Windows Terminal tabs), each told to read the workspace `AGENTS.md` and pick up the next item.
 It runs the agent's `:cmd` from the config as it is, and never adds flags that skip the agent's
 permission prompts.
+
+### Run a batch on one branch
+
+From a clean Git checkout on the intended branch, preview the exact order. Use the same
+arguments without `draft` to start the foreground runner.
+
+```sh
+taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
+taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
+```
+
+Give an ordered list of open IDs or use `--where Batch=search` to select open items in ID
+order. A range includes every ID between its endpoints. Resolve outstanding questions first.
+Each unfinished dependency must come earlier in the selection. The runner saves the order
+locally without changing dependencies. Give each item the checkout's shared resource so
+other sessions respect its lock. Future items stay open until their turn.
+
+Each item gets a fresh `codex exec --approve-for-me` process using Codex from PATH and its
+configured model. This needs a Codex CLI with automatic approval review. Taskdock tells the
+worker to ask no questions, run checks, commit scoped work and leave pushes and item state
+to the runner. No merge requests are requested or opened by the runner. These instructions
+are cooperative, not a sandbox. Review the items and your Codex permissions before starting.
+
+The runner claims the item, waits for its resources, records exactly the requested gates and
+checks the worker's final HEAD against a clean checkout. Codex reports test results itself.
+With `--grant commit`, all commits stay local. With `--grant commit,push`, the runner pushes
+the branch to origin and verifies its head before marking each item done. A new remote
+branch includes **all** local commits on that branch. An existing remote branch must match
+the local head at the start. The runner never force-pushes.
+
+```sh
+taskdock agent runs
+taskdock agent stop RUN
+taskdock agent resume RUN
+```
+
+Use the run ID printed at startup. Stop takes effect between items, including after any
+current lock wait and worker finish. Resume uses the saved checkout, selection and grants
+on the same machine and workspace. A failed worker leaves the item claimed and its locks
+held for inspection. Check that the worker has exited and resolve any dirty tree or head
+mismatch before resuming. After a verified result, a failed push can be retried without
+repeating the worker. Progress goes to stderr, with the final result on stdout.
 
 ## Safety
 
