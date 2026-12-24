@@ -287,7 +287,7 @@
             (is (zero? @calls))
             (git "--git-dir" remote "update-ref" "-d" ref)
             ;; Even a fast-forward from the checkpoint can contain unrelated work.
-            (is (str/includes? (:err (resume)) "worker did not confirm"))
+            (is (str/includes? (:err (resume)) "BLOCKED: unrelated change"))
             (is (= 1 @calls))
             (is (empty? (git "ls-remote" "origin" ref)))
             (git "reset" "-q" "--hard" sha)
@@ -485,6 +485,7 @@
           message "Work on this item only.\nNo questions."]
       (with-redefs [p/process
                     (fn [opts & args]
+                      (is (= :discard (:err opts)))
                       (is (= ["codex" "exec" "--approve-for-me" "-c" "model_reasoning_effort=\"high\"" "-o"]
                              (take 6 args)))
                       (is (= "-" (last args)))
@@ -555,6 +556,42 @@
             (is (str/includes? message expected) message)
             (is (not (str/includes? message "private")))))))))
 
+(deftest worker-stop-reasons
+  (when (fs/which "git")
+    (doseq [[answer expected]
+            [["BLOCKED tests failed" "BLOCKED: tests failed"]
+             ["BLOCKED tests failed token=private" "BLOCKED: other blocker"]
+             ["READY private" "malformed worker reply"]
+             [(str "READY " (apply str (repeat 40 "0")) " private") "verification failed"]
+             [nil "opencode run failed with exit 1: provider.auth"]]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              remote (tu/temp-dir)
+              calls (atom 0)
+              reply (fn [_]
+                      (swap! calls inc)
+                      [(str (step "first" "private transcript" "tool-calls") "\n"
+                            (if answer (step "last" answer "stop")
+                                (json/generate-string {:type "error" :error {:type "provider.auth"
+                                                                             :message "private"}})))
+                       (if answer 0 1)])]
+          (git "init" "--bare" "-q" remote)
+          (git "remote" "add" "origin" remote)
+          (with-redefs [p/process (fake-opencode reply)]
+            (let [r (start root "opencode" "--grant" "commit,push")
+                  {:keys [id failure status index]} (latest root)
+                  state (slurp (str (fs/path (config/state-dir) "runs" (str id ".edn"))))
+                  listing (:out (command root "runs"))]
+              (is (= [1 "failed" 0 1] [(:exit r) status index @calls]))
+              (is (str/includes? (:err r) (str "T1: " failure)))
+              (is (str/includes? listing (str "T1  " failure)))
+              (is (str/includes? failure expected))
+              (is (str/includes? failure (str "agent resume " id)))
+              (is (not (str/includes? (str r state listing) "private")))
+              (is (empty? (git "ls-remote" "origin")))
+              (is (fs/exists? (fs/path root "in-progress" "T1.md")))
+              (is (fs/exists? (fs/path root "open" "T2.md"))))))))))
+
 (deftest opencode-failure-resume
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -574,6 +611,7 @@
             (let [r (command root "resume" id)]
               (is (zero? (:exit r)) r))
             (is (= "done" (:status (latest root))))
+            (is (nil? (:failure (latest root))))
             (is (= 3 (count @calls)))
             (is (every? #(str/starts-with? % (str "Handle only T1 as " by)) (take 2 @calls)))
             (is (str/starts-with? (last @calls) "Handle only T2 as opencode-"))))))))

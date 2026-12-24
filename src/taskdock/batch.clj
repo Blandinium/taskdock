@@ -138,9 +138,10 @@
               (str "unknown run in this workspace: " id))
       batch)))
 
-(defn- describe-run [{:keys [id status branch index items]}]
+(defn- describe-run [{:keys [id status branch index items failure]}]
   (str id "  " (name status) "  " index "/" (count items) "  " branch
-       (when-let [current (get items index)] (str "  " current))))
+       (when-let [current (get items index)] (str "  " current))
+       (when failure (str "  " failure))))
 
 (defn runs
   "Show local runs, restricted to this workspace."
@@ -162,6 +163,11 @@
     (fsx/create-exclusive! (path id ".stop") "")
     {:text (str id "  pause requested") :data {:id id :stop true}}))
 
+;; A free-form explanation can contain credentials even on a single short line.
+(def ^:private blockers
+  ["tests failed" "build failed" "service unavailable" "missing dependency"
+   "access denied" "needs a decision" "unrelated change" "cannot verify"])
+
 (defn- prompt [{:keys [workspace branch by head]} it current-head]
   (str "Handle only " (:id it) " as " by ". Read " (fs/path workspace "AGENTS.md")
        " and RULES.md if present, plus the repository instructions.\n"
@@ -170,7 +176,8 @@
        "Only local scoped commits are authorized for you. No other remote writes. "
        "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
        "On success reply on one line READY <full HEAD SHA> <summary and verification>. "
-       "If blocked reply BLOCKED <reason>. Never include credentials.\n"
+       "If blocked reply BLOCKED <reason>. Choose one exact reason: "
+       (str/join ", " blockers) ". Never include credentials.\n"
        (when (not= head current-head)
          (str "Review every commit and diff in " head ".." current-head " against this item. "
               "Reply BLOCKED if any change is unrelated or you cannot verify it. "
@@ -217,6 +224,29 @@
       (check-ready! claimed)
       claimed)))
 
+(defn- stop-worker! [reason recovery]
+  (u/fail! u/exit-error reason {::failure (str reason ". " recovery)}))
+
+(defn- worker-result [batch prompt before]
+  (let [answer (try (worker/run batch prompt)
+                    (catch Exception e
+                      (stop-worker! (str "worker process failed: "
+                                         (or (::worker/failure (ex-data e)) "worker crashed or could not start"))
+                                    "Check the worker CLI and its access")))
+        [_ sha summary] (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer ""))]
+    (when-let [[_ reason] (re-matches #"BLOCKED (.+)" (or answer ""))]
+      (stop-worker! (str "BLOCKED: " (or (some #{reason} blockers) "other blocker"))
+                    "Review the item and resolve the blocker"))
+    (when (str/blank? summary)
+      (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
+    (try
+      (check! (= sha (head batch)) "reported SHA differs from HEAD")
+      (check! (descends? (:repo batch) before sha) "worker rewrote earlier commits")
+      (catch Exception e
+        (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
+                      "Inspect the branch, commits and working tree")))
+    {:sha sha :summary summary}))
+
 (defn- work! [{:keys [repo upstream] :as batch} it]
   (let [before (head batch)]
     ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
@@ -230,12 +260,9 @@
           _ (check! (or (= upstream current) (= current before (get-in batch [:ready :sha])))
                     "remote branch changed since checkpoint")
           batch (save! (-> batch (dissoc :ready) (assoc :attempted true :upstream current)))
-          answer (worker/run batch (prompt batch it before))
-          [_ sha summary] (re-matches #"READY ([a-f0-9]{40,64}) (.+)" answer)]
-      (check! (and sha (= sha (head batch))) "worker did not confirm a clean, verified HEAD")
-      (check! (descends? repo before sha) "worker rewrote earlier commits")
+          result (worker-result batch (prompt batch it before) before)]
       ;; On retry we can distinguish an interrupted push from an unfinished worker.
-      (save! (assoc batch :ready {:sha sha :summary summary :item-digest (item-digest it)})))))
+      (save! (assoc batch :ready (assoc result :item-digest (item-digest it)))))))
 
 (defn- publish! [{:keys [repo branch push upstream ready] :as batch}]
   (let [sha (:sha ready)]
@@ -321,7 +348,7 @@
       (check-gates! (:ws ctx) (:push batch))
       (fsx/delete! (path id ".stop"))
       (try
-        (loop [b (save! (assoc batch :status :running :pid (u/pid)))]
+        (loop [b (save! (assoc (dissoc batch :failure) :status :running :pid (u/pid)))]
           (let [status (cond (= (:index b) (count (:items b))) :done
                              (fs/exists? (path id ".stop")) :paused)]
             (if status
@@ -331,9 +358,15 @@
                 (u/warn! (describe-run current) (:by current))
                 (recur (step! ctx current))))))
         (catch Exception e
-          (save! (assoc (load-run ctx) :status :failed))
-          (u/warn! "Stopped. Inspect before agent resume" id)
-          (throw e))))))
+          (let [failed (assoc (load-run ctx) :status :failed)]
+            (if-let [reason (::failure (ex-data e))]
+              (let [failure (str reason ", then run taskdock agent resume " id)]
+                (save! (assoc failed :failure failure))
+                (u/fail! u/exit-error (str (get (:items failed) (:index failed)) ": " failure)))
+              (do
+                (save! failed)
+                (u/warn! "Stopped. Inspect before agent resume" id)
+                (throw e)))))))))
 
 (defn start
   "Record an ordered batch and execute it in the foreground."

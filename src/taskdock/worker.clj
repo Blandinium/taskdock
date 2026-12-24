@@ -19,15 +19,19 @@
                  (u/fail! u/exit-error "--reasoning is only supported for codex"))
     (u/fail! u/exit-error "agent run supports codex and opencode")))
 
+(defn- failure! [message]
+  ;; Only runner-generated messages may cross the process boundary into run state.
+  (u/fail! u/exit-error message {::failure message}))
+
 (defn- codex [{:keys [repo reasoning]} prompt]
   (let [out (fs/create-temp-file)]
     (try
       (let [args (concat ["codex" "exec" "--approve-for-me"]
                          (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                          ["-o" (str out) "-"])
-            r @(apply p/process {:dir repo :in prompt :out :discard :err :inherit
+            r @(apply p/process {:dir repo :in prompt :out :discard :err :discard
                                  :shutdown p/destroy-tree} args)]
-        (when-not (zero? (:exit r)) (u/fail! u/exit-error "codex exec failed"))
+        (when-not (zero? (:exit r)) (failure! (str "codex exec failed with exit " (:exit r))))
         (str/trim (fsx/read-text out)))
       (finally (fsx/delete! out)))))
 
@@ -73,9 +77,9 @@
         failure (or (:failure result)
                     (when (and (zero? exit) (str/blank? (:answer result))) "missing final answer"))]
     (when (or failure (not (zero? exit)))
-      (u/fail! u/exit-error (str "opencode run failed"
-                                 (when-not (zero? exit) (str " with exit " exit))
-                                 (when failure (str ": " failure)))))
+      (failure! (str "opencode run failed"
+                     (when-not (zero? exit) (str " with exit " exit))
+                     (when failure (str ": " failure)))))
     (str/trim (:answer result))))
 
 (defn run
