@@ -88,12 +88,12 @@
          (take end)
          (keep-indexed (fn [i l]
                          (when-let [[_ n v] (re-matches field-re l)]
-                           ;; Only these two fields own the bullets below them (`add --needs`
-                           ;; and `--done` write them). Other fields are free text: a bullet
+                           ;; Only these two fields own the bullets below them (`add` and
+                           ;; `edit` write them). Other fields are free text: a bullet
                            ;; list after them may be part of a note a person wrote, and must
                            ;; not be taken into the field or removed with it.
                            (let [bullets (when (and (str/blank? v)
-                                                    (#{"needs from the user" "done when"} (str/lower-case n)))
+                                                    (#{"needs from the user" "done when"} (str/lower-case (str/trim n))))
                                            (mapv #(subs (strip-cr %) 4)
                                                  (take-while #(str/starts-with? % "  - ")
                                                              (subvec (:lines doc) (inc i) end))))]
@@ -128,18 +128,25 @@
   "One field line: `- **name:** value`."
   [name value] (str "- **" name ":** " value))
 
+(defn- field-lines
+  "A vector value becomes bullets. The caller supplies the line endings."
+  [name value]
+  (if (vector? value)
+    (cons (str "- **" name ":**") (map #(str "  - " %) value))
+    [(field-line name value)]))
+
 (defn set-field
-  "Replace a field's line (with its bullet lines, if any), or add it after `after` (default
-  Added), else after the last field."
+  "Replace a field and its bullets, or add it after `after` (default Added), else after the
+  last field. Pass a vector for a list of questions or checks."
   ([doc name value] (set-field doc name value nil))
   ([doc name value {:keys [after]}]
    (let [entries (field-entries doc)
          existing (first (filter #(same-name? (:name %) name) entries))
-         line (mk-line doc (field-line name value))]
+         replacement (mapv #(mk-line doc %) (field-lines name value))]
      (if existing
        ;; Replace in place: the field keeps its position.
        (update doc :lines (fn [lines]
-                            (vec (concat (subvec lines 0 (:idx existing)) [line]
+                            (vec (concat (subvec lines 0 (:idx existing)) replacement
                                          (subvec lines (:end existing))))))
        ;; A new field goes after `after` if present, else after Added, else after the last
        ;; field; with no fields at all, after the header and a blank line.
@@ -149,9 +156,9 @@
              lines (:lines doc)]
          (if anchor
            (let [i (:end anchor)]
-             (assoc doc :lines (vec (concat (subvec lines 0 i) [line] (subvec lines i)))))
+             (assoc doc :lines (vec (concat (subvec lines 0 i) replacement (subvec lines i)))))
            (let [i (inc (or (header-index doc) -1))]
-             (assoc doc :lines (vec (concat (subvec lines 0 i) [(mk-line doc "") line]
+             (assoc doc :lines (vec (concat (subvec lines 0 i) [(mk-line doc "")] replacement
                                             (subvec lines i)))))))))))
 
 (defn remove-field
@@ -256,9 +263,7 @@
   [{:keys [id title fields prompt]}]
   (str "### " id " - " title "\n"
        "\n"
-       (str/join "" (map (fn [[n v]] (if (vector? v)
-                                       (str "- **" n ":**\n" (str/join "" (map #(str "  - " % "\n") v)))
-                                       (str (field-line n v) "\n"))) fields))
+       (str/join "" (for [[n v] fields, line (field-lines n v)] (str line "\n")))
        "\n"
        "**Prompt:**\n"
        "\n"

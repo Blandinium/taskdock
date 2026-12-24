@@ -197,6 +197,68 @@
         (is (= [] (json/parse-string (:out (run-cli "list" "--root" root "--where" "Area=infra" "--json")))))
         (is (= 1 (count (json/parse-string (:out (run-cli "list" "--root" root "--where" "area=WEB" "--json"))))))))))
 
+(deftest set-names-the-command-for-item-lists
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "a")]
+      (doseq [[field hint] [["Resources" "taskdock resource ID --add"]
+                            ["done WHEN" "taskdock edit ID --done"]
+                            ["Needs from the user" "taskdock edit ID --needs"]]]
+        (let [r (run-cli "set" "--root" root id field "text")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) hint) (:err r)))))))
+
+(deftest resource-on-open-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2" "device-a" "device-b"]}}})
+          id (add! root "a" "--resources" "staging-1,staging-2" "--field" "Area=web")
+          path (:out (run-cli "path" "--root" root id))
+          original (slurp path)
+          change #(apply run-cli "resource" id "--root" root %&)]
+      (doseq [args [[] ["--add" " , "] ["--add" "device-a,unknown" "--remove" "staging-1"]]]
+        (is (= 1 (:exit (apply change args))) (str args))
+        (is (= original (slurp path))))
+      (let [r (change "--add" "Device-A,staging-1" "--add" "device-b,device-a"
+                      "--remove" "STAGING-2,device-b" "--remove" "old" "--json")]
+        (is (zero? (:exit r)) (:err r))
+        (is (= {:id id :path path :resources ["staging-1" "device-a"]}
+               (json/parse-string (:out r) true)))
+        (is (= (str/replace original "staging-1, staging-2" "staging-1, device-a") (slurp path))))
+      (is (= path (:out (change "--remove" "staging-1,device-a"))))
+      (is (= (str/replace original "staging-1, staging-2" "none") (slurp path)))
+      (is (zero? (:exit (run-cli "done" "--root" root id "--result" "ok"))))
+      (is (= 3 (:exit (change "--add" "device-b")))))))
+
+(deftest edit-questions-and-checks
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "a" "--needs" "Old question" "--done" "Old check" "--done" "Another")
+          path (:out (run-cli "path" "--root" root id))
+          edit #(apply run-cli "edit" id "--root" root %&)
+          show #(json/parse-string (:out (run-cli "show" id "--root" root "--json")) true)]
+      (is (zero? (:exit (run-cli "answer" id "--root" root "--by" "alice" "--text" "Keep this."))))
+      (let [before (str/replace (slurp path) "\n" "\r\n")]
+        (spit path before)
+        (doseq [flag ["--needs" "--done"]]
+          (is (= 1 (:exit (edit "--title" "Changed" flag "a\nb"))))
+          (is (= before (slurp path))))
+        (is (= path (:out (edit "--needs" " First, second? " "--needs" "Last?"))))
+        (is (= (str/replace before "user:** Old question" "user:**\r\n  - First, second?\r\n  - Last?")
+               (slurp path))))
+      (is (= path (:out (edit "--done" "Single, unsplit"))))
+      (is (= "Single, unsplit" (:done-when (show))))
+      (is (= ["First, second?" "Last?"] (:needs-from-user (show))))
+      (let [r (with-in-str "Updated" (edit "--prompt-file" "-" "--needs" "" "--done" "One, two" "--done" "Three"))]
+        (is (zero? (:exit r)) (:err r))
+        (is (nil? (:needs-from-user (show))))
+        (is (= ["One, two" "Three"] (:done-when (show))))
+        (is (str/includes? (slurp path) "> Updated\r\n\r\n**Answers:**"))
+        (is (str/ends-with? (slurp path) "Keep this.\r\n")))
+      (is (= path (:out (edit "--done" ""))))
+      (is (= "-" (:done-when (show))))
+      (is (zero? (:exit (run-cli "claim" id "--root" root "--by" "alice"))))
+      (is (= 3 (:exit (edit "--by" "alice" "--needs" "Again?")))))))
+
 (deftest edit-open-item
   (tu/with-isolated-config
     (let [root (tu/make-ws)

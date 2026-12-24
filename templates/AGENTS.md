@@ -260,6 +260,17 @@ path; its file name is the id (`.../open/{{prefix}}12.md` is `{{prefix}}12`), so
 `add --waits-on` can use it.
 {{fields}}
 
+## Changing items
+
+On an open item, `taskdock edit ITEM` replaces only the parts you give it. Repeat `--needs`
+for the full list of questions and `--done` for the full list of checks. Use `--needs ""` or
+`--done ""` to clear a list.
+
+On an open item or one you have claimed, use `taskdock resource ITEM --add R --remove R`
+to change the resources. Stop any lock wait or let it time out first. If the item holds
+locks, release them first when safe. Changing the list gives up the old queue place.
+Run `taskdock start ITEM --wait` on the claimed item to take the new set of locks.
+
 ## Code work
 
 {{done-at}}
@@ -298,6 +309,8 @@ taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T 
 taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID      taskdock release ID
 taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
 taskdock show ID    taskdock path ID    taskdock set ID NAME VALUE    taskdock unset ID NAME
+taskdock edit ID [--title T] [--prompt-file F] [--needs T]... [--done T]...
+taskdock resource ID [--add R]... [--remove R]...
 taskdock depend ID --on IDS | --off IDS
 taskdock link ID [--ticket REF]... [--mr REF]... [--related-item ID]... [--related TEXT]...
 taskdock move draft ID --to WORKSPACE    taskdock move ID --to WORKSPACE

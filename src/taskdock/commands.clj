@@ -130,7 +130,13 @@
   syntax, a one-line value, and one of the defined :values if there are any."
   [ws n v]
   (when (item/reserved-field? n)
-    (u/fail! u/exit-error (str "\"" n "\" is a built-in field; use the command for it")))
+    (let [command (case (str/lower-case (str/trim n))
+                    "resources" "resource ID --add R or --remove R"
+                    "needs from the user" "edit ID --needs T"
+                    "done when" "edit ID --done T"
+                    nil)]
+      (u/fail! u/exit-error (str "\"" n "\" is a built-in field"
+                                 (when command (str ". Use taskdock " command))))))
   (when-not (re-matches #"[^\r\n:*]+" n)
     (u/fail! u/exit-error (str "bad field name: " n)))
   (when (re-find #"[\r\n]" (str v))
@@ -190,16 +196,17 @@
       (u/fail! u/exit-error (str "--" (name k) " values are one line each; repeat the flag for more")))
     values))
 
-(defn- add-field-value
-  "The value `add` writes for a repeatable field (--needs, --done), from one-line-values!:
-  fallback when no value is given, the value itself for one, a vector for several, which
-  item/new-item-text writes as bullets under the field."
-  [entries fallback]
-  (let [entries (vec entries)]
+(defn- list-field-value!
+  "For add and edit, write the default for an empty list, one value inline or several as bullets."
+  [opts k]
+  (let [entries (vec (one-line-values! opts k))]
     (case (count entries)
-      0 fallback
+      0 (case k :needs "None known" :done "-")
       1 (first entries)
-      (vec entries))))
+      entries)))
+
+(defn- render-resources [names]
+  (if (seq names) (str/join ", " names) "none"))
 
 (defn- check-refs-exist!
   "With a ticket system or git host configured (and without -q), ask it about each new ref:
@@ -291,8 +298,8 @@
         prompt (read-prompt opts ws)
         ;; Related: every check runs before the id is taken, as `link` runs them.
         related (related-entries! ctx ws lk opts)
-        needs (one-line-values! opts :needs)
-        done (one-line-values! opts :done)
+        needs (list-field-value! opts :needs)
+        done (list-field-value! opts :done)
         ;; Only now take the id: every check above has passed.
         id (files/new-id! ws)
         text (item/new-item-text
@@ -300,9 +307,9 @@
                :fields (concat [["Added" (u/date-str)]
                                 ["Related" (or (not-empty (item/render-related related)) "-")]
                                 ["Waits on" (ids/render-list waits)]
-                                ["Resources" (if (seq resources) (str/join ", " resources) "none")]
-                                ["Needs from the user" (add-field-value needs "None known")]
-                                ["Done when" (add-field-value done "-")]]
+                                ["Resources" (render-resources resources)]
+                                ["Needs from the user" needs]
+                                ["Done when" done]]
                                extra)})
         it (files/create-item! ws id text)]
     ;; --blocks: add the new id to each blocked item's `Waits on`, after the new file exists,
@@ -394,12 +401,19 @@
         (throw e)))))
 
 (defn- set-phase!
-  "Write a phase on an in-progress item. A fresh claim waits out stale claim attempts."
+  "Write a phase on an in-progress item. A start waits out competing writes and checks
+  under the item write lock that it still has the same claim and resource list."
   ([ws id phase note] (set-phase! ws id phase note nil))
   ([ws id phase note claim]
    (files/rewrite! ws id {:states #{:in-progress} :verb (str "set phase " phase)
                           :write-wait-ms (when claim 5000)
-                          :check (when claim (partial check-claim! claim))
+                          :check (when claim
+                                   (fn [current]
+                                     (check-claim! claim current)
+                                     ;; A resource edit can win the race before start queues
+                                     ;; or takes its locks. Never report success with the old set.
+                                     (when (not= (:resources claim) (:resources current))
+                                       (u/fail! u/exit-conflict (str id " resources changed. Run taskdock start " id " again")))))
                           :update #(item/set-field % "Phase" (files/phase-value phase note) {:after "Claimed"})})))
 
 (defn fair? [ws] (= :fifo (get-in ws [:config :fairness])))
@@ -464,10 +478,12 @@
                       {:wait wait :timeout-ms timeout-ms :fair fair :since-ms since
                        :on-wait (fn [r]
                                   (reset! waited? true)
+                                  ;; A start checks the claim and resources here. A stale
+                                  ;; attempt must not save a queue place for the new set.
+                                  (when on-wait (on-wait r))
                                   (when (and wait fair (not stored))
                                     (session/set-queue-since! by key since))
-                                  (wait-printer r)
-                                  (when on-wait (on-wait r)))})]
+                                  (wait-printer r))})]
     ;; Only now that we hold the locks: before, a repo could show the last holder's work.
     (when (:ok r)
       (repos/snapshot! (:locks-dir ws) (repo-dirs-or-none ws) (:taken r) (:take body)))
@@ -491,7 +507,7 @@
   - Holding some but not all: with --wait that would hold some while waiting for others, the
     one thing that can deadlock; refuse (exit 1). Without --wait, take the rest.
   - While waiting: phase waiting-locks, the note names what it waits for."
-  [ws it by {:keys [wait timeout-ms why claim]}]
+  [ws it by {:keys [wait timeout-ms why]}]
   (let [id (:id it)
         names (config/check-resources! ws (:resources it))
         held (mine ws by)
@@ -501,7 +517,7 @@
                (str "you hold " (str/join ", " (filter held names)) " but not " (str/join ", " missing)
                     ": release them (taskdock lock release NAMES) and start again, so you never hold some while you wait")))
     (if (empty? missing)
-      {:ok true :taken [] :item (set-phase! ws id "working" nil claim)}
+      {:ok true :taken [] :item (set-phase! ws id "working" nil it)}
       (let [;; Names this acquisition, so the cleanup below never deletes a lock that the
             ;; same session took again for the same item after this item was released.
             take-id (str (random-uuid))
@@ -509,11 +525,11 @@
                            {:holder by :item id :workspace (:name ws) :why (or why (:title it))
                             :take take-id}
                            {:wait wait :timeout-ms timeout-ms :key (wait-key ws id nil)
-                            :on-wait (fn [r] (set-phase! ws id "waiting-locks" (str "waits for " (lock/wait-line r)) claim))})]
+                            :on-wait (fn [r] (set-phase! ws id "waiting-locks" (str "waits for " (lock/wait-line r)) it))})]
         (if (:ok r)
           ;; The item may have been released or blocked by the user while we waited. Then the
           ;; locks are for nothing: give them back before reporting the conflict.
-          (try (assoc r :item (set-phase! ws id "working" nil claim))
+          (try (assoc r :item (set-phase! ws id "working" nil it))
                (catch Exception e
                  (lock/release-taken! (:locks-dir ws) (:taken r) take-id)
                  (throw e)))
@@ -523,7 +539,7 @@
   "Start a fresh claim, undoing it on errors or unavailable resources. A timeout keeps it."
   [ws it by opts]
   (let [r (try
-            (start-item! ws it by (assoc opts :claim it))
+            (start-item! ws it by opts)
             (catch Exception e
               (try
                 (give-back! ws it)
@@ -916,6 +932,55 @@
     ;; Like every command that changes an item, print its path; --json keeps the new value.
     {:text (:path it) :data {:id id :waits-on (:waits it) :value v :path (:path it)}}))
 
+(defn- prepare-resource-change!
+  "Refuse a live wait or held locks. Forget a timed-out wait's place for the old set."
+  [ws {:keys [id claimed-by]}]
+  (let [dir (locks-dir ws)]
+    ;; Check the queue first. A successful waiter takes its locks before leaving the queue.
+    (when (some #(and (= id (:item %))
+                      (or (nil? (:workspace %)) (= (:name ws) (:workspace %)))
+                      (not (queue/stale? %)))
+                (queue/entries dir))
+      (u/fail! u/exit-conflict (str id " is queued for locks. Stop the wait or let it time out first.")))
+    (when-let [locks (seq (lock/item-locks dir (:name ws) id))]
+      (u/fail! u/exit-conflict (str id " holds locks. Release them first with taskdock lock release "
+                                    (str/join "," (map :name locks)))))
+    ;; Never use an unchecked name from a hand-edited item as a session file name.
+    (when (and claimed-by (re-matches u/by-pattern claimed-by))
+      (session/clear-queue-since! claimed-by (wait-key ws id nil)))))
+
+(defn resource
+  "Change the resources for the next start of an open or claimed item. As with depend,
+  removals may name stale entries and take precedence over additions."
+  [ctx]
+  (let [ws (ws! ctx)
+        id (canon! ws (arg! ctx 0 "ID"))
+        {:keys [opts]} ctx
+        additions (remove u/no-value? (u/split-lists (:add opts)))
+        removals (set (map str/lower-case (u/split-lists (:remove opts))))
+        _ (when (and (empty? additions) (empty? removals))
+            (u/fail! u/exit-error "give --add R or --remove R"))
+        checked (when (seq additions) (mapv lock/check-name! (config/check-resources! ws additions)))
+        revised #(remove removals (distinct (concat % checked)))
+        it (files/rewrite!
+            ws id
+            {:states #{:open :in-progress} :verb "change resources for"
+             :check (fn [it]
+                      (when (= :in-progress (:state it))
+                        (files/check-holder! ws it (by! ctx)))
+                      (when (not= (:resources it) (revised (:resources it)))
+                        (prepare-resource-change! ws it)))
+             :update (fn [doc]
+                       (let [cur (files/split-names (item/field doc "Resources"))
+                             names (revised cur)]
+                         (if (= cur names)
+                           doc
+                           (cond-> (item/set-field doc "Resources" (render-resources names) {:after "Waits on"})
+                             ;; A previous start's phase describes the old set of locks.
+                             (#{"waiting-locks" "working"} (:phase (report/phase-info (item/field doc "Phase"))))
+                             (item/remove-field "Phase")))))})]
+    {:text (:path it) :data {:id id :resources (:resources it) :path (:path it)}}))
+
 (defn add-related!
   "Append already checked entries to an item's Related field in one atomic rewrite. The current
   value is kept as it is. An entry equal to a whole entry already in it is skipped
@@ -958,14 +1023,16 @@
        :data {:id id :related (item/related-entries (item/field (:doc it) "Related")) :path (:path it)}})))
 
 (defn edit
-  "Replace an open item's title, its prompt, or both, without changing its fields."
+  "Replace the supplied parts of an open item. Each list replaces all its previous entries."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         {:keys [opts]} ctx
-        _ (when-not (or (contains? opts :title) (contains? opts :prompt-file))
-            (u/fail! u/exit-error "give --title, --prompt-file or both"))
+        _ (when-not (some opts [:title :prompt-file :needs :done])
+            (u/fail! u/exit-error "give --title, --prompt-file, --needs or --done"))
         title (when (contains? opts :title) (read-title! ctx))
+        needs (when (:needs opts) (list-field-value! opts :needs))
+        done (when (:done opts) (list-field-value! opts :done))
         prompt-file (when (contains? opts :prompt-file) (opt! ctx :prompt-file))]
     ;; Refuse closed or claimed items before potentially blocking on stdin. The store
     ;; rechecks the state when writing, as the item can be claimed while we read.
@@ -980,7 +1047,9 @@
                                   (u/fail! u/exit-manual (str id " has no item header: fix it by hand")))
                                 (cond-> doc
                                   title (item/replace-title title)
-                                  prompt (item/replace-prompt prompt))))
+                                  prompt (item/replace-prompt prompt)
+                                  needs (item/set-field "Needs from the user" needs {:after "Resources"})
+                                  done (item/set-field "Done when" done {:after "Needs from the user"}))))
             it (files/rewrite! ws id {:states #{:open} :verb "edit" :update replace-content})]
         {:text (:path it) :data {:id id :path (:path it)}}))))
 

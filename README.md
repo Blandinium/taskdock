@@ -453,8 +453,13 @@ agent's questions at the end, as a dated `**Answers:**` block, so the next sessi
 item reads them. You may edit an item's text by hand, but never move, rename or create item files
 by hand.
 
-On `add`, repeat `--needs` for each question and `--done` for each check: one value stays on
-the field line, several become indented bullets. Four repeatable flags fill the `Related` line,
+On `add` and `edit`, repeat `--needs` for each question and `--done` for each check. One value
+stays on the field line, several become indented bullets. Commas stay in the text. On an open
+item, `edit` replaces each list you supply and keeps the others. For example,
+`taskdock edit T1 --done "Tests pass" --done "Docs match" --needs ""` replaces the checks
+and clears the questions.
+
+Four repeatable flags fill the `Related` line,
 in this order and without duplicates: `--ticket REF`, `--mr REF`, `--related-item ID` and
 `--related TEXT`. The first three also take comma lists (`--ticket PROJ-1,PROJ-2`); `--related`
 is one entry per flag. `link` takes the same flags, with the same checks.
@@ -516,6 +521,12 @@ A resource is anything that only one session should use at a time: a test server
 clone, a device, an account. You list them in `:resources` (names, git repos under a folder, or
 a pattern), and an item names the ones it needs in its `Resources` line. An unknown name is an
 error, which catches typos. Names ignore case.
+
+Use `taskdock resource T1 --remove staging-1 --add staging-2` to change the list on an open
+item or one you have claimed. You can remove a name even if it has left the config.
+If the item is queued, stop the wait or let it time out first. If it holds locks, release
+them first when safe. The command never takes or releases locks. A changed list gives up
+the old queue place. Run `taskdock start T1 --wait` on the claimed item to lock the new set.
 
 ### Locks
 
@@ -910,16 +921,31 @@ taskdock path ID
 
 #### `edit`
 
-Replace an open item's title, prompt or both (give at least one).
+Replace an open item's title, prompt, questions or checks (give at least one).
 
 ```text
-taskdock edit ID [--title T] [--prompt-file F]
+taskdock edit ID [--title T] [--prompt-file F] [--needs T]... [--done T]...
 ```
 
 | Flag | What it does |
 |---|---|
+| `--done` | replace Done when, one check per flag (empty string clears the list) |
+| `--needs` | replace Needs from the user, one question per flag (empty string clears the list) |
 | `--prompt-file` | file with the new prompt, or - for stdin |
 | `--title` | new title, one line |
+
+#### `resource`
+
+Change resources for an open or claimed item after it leaves the queue and frees its locks.
+
+```text
+taskdock resource ID [--add R]... [--remove R]...
+```
+
+| Flag | What it does |
+|---|---|
+| `--add` | resource names to add, comma list, repeatable |
+| `--remove` | resource names to remove, comma list, repeatable (removal wins) |
 
 #### `depend`
 

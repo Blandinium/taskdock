@@ -278,9 +278,16 @@
    ;; items: content
      {:cmd ["show"] :max-args 1 :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
      {:cmd ["path"] :max-args 1 :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
-     {:cmd ["edit"] :max-args 1 :group "Items: content" :usage "edit ID [--title T] [--prompt-file F]"
-      :desc "replace an open item's title, prompt or both (give at least one)" :run cmd/edit :id-arg true
-      :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")}}
+     {:cmd ["edit"] :max-args 1 :group "Items: content" :usage "edit ID [--title T] [--prompt-file F] [--needs T]... [--done T]..."
+      :desc "replace an open item's title, prompt, questions or checks (give at least one)" :run cmd/edit :id-arg true
+      :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")
+             :needs (many "replace Needs from the user, one question per flag (empty string clears the list)")
+             :done (many "replace Done when, one check per flag (empty string clears the list)")}}
+     {:cmd ["resource"] :max-args 1 :group "Items: content" :usage "resource ID [--add R]... [--remove R]..."
+      :desc "change resources for an open or claimed item after it leaves the queue and frees its locks"
+      :run cmd/resource :id-arg true
+      :spec {:add (many "resource names to add, comma list, repeatable")
+             :remove (many "resource names to remove, comma list, repeatable (removal wins)")}}
      {:cmd ["depend"] :max-args 1 :group "Items: content" :usage "depend ID --on IDS | --off IDS"
       :desc "add ids to, or remove them from, Waits on" :run cmd/depend :id-arg true
       :spec {:on (many "ids to wait on, comma list or ranges; repeatable") :off (many "ids to stop waiting on, comma list or ranges; repeatable")}}

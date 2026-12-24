@@ -60,6 +60,70 @@
           (is (empty? (locks root)))
           (is (not (str/includes? (slurp (first (str/split-lines (:out r)))) "Phase:"))))))))
 
+(deftest resource-on-claimed-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+          id (add! root "a" "--resources" "staging-1,staging-2")
+          alice ["--root" root "--by" "alice"]
+          change #(apply run-cli "resource" id "--remove" "staging-1" %)
+          dir (fs/path root "locks")
+          path (:out (apply run-cli "claim" id alice))
+          claimed (slurp path)]
+      (is (= 3 (:exit (change ["--root" root "--by" "bob"]))))
+      (testing "a live wait keeps its queue entry and the exact item"
+        (let [entry (queue/enqueue! dir 1 "alice" {:item id :workspace "ws" :resources ["staging-1" "staging-2"]})
+              r (change alice)]
+          (is (= 3 (:exit r)))
+          (is (str/includes? (:err r) "queued"))
+          (is (= [entry] (queue/entries dir)))
+          (is (= claimed (slurp path)))
+          (queue/dequeue! entry)))
+      (testing "after a timeout, drop a resource another session holds and start with the rest"
+        (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "bob"))))
+        (is (= 2 (:exit (apply run-cli "start" id "--wait" "--timeout" "0" alice))))
+        (is (= "waiting-locks" (phase root id)))
+        (is (seq (:queue (session/read-session "alice"))))
+        (is (= path (:out (change alice))))
+        (is (empty? (:queue (session/read-session "alice"))))
+        (is (= (str/replace claimed "staging-1, staging-2" "staging-2") (slurp path)))
+        (is (zero? (:exit (apply run-cli "start" id alice))))
+        (is (= ["bob" "alice"] (mapv :holder (lock/list-locks dir)))))
+      (testing "neither adding nor removing changes an item with locks"
+        (let [started (slurp path)]
+          (doseq [[flag name] [["--remove" "staging-2"] ["--add" "staging-1"]]]
+            (let [r (apply run-cli "resource" id flag name alice)]
+              (is (= 3 (:exit r)))
+              (is (str/includes? (:err r) "lock release staging-2"))))
+          (is (= started (slurp path)))
+          (is (= ["bob" "alice"] (mapv :holder (lock/list-locks dir))))))
+      (is (zero? (:exit (apply run-cli "block" id "--reason" "pending" alice))))
+      (is (= 3 (:exit (change alice)))))))
+
+(deftest start-rechecks-resources-before-waiting-or-working
+  (tu/with-isolated-config
+    (doseq [held? [true false]]
+      (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+            id (add! root "a" "--resources" "staging-1")
+            alice ["--root" root "--by" "alice"]
+            take! lock/take!]
+        (is (zero? (:exit (apply run-cli "claim" id alice))))
+        (when held?
+          (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "bob")))))
+        ;; Change the set after start read it, just before it queues or takes its first lock.
+        (with-redefs [lock/take! (fn [& args]
+                                   (is (zero? (:exit (apply run-cli "resource" id "--add" "staging-2" alice))))
+                                   (apply take! args))]
+          (let [r (apply run-cli "start" id "--wait" "--timeout" "0" alice)]
+            (is (= 3 (:exit r)))
+            (is (str/includes? (:err r) "resources changed"))))
+        (is (nil? (phase root id)))
+        (is (empty? (:queue (session/read-session "alice"))))
+        (is (empty? (tu/queue-files (fs/path root "locks"))))
+        (is (= (if held? ["staging-1"] []) (locks root)))
+        (when-not held?
+          (is (zero? (:exit (apply run-cli "start" id alice))))
+          (is (= ["staging-1" "staging-2"] (locks root))))))))
+
 (deftest claim-start
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
