@@ -36,7 +36,8 @@
 
 (defn- head [{:keys [repo branch]}]
   (check! (= branch (git repo "branch" "--show-current")) (str "expected checked-out branch " branch))
-  (check! (str/blank? (git repo "status" "--porcelain")) "working tree has changes, inspect before continuing")
+  (check! (str/blank? (git repo "status" "--porcelain" "--untracked-files=normal" "--ignore-submodules=none"))
+          "working tree has changes, inspect before continuing")
   (git repo "rev-parse" "HEAD"))
 
 (defn- remote [{:keys [repo branch push]}]
@@ -171,7 +172,9 @@
        "On success reply on one line READY <full HEAD SHA> <summary and verification>. "
        "If blocked reply BLOCKED <reason>. Never include credentials.\n"
        (when (not= head current-head)
-         (str "An earlier attempt left commits after " head ". Review them and continue from there.\n"))
+         (str "Review every commit and diff in " head ".." current-head " against this item. "
+              "Reply BLOCKED if any change is unrelated or you cannot verify it. "
+              "Complete only missing work. If already complete, test and report READY at the existing HEAD.\n"))
        (item/render (:doc it))))
 
 (defn- item-digest [{:keys [doc]}]

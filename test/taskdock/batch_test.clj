@@ -8,6 +8,7 @@
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.test-util :as tu :refer [run-cli add!]]
+            [taskdock.util :as u]
             [taskdock.worker :as worker]))
 
 (defn- git [& args]
@@ -243,7 +244,62 @@
             (let [r (command root "resume" id)]
               (is (zero? (:exit r)) r)
               (is (= "done" (:status (latest root))))
-              (is (= [true false] (mapv #(str/includes? % (str "left commits after " checkpoint)) @prompts))))))))))
+              (is (= [true false] (mapv #(str/includes? % (str checkpoint ".." partial-sha)) @prompts))))))))))
+
+(deftest recover-crashed-worker
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (tu/temp-dir)
+            base (git "rev-parse" "HEAD")
+            ref "refs/heads/feature"
+            file (fs/path config/*cwd* "change")]
+        (git "init" "--bare" "-q" remote)
+        (git "remote" "add" "origin" remote)
+        (with-redefs [worker/run (fn [_ _]
+                                   (spit (str file) "work")
+                                   (git "add" "change")
+                                   (git "commit" "-qm" "work")
+                                   (u/fail! 1 "worker crashed"))]
+          (is (str/includes? (:err (command root "run" "codex" "--branch" "feature"
+                                            "--items" "T1" "--grant" "commit,push")) "worker crashed")))
+        (let [sha (git "rev-parse" "HEAD")
+              id (:id (latest root))
+              resume #(command root "resume" id)
+              calls (atom 0)]
+          (with-redefs [worker/run (fn [_ prompt]
+                                     (swap! calls inc)
+                                     (is (str/includes? prompt (str base ".." (git "rev-parse" "HEAD"))))
+                                     (is (str/includes? prompt "BLOCKED if any change is unrelated"))
+                                     (if (= sha (git "rev-parse" "HEAD")) (ready) "BLOCKED unrelated change"))]
+            (git "checkout" "-qb" "other")
+            (is (str/includes? (:err (resume)) "expected checked-out branch feature"))
+            (git "commit" "--allow-empty" "-qm" "remote change")
+            (git "checkout" "-q" "feature")
+            (git "config" "status.showUntrackedFiles" "no")
+            (let [extra (fs/path config/*cwd* "extra")]
+              (spit (str extra) "unrelated")
+              (is (str/includes? (:err (resume)) "working tree has changes"))
+              (git "add" "extra")
+              (git "commit" "-qm" "unrelated"))
+            (git "push" "-q" "origin" (str "other:" ref))
+            (is (str/includes? (:err (resume)) "remote branch changed since checkpoint"))
+            (is (zero? @calls))
+            (git "--git-dir" remote "update-ref" "-d" ref)
+            ;; Even a fast-forward from the checkpoint can contain unrelated work.
+            (is (str/includes? (:err (resume)) "worker did not confirm"))
+            (is (= 1 @calls))
+            (is (empty? (git "ls-remote" "origin" ref)))
+            (git "reset" "-q" "--hard" sha)
+            (with-redefs [cmd/done (fn [& _] (u/fail! 1 "interrupted after push"))]
+              (is (str/includes? (:err (resume)) "interrupted after push")))
+            (is (= sha (git "--git-dir" remote "rev-parse" ref)))
+            ;; A second push would fail, even if it sent the same commit.
+            (git "config" "remote.origin.receivepack" "missing-receive-pack")
+            (is (zero? (:exit (resume))))
+            (is (= 2 @calls))
+            (is (= sha (git "rev-parse" "HEAD")))
+            (is (= "done" (:status (latest root))))))))))
 
 (defn- failing-origin! []
   ;; Allow ls-remote on the actual destination, failing only the push.
