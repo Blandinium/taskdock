@@ -1038,7 +1038,7 @@ taskdock mrs [--reviewing] [--all-workspaces]
 | Flag | What it does |
 |---|---|
 | `--all-workspaces` | every registered workspace that has a git host: one block per git host |
-| `--reviewing` | show open merge requests you review instead of the ones you opened |
+| `--reviewing` | show which open merge requests need a first review or a re-check, why, and which wait on the author |
 
 ### Merge requests
 
@@ -2391,12 +2391,21 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   `:project-aliases`; otherwise its lookup says so.
 - `taskdock mrs` lists your open merge requests: on GitLab the ones you created, on GitHub the
   pull requests you wrote.
-- `taskdock mrs --reviewing` uses the account behind the git-host token. On GitLab it lists
-  open merge requests assigned to you for review and shows the review state when the host
-  provides it. On GitHub it lists open pull requests that request your review or that you
-  already reviewed. GitHub marks a pull request `re-check` when its head differs from the
-  commit in your latest submitted review. The view links each request to the live items
-  that mention it.
+- `taskdock mrs --reviewing` uses the account behind the git-host token. GitLab lists open
+  merge requests assigned to you for review. GitHub lists open pull requests that request
+  your review or that you already reviewed. Each row links to the live items that mention it.
+  - `requested` means a first review. Once you leave a note or submit a review, the row
+    shows `waiting on author` until there is something to check. Approvals show as
+    `reviewed`. GitLab can show `unknown` when it lacks reviewer information.
+  - For example, `re-check: 2 new commits, 1 reply` counts commits and replies since
+    your latest note or review. Replies count only in open threads you joined. System
+    notes do not count. GitHub can also show `head changed` if the reviewed commit
+    differs from the head but no commit has a later date.
+  - A `resolved thread` is one you started and someone else resolved. GitLab reports
+    when it was resolved. GitHub only reports who resolved it, so a resolved thread
+    can stay in the count after another review.
+  - With `--json`, see `review-state` and, for `re-check`, the counts in `review-reasons`
+    (`new-commits`, `replies`, `resolved-threads`) or the `head-changed` flag.
 - A merge request is opened, merged or closed, and may be a draft.
 - `taskdock mr find --repo R --source BRANCH` lists the repository's merge requests
   for that exact branch name, including requests from forks. It searches all states

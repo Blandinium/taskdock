@@ -208,6 +208,21 @@
 
 ;; ------------------------------------------------------------- mrs
 
+(defn- review-text
+  "The review column, with reasons in a stable order even after a cache round trip."
+  [{:keys [review-state review-reasons]}]
+  (let [{:keys [new-commits head-changed replies resolved-threads]} review-reasons
+        counted (fn [n one many] (when n (str n " " (if (= n 1) one many))))]
+    (cond
+      (= :waiting-on-author review-state) "waiting on author"
+      (seq review-reasons)
+      (str "re-check: "
+           (str/join ", " (keep identity [(counted new-commits "new commit" "new commits")
+                                          (when head-changed "head changed")
+                                          (counted replies "reply" "replies")
+                                          (counted resolved-threads "resolved thread" "resolved threads")])))
+      :else (name review-state))))
+
 (defn- mrs-of
   "Open merge requests authored or reviewed by the user, with covering items from the group."
   [ctx group]
@@ -234,7 +249,7 @@
                             (count rows) ")")]
                       (report/table (mapv (fn [m]
                                             (cond-> [(:ref m) (if (:draft m) "draft" "opened")]
-                                              reviewing? (conj (name (:review-state m)))
+                                              reviewing? (conj (review-text m))
                                               true (conj (if (seq (:items m)) (str/join "," (:items m)) "-")
                                                          (u/truncate (:title m) 80))))
                                           rows)

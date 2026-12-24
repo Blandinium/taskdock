@@ -193,7 +193,7 @@
 
 (deftest gitlab-review-list
   (tu/with-isolated-config
-    (let [review-mr {:iid 7 :project_id 42 :state "opened" :title "Review docs"
+    (let [review-mr {:iid 7 :project_id 42 :state "opened" :title "Review docs" :user_notes_count 0
                      :references {:full "grp/lib!7"}}]
       (tu/with-fake-server
         [srv (fn [{:keys [uri query] :as r}]
@@ -228,42 +228,134 @@
                    (mapv (juxt :ref :review-state :items) rows)))
             (is (= before (count @(:requests srv))))))))))
 
+(deftest gitlab-review-activity
+  (tu/with-isolated-config
+    (let [before "2026-12-01T09:00:00Z"
+          at "2026-12-01T10:00:00Z"
+          after "2026-12-01T11:00:00Z"
+          mine {:author {:id 45} :created_at at :resolvable true :resolved false}
+          reply {:author {:id 46} :created_at after :resolvable true :resolved false}
+          resolved (assoc mine :resolved true :resolved_by {:id 46} :resolved_at after)
+          discussions {1 [{:notes [(assoc reply :created_at before) mine reply (assoc reply :system true)]}
+                          {:notes [reply reply]}]
+                       2 [{:notes [resolved (assoc resolved :author {:id 46})]}
+                          {:notes [(assoc resolved :resolved_by {:id 45})]}
+                          {:notes [(assoc resolved :author {:id 46}) resolved]}]
+                       3 [{:notes [(assoc mine :created_at before) reply]}
+                          {:notes [(assoc resolved :resolved_at at)]}
+                          {:notes [(assoc mine :created_at after)]}]
+                       4 [{:notes [(assoc mine :system true) reply]}]
+                       5 [{:notes [mine (assoc reply :system true)]}
+                          {:notes [(assoc mine :created_at after :system true)]}]}]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri query]}]
+               (case uri
+                 "/api/v4/user" [200 {:id 45}]
+                 "/api/v4/merge_requests"
+                 [200 (for [n (range 1 41)]
+                        {:iid n :project_id 42 :state "opened" :title "Review docs"
+                         :user_notes_count (if (contains? discussions n) 3 0)
+                         :references {:full (str "grp/lib!" n)}})]
+                 (let [[_ number endpoint] (re-matches #"/api/v4/projects/42/merge_requests/(\d+)/(\w+)" uri)
+                       n (some-> number parse-long)]
+                   (case endpoint
+                     "reviewers" (if (= n 6)
+                                   [403 {}]
+                                   [200 [{:user {:id 45} :state (if (#{1 2 3} n) "reviewed" "unreviewed")}]])
+                     "approvals" [200 {:user_has_approved true}]
+                     "discussions" [200 (discussions n)]
+                     "commits" (cond
+                                 (not= n 1) [200 [{:committed_date at}]]
+                                 (= "1" (get (tu/query-params query) "page"))
+                                 [200 [{:committed_date "2026-12-01T11:00:00+02:00"}
+                                       {:committed_date after}] {"X-Next-Page" "2"}]
+                                 :else [200 [{:committed_date "2026-12-01T09:30:00-02:00"}]])
+                     [404 {}]))))]
+        (let [root (ws-with (:url srv))
+              r (run-cli "mrs" "--reviewing" "--root" root)
+              calls (count @(:requests srv))
+              cached (run-cli "mrs" "--reviewing" "--root" root "--json" "-q")
+              rows (:mrs (json/parse-string (:out cached) true))]
+          (is (zero? (:exit r)) (:err r))
+          (is (re-find #"grp/lib!1\s+opened\s+re-check: 2 new commits, 1 reply\s+-\s+Review docs" (:out r)))
+          (is (str/includes? (:out r) "re-check: 1 resolved thread"))
+          (is (str/includes? (:out r) "waiting on author"))
+          (is (= 40 (count rows)))
+          (is (= [["re-check" {:new-commits 2 :replies 1}]
+                  ["re-check" {:resolved-threads 1}]
+                  ["waiting-on-author" nil]
+                  ["requested" nil]
+                  ["waiting-on-author" nil]]
+                 (mapv (juxt :review-state :review-reasons) (take 5 rows))))
+          (is (= "reviewed" (:review-state (nth rows 5))))
+          ;; User and list, reviewers, one approval fallback, five discussions, four commit lists and one extra page.
+          (is (= (+ 2 40 1 5 4 1) calls (count @(:requests srv)))))))))
+
 (deftest github-review-list
   (tu/with-isolated-config
     (let [hit (fn [n] {:number n :repository_url "https://api.example.com/repos/org/app"})
-          review (fn [sha] {:user {:id 45} :state "COMMENTED" :commit_id sha
-                            :submitted_at "2026-12-01T10:00:00Z"})]
+          at "2026-12-01T10:00:00Z"
+          after "2026-12-01T11:00:00Z"
+          review (fn [sha] {:author {:login "alice"} :state "COMMENTED" :commit {:oid sha}
+                            :submittedAt at})
+          mine {:author {:login "alice"} :publishedAt at}
+          reply {:author {:login "bob"} :createdAt after}
+          thread {:id "thread" :isResolved false :comments {:nodes [mine reply]}}
+          resolved (assoc thread :isResolved true :resolvedBy {:login "bob"})
+          pr (fn [n]
+               {:state (if (= n 4) "CLOSED" "OPEN") :headRefOid "head" :title "Review changes"
+                :reviewRequests {:nodes (when (#{1 2 4 7} n) [{:requestedReviewer {:login "alice"}}])}
+                :reviews {:nodes (case n
+                                   1 [{:author {:login "alice"} :state "PENDING"}]
+                                   2 [(review "old") (assoc (review "head") :author {:login "bob"})]
+                                   6 [(assoc (review "old") :state "APPROVED") (review "old")]
+                                   7 []
+                                   (8 9) [(review "old")]
+                                   [(review "head")])}
+                :comments {:nodes (when (#{7 9} n) [{:author {:login "alice"} :createdAt (if (= n 9) after at)}])}
+                :reviewThreads {:nodes (case n
+                                         1 [(assoc-in thread [:comments :nodes] [(assoc mine :state "PENDING")])]
+                                         3 [(assoc resolved :resolvedBy {:login "alice"})]
+                                         5 [(assoc-in thread [:comments :pageInfo] {:hasNextPage true :endCursor "more"})
+                                            resolved]
+                                         (6 9) [thread]
+                                         [])}
+                :commits {:nodes [{:commit {:committedDate (if (#{2 6 7} n) after at)}}]}})]
       (tu/with-fake-server
-        [srv (fn [{:keys [uri query]}]
+        [srv (fn [{:keys [uri query json]}]
                (cond
                  (= "/user" uri) [200 {:id 45 :login "alice"}]
                  (= "/search/issues" uri)
                  (case (get (tu/query-params query) "q")
-                   "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4])}]
-                   "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3])}]
+                   "is:pr is:open user-review-requested:@me" [200 {:items (mapv hit [1 2 4 7])}]
+                   "is:pr is:open reviewed-by:alice" [200 {:items (mapv hit [2 3 5 6 8 9])}]
                    [400 {:message "wrong search"}])
-                 :else
-                 (let [[_ n reviews] (re-matches #"/repos/org/app/pulls/(\d+)(/reviews)?" uri)
-                       n (some-> n parse-long)]
+                 (= "/repos/org/app/pulls/2" uri)
+                 [200 {:number 2 :state "open" :base {:repo {:full_name "org/app"}}}]
+                 (= "/graphql" uri)
+                 (let [{:keys [number id after]} (:variables json)]
                    (cond
-                     (nil? n) [404 {:message "no route"}]
-                     reviews [200 (case n
-                                    1 [{:user {:id 45} :state "PENDING" :commit_id "head"}]
-                                    2 [(review "old") (assoc (review "head") :user {:id 46})]
-                                    3 [(review "head")])]
-                     :else [200 {:number n :state (if (= n 4) "closed" "open")
-                                 :head {:sha "head"} :base {:repo {:full_name "org/app"}}
-                                 :title "Review changes"
-                                 :requested_reviewers (if (#{1 2} n) [{:id 45}] [])}]))))]
-        (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv)}}})
+                     (and (= id "thread") (= after "more")) [200 {:data {:node {:comments {:nodes [reply]}}}}]
+                     (and number (every? #(str/includes? (:query json) %)
+                                         ["resolvedBy" "publishedAt" "committedDate" "submittedAt"]))
+                     [200 {:data {:repository {:pullRequest (pr number)}}}]
+                     :else [400 {}]))
+                 :else [404 {}]))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (:url srv) :token-env "PATH"}}})
               item (add! root "Track review" "--mr" "org/app/pull/2")
               r (run-cli "mrs" "--reviewing" "--root" root "--json")
               rows (:mrs (json/parse-string (:out r) true))]
           (is (zero? (:exit r)) (:err r))
-          (is (= [["org/app#1" "requested" []]
-                  ["org/app#2" "re-check" [item]]
-                  ["org/app#3" "reviewed" []]]
-                 (mapv (juxt :ref :review-state :items) rows))))))))
+          (is (= [["org/app#1" "requested" nil []]
+                  ["org/app#2" "re-check" {:new-commits 1} [item]]
+                  ["org/app#7" "re-check" {:new-commits 1} []]
+                  ["org/app#3" "waiting-on-author" nil []]
+                  ["org/app#5" "re-check" {:replies 2 :resolved-threads 1} []]
+                  ["org/app#6" "reviewed" nil []]
+                  ["org/app#8" "re-check" {:head-changed true} []]
+                  ["org/app#9" "waiting-on-author" nil []]]
+                 (mapv (juxt :ref :review-state :review-reasons :items) rows)))
+          (is (= 10 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
 
 (deftest link-checks-refs-exist
   (tu/with-isolated-config

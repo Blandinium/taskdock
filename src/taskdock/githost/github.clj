@@ -10,6 +10,7 @@
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
             [taskdock.githost.diff :as diff]
+            [taskdock.githost.review :as review]
             [taskdock.http :as http]
             [taskdock.tickets.github :as tg]
             [taskdock.util :as u]))
@@ -248,12 +249,17 @@
 (def ^:private comment-fields
   "nodes { id body createdAt author { login } } pageInfo { hasNextPage endCursor }")
 
-(defn- review-thread
-  "Normalize one review thread, fetching additional comments only when it has more pages."
-  [c {:keys [id isResolved path line originalLine comments]}]
+(defn- thread-comments
+  "Fetch additional comments only for threads that have more pages."
+  [c {:keys [id comments]} fields]
   (let [query (str "query($id:ID!,$after:String) { node(id:$id) { ... on PullRequestReviewThread {
-                      comments(first:100,after:$after) {" comment-fields "} } } }")
-        notes (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]))]
+                      comments(first:100,after:$after) {" fields "} } } }")]
+    (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]))))
+
+(defn- review-thread
+  "Normalize one review thread for `mr threads`."
+  [c {:keys [id isResolved path line originalLine] :as thread}]
+  (let [notes (thread-comments c thread comment-fields)]
     {:id id :resolved isResolved :file path :line (or line originalLine)
      :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :login])
                            :date (:createdAt n) :text (:body n)}) notes)}))
@@ -467,35 +473,79 @@
   [c parsed]
   (user-reviews c parsed (:id (review-user c))))
 
+(def ^:private activity-comments
+  "nodes { author { login } createdAt publishedAt state } pageInfo { hasNextPage endCursor }")
+
+;; Read the first page of each connection together, without bodies or patches. A
+;; continuation query uses just one selection so cursors never cross connections.
+(def ^:private activity-fields
+  {:reviewRequests "reviewRequests(first:100,after:$after) {
+                      nodes { requestedReviewer { ... on User { login } } }
+                      pageInfo { hasNextPage endCursor } }"
+   :reviews "reviews(first:100,after:$after) {
+               nodes { author { login } submittedAt state commit { oid } }
+               pageInfo { hasNextPage endCursor } }"
+   :comments "comments(first:100,after:$after) {
+                nodes { author { login } createdAt } pageInfo { hasNextPage endCursor } }"
+   :reviewThreads (str "reviewThreads(first:50,after:$after) {
+                         nodes { id isResolved resolvedBy { login } comments(first:20) {"
+                       activity-comments "} } pageInfo { hasNextPage endCursor } }")
+   :commits "commits(first:100,after:$after) {
+               nodes { commit { committedDate } } pageInfo { hasNextPage endCursor } }"})
+
+(defn- review-discussion
+  "Use publication time for comments drafted before a review was submitted."
+  [c thread]
+  {:resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
+   :notes (for [n (thread-comments c thread activity-comments)
+                :when (not= "PENDING" (:state n))]
+            {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))})})
+
+(defn- review-activity
+  "Only submitted reviews count. A later comment leaves an approval in effect."
+  [c login head pages]
+  (let [mine (->> (pages :reviews)
+                  (filter #(and (:submittedAt %) (= login (get-in % [:author :login]))))
+                  (sort-by :submittedAt))
+        latest (last mine)
+        decision (last (remove #(= "COMMENTED" (:state %)) mine))
+        requested? (some #(= login (get-in % [:requestedReviewer :login])) (pages :reviewRequests))]
+    (when (or requested? latest)
+      (if (= "APPROVED" (:state decision))
+        {:review-state :reviewed}
+        (let [threads (map #(review-discussion c %) (pages :reviewThreads))
+              ;; Conversation comments set the cutoff but have no thread replies.
+              plain (for [n (pages :comments) :when (= login (get-in n [:author :login]))]
+                      {:notes [{:author login :date (:createdAt n)}]})]
+          (or (review/summary login (concat threads plain)
+                              {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
+                              #(map (comp :committedDate :commit) (pages :commits)))
+              {:review-state :requested}))))))
+
 (defn- review-mr
   "Check current PR state because GitHub's search index can lag behind a review or close."
-  [c id ref]
+  [c login ref]
   (let [parsed (parse-ref ref)
-        pr (rest-pull c parsed)]
-    (when (= "open" (:state pr))
-      (let [m (->mr pr)
-            ;; Unsubmitted reviews have no timestamp and do not count.
-            latest (last (filter :submitted_at (user-reviews c parsed id)))
-            reviewed-sha (:commit_id latest)
-            head (:sha (meta m))
-            requested? (some #(= id (:id %)) (:requested_reviewers pr))]
-        (when (or requested? latest)
-          (assoc m :review-state (cond
-                                   (and reviewed-sha head (not= reviewed-sha head)) :re-check
-                                   requested? :requested
-                                   :else :reviewed)))))))
+        fields (str "state title url isDraft updatedAt headRefOid " (str/join " " (vals activity-fields)))
+        pr (pr-page c parsed fields nil)
+        pages (fn [k] (collect-pages (k pr) #(k (pr-page c parsed (activity-fields k) %))))]
+    (when (= "OPEN" (:state pr))
+      (when-let [activity (review-activity c login (:headRefOid pr) pages)]
+        (merge {:ref ref :state :opened :merged-at nil :title (:title pr) :url (:url pr)
+                :draft (boolean (:isDraft pr)) :updated (:updatedAt pr)}
+               activity)))))
 
 (defn- my-review-mrs
   "Find both direct review requests and PRs already reviewed by the authenticated account."
   [c]
-  (let [{:keys [id login]} (review-user c)]
+  (let [{:keys [login]} (review-user c)]
     (when (str/blank? login)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
     (let [refs (distinct (map (comp :id tg/->ticket)
                               (concat (tg/search-issues c "is:pr is:open user-review-requested:@me")
                                       (tg/search-issues c (str "is:pr is:open reviewed-by:" login)))))]
       (into [] (keep (fn [m] (if (http/failed? m) (throw (:ex m)) m)))
-            (http/pmap-pool #(review-mr c id %) refs)))))
+            (http/pmap-pool #(review-mr c login %) refs)))))
 
 (defn- own-approvals
   "Find all approvals the authenticated account can withdraw."

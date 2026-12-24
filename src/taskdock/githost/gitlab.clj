@@ -7,6 +7,7 @@
   (:require [clojure.string :as str]
             [taskdock.githost.core :as core]
             [taskdock.githost.diff :as diff]
+            [taskdock.githost.review :as review]
             [taskdock.http :as http]
             [taskdock.tickets.gitlab :as tg]
             [taskdock.util :as u]))
@@ -642,15 +643,41 @@
           (assoc receipt :review-error (ex-message e))))
       (assoc receipt :note-only note-only))))
 
+(defn- review-discussion
+  "Keep plain notes for the cutoff too. System events neither start nor answer a thread."
+  [{:keys [notes]}]
+  (let [notes (remove :system notes)
+        resolvable (filter :resolvable notes)
+        root (first resolvable)]
+    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)}) notes)
+     :resolved (and root (every? :resolved resolvable))
+     :resolved-by (get-in root [:resolved_by :id])
+     :resolved-at (:resolved_at root)}))
+
 (defn- reviewer-state
-  "Read the assigned user's review state when the host exposes it."
-  [c id {:keys [project_id iid]}]
-  (let [rows (reviewer-rows c (mr-path {:project project_id :num iid}))
-        reviewer (some #(when (= id (get-in % [:user :id])) %) rows)]
-    (case (:state reviewer)
-      ("unreviewed" "review_started") :requested
-      ("reviewed" "requested_changes" "approved" "unapproved") :reviewed
-      :unknown)))
+  "Some GitLab installations hide reviewer states but still expose approvals."
+  [c path id]
+  (or (some #(when (= id (get-in % [:user :id])) (:state %)) (reviewer-rows c path))
+      (let [approval (approvals c path)]
+        (when (or (:user_has_approved approval)
+                  (some #(= id (get-in % [:user :id])) (:approved_by approval)))
+          "approved"))))
+
+(defn- review-mr
+  "A fresh request can reset the reviewer state even when we already left notes."
+  [c id {:keys [project_id iid user_notes_count] :as mr}]
+  (let [path (mr-path {:project project_id :num iid})
+        state (reviewer-state c path id)
+        fallback (case state
+                   ("unreviewed" "review_started") :requested
+                   ("reviewed" "requested_changes" "unapproved") :waiting-on-author
+                   "approved" :reviewed
+                   :unknown)
+        activity (when-not (or (= "approved" state) (= 0 user_notes_count))
+                   (review/summary id (map review-discussion (tg/paged c (str path "/discussions") {}))
+                                   nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
+                                             (tg/paged c (str path "/commits") {}))))]
+    (merge (->mr mr) (or activity {:review-state fallback}))))
 
 (defn- my-review-mrs
   "List open MRs assigned for review to the authenticated user."
@@ -661,7 +688,7 @@
     (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
       (mapv (fn [m]
               (if (http/failed? m) (throw (:ex m)) m))
-            (http/pmap-pool #(assoc (->mr %) :review-state (reviewer-state c id %)) mrs)))))
+            (http/pmap-pool #(review-mr c id %) mrs)))))
 
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."

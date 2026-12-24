@@ -6,7 +6,8 @@
   `{:ref :state (:opened :merged :closed) :merged-at :title :url :draft}` (or `{:missing true}`,
   `{:error why}`), `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref), and
   `(:my-open-mrs a)`. `(:my-review-mrs a)` lists open MRs for the token's reviewer account,
-  adding :review-state (:requested, :reviewed, :re-check or :unknown).
+  adding :review-state (:requested, :reviewed, :waiting-on-author, :re-check or :unknown)
+  and :review-reasons for re-checks.
   `(:mr-find a) repo source state` returns a vector of {:ref :state :title :target}
   for the given source branch, with :all for any state.
   `(:mr-list a) repo state` lists MRs for :opened or :all, adding :source and :description

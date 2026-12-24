@@ -311,7 +311,7 @@
       :run views/tickets :spec {:versions (many "whole version or project line names to show, comma list; repeatable") :query (s "a native query, instead of :tickets :query")
                                 :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket config and query")}}
      {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing] [--all-workspaces]" :desc "your open merge requests, with the items that mention them" :run views/mrs
-      :spec {:reviewing (b "show open merge requests you review instead of the ones you opened")
+      :spec {:reviewing (b "show which open merge requests need a first review or a re-check, why, and which wait on the author")
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
      {:cmd ["mr" "find"] :group "Merge requests"
       :usage "mr find --repo R --source BRANCH [--state opened|merged|closed|all]"
