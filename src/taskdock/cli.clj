@@ -146,7 +146,7 @@
 
 (def ^:private mr-people-spec
   {:assignee (many "assignee usernames, comma list; repeatable")
-   :reviewer (many "reviewer usernames, comma list; repeatable")})
+   :reviewer (many "reviewer usernames, comma list; repeatable. GitLab Community Edition keeps only one reviewer")})
 
 (def ^:private mr-people-args " [--assignee USER]... [--reviewer USER]...")
 
@@ -183,7 +183,7 @@
     :write-args "REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA]"
     :what "submit a merge request review; overall text is required except for GitLab reviews with line comments"
     :spec (merge ticket-text-spec {:comment (b "submit a comment (default with --comments-file, otherwise choose --comment or --request-changes)")
-                                   :request-changes (b "request changes")
+                                   :request-changes (b "request changes (on GitLab the token owner must be a reviewer)")
                                    :thread (b "post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved")
                                    :comments-file (s "JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin")
                                    :sha (mr-sha-spec "post a review with line comments")})}

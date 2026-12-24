@@ -86,7 +86,7 @@
      :url (tg/web-url c (:web_url mr))
      :draft (boolean (or (:draft mr) (:work_in_progress mr)))
      :updated (:updated_at mr)}
-    {:sha (:sha mr)}))
+    {:sha (:sha mr) :reviewers (:reviewers mr)}))
 
 (defn- mr-path
   "The API path for a parsed merge request reference."
@@ -850,6 +850,7 @@
                                                       num sha pipeline))))
      :mr-threads (fn [ref]
                    (read-ref ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
+     :viewer (fn [] (select-keys @viewer [:id :username]))
      :request-changes-supported? (fn [] (request-changes-supported? @c))
      :apply-write (fn [{:keys [op ref unapprove sha] :as plan}]
                     (case op

@@ -275,6 +275,8 @@
 
 (def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
 
+(def ^:private gitlab-viewer {:id 1 :username "alice"})
+
 (def ^:private line-patch
   "@@ -10,3 +20,3 @@\n-old\n+new\n context\n tail\n\\ No newline at end of file\n@@ -40 +50,2 @@\n next\n+added")
 
@@ -285,7 +287,8 @@
         head (get @state :head merge-head)
         refs {:base_sha "base" :start_sha "start" :head_sha head}]
     (case [method suffix]
-      [:get ""] [200 {:sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"}]
+      [:get ""] [200 {:sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"
+                      :reviewers (get @state :reviewers [gitlab-viewer])}]
       [:get "/diffs"] [200 [{:old_path "old.clj" :new_path "new.clj" :diff line-patch}]]
       [:post "/discussions"] (let [note (assoc json :id 101 :author {:id 1})]
                                (swap! state assoc :single {:id "line" :notes [note]})
@@ -315,9 +318,10 @@
                                                              :author {:id 1} :position position}]})
                                                  pending))))
           [204 ""])
-      (if (and (= uri "/api/graphql") (str/includes? (:query json "") "__type"))
-        [200 {:data {:__type nil}}]
-        [404 {}]))))
+      (cond
+        (= uri "/api/v4/user") [200 gitlab-viewer]
+        (and (= uri "/api/graphql") (str/includes? (:query json "") "__type")) [200 {:data {:__type nil}}]
+        :else [404 {}]))))
 
 (defn- github-inline-server
   "Model PR diffs and record the single comment or review accepted by GitHub. `:tamper` in the
@@ -754,6 +758,7 @@
     (case [method suffix]
       [:get ""] [200 {:references {:full "group/project!12"} :state "opened"
                       :sha (get @state :head merge-head)
+                      :reviewers (get @state :reviewers [gitlab-viewer])
                       :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
       [:post "/notes"] (let [note {:id 55 :body (str/trimr (:body json))}]
                          (swap! state assoc :note note)
@@ -1203,6 +1208,7 @@
   "Offer request changes when enabled and model the authenticated user's approval."
   [state {:keys [uri method json] :as req}]
   (cond
+    (= uri "/api/v4/user") [200 (get @state :viewer gitlab-viewer)]
     (= uri "/api/graphql")
     (let [query (:query json)]
       (cond
@@ -1275,6 +1281,35 @@
     :gitlab (if (= uri "/api/graphql") (gitlab-reviews state req) (gitlab-inline-server state req))
     :github (github-inline-server state req)))
 
+(deftest gitlab-request-changes-requires-assigned-reviewer
+  (tu/with-isolated-config
+    (let [state (atom {:supported true :reviewers [{:id 2 :username "bob"} {:id 3 :username "carol"}]})]
+      (tu/with-fake-server [srv (partial gitlab-reviews state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              cli #(apply run-cli "--root" root "--by" "bob" "mr" %&)
+              ref "group/project!12"
+              args [ref "--request-changes" "--text" "Please revise"]]
+          ;; The agent name matches a reviewer, but the GitLab token belongs to alice.
+          (doseq [result [(apply cli "draft" "review" args)
+                          (apply cli "review" "--approved" "post review" args)]]
+            (is (= 1 (:exit result)))
+            (is (str/includes? (:err result) "alice is not a reviewer"))
+            (is (str/includes? (:err result) "Current reviewers: bob, carol"))
+            (is (str/includes? (:err result) "mr edit 'group/project!12' --reviewer alice"))
+            (is (str/includes? (:err result) "GitLab Community Edition")))
+          (swap! state assoc :supported false :reviewers [])
+          (is (str/includes? (:err (apply cli "review" "--approved" "post review" args))
+                             "Current reviewers: none"))
+          (swap! state assoc :reviewers nil)
+          (is (str/includes? (:err (apply cli "review" "--approved" "post review" args))
+                             "did not report the reviewers"))
+          (swap! state assoc :viewer {} :reviewers [gitlab-viewer])
+          (is (str/includes? (:err (apply cli "review" "--approved" "post review" args))
+                             "did not identify the authenticated user"))
+          (is (not-any? remote-write? @(:requests srv)))
+          (is (not (fs/exists? (fs/path root "writes.log"))))
+          (is (= 0 (:exit (cli "review" ref "--comment" "--text" "Please revise" "--approved" "post it")))))))))
+
 (deftest request-changes-with-line-comments
   (doseq [[adapter ref] [[:gitlab "group/project!12"] [:github "owner/repo/pull/12"]]]
     (testing (name adapter)
@@ -1306,6 +1341,11 @@
                 (is (= "REQUEST_CHANGES" (get-in data [:changes 0 :event])))
                 (is (= "mr-comment" (get-in data [:gates 0 :gate]))))
               (is (str/includes? (:out (apply cli "draft" "review" args)) "Review: COMMENT"))
+              (when gitlab?
+                (testing "losing reviewer assignment after the draft prevents even staging a note"
+                  (swap! state assoc :reviewers [])
+                  (is (= 1 (:exit (write))))
+                  (swap! state dissoc :reviewers)))
               (is (empty? (filter remote-write? @(:requests srv))))
               (let [result (write)]
                 (is (= 0 (:exit result)) (:err result)))
@@ -1923,6 +1963,9 @@
         (let [state (atom nil)
               handler (fn [request]
                         (let [response (field-server adapter state request)]
+                          ;; The edit succeeds, but only the first reviewer survives the next GET.
+                          (when (and (= adapter :gitlab) (= :put (:method request)) (:single-reviewer @state))
+                            (swap! state update :reviewers #(vec (take 1 %))))
                           (when (and (= adapter :github) (= :post (:method request))
                                      (= "/api/v3/repos/owner/repo/pulls" (:uri request)))
                             (swap! state assoc :requested_teams [{:slug "qa"}]
@@ -2010,6 +2053,12 @@
                   (is (= #{"bob" "dana"} (set (map :login (:requested_reviewers @state)))))
                   (is (true? (get-in entry [:change :partial]))))
                 (swap! state dissoc :reject-reviewer-removal))
+              (when (= adapter :gitlab)
+                (swap! state assoc :single-reviewer true)
+                (let [r (mr "edit" ref "--reviewer" "bob,carol" "--approved" "Edit reviewers")]
+                  (is (= 4 (:exit r)))
+                  (is (str/includes? (:err r) "read-back did not show carol in the GitLab reviewer list"))
+                  (is (str/includes? (:err r) "GitLab Community Edition"))))
               (swap! state assoc :ignore-reviewers true)
               (let [r (mr "edit" ref "--reviewer" "alice" "--approved" "Edit reviewer")]
                 (is (= 4 (:exit r)))

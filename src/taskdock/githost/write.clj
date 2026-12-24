@@ -40,14 +40,16 @@
       (when-let [authority (url-authority live-url)]
         (= authority (url-authority ref)))))
 
+(defn- username-set [names]
+  (into #{} (map str/lower-case) names))
+
 (defn- same-field?
   "Compare descriptions as hosts store them and compare usernames without regard to order or case."
   [adapter field a b]
   (case field
     :text (let [normalize (or (:normalize-text adapter) #(str/replace % #"\r\n?" "\n"))]
             (= (normalize (or a "")) (normalize (or b ""))))
-    (:assignees :reviewers) (= (into #{} (map str/lower-case) a)
-                               (into #{} (map str/lower-case) b))
+    (:assignees :reviewers) (= (username-set a) (username-set b))
     (= a b)))
 
 (defn- people-plan
@@ -240,6 +242,25 @@
                        :noop? (and approved-head? (empty? threads)))
           (some? threads) (assoc :threads threads))))))
 
+(def ^:private gitlab-reviewer-limit
+  "GitLab Community Edition keeps only one reviewer per merge request.")
+
+(defn- require-gitlab-reviewer!
+  "Check the token owner before posting comments. GitLab checks only on the later status mutation."
+  [adapter {:keys [ref] :as plan}]
+  (let [{:keys [id username]} ((:viewer adapter))
+        reviewers (:reviewers (meta plan))]
+    (when-not id
+      (u/fail! u/exit-error "GitLab did not identify the authenticated user"))
+    (when-not (vector? reviewers)
+      (u/fail! u/exit-error (str "GitLab did not report the reviewers on " ref)))
+    (when-not (some #(= id (:id %)) reviewers)
+      (u/fail! u/exit-error
+               (str (or username "The authenticated GitLab user") " is not a reviewer on " ref
+                    ". Current reviewers: " (if (seq reviewers) (str/join ", " (map :username reviewers)) "none")
+                    ". Use taskdock mr edit " (u/shell-quote ref) " --reviewer " (u/shell-quote (or username "USER"))
+                    ". " gitlab-reviewer-limit)))))
+
 (defn- review-plan!
   "Select the review event, host fallback, or threads to resolve after approval."
   [adapter op apply? {:keys [opts] :as ctx}]
@@ -262,6 +283,8 @@
         :review (let [text (when (or (:text opts) (:text-file opts) (not (:comments-file opts)))
                              (writes/text-input! ctx))
                       supported? (:request-changes-supported? adapter)]
+                  (when (and request-changes (= :gitlab (:kind adapter)))
+                    (require-gitlab-reviewer! adapter plan))
                   (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
                          :note-only (boolean (and request-changes supported? (not (supported?))))))
         :approve (approval-plan! adapter plan opts expected)))))
@@ -405,12 +428,24 @@
     as-thread ((:verify-thread adapter) plan receipt)
     id (matching-note? adapter id text ((:read-note adapter) ref id))))
 
+(defn- check-gitlab-reviewers!
+  "A successful edit can silently drop reviewers. Name each one missing from the read-back."
+  [ref requested actual]
+  (let [kept (username-set actual)
+        missing (remove #(kept (str/lower-case %)) requested)]
+    (when (seq missing)
+      (u/fail! u/exit-manual
+               (str ref ": read-back did not show " (str/join ", " missing)
+                    " in the GitLab reviewer list. " gitlab-reviewer-limit)))))
+
 (defn- verified?
   "Read back the requested fields, exact note, or resolution of the original thread."
   [adapter {:keys [op ref thread text after fields source target comments] :as plan}
    {:keys [id] result-ref :ref :as receipt}]
   (case op
     (:open :edit) (let [actual (live! adapter :mr-fields (or result-ref ref))]
+                    (when (and (= :edit op) (= :gitlab (:kind adapter)) (:reviewers fields))
+                      (check-gitlab-reviewers! ref (:reviewers fields) (:reviewers actual)))
                     (and (every? (fn [[k v]] (same-field? adapter k v (get actual k))) fields)
                          (or (= :edit op)
                              (and (= :opened (:state actual))

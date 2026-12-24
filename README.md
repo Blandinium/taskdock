@@ -1168,7 +1168,7 @@ taskdock mr draft open --repo R --source BRANCH [--target BRANCH] --title T [--t
 | `--draft` | open as a draft |
 | `--item` | item whose grants the draft checks |
 | `--repo` | project path, GitLab alias or GitHub owner/repo |
-| `--reviewer` | reviewer usernames, comma list; repeatable |
+| `--reviewer` | reviewer usernames, comma list; repeatable. GitLab Community Edition keeps only one reviewer |
 | `--source` | pushed source branch |
 | `--target` | target branch; defaults to the repository's default |
 | `--text` | full text |
@@ -1189,7 +1189,7 @@ taskdock mr draft edit REF [--title T] [--text T | --text-file F] [--draft | --r
 | `--draft` | mark as draft |
 | `--item` | item whose grants the draft checks |
 | `--ready` | mark as ready for review |
-| `--reviewer` | reviewer usernames, comma list; repeatable |
+| `--reviewer` | reviewer usernames, comma list; repeatable. GitLab Community Edition keeps only one reviewer |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
@@ -1253,7 +1253,7 @@ taskdock mr draft review REF [--comment | --request-changes] [--text T | --text-
 | `--comment` | submit a comment (default with --comments-file, otherwise choose --comment or --request-changes) |
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item whose grants the draft checks |
-| `--request-changes` | request changes |
+| `--request-changes` | request changes (on GitLab the token owner must be a reviewer) |
 | `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -1307,7 +1307,7 @@ taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T 
 | `--draft` | open as a draft |
 | `--item` | item for grants and audit |
 | `--repo` | project path, GitLab alias or GitHub owner/repo |
-| `--reviewer` | reviewer usernames, comma list; repeatable |
+| `--reviewer` | reviewer usernames, comma list; repeatable. GitLab Community Edition keeps only one reviewer |
 | `--source` | pushed source branch |
 | `--target` | target branch; defaults to the repository's default |
 | `--text` | full text |
@@ -1329,7 +1329,7 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 | `--draft` | mark as draft |
 | `--item` | item for grants and audit |
 | `--ready` | mark as ready for review |
-| `--reviewer` | reviewer usernames, comma list; repeatable |
+| `--reviewer` | reviewer usernames, comma list; repeatable. GitLab Community Edition keeps only one reviewer |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
@@ -1397,7 +1397,7 @@ taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F
 | `--comment` | submit a comment (default with --comments-file, otherwise choose --comment or --request-changes) |
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item for grants and audit |
-| `--request-changes` | request changes |
+| `--request-changes` | request changes (on GitLab the token owner must be a reviewer) |
 | `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -2558,6 +2558,9 @@ for individual users and leaves team requests alone. Naming someone who already 
 request another review. GitHub sets assignees and reviewers in separate calls after opening
 the pull request. If one fails, use the reported ref with `mr edit` to finish the change.
 
+GitLab Community Edition keeps only one reviewer per merge request and can silently drop
+a second reviewer. `mr edit` reads the list back and names any missing reviewers on exit 4.
+
 `mr edit` sends only changed fields. Use `--draft` or `--ready` to change review status
 and `--text ""` to clear the description. If the requested values are already set,
 the command exits 0 without writing. Both commands need the `open-mr` gate to write. Pass the user's approval with `--approved WORDS` or use a grant on a claimed item
@@ -2601,7 +2604,14 @@ for general comments.
 
 `mr review REF --comment` posts a review comment. Use `--request-changes` to request changes
 and supply the review text with `--text` or `--text-file`. Both modes use the `mr-comment`
-gate. GitHub submits a review. For a review without line comments, GitLab posts the text as a
+gate. GitHub submits a review.
+
+On GitLab, `mr draft review` and `mr review` with `--request-changes` check that the token
+owner is a reviewer. If the account is missing from the list, both commands exit 1 and
+show the current reviewers before posting anything. Use `mr edit REF --reviewer USER`
+to set the reviewer. This replaces the reviewer list.
+
+For a review without line comments, GitLab posts the text as a
 plain note by default. Add `--thread` to make the review text a resolvable thread. GitLab sets
 the request-changes status through GraphQL where available. If requesting changes is unavailable,
 the command reports that it posted the text without setting the status.

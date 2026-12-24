@@ -29,6 +29,8 @@
   Both lookups use the same error and missing maps as
   :mr-info. `:mr-fields` reads editable fields for planning and verification.
   `:lookup-user` takes a username and returns `{:username :id}` or nil if unknown.
+  On GitLab, `(:viewer a)` returns the token owner's :id and :username for comparison
+  with the :reviewers in the metadata of :mr-info.
   `:open-target` resolves a repository and base branch and reports any duplicate.
   `:apply-write` sends a validated plan and returns a receipt identifying the write.
   `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.
