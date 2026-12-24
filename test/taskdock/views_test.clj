@@ -25,7 +25,8 @@
 (def mrs
   {"grp/server!12" {:iid 12 :state "merged" :merged_at "2026-12-05T09:00:00Z" :title "Fix login" :references {:full "grp/server!12"}}
    "grp/server!13" {:iid 13 :project_id 43 :state "opened" :user_notes_count 0 :head_pipeline nil
-                    :draft true :title "Speed up" :references {:full "grp/server!13"}}})
+                    :draft true :title "Speed up" :references {:full "grp/server!13"}}
+   "grp/server!14" {:iid 14 :state "closed" :title "Deploy" :references {:full "grp/server!14"}}})
 
 (defn- handler
   "A fake Jira (search by `key in (...)` or by any other JQL) and a fake GitLab on one port."
@@ -88,7 +89,7 @@
         (testing "mrs"
           (let [out (:out (run-cli "mrs" "--root" root))]
             (is (re-find #"grp/server!13\s+draft\s+T3\s+Speed up" out) out)
-            (is (re-find #"T1\s+Fix login\s+server!12 MERGED 2026-12-05" out) out)))
+            (is (not (str/includes? out "T1")) out)))
         (testing "status: MR states of blocked items, UNBLOCKED? when all merged"
           (run-cli "block" "--root" root a "--reason" "waits on review of server!12" "--by" "alice")
           (run-cli "block" "--root" root c "--reason" "waits on server!13" "--by" "alice")
@@ -108,6 +109,26 @@
           (let [before (count @(:requests srv))]
             (run-cli "refs" "--root" root a)
             (is (= before (count @(:requests srv))))))))))
+
+(deftest mrs-with-only-merged-or-closed-refs
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv handler]
+      (let [root (ws-with (:url srv))
+            _ (add! root "Add export page" "--mr" "server!12")
+            active (add! root "Fix login" "--mr" "server!12")
+            blocked (add! root "Check deployment" "--mr" "server!14")
+            mixed (add! root "Follow up" "--mr" "server!12,server!13")]
+        (is (zero? (:exit (run-cli "claim" active "--start" "--root" root "--by" "alice"))))
+        (is (zero? (:exit (run-cli "block" blocked "--reason" "Waiting for review" "--root" root "--by" "alice"))))
+        (is (zero? (:exit (run-cli "claim" mixed "--start" "--root" root "--by" "bob"))))
+        (let [out (:out (run-cli "mrs" "--root" root))
+              data (json/parse-string (:out (run-cli "mrs" "--root" root "-q" "--json")) true)]
+          (is (str/includes? out "ITEMS THAT MENTION ONLY MERGED OR CLOSED MRS (2)") out)
+          (is (not (str/includes? out "Add export page")) out)
+          (is (re-find #"T2\s+in-progress\s+Fix login\s+server!12 MERGED 2026-12-05" out) out)
+          (is (re-find #"T3\s+blocked\s+Check deployment\s+server!14 closed" out) out)
+          (is (= [[active "in-progress"] [blocked "blocked"]]
+                 (mapv (juxt :id :state) (:all-closed data)))))))))
 
 (deftest tickets-and-mrs-over-workspaces
   (tu/with-isolated-config
@@ -214,26 +235,31 @@
                  [200 [{:user {:id 46} :state "unreviewed"} {:user {:id 45} :state "approved"}]]
                  (handler r)))]
         (let [root (ws-with (:url srv))
-              item (add! root "Track review" "--mr" "server!13")]
+              item (add! root "Track review" "--mr" "server!13")
+              active (add! root "Fix login" "--mr" "server!12")]
+          (is (zero? (:exit (run-cli "claim" active "--start" "--root" root "--by" "alice"))))
           (is (str/includes? (:out (run-cli "mrs" "--root" root)) "OPEN MERGE REQUESTS (0)"))
           (is (= 2 (:exit (run-cli "mrs" "--reviewing" "--root" root "-q"))))
           (let [r (run-cli "mrs" "--reviewing" "--root" root)]
             (is (zero? (:exit r)) (:err r))
+            (is (not (str/includes? (:out r) "MERGED OR CLOSED")) (:out r))
+            (is (not (str/includes? (:out r) "Fix login")) (:out r))
             (is (re-find #"grp/lib!7\s+opened\s+requested\s+-\s+Review docs" (:out r)))
             (is (re-find #"grp/server!13\s+draft\s+approved\s+T1\s+Speed up" (:out r))))
           (let [before (count @(:requests srv))
                 hidden (run-cli "mrs" "--reviewing" "--hide-approved" "--root" root "-q")
                 invalid (run-cli "mrs" "--hide-approved" "--root" root)
                 r (run-cli "mrs" "--reviewing" "--root" root "-q" "--json")
-                rows (:mrs (json/parse-string (:out r) true))]
+                data (json/parse-string (:out r) true)]
             (is (= 1 (:exit invalid)))
             (is (str/includes? (:err invalid) "--hide-approved only with --reviewing"))
             (is (str/includes? (:out hidden) "OPEN MERGE REQUESTS FOR REVIEW (1)"))
             (is (str/includes? (:out hidden) "grp/lib!7"))
             (is (not (str/includes? (:out hidden) "grp/server!13")))
             (is (zero? (:exit r)) (:err r))
+            (is (= [] (:all-closed data)))
             (is (= [["grp/lib!7" "requested" []] ["grp/server!13" "approved" [item]]]
-                   (mapv (juxt :ref :review-state :items) rows)))
+                   (mapv (juxt :ref :review-state :items) (:mrs data))))
             (is (= before (count @(:requests srv))))))))))
 
 (deftest gitlab-authored-mrs

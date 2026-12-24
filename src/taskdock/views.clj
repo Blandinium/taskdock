@@ -258,6 +258,24 @@
                     (cons (str label " (" (count ms) ")") (table ms))))
                 [[true "NEEDS YOU"] [false "WAITS ON THE REVIEWERS"]])))))
 
+(defn- all-closed-items [refs-of]
+  ;; Open items can mention earlier work or dependencies before work on the item begins.
+  ;; Keep them in the open MR rows, but leave them out of this summary.
+  (let [items (for [[it rs] refs-of
+                    :when (and (#{:in-progress :blocked} (:state it))
+                               (seq rs) (every? #(lk/mr-closed? (:mr %)) rs))]
+                {:id (:id it) :state (:state it) :title (:title it)
+                 :mrs (mapv (fn [{:keys [ref mr]}] {:ref ref :state (lk/mr-state-text mr)}) rs)})]
+    (vec (sort-by #(ids/sort-key (:id %)) items))))
+
+(defn- all-closed-lines [items]
+  (cons (str "ITEMS THAT MENTION ONLY MERGED OR CLOSED MRS (" (count items) ")")
+        (report/table (mapv (fn [{:keys [id state title mrs]}]
+                              [id (name state) (u/truncate title 60)
+                               (str/join ", " (map #(str (:ref %) " " (:state %)) mrs))])
+                            items)
+                      "  ")))
+
 (defn- mrs-of
   "Open merge requests authored or reviewed by the user, with covering items from the group."
   [ctx group]
@@ -274,27 +292,20 @@
         ment (reduce (fn [acc [it rs]] (reduce #(update %1 (:key %2) (fnil conj []) (:id it)) acc rs))
                      {} refs-of)
         rows (mapv (fn [m] (assoc (dissoc m :cached-at) :items (get ment (lk/mr-key e (:ref m)) []))) ms)
-        closed (vec (for [[it rs] refs-of
-                          :when (and (seq rs) (every? #(lk/mr-closed? (:mr %)) rs))]
-                      {:id (:id it) :title (:title it)
-                       :mrs (mapv (fn [{:keys [ref mr]}] {:ref ref :state (lk/mr-state-text mr)}) rs)}))
-        closed (vec (sort-by #(ids/sort-key (:id %)) closed))]
+        closed (if reviewing? [] (all-closed-items refs-of))]
     {:text (str/join "\n"
                      (concat
                       (when-let [h (cache-header cached-at)] [h])
                       [(str (if reviewing? "OPEN MERGE REQUESTS FOR REVIEW (" "OPEN MERGE REQUESTS (")
                             (count rows) ")")]
                       (open-lines rows reviewing?)
-                      [(str "ITEMS WHOSE MRS ARE ALL MERGED OR CLOSED (" (count closed) ")")]
-                      (report/table (mapv (fn [c] [(:id c) (u/truncate (:title c) 60)
-                                                   (str/join ", " (map #(str (:ref %) " " (:state %)) (:mrs c)))])
-                                          closed)
-                                    "  ")))
+                      (when-not reviewing? (all-closed-lines closed))))
      :data {:mrs rows :all-closed closed :cached-at cached-at}}))
 
 (defn mrs
   "`taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]`: open merge requests you authored or review,
-  with the items that mention them, then the live items whose MR refs are all merged or closed.
+  with the items that mention them. Unless reviewing, also list in-progress and blocked items
+  that mention only merged or closed MRs.
   --all-workspaces groups workspaces by git host and skips those without one."
   [ctx]
   (when (and (get-in ctx [:opts :hide-approved]) (not (get-in ctx [:opts :reviewing])))

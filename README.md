@@ -2453,6 +2453,10 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
     with summary text count as general comments. System notes are ignored.
   - **WAITS ON THE REVIEWERS** lists everything else, including requests with no reviewers
     or with all reviewers approved.
+  - The final block lists in-progress and blocked items that mention only merged or closed
+    requests. A mention can refer to a dependency, so check the item before closing it.
+    Open items still appear alongside open requests they mention. With `--reviewing`, the
+    final block is hidden and the JSON list `all-closed` is empty.
   - With `--json`, each entry in `mrs` includes `needs-you`, `reviewers` and `review-reasons`.
     Reasons include counts for `open-threads` and `general-comments` and flags for
     `changes-requested`, `conflicts` and `failed-checks`.
