@@ -1208,7 +1208,7 @@ taskdock mr draft note REF (--text T | --text-file F) [--thread | --file PATH (-
 | `--item` | item whose grants the draft checks |
 | `--line` | line number on the new side |
 | `--old-line` | line number on the old side; use alone for a deletion |
-| `--sha` | reviewed head SHA from the draft, required to post a line comment |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | start a resolvable general thread on GitLab; GitHub general comments cannot be resolved |
@@ -1254,7 +1254,7 @@ taskdock mr draft review REF [--comment | --request-changes] [--text T | --text-
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item whose grants the draft checks |
 | `--request-changes` | request changes |
-| `--sha` | reviewed head SHA from the draft, required to post a review with line comments |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved |
@@ -1272,7 +1272,7 @@ taskdock mr draft merge REF [--sha SHA] [--no-checks] [--squash] [--delete-sourc
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item whose grants the draft checks |
 | `--no-checks` | allow merging only when the host confirms no pipeline or checks for the head |
-| `--sha` | reviewed head SHA from the draft, required to merge |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to merge |
 | `--squash` | squash the source commits |
 
 #### `mr draft approve`
@@ -1287,7 +1287,7 @@ taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--it
 |---|---|
 | `--item` | item whose grants the draft checks |
 | `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft, required to approve |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to approve |
 | `--unapprove` | withdraw your approval |
 
 ### Merge request writes
@@ -1349,7 +1349,7 @@ taskdock mr note REF (--text T | --text-file F) [--thread | --file PATH (--line 
 | `--item` | item for grants and audit |
 | `--line` | line number on the new side |
 | `--old-line` | line number on the old side; use alone for a deletion |
-| `--sha` | reviewed head SHA from the draft, required to post a line comment |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a line comment |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | start a resolvable general thread on GitLab; GitHub general comments cannot be resolved |
@@ -1398,7 +1398,7 @@ taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
 | `--item` | item for grants and audit |
 | `--request-changes` | request changes |
-| `--sha` | reviewed head SHA from the draft, required to post a review with line comments |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to post a review with line comments |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--thread` | post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved |
@@ -1417,7 +1417,7 @@ taskdock mr merge REF --sha SHA [--no-checks] [--squash] [--delete-source-branch
 | `--delete-source-branch` | delete the source branch after merging |
 | `--item` | item for grants and audit |
 | `--no-checks` | allow merging only when the host confirms no pipeline or checks for the head |
-| `--sha` | reviewed head SHA from the draft, required to merge |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to merge |
 | `--squash` | squash the source commits |
 
 #### `mr approve`
@@ -1433,7 +1433,7 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
 | `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft, required to approve |
+| `--sha` | first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to approve |
 | `--unapprove` | withdraw your approval |
 
 ### Tickets
@@ -2608,6 +2608,11 @@ the command reports that it posted the text without setting the status.
 On GitLab, comment text and MR descriptions may not hold a line that starts with `/word`:
 GitLab would run it as a quick action (`/merge`, `/approve`, `/close`), outside the gates.
 
+For approval, merging and line comments in reviews or notes, pass the first 7 to 40
+hexadecimal characters of the draft's head SHA to `--sha` in either case. Taskdock checks
+the prefix against the live head, sends the full SHA to the host and prints it in the
+result (`sha` in JSON).
+
 When handing the user a shell command to run manually, prefer a single-quoted short GitLab
 ref, including for approval. Check that the receiving command resolves it to the intended
 project in the user's workspace. Otherwise use the quoted full ref, e.g. `'example-group/widget!123'`.
@@ -2648,10 +2653,9 @@ shows that no checks ran. The host must confirm that the head has no pipeline or
 and is ready to merge. On GitHub, queued workflows and workflows waiting for approval
 block `--no-checks` even before they have any check runs. If checks may still be starting,
 wait for them instead.
-Pass the SHA from the draft as `--sha` to `mr merge`.
-Taskdock refuses if the live head differs and sends the reviewed SHA to the host so the
-host can reject a push that races with the merge. You can also pass `--sha` to the draft to
-check an expected head. The `merge` gate requires
+Pass the SHA from the draft as `--sha` to `mr merge`. Taskdock sends the full matching
+head SHA so the host can reject a push that races with the merge. You can also pass
+`--sha` to the draft to check an expected head. The `merge` gate requires
 per-operation approval by default. A workspace that makes it grantable can use a grant
 on a claimed item that names the MR.
 

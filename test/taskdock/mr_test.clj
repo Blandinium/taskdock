@@ -273,6 +273,8 @@
         (is (= {:exit 0 :out "owner/repo/pull/1  opened  -  Update docs" :err ""}
                (run-cli "--root" root "ticket" "mrs" "PROJ-123" "--repo" "owner/repo")))))))
 
+(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
+
 (def ^:private line-patch
   "@@ -10,3 +20,3 @@\n-old\n+new\n context\n tail\n\\ No newline at end of file\n@@ -40 +50,2 @@\n next\n+added")
 
@@ -280,7 +282,7 @@
   "Model renamed-file diffs, staged draft notes and the new IDs assigned on publication."
   [state {:keys [uri method json query]}]
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)
-        head (get @state :head "head")
+        head (get @state :head merge-head)
         refs {:base_sha "base" :start_sha "start" :head_sha head}]
     (case [method suffix]
       [:get ""] [200 {:sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"}]
@@ -322,7 +324,7 @@
   state changes the review's comments as read back."
   [state {:keys [uri method json query]}]
   (case [method (str/replace uri "/api/v3/repos/owner/repo/pulls" "")]
-    [:get "/12"] [200 {:head {:sha (get @state :head "head")} :html_url "https://example.com/owner/repo/pull/12"}]
+    [:get "/12"] [200 {:head {:sha (get @state :head merge-head)} :html_url "https://example.com/owner/repo/pull/12"}]
     [:get "/12/files"] [200 [{:previous_filename "old.clj" :filename "new.clj" :patch line-patch}]]
     [:post "/12/comments"] (do (swap! state assoc :single (assoc json :id 101)) [201 {:id 101}])
     [:get "/comments/101"] [200 (cond-> (:single @state) (:misplace? @state) (assoc :side "LEFT"))]
@@ -332,12 +334,12 @@
                                     :state (case event "COMMENT" "COMMENTED" "REQUEST_CHANGES" "CHANGES_REQUESTED")}])
     ;; As on GitHub, a review's own comments come without their line fields.
     [:get "/12/reviews/42/comments"]
-    [200 (mapv #(assoc % :original_commit_id "head" :pull_request_review_id 42 :position 1
+    [200 (mapv #(assoc % :original_commit_id merge-head :pull_request_review_id 42 :position 1
                        :line nil :original_line nil :side nil)
                (get-in @state [:review :comments]))]
     ;; All comments of the PR, on two pages, with one of another review on the first.
     [:get "/12/comments"]
-    (let [[comment & more] (map #(assoc % :original_commit_id "head" :original_line (:line %)
+    (let [[comment & more] (map #(assoc % :original_commit_id merge-head :original_line (:line %)
                                         :pull_request_review_id 42)
                                 ((:tamper @state identity) (get-in @state [:review :comments])))]
       (if (re-find #"(?:^|&)page=2(?:&|$)" (or query ""))
@@ -375,11 +377,11 @@
                     (is (str/includes? (:err missing) (str "head shown by mr draft " op)))))
                 (swap! state assoc :head "new-head")
                 (doseq [[op args] [["note" pin] ["review" review]]]
-                  (let [stale (apply cli op ref "--approved" "post it" "--sha" "head" args)]
+                  (let [stale (apply cli op ref "--approved" "post it" "--sha" merge-head args)]
                     (is (= 3 (:exit stale)))
                     (is (str/includes? (:err stale) "the merge request head changed"))))
                 (swap! state dissoc :head))
-              (let [bad (cli "note" ref "--approved" "post it" "--sha" "head"
+              (let [bad (cli "note" ref "--approved" "post it" "--sha" merge-head
                              "--file" "new.clj" "--line" "24" "--text" "Gap")
                     context (cli "draft" "note" ref "--file" "old.clj" "--old-line" "11" "--text" "Context")]
                 (is (= 1 (:exit bad)))
@@ -387,24 +389,26 @@
                 (is (= 1 (:exit context)))
                 (is (str/includes? (:err context) "context line; use --line 21 with --file new.clj")))
               (is (not-any? #(= :post (:method %)) @(:requests srv)))
-              (is (= 1 (:exit (apply cli "note" ref "--sha" "head" pin))))
-              (is (= 1 (:exit (apply cli "review" ref "--sha" "head" review))))
-              (is (= 0 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "head" pin))))
+              (is (= 1 (:exit (apply cli "note" ref "--sha" merge-head pin))))
+              (is (= 1 (:exit (apply cli "review" ref "--sha" merge-head review))))
+              (let [result (apply cli "note" ref "--approved" "post it" "--sha" (subs merge-head 0 7) pin)]
+                (is (zero? (:exit result)) (:err result))
+                (is (str/includes? (:out result) merge-head)))
               (if gitlab?
-                (is (= {:base_sha "base" :start_sha "start" :head_sha "head" :position_type "text"
+                (is (= {:base_sha "base" :start_sha "start" :head_sha merge-head :position_type "text"
                         :new_path "new.clj" :old_path "old.clj" :new_line 21 :old_line 11}
                        (get-in @state [:single :notes 0 :position])))
-                (is (= {:id 101 :commit_id "head" :path "new.clj" :line 21 :side "RIGHT" :body "Check context"}
+                (is (= {:id 101 :commit_id merge-head :path "new.clj" :line 21 :side "RIGHT" :body "Check context"}
                        (:single @state))))
               (swap! state assoc :misplace? true)
-              (is (= 4 (:exit (apply cli "note" ref "--approved" "post it" "--sha" "head" pin))))
+              (is (= 4 (:exit (apply cli "note" ref "--approved" "post it" "--sha" merge-head pin))))
               (swap! state dissoc :misplace?)
               (when gitlab?
                 (swap! state assoc :pending [{:id 99}])
-                (is (= 1 (:exit (apply cli "review" ref "--approved" "post review" "--sha" "head" review))))
+                (is (= 1 (:exit (apply cli "review" ref "--approved" "post review" "--sha" merge-head review))))
                 (is (= [{:id 99}] (:pending @state)))
                 (swap! state assoc :pending [] :fail-stage? true)
-                (let [failed (apply cli "review" ref "--approved" "post review" "--sha" "head" review)]
+                (let [failed (apply cli "review" ref "--approved" "post review" "--sha" merge-head review)]
                   (is (= 1 (:exit failed)))
                   (is (str/includes? (:err failed) "Review was not submitted")))
                 (is (some #(and (= :delete (:method %)) (str/ends-with? (:uri %) "/draft_notes/40"))
@@ -412,15 +416,19 @@
                 (is (empty? (:pending @state)))
                 (is (empty? (:published @state)))
                 (swap! state dissoc :fail-stage?))
-              (is (= 0 (:exit (apply cli "review" ref "--approved" "post review" "--sha" "head" review))))
+              (let [result (apply cli "review" ref "--approved" "post review" "--sha" (subs merge-head 0 10) review)]
+                (is (zero? (:exit result)) (:err result))
+                (is (str/includes? (:out result) merge-head)))
               (if gitlab?
                 (do
                   (is (= 1 (count (filter #(str/ends-with? (:uri %) "/bulk_publish") @(:requests srv)))))
+                  (is (= [merge-head merge-head]
+                         (mapv #(get-in % [:notes 0 :position :head_sha]) (take 2 (:published @state)))))
                   (is (= [{:old_path "old.clj" :new_path "new.clj" :old_line 10}
                           {:old_path "old.clj" :new_path "new.clj" :new_line 51}]
                          (mapv #(select-keys (get-in % [:notes 0 :position]) [:old_path :new_path :old_line :new_line])
                                (take 2 (:published @state))))))
-                (is (= {:event "COMMENT" :commit_id "head" :body "Review summary"
+                (is (= {:event "COMMENT" :commit_id merge-head :body "Review summary"
                         :comments [{:path "new.clj" :line 10 :side "LEFT" :body "Keep the old case"}
                                    {:path "new.clj" :line 51 :side "RIGHT" :body "Check the added line"}]}
                        (:review @state))))
@@ -432,7 +440,7 @@
                   (testing (str "the read-back fails when a review comment is " what)
                     (swap! state assoc :tamper tamper)
                     (is (= 4 (:exit (apply cli "review" ref "--approved" "post review"
-                                           "--sha" "head" review))))))))))))))
+                                           "--sha" merge-head review))))))))))))))
 
 (deftest gitlab-inline-review-with-paged-drafts-and-no-request-changes
   (tu/with-isolated-config
@@ -447,7 +455,7 @@
           (let [draft (apply cli "draft" "review" args)]
             (is (= 0 (:exit draft)))
             (is (str/includes? (:out draft) "request changes unavailable; submit a comment review")))
-          (let [review (apply cli "review" "--approved" "post review" "--sha" "head" args)]
+          (let [review (apply cli "review" "--approved" "post review" "--sha" merge-head args)]
             (is (= 0 (:exit review)))
             (is (str/includes? (:out review) "20 line comments (request changes unavailable)")))
           (is (some #(and (str/ends-with? (:uri %) "/draft_notes")
@@ -474,8 +482,6 @@
       (is (= 1 (:exit result)))
       (is (= "taskdock: :user :by is not set in config.edn. Ask the user to set it before approving."
              (:err result))))))
-
-(def ^:private merge-head "0123456789abcdef0123456789abcdef01234567")
 
 (defn- gitlab
   "GitLab detail, approvals, reviewers and two pages of discussions."
@@ -1068,7 +1074,21 @@
                 (is (zero? (:exit draft)) (:err draft))
                 (is (str/includes? (:out draft) expected) (:out draft))))
             (reset! state ready)
-            (is (zero? (:exit (cli "draft" "merge" ref "--sha" merge-head))))
+            (doseq [sha [merge-head (str/upper-case merge-head) (subs merge-head 0 7)]]
+              (let [draft (as-json (cli "draft" "merge" ref "--sha" sha "--json"))]
+                (is (= merge-head (get-in draft [:changes 0 :sha])))))
+            (doseq [sha ["012345" "012345g" (str merge-head "a")]]
+              (let [invalid (cli "merge" ref "--sha" sha "--approved" "merge the reviewed head")]
+                (is (= 1 (:exit invalid)))
+                (is (str/includes? (:err invalid) "--sha takes 7 to 40 hexadecimal characters"))))
+            (doseq [sha ["012345f" (str (subs merge-head 0 39) "f")]]
+              (let [stale (cli "merge" ref "--sha" sha "--approved" "merge the reviewed head")]
+                (is (= 3 (:exit stale)))
+                (is (str/includes? (:err stale) "head changed"))))
+            (reset! state (assoc ready :head (subs merge-head 0 10)))
+            (let [incomplete (cli "merge" ref "--sha" (subs merge-head 0 7) "--approved" "merge the reviewed head")]
+              (is (= 1 (:exit incomplete)))
+              (is (str/includes? (:err incomplete) "full merge request head SHA")))
             (reset! state (assoc ready :head "new-head"))
             (doseq [result [(cli "draft" "merge" ref "--sha" merge-head) (apply!)]]
               (is (= 3 (:exit result)) (pr-str [adapter result]))
@@ -1093,10 +1113,11 @@
               (is (:merged @state)))
             (reset! state ready)
             (let [start (count (writes))
-                  result (apply! "--squash" "--delete-source-branch")
+                  result (cli "merge" ref "--sha" (subs merge-head 0 10) "--approved" "merge the reviewed head"
+                              "--squash" "--delete-source-branch")
                   [merge-request delete-request] (drop start (writes))]
               (is (zero? (:exit result)) (:err result))
-              (is (= (str ref " merged") (:out result)))
+              (is (= (str ref " merged\nHead: " merge-head) (:out result)))
               (is (= (if (= :gitlab adapter)
                        {:sha merge-head :squash true :should_remove_source_branch true}
                        {:sha merge-head :merge_method "squash"})
@@ -1174,7 +1195,7 @@
               (is (zero? (:exit (draft "--no-checks")))))
             (let [result (apply! "--no-checks")]
               (is (zero? (:exit result)) (:err result))
-              (is (= (str ref " merged") (:out result)))
+              (is (= (str ref " merged\nHead: " merge-head) (:out result)))
               (is (= merge-head (get-in (first (filter remote-write? @(:requests srv))) [:json :sha])))
               (is (str/includes? (slurp (str (fs/path root "writes.log"))) "\"no-checks\":true")))))))))
 
@@ -1269,7 +1290,7 @@
                   cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
                   args [ref "--comments-file" batch "--text" "Please revise"]
                   draft #(apply cli "draft" "review" "--request-changes" %)
-                  write #(apply cli "review" "--request-changes" "--approved" "post review" "--sha" "head" args)]
+                  write #(apply cli "review" "--request-changes" "--approved" "post review" "--sha" merge-head args)]
               (doseq [bad [(assoc-in comments [1 :line] 24)
                            (assoc-in comments [1 :text] "Other text")
                            (assoc-in comments [0 :old-line] 11)]]
@@ -1296,7 +1317,7 @@
                   (is (= 1 (count (filter #(str/ends-with? (:uri %) "/bulk_publish") @(:requests srv))))))
                 (do
                   (is (= 1 (count (filter remote-write? @(:requests srv)))))
-                  (is (= {:event "REQUEST_CHANGES" :commit_id "head" :body "Please revise"
+                  (is (= {:event "REQUEST_CHANGES" :commit_id merge-head :body "Please revise"
                           :comments [{:path "new.clj" :line 10 :side "LEFT" :body "Keep this case"}
                                      {:path "new.clj" :line 51 :side "RIGHT" :body "Check the addition"}]}
                          (:review @state))))))))))))
@@ -1321,7 +1342,7 @@
               (doseq [flag ["--comment" "--request-changes"]]
                 (let [args [ref flag "--comments-file" batch]
                       draft (apply cli "draft" "review" args)
-                      result (apply cli "review" "--approved" "post review" "--sha" "head" args)]
+                      result (apply cli "review" "--approved" "post review" "--sha" merge-head args)]
                   (if gitlab?
                     (do
                       (is (= 0 (:exit draft)) (:err draft))
@@ -1454,7 +1475,7 @@
                   result (approve)
                   writes (filter remote-write? (drop start @(:requests srv)))]
               (is (zero? (:exit result)) (:err result))
-              (is (= (str ref " already approved; resolved " thread) (:out result)))
+              (is (= (str ref " already approved; resolved " thread "\nHead: " merge-head) (:out result)))
               (is (= [(if (= :gitlab adapter) :put :post)] (mapv :method writes)))
               (is (:resolved @state)))
             (swap! state assoc :resolved false)
@@ -1483,9 +1504,9 @@
                   (is (= (str ref ": nothing to withdraw") (:out result)))))
               (is (empty? (filter remote-write? (drop start @(:requests srv))))))
             (let [start (count @(:requests srv))
-                  result (approve)
+                  result (human "mr" "approve" ref "--sha" (str/upper-case (subs merge-head 0 12)) "--json")
                   writes (filter remote-write? (drop start @(:requests srv)))]
-              (is (zero? (:exit result)))
+              (is (= merge-head (:sha (as-json result))))
               (is (= [:post (if (= :gitlab adapter) :put :post)] (mapv :method writes)))
               (is (= merge-head (get-in (first writes) [:json (if (= :gitlab adapter) :sha :commit_id)])))
               (is (approval?))

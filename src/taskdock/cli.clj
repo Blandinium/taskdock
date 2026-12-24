@@ -150,6 +150,9 @@
 
 (def ^:private mr-people-args " [--assignee USER]... [--reviewer USER]...")
 
+(defn- mr-sha-spec [action]
+  (s (str "first 7 to 40 hexadecimal characters of the reviewed head SHA from the draft (either case), required to " action)))
+
 (def ^:private mr-verbs
   [{:verb "open" :max-args 0 :args (str "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]" mr-people-args)
     :what "open a merge request"
@@ -170,7 +173,7 @@
                                    :file (s "file path in the diff")
                                    :line (s "line number on the new side")
                                    :old-line (s "line number on the old side; use alone for a deletion")
-                                   :sha (s "reviewed head SHA from the draft, required to post a line comment")})}
+                                   :sha (mr-sha-spec "post a line comment")})}
    {:verb "reply" :max-args 2 :args "REF THREAD (--text T | --text-file F)"
     :what "reply to a review thread or a general GitLab comment" :spec ticket-text-spec}
    {:verb "resolve" :max-args 2 :args "REF THREAD [--unresolve]"
@@ -183,18 +186,18 @@
                                    :request-changes (b "request changes")
                                    :thread (b "post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved")
                                    :comments-file (s "JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin")
-                                   :sha (s "reviewed head SHA from the draft, required to post a review with line comments")})}
+                                   :sha (mr-sha-spec "post a review with line comments")})}
    {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--no-checks] [--squash] [--delete-source-branch]"
     :write-args "REF --sha SHA [--no-checks] [--squash] [--delete-source-branch]"
     :what "merge an open, approved, conflict-free merge request with passing checks (or --no-checks if none exist)"
-    :spec {:sha (s "reviewed head SHA from the draft, required to merge")
+    :spec {:sha (mr-sha-spec "merge")
            :no-checks (b "allow merging only when the host confirms no pipeline or checks for the head")
            :squash (b "squash the source commits")
            :delete-source-branch (b "delete the source branch after merging")}}
    {:verb "approve" :max-args 1 :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
     :what "approve and resolve review threads, or withdraw approval (human only)"
     :spec {:unapprove (b "withdraw your approval")
-           :sha (s "reviewed head SHA from the draft, required to approve")
+           :sha (mr-sha-spec "approve")
            :keep-threads (b "leave unresolved threads open")}}])
 
 (def ^:private mr-write-commands

@@ -146,10 +146,13 @@
         (live! adapter :mr-threads ref)))
 
 (defn- require-reviewed-head!
-  "Reject an operation when the live head differs from the reviewed SHA."
+  "Match the reviewed prefix locally. Keep the full live SHA in the plan for the host."
   [expected sha action]
-  (when (and expected (not= expected sha))
-    (u/fail! u/exit-conflict (str "the merge request head changed; review the new head before " action))))
+  (when expected
+    (when-not (and (string? sha) (str/starts-with? (str/lower-case sha) (str/lower-case expected)))
+      (u/fail! u/exit-conflict (str "the merge request head changed; review the new head before " action)))
+    (when-not (re-matches #"(?i)[0-9a-f]{40}" sha)
+      (u/fail! u/exit-error "the host did not return the full merge request head SHA"))))
 
 (defn- line-number!
   "Accept a positive integer from a flag or JSON."
@@ -201,7 +204,7 @@
                    :note (when (seq position) [(inline-input! (assoc position :text text))])
                    :review (review-comments! ctx)
                    nil)
-        expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
+        expected (:sha opts)
         sha (:sha (meta plan))]
     (when (and (= :review op) (seq comments))
       (cond
@@ -241,7 +244,7 @@
   "Select the review event, host fallback, or threads to resolve after approval."
   [adapter op apply? {:keys [opts] :as ctx}]
   (let [{:keys [comment request-changes unapprove keep-threads]} opts
-        expected (when (and (= :approve op) (contains? opts :sha)) (cmd/opt! ctx :sha))]
+        expected (when (= :approve op) (:sha opts))]
     (when (and (= :review op)
                (or (and comment request-changes)
                    (not (or comment request-changes (:comments-file opts)))))
@@ -272,7 +275,7 @@
   "Require an approved, conflict-free head with passing checks or an explicit no-checks choice."
   [adapter apply? {:keys [opts] :as ctx}]
   (let [ref (target-ref! adapter ctx)
-        expected (when (contains? opts :sha) (cmd/opt! ctx :sha))
+        expected (:sha opts)
         _ (when (and apply? (nil? expected))
             (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft merge"))
         {:keys [url title state draft checks mergeability mergeability-hint] :as detail}
@@ -559,6 +562,9 @@
         _ (when ws (require-human! ws (:by ctx) ctx))
         _ (when (:q opts)
             (u/fail! u/exit-error "MR writes require live merge request data; remove -q"))
+        _ (when (contains? opts :sha)
+            (when-not (and (string? (:sha opts)) (re-matches #"(?i)[0-9a-f]{7,40}" (:sha opts)))
+              (u/fail! u/exit-error "--sha takes 7 to 40 hexadecimal characters from the start of the reviewed head SHA")))
         ws (or ws (cmd/ws! ctx))
         by (cmd/by! ctx)
         hcfg (get-in ws [:config :git-host])
@@ -598,8 +604,13 @@
                                                 (= :merge op) :merge
                                                 :else :mr-comment)])
         checks (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved)]
-    (cond
-      (and approval? apply? (not (:noop? plan))) (approve-and-resolve! env by it
-                                                                       [{:gate :approve-mr :basis :human :granted true}] plan)
-      (and apply? (not (:noop? plan))) (apply-plan! env by it approved checks plan)
-      :else (draft plan checks))))
+    (if (or (not apply?) (:noop? plan))
+      (draft plan checks)
+      (let [result (if approval?
+                     (approve-and-resolve! env by it [{:gate :approve-mr :basis :human :granted true}] plan)
+                     (apply-plan! env by it approved checks plan))]
+        (if-let [sha (:sha plan)]
+          (-> result
+              (update :text str "\nHead: " sha)
+              (assoc-in [:data :sha] sha))
+          result)))))
