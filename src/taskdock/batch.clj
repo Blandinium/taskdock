@@ -23,6 +23,11 @@
     (check! (zero? (:exit r)) (str "git " (first args) " failed in " repo))
     (str/trim (:out r))))
 
+(defn- descends?
+  "Whether sha is ancestor itself or builds on it."
+  [repo ancestor sha]
+  (zero? (:exit (p/sh {:dir repo} "git" "merge-base" "--is-ancestor" ancestor sha))))
+
 (defn- head [{:keys [repo branch]}]
   (check! (= branch (git repo "branch" "--show-current")) (str "expected checked-out branch " branch))
   (check! (str/blank? (git repo "status" "--porcelain")) "working tree has changes, inspect before continuing")
@@ -47,6 +52,8 @@
               (let [it (local id)]
                 (check! (= :open (:state it)) (str id " is not open in this workspace"))
                 (check! (not (:needs it)) (str id " needs an answer first"))
+                ;; The claim would refuse it halfway through the batch.
+                (check! (not (deps/deferred? it (u/now))) (str id " is not ready: not before " (:not-before it)))
                 (config/check-resources! ws (:resources it))
                 (doseq [wait (deps/unmet-waits it lookup)]
                   (check! (earlier (:id wait)) (str id " needs " (:id wait) " earlier in the batch")))
@@ -138,7 +145,7 @@
         (str/trim (fsx/read-text out)))
       (finally (fsx/delete! out)))))
 
-(defn- prompt [{:keys [workspace branch by]} it]
+(defn- prompt [{:keys [workspace branch by head]} it current-head]
   (str "Handle only " (:id it) " as " by ". Read " (fs/path workspace "AGENTS.md")
        " and RULES.md if present, plus the repository instructions.\n"
        "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
@@ -146,7 +153,10 @@
        "Only local scoped commits are authorized for you. No other remote writes. "
        "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
        "On success reply on one line READY <full HEAD SHA> <summary and verification>. "
-       "If blocked reply BLOCKED <reason>. Never include credentials.\n" (fsx/read-text (:path it))))
+       "If blocked reply BLOCKED <reason>. Never include credentials.\n"
+       (when (not= head current-head)
+         (str "An earlier attempt left commits after " head ". Review them and continue from there.\n"))
+       (fsx/read-text (:path it))))
 
 (defn- check-owner! [ws {:keys [by push]} id]
   (let [it (files/get-item! ws id)
@@ -174,12 +184,17 @@
 
 (defn- work! [{:keys [repo upstream] :as batch} it]
   (let [before (head batch)]
-    (check! (= before (:head batch)) "local HEAD changed since checkpoint")
+    ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
+    ;; continues from those commits. Before the first attempt nobody may have added any.
+    (check! (or (= before (:head batch))
+                (and (:attempted batch) (descends? repo (:head batch) before)))
+            "local HEAD changed since checkpoint")
     (check! (= upstream (remote batch)) "remote branch changed since checkpoint")
-    (let [answer (codex batch (prompt batch it))
+    (let [batch (save! (assoc batch :attempted true))
+          answer (codex batch (prompt batch it before))
           [_ sha summary] (re-matches #"READY ([a-f0-9]{40,64}) (.+)" answer)]
       (check! (and sha (= sha (head batch))) "worker did not confirm a clean, verified HEAD")
-      (git repo "merge-base" "--is-ancestor" before sha)
+      (check! (descends? repo before sha) "worker rewrote earlier commits")
       ;; On retry we can distinguish an interrupted push from an unfinished worker.
       (save! (assoc batch :ready {:sha sha :summary summary})))))
 
@@ -202,6 +217,10 @@
                      (let [claimed (acquire! ctx batch id)]
                        (if (:ready batch) batch (work! batch claimed))))
         {:keys [sha summary]} (:ready verified)]
+    ;; Someone can close the item by hand after a failed push. Its commit still has to
+    ;; reach the remote before the checkpoint says that it did.
+    (when (and finished? (:push verified))
+      (publish! verified))
     (when-not finished?
       (check-owner! ws verified id)
       (publish! verified)
@@ -209,7 +228,7 @@
       (let [r (cmd/done (assoc c :opts {:result (str sha " " summary)}))]
         (u/warn! (:text r))))
     (cmd/session-end c)
-    (save! (-> verified (dissoc :ready :by)
+    (save! (-> verified (dissoc :ready :by :attempted)
                (assoc :head sha :upstream (when (:push batch) sha)) (update :index inc)))))
 
 (defn- execute! [ctx id]

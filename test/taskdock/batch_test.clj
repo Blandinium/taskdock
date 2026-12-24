@@ -50,6 +50,9 @@
         (is (= 1 (:exit (draft "--grant" "push" "--items" "T1"))))
         (is (= 1 (:exit (draft "--grant" "commit,deploy" "--items" "T1"))))
         (is (= 1 (:exit (start root "--grant" "commit" "-q"))))
+        (add! root "later" "--not-before" "2099-01-01" "--field" "Batch=later")
+        (doseq [selection [["--items" "T3"] ["--where" "Batch=later"]]]
+          (is (str/includes? (:err (apply draft "--grant" "commit" selection)) "T3 is not ready: not before 2099-01-01")))
         (is (nil? (latest root)))))))
 
 (deftest pause-resume
@@ -91,6 +94,54 @@
           (let [r (command root "resume" (:id (latest root)))]
             (is (zero? (:exit r)) r)
             (is (= "done" (:status (latest root))))))))))
+
+(deftest retry-after-commit
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            checkpoint (git "rev-parse" "HEAD")
+            prompts (atom [])]
+        (with-redefs [batch/codex (fn [_ _]
+                                    (git "commit" "-qm" "partial" "--allow-empty")
+                                    "BLOCKED tests need a service")]
+          (is (= 1 (:exit (start root "--grant" "commit")))))
+        (let [partial-sha (git "rev-parse" "HEAD")
+              id (:id (latest root))]
+          (with-redefs [batch/codex (fn [_ prompt] (swap! prompts conj prompt) (ready))]
+            ;; Commits that do not build on the checkpoint are still refused.
+            (git "checkout" "-q" "--orphan" "other")
+            (git "commit" "--allow-empty" "-qm" "unrelated")
+            (git "branch" "-qf" "feature" "other")
+            (git "checkout" "-q" "feature")
+            (is (str/includes? (:err (command root "resume" id)) "local HEAD changed since checkpoint"))
+            (is (empty? @prompts))
+            (git "reset" "-q" "--hard" partial-sha)
+            (let [r (command root "resume" id)]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status (latest root))))
+              (is (= [true false] (mapv #(str/includes? % (str "left commits after " checkpoint)) @prompts))))))))))
+
+(deftest closed-by-hand-before-push
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (tu/temp-dir)]
+        (git "init" "--bare" "-q" remote)
+        (git "remote" "add" "origin" remote)
+        (git "remote" "set-url" "--push" "origin" (str (fs/path remote "missing")))
+        (with-redefs [batch/codex (fn [_ _]
+                                    (git "commit" "-qm" "change" "--allow-empty")
+                                    (ready))]
+          (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit,push")))))
+        (let [{:keys [id by]} (latest root)]
+          (is (zero? (:exit (run-cli "done" "--root" root "--by" by "T1" "--result" "closed by hand"))))
+          (is (str/includes? (:err (command root "resume" id)) "git push failed"))
+          (is (= 0 (:index (latest root))))
+          (git "remote" "set-url" "--push" "origin" remote)
+          (let [r (command root "resume" id)]
+            (is (zero? (:exit r)) r)
+            (is (= "done" (:status (latest root))))
+            (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature")))))))))
 
 (deftest retry-push
   (when (fs/which "git")

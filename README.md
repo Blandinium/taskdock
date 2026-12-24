@@ -2817,7 +2817,7 @@ taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,pu
 
 Give an ordered list of open IDs or use `--where Batch=search` to select open items in ID
 order. A range includes every ID between its endpoints. Resolve outstanding questions first.
-Each unfinished dependency must come earlier in the selection. The runner saves the order
+Items with a future `Not before` are refused. Each unfinished dependency must come earlier in the selection. The runner saves the order
 locally without changing dependencies. Give each item the checkout's shared resource so
 other sessions respect its lock. Future items stay open until their turn.
 
@@ -2844,8 +2844,9 @@ Use the run ID printed at startup. Stop takes effect between items, including af
 current lock wait and worker finish. Resume uses the saved checkout, selection and grants
 on the same machine and workspace. A failed worker leaves the item claimed and its locks
 held for inspection. Check that the worker has exited and resolve any dirty tree or head
-mismatch before resuming. After a verified result, a failed push can be retried without
-repeating the worker. Progress goes to stderr, with the final result on stdout.
+mismatch before resuming. If the worker already committed, the retry continues from those
+commits, so remove any you do not want first. After a verified result, a failed push can be
+retried without repeating the worker, even if you closed the item by hand. Progress goes to stderr, with the final result on stdout.
 
 ## Safety
 
