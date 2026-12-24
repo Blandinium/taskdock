@@ -37,6 +37,18 @@
   (when push
     (first (str/split (git repo "ls-remote" "origin" (str "refs/heads/" branch)) #"\s+"))))
 
+(defn- check-answered!
+  "Refuse an item with open questions: its worker is told not to ask any. `answer` leaves the
+  field alone, and an answer can be older than the question, so only the user can clear it."
+  [{:keys [id needs state path]}]
+  (check! (not needs)
+          (str id " has questions under \"Needs from the user\". Answer them (taskdock answer " id
+               "), then "
+               ;; `edit` only takes open items.
+               (if (= :open state)
+                 (str "clear the field: taskdock edit " id " --needs \"None known\"")
+                 (str "set the field to \"None known\" in " path)))))
+
 (defn- select-items [{:keys [ws opts] :as ctx}]
   (check! (not= (boolean (:items opts)) (boolean (:where opts))) "use exactly one of --items or --where")
   (let [all (files/load-all ws)
@@ -51,7 +63,7 @@
     (reduce (fn [earlier id]
               (let [it (local id)]
                 (check! (= :open (:state it)) (str id " is not open in this workspace"))
-                (check! (not (:needs it)) (str id " needs an answer first"))
+                (check-answered! it)
                 ;; The claim would refuse it halfway through the batch.
                 (check! (not (deps/deferred? it (u/now))) (str id " is not ready: not before " (:not-before it)))
                 (config/check-resources! ws (:resources it))
@@ -170,6 +182,8 @@
 
 (defn- acquire! [{:keys [ws] :as ctx} {:keys [by push] :as batch} id]
   (let [it (files/get-item! ws id)
+        ;; The user can add a question while earlier items run. Leave the item unclaimed.
+        _ (when (= :open (:state it)) (check-answered! it))
         c (assoc ctx :by by :args [id] :opts {:start true :wait true})
         result (case (:state it)
                  :open (cmd/claim c)
@@ -183,6 +197,8 @@
     (check-owner! ws batch id)))
 
 (defn- work! [{:keys [repo upstream] :as batch} it]
+  ;; Again after the claim: the wait for locks can be long, and a resume skips the first check.
+  (check-answered! it)
   (let [before (head batch)]
     ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
     ;; continues from those commits. Before the first attempt nobody may have added any.

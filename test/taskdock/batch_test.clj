@@ -79,6 +79,52 @@
             (is (= 1 (:exit (command root "resume" id))))
             (is (= 2 (count @workers)))))))))
 
+(deftest open-questions
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            workers (atom 0)
+            edit! #(is (zero? (:exit (run-cli "edit" "--root" root "T2" "--needs" % "--by" "alice"))))
+            run-id #(:id (latest root))]
+        (edit! "Which API version?")
+        (is (zero? (:exit (run-cli "answer" "--root" root "T2" "--text" "v2" "--by" "alice"))))
+        (let [r (start root "--grant" "commit")]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "taskdock edit T2 --needs \"None known\"")))
+        (edit! "None known")
+        (with-redefs [batch/codex (fn [_ _]
+                                    (when (= 1 (swap! workers inc)) (edit! "Which port?"))
+                                    (ready))]
+          (let [r (start root "--grant" "commit")]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "T2 has questions")))
+          (is (= 1 @workers))
+          (is (fs/exists? (fs/path root "open" "T2.md")) "not claimed")
+          (is (= 1 (:exit (command root "resume" (run-id)))))
+          (is (= 1 @workers))
+          (edit! "None known")
+          (is (zero? (:exit (command root "resume" (run-id)))))
+          (is (= [2 "done"] [@workers (:status (latest root))])))))))
+
+(deftest question-on-a-claimed-item
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            workers (atom 0)
+            path (str (fs/path root "in-progress" "T1.md"))
+            swap-text! #(spit path (str/replace (slurp path) %1 %2))]
+        (with-redefs [batch/codex (fn [_ _] (swap! workers inc) "BLOCKED which port?")]
+          (is (= 1 (:exit (start root "--grant" "commit"))))
+          (let [{:keys [id]} (latest root)]
+            (swap-text! "None known" "Which port?")
+            (let [r (command root "resume" id)]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) (str "set the field to \"None known\" in " path))))
+            (is (= 1 @workers) "the retry stops before the worker")
+            (swap-text! "Which port?" "None known")
+            (with-redefs [batch/codex (fn [_ _] (ready))]
+              (is (zero? (:exit (command root "resume" id)))))))))))
+
 (deftest failed-worker
   (when (fs/which "git")
     (tu/with-isolated-config

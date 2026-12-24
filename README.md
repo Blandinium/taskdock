@@ -2819,7 +2819,11 @@ taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,pu
 ```
 
 Give an ordered list of open IDs or use `--where Batch=search` to select open items in ID
-order. A range includes every ID between its endpoints. Resolve outstanding questions first.
+order. A range includes every ID between its endpoints. Items with text under "Needs from the
+user" are refused. Record your answers with `taskdock answer T1 --text "..."`, then clear the
+field with `taskdock edit T1 --needs "None known"`. The runner checks again before each item
+starts, so a question you add during the run stops it there. Once an item is claimed, clear
+the field in its file.
 Items with a future `Not before` are refused. Each unfinished dependency must come earlier in the selection. The runner saves the order
 locally without changing dependencies. Give each item the checkout's shared resource so
 other sessions respect its lock. Future items stay open until their turn.
