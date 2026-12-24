@@ -2399,7 +2399,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - A merge request is opened, merged or closed, and may be a draft.
 - `taskdock mr find --repo R --source BRANCH` lists the repository's merge requests
   for that exact branch name, including requests from forks. It searches all states
-  by default. If none match, it exits 0 with no text output (`[]` with `--json`).
+  by default. If none match, it exits 0 and prints
+  `no merge requests for source BRANCH in R (state: all)` or `[]` with `--json`.
 - `taskdock ticket mrs REF` checks merge request titles, descriptions and source branches
   for ticket refs such as `PROJ-123`, `#123` or `owner/repo#123`, even when no item
   names the ticket or merge request. A bare number matches only in source branches.

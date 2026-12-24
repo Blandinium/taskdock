@@ -147,12 +147,16 @@
                        :token-env "PATH"
                        :project-aliases {"docs" "owner/repo"}}
                   root (tu/make-ws {:config {:git-host cfg}})
-                  cli #(apply run-cli "--root" root "mr" "find" "--repo" (if gitlab? "docs" "owner/repo") %&)
+                  repo (if gitlab? "docs" "owner/repo")
+                  cli #(apply run-cli "--root" root "mr" "find" "--repo" repo %&)
                   ref #(str "owner/repo" (if gitlab? "!" "/pull/") %)
                   expected (mapv (fn [num [state _]]
                                    {:ref (ref num) :state state :target "main" :title "Docs update"})
                                  [1 2 3] states)]
-              (is (= {:exit 0 :out "" :err ""} (cli "--source" "no-match")))
+              (is (= {:exit 0 :out (str "no merge requests for source no-match in " repo " (state: all)") :err ""}
+                     (cli "--source" "no-match")))
+              (is (= {:exit 0 :out (str "no merge requests for source fix/docs in " repo " (state: opened)") :err ""}
+                     (cli "--source" "fix/docs" "--state" "opened")))
               (is (= {:exit 0 :out "[]" :err ""} (cli "--source" "no-match" "--json")))
               (let [all (cli "--source" branch "--json")]
                 (is (= 0 (:exit all)))

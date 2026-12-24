@@ -65,7 +65,12 @@
       (u/fail! u/exit-error "--state must be opened, merged, closed or all"))
     (when (:q opts)
       (u/fail! u/exit-error "merge request search is unavailable with -q"))
-    (mr-table ((:mr-find (adapter! ctx)) repo source (keyword state)))))
+    (let [rows ((:mr-find (adapter! ctx)) repo source (keyword state))]
+      (if (seq rows)
+        (mr-table rows)
+        {:data rows
+         :text (str "no merge requests for source " (display source) " in " (display repo)
+                    " (state: " state ")")}))))
 
 (defn- ticket-patterns
   "Match ticket refs in text. Only source branches can also match a bare number."
