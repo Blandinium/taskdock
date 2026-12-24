@@ -176,6 +176,9 @@ taskdock ticket note REF --text-file F --item ITEM                 # the write, 
 Before `ticket create`, run `taskdock ticket find TEXT...` to check for existing tickets.
 Try several terms in one call. It searches open and closed tickets by default.
 
+`ticket link` and `ticket create --link` work on Jira and Redmine. Both are unavailable on
+GitHub and GitLab.
+
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
 the whole team); `--item` adds the new ticket to the item's `Related`. `create` also takes
 `--parent REF`, `--link TYPE:REF`, `--priority P` and `--assignee USER`, and refuses a title

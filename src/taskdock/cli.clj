@@ -99,7 +99,7 @@
                   :component (many "components, comma list; repeatable (Jira)")
                   :mention (many "related ticket refs, named in the description, comma list; repeatable")
                   :parent (s "parent ticket (Jira, GitHub, Redmine)")
-                  :link (many "typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item")
+                  :link (many "links from the new ticket: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab), comma list; repeatable; changes no item")
                   :priority (s "priority, e.g. High (Jira)")
                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
                   :field (many "custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")
@@ -128,8 +128,8 @@
                      "labels, fix-versions and component take +x,-y (start with + or put -- before a first -y)")
     :spec {:field (many "additional custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")}}
    {:verb "link" :max-args 2 :args "REF TYPE:REF"
-    :what "a new ticket link" :draft ticket-write/draft-link :write ticket-write/link
-    :write-desc "add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira); changes no item" :spec {}}])
+    :what "a new ticket link (Jira and Redmine; unavailable on GitHub and GitLab)" :draft ticket-write/draft-link :write ticket-write/link
+    :write-desc "add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab); changes no item" :spec {}}])
 
 (def ^:private ticket-commands
   (concat

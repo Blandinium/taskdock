@@ -1,6 +1,6 @@
 (ns taskdock.tickets.redmine
   "Redmine adapter: issue queries, journals, identity, and verified ticket writes (create, note,
-  edit, status, assign, set). Auth: the `X-Redmine-API-Key` header.
+  edit, status, assign, set, link). Auth: the `X-Redmine-API-Key` header.
 
   `:query` is a map of `/issues.json` parameters, such as
   `{\"project_id\" \"proj\" \"status_id\" \"open\" \"sort\" \"priority:desc,id\"}`, or
@@ -111,9 +111,9 @@
 (defn- issue-path [ref]
   (str "/issues/" (num-of ref) ".json"))
 
-(defn- issue! [c ref journals?]
+(defn- issue! [c ref include]
   (:issue (http/json! c (cond-> {:path (issue-path ref)}
-                          journals? (assoc :query {"include" "journals"})))))
+                          include (assoc :query {"include" include})))))
 
 (defn- blank-field? [value]
   (every? #(str/blank? (str %)) (if (sequential? value) value [value])))
@@ -343,6 +343,28 @@
 
 (def ^:private project-field-includes "trackers,issue_custom_fields")
 
+(defn- plan-links [c links]
+  (mapv (fn [{:keys [ref] :as link}]
+          (let [target (issue! c ref nil)]
+            (assoc link :title (:subject target) :ref (str "#" (:id target)))))
+        (distinct links)))
+
+(defn- linked? [{:keys [id relations]} {:keys [kind ref]}]
+  ;; Redmine can store "blocked" as "blocks" with the endpoints swapped.
+  (let [other (num-of ref)
+        blocking (case kind
+                   "blocks" [id other]
+                   "blocked-by" [other id]
+                   nil)]
+    (some (fn [{:keys [issue_id issue_to_id relation_type]}]
+            (let [ends [issue_id issue_to_id]]
+              (case relation_type
+                "relates" (and (= kind "relates") (= (set [id other]) (set ends)))
+                "blocks" (= blocking ends)
+                "blocked" (= blocking [issue_to_id issue_id])
+                false)))
+          relations)))
+
 (defn- plan-create [cfg c {:keys [project type labels custom-fields] :as req}]
   (when (seq labels)
     (u/fail! u/exit-error "Redmine does not support issue labels"))
@@ -359,7 +381,8 @@
     (cond-> (-> (dissoc req :labels)
                 (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker))
                 (merge (plan-create-fields cfg c live tracker custom-fields)))
-      (:parent req) (merge (let [p (try (issue! c (:parent req) false)
+      (seq (:links req)) (update :links #(plan-links c %))
+      (:parent req) (merge (let [p (try (issue! c (:parent req) nil)
                                         (catch Exception e
                                           (if (http/not-found? e)
                                             (u/fail! u/exit-error (str "Redmine issue not found: "
@@ -467,7 +490,7 @@
 (defn- plan-write [cfg c {:keys [op ref custom-fields] :as req}]
   (if (= :create op)
     (plan-create cfg c req)
-    (let [issue (issue! c ref false)
+    (let [issue (issue! c ref (when (= op :link) "relations"))
           current (:custom_fields issue)
           req (cond-> (assoc req :ref (str "#" (:id issue)) :title (:subject issue))
                 (#{:status :set} op)
@@ -477,6 +500,9 @@
                          (field-plan (with-field-definitions current definitions)
                                      custom-fields {} {:check-required? (seq definitions)}))))]
       (case op
+        :link (let [[link :as links] (plan-links c (:links req))]
+                (cond-> (assoc req :links links)
+                  (linked? issue link) (assoc :noop? true :after (str (:kind link) " " (:ref link)))))
         :note req
         :edit (plan-edit req issue)
         :status (plan-status cfg c req issue)
@@ -501,12 +527,25 @@
           (update-required! required-cache conj missing))
         (missing-field-message (map :name missing))))))
 
-(defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id
+(defn- post-links! [c source links]
+  ;; Return failures in the receipt so a successful create is audited before verification.
+  (some (fn [{:keys [kind ref]}]
+          (try
+            (http/json! c {:method :post :path (str "/issues/" (num-of source) "/relations.json")
+                           :body {:relation {:issue_to_id (num-of ref)
+                                             :relation_type (if (= kind "blocked-by") "blocked" kind)}}})
+            nil
+            (catch Exception e (str kind ":" ref ": " (ex-message e)))))
+        links))
+
+(defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id links
                               after-title after-text parent-id same-status? custom-fields] :as plan}]
   (let [custom (when (seq custom-fields)
                  {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})
         hint (partial blank-field-hint plan)]
-    (if (= :create op)
+    (case op
+      :link {:ref ref :link-error (post-links! c ref links)}
+      :create
       (let [fields (cond-> {:project_id project-id :tracker_id tracker-id
                             :subject title :description text}
                      parent-id (assoc :parent_issue_id parent-id))
@@ -517,10 +556,11 @@
         ;; evidence that the rule changed. A supplied value tells us nothing.
         (when (and id (seq (:cached-blank plan)))
           (update-required! (:required-cache plan) disj (:cached-blank plan)))
-        {:ref (when id (str "#" id))})
+        {:ref (when id (str "#" id))
+         :link-error (when (and id (seq links)) (post-links! c id links))})
       ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
       ;; note with the same text cannot satisfy verification, even after a secondary write.
-      (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref true)))))
+      (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref "journals")))))
             fields (case op
                      :note {:notes text}
                      ;; Only the fields that change, so an unchanged one is not rewritten.
@@ -543,17 +583,30 @@
               name))
           defaults)))
 
-(defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id custom-fields]
+(defn- verify-links! [c op ref links link-error]
+  (try
+    (when link-error (u/fail! u/exit-manual (str "a link failed: " link-error)))
+    (let [issue (issue! c ref "relations")]
+      (when-let [missing (first (remove #(linked? issue %) links))]
+        (u/fail! u/exit-manual (str "read-back did not show link " (:kind missing) ":" (:ref missing))))
+      issue)
+    (catch Exception e
+      (u/fail! u/exit-manual (str ref (if (= op :create) " was created, but " ": ") (ex-message e))))))
+
+(defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id custom-fields links]
                             :as plan}
-                     {:keys [ref journal-ids]}]
+                     {:keys [ref journal-ids link-error]}]
   (when ref
-    (let [issue (issue! c ref (= op :note))
+    (let [issue (if (seq links)
+                  (verify-links! c op ref links link-error)
+                  (issue! c ref (when (= op :note) "journals")))
           url (issue-url cfg ref)
           current (:custom_fields issue)
           {defaults true explicit false} (group-by #(= :default (:source %)) custom-fields)
           result {:ref ref :url url}]
       (when (fields-unchanged? explicit current)
         (case op
+          :link (assoc result :links links)
           :create (when (and (= (num-of ref) (:id issue))
                              (or (nil? parent-id) (= parent-id (get-in issue [:parent :id]))))
                     (let [unsaved (seq (unsaved-defaults defaults current))]
@@ -579,14 +632,14 @@
                     (assoc result :assignee (get-in issue [:assigned_to :name]))))))))
 
 (defn adapter
-  "The Redmine adapter for cfg: read functions and create, note, edit, status, assign, and set writes."
+  "The Redmine adapter for cfg: read functions and create, note, edit, status, assign, set and link writes."
   [cfg]
   (let [c (delay (client cfg))
         closed (delay (try (closed-status-ids @c) (catch Exception _ #{})))
         tickets (fn [issues] (mapv #(->ticket cfg @closed %) issues))]
     {:kind :redmine
-     :ops #{:create :note :edit :status :assign :set}
-     :create-opts #{:parent}
+     :ops #{:create :note :edit :status :assign :set :link}
+     :create-opts #{:parent :links}
      :show (fn [ref] (show-issue cfg @c closed ref))
      :statuses (fn [] (issue-statuses @c))
      :find (fn [text project open?] (tickets (find-issues @c text project open?)))

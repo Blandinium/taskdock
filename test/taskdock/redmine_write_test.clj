@@ -119,6 +119,73 @@
   [root words args & options]
   (apply tu/run-cli (concat ["ticket"] words ["--by" "redmine-test" "--root" root] args options)))
 
+(defn- relation-handler [state {:keys [uri method json query] :as request}]
+  (cond
+    (and (= method :post) (re-matches #"/issues/4[23]/relations\.json" uri))
+    (let [source (parse-long (re-find #"\d+" uri))
+          {:keys [issue_to_id relation_type] :as relation} (:relation json)]
+      (swap! state update :posts conj relation)
+      (cond
+        (:reject? @state) [422 nil]
+        (:ignore? @state) [201 {}]
+        :else
+        (do
+          ;; Redmine stores the blocker first.
+          (swap! state update :relations conj
+                 (if (= "blocked" relation_type)
+                   {:issue_id issue_to_id :issue_to_id source :relation_type "blocks"}
+                   (assoc relation :issue_id source)))
+          [201 {}])))
+
+    (= uri "/issues/41.json") [200 {:issue {:id 41 :subject "Other issue"}}]
+    :else
+    (let [[status body] (handler state request)]
+      [status (cond-> body
+                (and (:issue body) (= "relations" (get (tu/query-params query) "include")))
+                (assoc-in [:issue :relations] (:relations @state)))])))
+
+(deftest redmine-links
+  (tu/with-isolated-config
+    (let [state (atom {:posts [] :relations [{:issue_id 41 :issue_to_id 42 :relation_type "relates"}]})]
+      (tu/with-fake-server [srv #(relation-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}}})
+              write! #(run-ticket root [%1] %2 "--approved" "Write test issues")
+              link ["42" "blocked-by:41"]
+              create ["--title" "New issue" "--text" "Details" "--link" "blocks:42,relates:41"
+                      "--link" "blocks:#42"]]
+          (testing "drafts check targets and show gates without posting"
+            (let [draft (run-ticket root ["draft" "link"] link)
+                  new (run-ticket root ["draft" "create"] create)]
+              (is (str/includes? (:out draft) "blocked-by #41 Other issue"))
+              (is (str/includes? (:out draft) "ticket-update"))
+              (is (str/includes? (:out new) "ticket-create"))
+              (is (str/includes? (:out new) "blocks #42 Example issue")))
+            (is (= 1 (:exit (run-ticket root ["link"] link))))
+            (is (= 1 (:exit (write! "create" (conj create "--link" "blocks:99")))))
+            (is (nil? (:created @state)))
+            (is (empty? (:posts @state))))
+          (testing "read back reversed blocks and skip existing links in either relates direction"
+            (is (= 0 (:exit (write! "link" link))))
+            (doseq [args [link ["42" "relates:41"]]]
+              (is (str/includes? (:out (write! "link" args)) "Nothing to do")))
+            (is (= [{:issue_to_id 41 :relation_type "blocked"}] (:posts @state)))
+            (swap! state assoc :ignore? true)
+            (is (= 4 (:exit (write! "link" ["42" "blocks:41"]))))
+            (swap! state assoc :ignore? false :posts []))
+          (testing "create sends each distinct relation once"
+            (let [r (write! "create" create)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (= [{:issue_to_id 42 :relation_type "blocks"}
+                      {:issue_to_id 41 :relation_type "relates"}] (:posts @state)))))
+          (testing "failed posts and missing read-back both name the created issue"
+            (doseq [failure [:ignore? :reject?]]
+              (swap! state assoc :relations [] failure true)
+              (let [r (write! "create" create)]
+                (is (= 4 (:exit r)))
+                (is (str/includes? (:err r) "#43 was created, but")))
+              (swap! state dissoc failure))))))))
+
 (deftest redmine-writes
   (tu/with-isolated-config
     (let [state (atom {:status-id 1 :journals [{:id 100 :notes "First\n\n*Second*"}]})

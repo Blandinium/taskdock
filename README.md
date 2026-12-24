@@ -1552,7 +1552,7 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item whose grants the draft checks |
 | `--label` | labels, comma list; repeatable |
-| `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
+| `--link` | links from the new ticket: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab), comma list; repeatable; changes no item |
 | `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
@@ -1633,7 +1633,7 @@ taskdock ticket draft set REF FIELD VALUE [--field NAME=VALUE]... [--item ID]
 
 #### `ticket draft link`
 
-Show the draft of a new ticket link; writes nothing.
+Show the draft of a new ticket link (Jira and Redmine; unavailable on GitHub and GitLab); writes nothing.
 
 ```text
 taskdock ticket draft link REF TYPE:REF [--item ID]
@@ -1662,7 +1662,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item for grants and audit |
 | `--label` | labels, comma list; repeatable |
-| `--link` | typed links from the new ticket to other tickets: blocks:REF, blocked-by:REF or relates:REF (Jira), comma list; repeatable; changes no item |
+| `--link` | links from the new ticket: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab), comma list; repeatable; changes no item |
 | `--mention` | related ticket refs, named in the description, comma list; repeatable |
 | `--parent` | parent ticket (Jira, GitHub, Redmine) |
 | `--priority` | priority, e.g. High (Jira) |
@@ -1748,7 +1748,7 @@ taskdock ticket set REF FIELD VALUE [--field NAME=VALUE]... [--item ID] [--appro
 
 #### `ticket link`
 
-Add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira); changes no item; checks the gates first.
+Add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab); changes no item; checks the gates first.
 
 ```text
 taskdock ticket link REF TYPE:REF [--item ID] [--approved WORDS]
@@ -2401,6 +2401,10 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   Listing all users would need admin rights.
 - **Create.** `--project` is the project identifier (`proj`), `--type` the tracker (`Bug`),
   required. Redmine has no labels: `--label` exits 1. `--parent #N` sets the parent issue.
+- **Link.** `ticket link 123 blocked-by:124` and `ticket create --link blocked-by:124`
+  require the Manage issue relations permission. Both accept `blocks`, `blocked-by` and
+  `relates`. Taskdock skips existing links and checks the direction on read-back. If a link
+  fails after creation, use `ticket link` with the reported issue number to retry.
 - **Custom fields.** Pass `--field 'Release channel=stable'` to `ticket create` or
   `ticket status` to set a custom field in the same request. Repeat `--field` for other
   fields or to replace a multiselect with several values. Each value keeps its commas.
