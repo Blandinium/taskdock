@@ -311,6 +311,18 @@
               #(let [draft (run! "draft" "note" ref "--text" "A general note")]
                  (expect! (str/includes? draft "mr-comment: not granted") draft)
                  (write! "note" "--text" "A general note")))
+      (check! "mr reply turns a general note into a thread"
+              #(let [discussions (http/json! c {:path (str path "/discussions")})
+                     thread (some (fn [d] (when (and (:individual_note d)
+                                                     (= "A general note" (get-in d [:notes 0 :body])))
+                                            (:id d))) discussions)]
+                 (expect! thread "missing individual note")
+                 (run! "draft" "reply" ref thread "--text" "Thanks.")
+                 (write! "reply" thread "--text" "Thanks.")
+                 (let [updated (http/json! c {:path (str path "/discussions/" thread)})]
+                   (expect! (and (false? (:individual_note updated))
+                                 (= ["A general note" "Thanks."] (mapv :body (:notes updated))))
+                            "the reply did not join the original note"))))
       (when-let [thread
                  (check! "create diff discussion for MR write checks"
                          #(let [position (wait-until! 60 "the MR diff refs"

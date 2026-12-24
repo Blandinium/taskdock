@@ -1167,7 +1167,7 @@ taskdock mr draft note REF (--text T | --text-file F) [--thread | --file PATH (-
 
 #### `mr draft reply`
 
-Show a draft to reply to a merge request thread.
+Show a draft to reply to a review thread or a general GitLab comment.
 
 ```text
 taskdock mr draft reply REF THREAD (--text T | --text-file F) [--item ID]
@@ -1308,7 +1308,7 @@ taskdock mr note REF (--text T | --text-file F) [--thread | --file PATH (--line 
 
 #### `mr reply`
 
-Reply to a merge request thread; checks the gates first.
+Reply to a review thread or a general GitLab comment; checks the gates first.
 
 ```text
 taskdock mr reply REF THREAD (--text T | --text-file F) [--item ID] [--approved WORDS]
@@ -2488,6 +2488,10 @@ On GitLab and GitHub, `mr note` posts a general comment, `mr reply` replies to a
 and `mr resolve` marks a thread resolved. Take the thread ID from `mr threads REF`. Use
 `--unresolve` to reopen a thread. If the thread is already in the requested state, the command
 exits 0 without writing.
+
+On GitLab, `mr draft reply` and `mr reply` also accept the ID of a general comment shown
+as `note` by `mr threads REF`. Posting the reply turns the comment into a thread. You cannot
+reply to system notes. On GitHub, use `mr note` to answer a general comment separately.
 
 On GitLab, add `--thread` to the draft and the write to start a resolvable general thread.
 The write prints the thread ID, and `mr threads REF --unresolved` lists it until it is resolved.

@@ -690,6 +690,10 @@
       [:post "/discussions/thread%2F1/notes"] (let [reply {:id 56 :body (str/trimr (:body json))}]
                                                 (swap! state assoc :reply reply)
                                                 [201 reply])
+      [:post "/discussions/plain/notes"]
+      (let [reply {:id 58 :body (str/trimr (:body json)) :resolvable true :resolved false}]
+        (swap! state assoc :plain-reply reply)
+        [201 reply])
       [:put "/discussions/thread%2F1"] (let [resolved (get (tu/query-params query) "resolved")]
                                          (if (#{"true" "false"} resolved)
                                            (do (swap! state assoc :resolved (= resolved "true"))
@@ -698,9 +702,14 @@
       [:get "/discussions"]
       [200 (cond-> [{:id "thread/1" :individual_note false
                      :notes (cond-> [{:id 1 :body "Update this line" :resolvable true
-                                      :resolved (:resolved @state)}]
+                                      :resolved (:resolved @state)}
+                                     {:id 4 :system true :body "changed this line"}]
                               (:reply @state) (conj (:reply @state)))}
-                    {:id "plain" :individual_note true :notes [{:id 2 :body "Thanks"}]}]
+                    (if-let [reply (:plain-reply @state)]
+                      {:id "plain" :individual_note false
+                       :notes [{:id 2 :body "Thanks" :resolvable true :resolved false} reply]}
+                      {:id "plain" :individual_note true :notes [{:id 2 :body "Thanks"}]})
+                    {:id "event" :individual_note true :notes [{:id 3 :system true :body "changed title"}]}]
              (:general @state) (conj (:general @state)))]
       [404 {}])))
 
@@ -1294,7 +1303,13 @@
               (is (= "Note" (get-in draft [:changes 0 :text]))))
             (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note" "--item" other))))
             (is (= 1 (:exit (cli "mr" "reply" ref "missing" "--text" "Reply" "--approved" "yes"))))
-            (is (= 1 (:exit (cli "mr" "reply" ref "plain" "--text" "Reply" "--approved" "yes"))))
+            (let [[id message] (case adapter
+                                 :gitlab ["event" "system note"]
+                                 :github ["plain" "Use mr note"])]
+              (doseq [result [(cli "mr" "draft" "reply" ref id "--text" "Reply")
+                              (cli "mr" "reply" ref id "--text" "Reply" "--approved" "yes")]]
+                (is (= 1 (:exit result)))
+                (is (str/includes? (:err result) message))))
             (is (= 1 (:exit (cli "mr" "resolve" ref "plain" "--approved" "yes"))))
             (is (empty? (writes)))
             (is (not (fs/exists? audit)))
@@ -1321,6 +1336,27 @@
               (is (= ["grant" "approval" "grant" "grant" "approval"] (map :basis entries)))
               (is (every? #(= "mr-comment" (:gate %)) entries))
               (is (not (str/includes? (slurp (str audit)) "Reply"))))))))))
+
+(deftest gitlab-reply-to-general-comment
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv (partial gitlab-writes (atom {:resolved true}))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+            cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+            ref "group/project!12"
+            args ["reply" ref "plain" "--text" "Welcome"]
+            draft (apply cli "draft" args)]
+        (is (zero? (:exit draft)) (:err draft))
+        (is (str/includes? (:out draft) "Thread: plain"))
+        (is (= 1 (:exit (apply cli args))))
+        (is (empty? (filter remote-write? @(:requests srv))))
+        (let [result (apply cli (into args ["--approved" "post reply"]))]
+          (is (zero? (:exit result)) (:err result))
+          (is (= "group/project!12 plain reply 58" (:out result))))
+        (is (= ["/api/v4/projects/group%2Fproject/merge_requests/12/discussions/plain/notes"]
+               (mapv :uri (filter remote-write? @(:requests srv)))))
+        (let [open (as-json (cli "threads" ref "--unresolved" "--json"))]
+          (is (= ["plain"] (mapv :id open)))
+          (is (= ["Thanks" "Welcome"] (mapv :text (:notes (first open))))))))))
 
 (deftest gitlab-general-threads
   (tu/with-isolated-config

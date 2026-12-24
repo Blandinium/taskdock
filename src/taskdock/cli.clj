@@ -172,7 +172,7 @@
                                    :old-line (s "line number on the old side; use alone for a deletion")
                                    :sha (s "reviewed head SHA from the draft, required to post a line comment")})}
    {:verb "reply" :max-args 2 :args "REF THREAD (--text T | --text-file F)"
-    :what "reply to a merge request thread" :spec ticket-text-spec}
+    :what "reply to a review thread or a general GitLab comment" :spec ticket-text-spec}
    {:verb "resolve" :max-args 2 :args "REF THREAD [--unresolve]"
     :what "resolve or reopen a merge request thread"
     :spec {:unresolve (b "reopen the thread")}}

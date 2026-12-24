@@ -109,10 +109,13 @@
         desired (not (get-in ctx [:opts :unresolve]))]
     (when (and thread (nil? target))
       (u/fail! u/exit-error (str "thread " thread " not found on " ref)))
-    (when (and (= :reply op)
-               (or (:individual-note (meta target))
-                   (and (= :github (:kind adapter)) (nil? (:resolved target)))))
-      (u/fail! u/exit-error "select a review discussion from mr threads"))
+    (when (= :reply op)
+      ;; GitLab turns a single comment into a thread on reply. System events can
+      ;; also appear alongside comments in a thread that accepts replies.
+      (when (and (= :gitlab (:kind adapter)) (every? :system (:notes target)))
+        (u/fail! u/exit-error "cannot reply to a GitLab system note"))
+      (when (and (= :github (:kind adapter)) (nil? (:resolved target)))
+        (u/fail! u/exit-error "GitHub only supports replies to review threads. Use mr note for a general comment.")))
     (when (and (= :resolve op) (nil? (:resolved target)))
       (u/fail! u/exit-error "the selected thread cannot be resolved"))
     (cond-> (with-meta {:op op :ref ref :title title :url url} (meta mr))
