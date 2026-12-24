@@ -478,7 +478,8 @@
   "GitLab detail, approvals, reviewers and two pages of discussions."
   [{:keys [uri query]}]
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)
-        note {:id 90 :author {:username "alice"} :body "Update this line" :created_at date}]
+        note {:id 90 :author {:username "alice"} :body "Update this line" :created_at date}
+        event {:system true :author {:username "bob"} :created_at date}]
     (case suffix
       "" [200 {:references {:full "group/project!12"} :state "opened" :draft true
                :title "Update export" :description "Export details" :web_url "https://example.com/mr/12"
@@ -494,10 +495,12 @@
                            {:user {:id 3} :state "requested_changes"}]
                       {"X-Next-Page" "2"}])
       "/discussions" (if (re-find #"(?:^|&)page=2(?:&|$)" query)
-                       [200 [{:id "note" :notes [note]}]]
-                       [200 [{:id "open" :notes [(assoc note :resolvable true :resolved false
+                       [200 [{:id "event" :notes [(assoc event :id 92 :body "requested review from @alice")]}
+                             {:id "note" :notes [note]}]]
+                       [200 [{:id "open" :notes [(assoc note :system false :resolvable true :resolved false
                                                         :position {:old_path "old.clj" :old_line 3
-                                                                   :new_path "new.clj"})]}
+                                                                   :new_path "new.clj"})
+                                                 (assoc event :id 91 :body "changed this line in version 2 of the diff")]}
                              {:id "resolved" :notes [(assoc note :resolvable true :resolved true)]}]
                         {"X-Next-Page" "2"}])
       [404 {}])))
@@ -577,9 +580,18 @@
                (:reviewers detail)))
         (is (str/includes? text "Assignees: alice\nReviewers: bob (approved), carol (requested-changes), dana (reviewed), erin (unknown)"))
         (is (str/ends-with? text "\n\nExport details"))
-        (is (= ["open" "resolved" "note"] (mapv :id all)))
+        (is (= ["open" "resolved" "event" "note"] (mapv :id all)))
         (is (= ["old.clj" 3] ((juxt :file :line) (first all))))
+        (is (= [false true false true false] (mapv :system (mapcat :notes all))))
+        (is (= [(first all)] (as-json (cli "threads" "project!12" "--unresolved" "--json"))))
         (is (= (str "open  unresolved  old.clj:3\nalice  " date "\nUpdate this line") (:out open)))
+        (let [plain (:out (cli "threads" "project!12"))
+              events (:out (cli "threads" "project!12" "--include-system"))]
+          (is (= (str (:out open) "\n\nresolved  resolved\nalice  " date "\nUpdate this line"
+                      "\n\nnote  note\nalice  " date "\nUpdate this line") plain))
+          (is (str/includes? events (str "event  note\nbob  " date "  [system]\nrequested review from @alice")))
+          (is (= (str (:out open) "\nbob  " date "  [system]\nchanged this line in version 2 of the diff")
+                 (:out (cli "threads" "project!12" "--unresolved" "--include-system")))))
         (let [before (count @(:requests srv))]
           (is (= 1 (:exit (cli "show" "project!12" "-q"))))
           (is (= before (count @(:requests srv)))))

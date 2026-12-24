@@ -19,7 +19,8 @@
   `(:mr-checks a) ref` lists {:id :name :state :url} for the current head. `(:check-log a) row`
   returns scrubbed text for one check row or nil when the host has no log.
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
-  A plain note has nil :resolved. Both lookups use the same error and missing maps as
+  GitLab notes carry a :system boolean. A plain note has nil :resolved.
+  Both lookups use the same error and missing maps as
   :mr-info. `:mr-fields` reads editable fields for planning and verification.
   `:lookup-user` takes a username and returns `{:username :id}` or nil if unknown.
   `:open-target` resolves a repository and base branch and reports any duplicate.

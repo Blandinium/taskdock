@@ -323,9 +323,11 @@
      {:cmd ["mr" "show"] :max-args 1 :group "Merge requests" :usage "mr show REF"
       :desc "show a merge request's head SHA, assignees, reviewer states, checks, approvals and mergeability"
       :run mr-read/show :spec {}}
-     {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests" :usage "mr threads REF [--unresolved]"
+     {:cmd ["mr" "threads"] :max-args 1 :group "Merge requests"
+      :usage "mr threads REF [--unresolved] [--include-system]"
       :desc "show a merge request's review threads and notes" :run mr-read/threads
-      :spec {:unresolved (b "show only unresolved review threads")}}
+      :spec {:unresolved (b "show only unresolved review threads")
+             :include-system (b "show GitLab system notes in text output (--json always includes them)")}}
      {:cmd ["mr" "checks"] :max-args 1 :group "Merge requests"
       :usage "mr checks REF [--failed] [--log JOB] [--tail N]"
       :desc "list checks on a merge request or show one check's log"

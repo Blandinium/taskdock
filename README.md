@@ -1069,11 +1069,12 @@ taskdock mr show REF
 Show a merge request's review threads and notes.
 
 ```text
-taskdock mr threads REF [--unresolved]
+taskdock mr threads REF [--unresolved] [--include-system]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--include-system` | show GitLab system notes in text output (--json always includes them) |
 | `--unresolved` | show only unresolved review threads |
 
 #### `mr checks`
@@ -2415,6 +2416,9 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   The `Head` line gives the full SHA, available as `sha` in `--json` output.
   `taskdock mr threads REF` shows review threads and conversation notes. Use
   `--unresolved` for unresolved review threads only. Both commands support `--json`.
+  By default, text output hides GitLab system notes, including events inside review
+  threads. Use `--include-system` to show them with a `[system]` label. JSON includes
+  all notes in the selected threads and gives each GitLab note a `system` boolean.
 - `taskdock mr checks REF [--failed] [--log JOB] [--tail N]` lists check IDs, names, states
   and URLs for the current head. Use `--failed` to show unsuccessful checks, including
   canceled and timed-out jobs. Use `--log` with an ID or exact name to show the last 100

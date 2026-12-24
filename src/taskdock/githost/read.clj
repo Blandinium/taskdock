@@ -160,20 +160,26 @@
      :text (str (str/join "\n" (map (fn [[label value]] (str label ": " (display value))) lines))
                 (when (seq description) (str "\n\n" description)))}))
 
+(defn- note-text [{:keys [author date text system]}]
+  (str "\n" (display author) "  " (display date) (when system "  [system]") "\n" text))
+
 (defn threads
   "Show one block per thread, optionally limited to open review discussions."
-  [ctx]
+  [{:keys [opts] :as ctx}]
   (let [result (fetch! ctx :mr-threads)
-        rows (if (get-in ctx [:opts :unresolved])
+        rows (if (:unresolved opts)
                (filterv #(false? (:resolved %)) result)
                result)]
     {:data rows
+     ;; GitLab adds events both as standalone discussions and inside review threads.
+     ;; Hide them only in text so JSON retains each thread's full history.
      :text (str/join "\n\n"
-                     (for [{:keys [id resolved file line notes]} rows]
+                     (for [{:keys [id resolved file line notes]} rows
+                           :let [visible (if (:include-system opts) notes (remove :system notes))]
+                           :when (seq visible)]
                        (str id "  " (case resolved true "resolved" false "unresolved" "note")
                             (when file (str "  " file (when line (str ":" line))))
-                            (apply str (for [{:keys [author date text]} notes]
-                                         (str "\n" (display author) "  " (display date) "\n" text))))))}))
+                            (apply str (map note-text visible)))))}))
 
 (def ^:private failed-check-states
   #{"failure" "failed" "error" "timed_out" "cancelled" "canceled" "stale"

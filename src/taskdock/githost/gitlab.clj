@@ -264,7 +264,8 @@
        :file (if (and old_line (nil? new_line)) old_path (or new_path old_path))
        :line (or new_line old_line)
        :notes (mapv (fn [n] {:id (:id n) :author (get-in n [:author :username])
-                             :date (:created_at n) :text (:body n)}) notes)}
+                             :date (:created_at n) :text (:body n)
+                             :system (boolean (:system n))}) notes)}
       ;; GitLab also has discussions that accept replies but cannot be resolved.
       {:individual-note individual_note})))
 
