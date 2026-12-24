@@ -9,7 +9,10 @@
   Redmine has no status category. A status is :done when Redmine says it is closed
   (`is_closed`), :in-progress when its name is in `:in-progress-statuses` (default
   [\"In Progress\"], case ignored), else :todo."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
+            [taskdock.config :as config]
+            [taskdock.fsx :as fsx]
             [taskdock.http :as http]
             [taskdock.tickets.core :as core]
             [taskdock.util :as u]))
@@ -210,7 +213,27 @@
   (let [by-id (into {} (map (juxt :id identity)) definitions)]
     (map #(merge (by-id (:id %)) %) fields)))
 
-(defn- field-plan [fields requested defaults-by-field {:keys [create? check-required?]}]
+(defn- required-cache [c project tracker]
+  ;; Workflow rules can depend on the caller's role. Keep hints in user state, outside
+  ;; the shared workspace. Only numeric field IDs go on disk, never the error body.
+  (let [scope (pr-str [(:base c) (:id project) (:id tracker)])]
+    (fs/path (config/state-dir) "redmine-required"
+             (str (java.util.UUID/nameUUIDFromBytes (.getBytes scope "UTF-8")) ".edn"))))
+
+(defn- cached-ids [path]
+  (try
+    (let [ids (config/read-edn-file path)]
+      (if (set? ids) (set (filter integer? ids)) #{}))
+    (catch Exception _ #{})))
+
+(defn- update-required! [path f fields]
+  ;; A cache failure must never hide the result of the POST.
+  (try
+    (let [ids (filter integer? (map :id fields))]
+      (fsx/atomic-write! path (pr-str (reduce f (cached-ids path) ids))))
+    (catch Exception _ nil)))
+
+(defn- field-plan [fields requested defaults-by-field {:keys [create? check-required? cached]}]
   (let [fields (sort-by (juxt :name :id) fields)
         explicit (mapv (fn [[target value]] [(resolve-field fields target) value]) requested)
         explicit-ids (set (map first explicit))
@@ -225,14 +248,21 @@
         ;; Redmine supplies its own defaults on create for fields we don't send.
         effective (merge (into {} (map (juxt :id (if create? :default_value :value))) fields)
                          (into {} (map (juxt :id :value)) planned))
-        missing (when check-required?
-                  (mapv :name (filter #(and (:is_required %) (blank-field? (effective (:id %)))) fields)))
-        ;; A create still checks known requirements. Only flag uncertainty about fields
-        ;; the caller chose; defaults with unknown scope are best effort.
-        warn-unknown? (and check-required? (or (not create?) (seq explicit)))]
+        blank (when check-required? (filter #(blank-field? (effective (:id %))) fields))
+        ;; A false is_required rules out a global requirement, but a workflow may
+        ;; still require the field. Only show hints for fields still in scope.
+        {:keys [required previous other]}
+        (group-by #(cond (:is_required %) :required
+                         (contains? cached (:id %)) :previous
+                         :else :other) blank)
+        missing (mapv :name required)
+        remembered (mapv :name previous)
+        unknown? #(nil? (:is_required %))
+        uncertain? (and create? (some unknown? other))]
     {:custom-fields planned
-     :field-names (mapv :name fields)
-     :missing-fields missing
+     :field-info (mapv #(select-keys % [:id :name]) fields)
+     :cached-blank previous
+     :missing-fields (when check-required? (into missing remembered))
      :warnings (cond-> []
                  (seq missing)
                  (conj (str "Blank custom fields marked required: " (str/join ", " missing)
@@ -241,10 +271,15 @@
                             ;; shows the flags to add. An update leaves other fields alone.
                             (when create?
                               (str " To set them, add " (str/join " " (map retry-field missing)) "."))))
-                 (and warn-unknown? (some #(not (contains? % :is_required)) fields))
+                 (seq previous)
+                 (conj (str "Blank custom fields required last time: " (str/join ", " remembered)
+                            ". To set them, add " (str/join " " (map retry-field remembered)) "."))
+                 uncertain?
+                 (conj (str "Redmine did not report all custom field requirements."
+                            " If a blank field is required, Redmine may reject the write and name it in HTTP 422."))
+                 (and (not create?) check-required? (some unknown? fields))
                  (conj "Redmine did not report which custom fields are required for all issues on this tracker.")
-                 (and warn-unknown?
-                      (some #(and (not (:is_required %)) (blank-field? (effective (:id %)))) fields))
+                 (and (seq other) (not uncertain?) (or (not create?) (seq explicit)))
                  (conj "Redmine checks workflow rules for other blank custom fields on save."))}))
 
 (defn- plan-create-fields [cfg c project tracker requested]
@@ -258,12 +293,14 @@
         overrides (get-in project-defaults [:trackers (:name tracker)])
         ;; Resolve both layers by ID so an override can use a name or an ID.
         defaults (merge (defaults-by-id available shared) (defaults-by-id available overrides))
-        plan (field-plan available requested defaults {:create? true :check-required? true})
+        cache (required-cache c project tracker)
+        plan (field-plan available requested defaults {:create? true :check-required? true
+                                                       :cached (cached-ids cache)})
         unlisted (sort (remove #(seq (matching-fields fields %)) (keys (merge shared overrides))))
         unknown-scope (set (keep #(when-not (contains? % :trackers) (:id %)) available))
         unverified (filter #(and (not= :default (:source %)) (unknown-scope (:id %)))
                            (:custom-fields plan))]
-    (cond-> plan
+    (cond-> (assoc plan :required-cache cache)
       (seq unlisted)
       (update :warnings conj (str "Skipped workspace defaults for fields Redmine did not list in project "
                                   (:identifier project) ": " (str/join ", " unlisted) "."))
@@ -421,26 +458,28 @@
                     :noop? (fields-unchanged? (:custom-fields req) current))
         :assign (plan-assign cfg c req issue)))))
 
-(defn- blank-field-hint [fields status body]
+(defn- blank-field-hint [{:keys [field-info required-cache]} status body]
   ;; The REST API omits role- and status-specific workflow rules. A failed save can
   ;; report their field names in its validation messages. Match English messages only;
   ;; Redmine localizes the text and does not send a separate error code for a blank field.
   (when (and (= 422 status) (sequential? (:errors body)))
-    (let [by-name (into {} (map (juxt ci identity)) fields)
+    (let [by-name (into {} (map (juxt (comp ci :name) identity)) field-info)
           missing (->> (:errors body)
                        (keep #(when (string? %)
                                 (second (re-matches #"(?i)^(.+?) (?:cannot|can't) be blank\.?$" %))))
                        (keep #(by-name (ci %)))
                        distinct
                        seq)]
-      (when missing (missing-field-message missing)))))
+      (when missing
+        (when required-cache
+          (update-required! required-cache conj missing))
+        (missing-field-message (map :name missing))))))
 
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id
-                              after-title after-text parent-id same-status? custom-fields
-                              field-names] :as plan}]
+                              after-title after-text parent-id same-status? custom-fields] :as plan}]
   (let [custom (when (seq custom-fields)
                  {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})
-        hint (partial blank-field-hint field-names)]
+        hint (partial blank-field-hint plan)]
     (if (= :create op)
       (let [fields (cond-> {:project_id project-id :tracker_id tracker-id
                             :subject title :description text}
@@ -448,6 +487,10 @@
             id (get-in (http/json! c {:method :post :path "/issues.json" :error-hint hint
                                       :body {:issue (merge fields custom)}})
                        [:issue :id])]
+        ;; A successful create with a previously required field left blank is
+        ;; evidence that the rule changed. A supplied value tells us nothing.
+        (when (and id (seq (:cached-blank plan)))
+          (update-required! (:required-cache plan) disj (:cached-blank plan)))
         {:ref (when id (str "#" id))})
       ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
       ;; note with the same text cannot satisfy verification, even after a secondary write.

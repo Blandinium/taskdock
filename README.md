@@ -2276,9 +2276,12 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   Create drafts warn about blank required fields when the API exposes that information.
   Status and set drafts with custom field changes use the same check when they can read
   the field definitions. Redmine decides whether the workflow requires a field on save.
-  If Redmine reports a known custom field as blank, Taskdock shows the `--field` flag
-  to retry with when Redmine returns the validation message in English. Taskdock reads
-  each explicit field change back and exits 4 if Redmine did not save it.
+  If an English HTTP 422 error names a blank custom field, Taskdock shows the `--field`
+  flag to retry with. For failed creates, it remembers the field IDs in your local
+  state folder by server, project and tracker. Later create drafts flag fields still
+  blank after defaults as “required last time” unless Redmine already marks them
+  required. A successful create clears the hint for any field Redmine accepted blank.
+  Taskdock reads each explicit field change back and exits 4 if Redmine did not save it.
 - **Custom field defaults.** Under `:tickets :create :fields`, set defaults by project
   identifier and optionally override them by exact tracker name:
 

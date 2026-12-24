@@ -1,7 +1,10 @@
 (ns taskdock.redmine-write-test
   "Exercise Redmine ticket writes through the CLI against a stateful fake server."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.config :as config]
             [taskdock.test-util :as tu]))
 
 (def ^:private custom-fields
@@ -23,9 +26,11 @@
       (and (= uri "/projects/7.json") (:project-forbidden? @state))
       [403 nil]
 
-      (#{"/projects/proj.json" "/projects/7.json"} uri)
-      [200 {:project (cond-> {:id 7 :identifier "proj"
-                              :trackers trackers}
+      (#{"/projects/proj.json" "/projects/7.json" "/projects/other.json"} uri)
+      [200 {:project (cond-> {:id 7 :identifier "proj" :trackers trackers}
+                       (= uri "/projects/other.json")
+                       (assoc :id 8 :identifier "other")
+
                        (str/includes? (get (tu/query-params query) "include" "") "issue_custom_fields")
                        (assoc :issue_custom_fields
                               (if (:no-project-fields? @state)
@@ -341,7 +346,7 @@
             (swap! state assoc :non-admin? true)
             (let [r (draft root "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
-              (is (not (str/includes? (:out r) "Warning:"))))
+              (is (str/includes? (:out r) "required last time: Release channel")))
             (let [r (draft with-defaults "create" create-args)]
               (is (= 0 (:exit r)) (:err r))
               (is (str/includes? (:out r) "Build notes (12): \"ready\" (workspace default)"))
@@ -412,3 +417,55 @@
               (is (= 1 (:exit r)))
               (is (str/includes? (:err r) "HTTP 422"))
               (is (str/includes? (:err r) "--field 'Release channel=VALUE'")))))))))
+
+(deftest redmine-create-remembers-blank-fields
+  (tu/with-isolated-config
+    (let [state (atom {:non-admin? true :status-id 1})]
+      (tu/with-fake-server [srv #(handler state %)]
+        (let [cfg {:adapter :redmine :base-url (:url srv) :create {:project "proj" :type "Bug"}}
+              root (tu/make-ws {:config {:tickets cfg}})
+              args ["--title" "Example issue" "--text" "Description"]
+              draft (fn [& opts] (run-ticket root ["draft" "create"] (into args opts)))
+              cache (fs/path (config/state-dir) "redmine-required")]
+          (testing "without definitions a draft explains how Redmine reports missing fields"
+            (let [r (draft)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "HTTP 422"))
+              (is (not (fs/exists? cache)))))
+          (testing "only blank custom fields from a failed create become hints"
+            (swap! state assoc :validation-errors ["Release channel cannot be blank"
+                                                   "Platforms can't be blank." "Subject cannot be blank"
+                                                   "Build notes is invalid"])
+            (let [r (run-ticket root ["create"] args "--approved" "write to the test project")]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "--field 'Release channel=VALUE' --field 'Platforms=VALUE'")))
+            (is (= [#{11 13}] (map config/read-edn-file (fs/glob cache "*.edn"))))
+            (let [r (draft)]
+              (is (= 0 (:exit r)) (:err r))
+              (is (str/includes? (:out r) "required last time: Platforms, Release channel"))
+              (is (str/includes? (:out r) "--field 'Platforms=VALUE' --field 'Release channel=VALUE'"))
+              (is (not (str/includes? (:out r) "Subject")))
+              (is (not (str/includes? (:out r) "Build notes"))))
+            (is (= 1 (count (filter #(= :post (:method %)) @(:requests srv))))))
+          (testing "a different tracker or project has its own requirements"
+            (doseq [opts [["--type" "Feature"] ["--project" "other"]]]
+              (let [r (apply draft opts)]
+                (is (= 0 (:exit r)) (:err r))
+                (is (not (str/includes? (:out r) "required last time"))))))
+          (testing "JSON includes only fields still blank after explicit values and clears"
+            (let [r (draft "--field" "13=linux" "--field" "Release channel=" "--json")]
+              (is (= ["Release channel"]
+                     (get-in (json/parse-string (:out r) true) [:changes 0 :missing-fields])))))
+          (testing "live requirements take precedence and workflow-only hints still apply"
+            (swap! state assoc :non-admin? false :field-definitions {13 {:is_required true}})
+            (let [r (draft)]
+              (is (str/includes? (:out r) "marked required: Platforms."))
+              (is (str/includes? (:out r) "required last time: Release channel.")))
+            (swap! state assoc-in [:field-definitions 11 :default_value] "stable")
+            (is (not (str/includes? (:out (draft)) "required last time"))))
+          (testing "a successful create retires only hints for fields accepted blank"
+            (swap! state dissoc :validation-errors :field-definitions)
+            (let [r (run-ticket root ["create"] args "--field" "13=linux"
+                                "--approved" "write to the test project")]
+              (is (= 0 (:exit r)) (:err r)))
+            (is (str/includes? (:out (draft)) "required last time: Platforms."))))))))
