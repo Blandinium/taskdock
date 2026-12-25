@@ -196,7 +196,16 @@
         (u/fail! u/exit-error (str "ticket write was made, but writes.log could not be updated: "
                                    (ex-message e)))))))
 
-(defn- apply-plan! [{:keys [ws adapter] :as env} checks plan]
+(defn- link-created!
+  "Add a created ticket to the item's Related field. Returns the rewritten item, or
+  {:error message}, so that the caller can still verify the ticket."
+  [{:keys [ws item]} ref]
+  (try
+    (cmd/add-related! ws (:id item) [ref])
+    (catch Exception e
+      {:error (str "created " ref ", but linking it to " (:id item) " failed: " (ex-message e))})))
+
+(defn- apply-plan! [{:keys [ws adapter item] :as env} checks plan]
   (let [receipt ((:apply-write adapter) plan)
         ref (or (:ref receipt) (:ref plan))]
     ;; A rejected standalone link changed nothing. A create succeeded even if its
@@ -204,7 +213,18 @@
     (when (or (not= :link (:op plan)) (seq (:accepted-links receipt)))
       (lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} ref)
       (audit! env checks plan ref receipt))
-    (writes/verify! (:verify-write adapter) plan receipt ref)))
+    ;; Record a created ticket on the item before read-back, which fails when a ticket link
+    ;; did: the item's grants must cover the new ticket for a retry with `ticket link`.
+    (let [{:keys [error path]} (when (and item ref (= :create (:op plan)))
+                                 (link-created! env ref))
+          result (try
+                   (writes/verify! (:verify-write adapter) plan receipt ref)
+                   (catch Exception e
+                     (if error
+                       (u/fail! (or (u/exit-code e) u/exit-error) (str (ex-message e) "; " error))
+                       (throw e))))]
+      (when error (u/fail! u/exit-error error))
+      (cond-> result path (assoc :path path)))))
 
 (defn- display [value]
   (if (nil? value) "none" (str value)))
@@ -297,16 +317,10 @@
                           (str ref " " (name field) ": " (display value))))
     :link (str ref " links: " (str/join ", " (map link-line links)))))
 
-(defn- apply-ticket! [{:keys [ws item] :as env} checks [plan follow-up]]
+(defn- apply-ticket! [env checks [plan follow-up]]
   (writes/require-gates! checks)
   (let [op (:op plan)
         result (apply-plan! env checks plan)
-        linked (when (and item (= :create op))
-                 (try
-                   (cmd/add-related! ws (:id item) [(:ref result)])
-                   (catch Exception e
-                     (u/fail! u/exit-error (str "created " (:ref result) ", but linking it to "
-                                                (:id item) " failed: " (ex-message e))))))
         comment (when follow-up
                   (try
                     (apply-plan! env checks follow-up)
@@ -317,8 +331,8 @@
     {:text (str (result-text op result)
                 (apply str (map #(str "\nWarning: " %) (:warnings result)))
                 (when comment (str "\n" (result-text :note comment)))
-                (when linked (str "\n" (:path linked))))
-     :data (cond-> result comment (assoc :comment comment) linked (assoc :path (:path linked)))}))
+                (when (:path result) (str "\n" (:path result))))
+     :data (cond-> result comment (assoc :comment comment))}))
 
 (defn- run-write
   "Plan op from the command line, then show its draft (mode :draft) or apply it (mode :write)."

@@ -782,7 +782,7 @@
     (check-head! c parsed sha)
     {:comments (diff/resolve-lines
                 (map diff-file files)
-                comments (partial http/clean-log c))}))
+                comments (partial http/visible-text c))}))
 
 (defn- inline-body
   "Build a GitHub review comment using the path in the PR and a side-specific line."

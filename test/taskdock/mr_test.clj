@@ -5,6 +5,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.githost.diff :as diff]
             [taskdock.githost.gitlab :as gitlab]
             [taskdock.githost.read :as mr-read]
             [taskdock.githost.write :as mr-write]
@@ -431,6 +432,18 @@
          {"Link" "<https://example.com/comments?page=2>; rel=\"next\""}]))
     [404 {}]))
 
+(deftest mr-diff-shows-control-characters
+  (let [patch "@@ -1 +1,5 @@\n a\n+// \u001b]0;\n+hidden();\n+// \u0007\n+b\rc\u009b2K secret\r\n"
+        files [{:old-path "a.js" :new-path "a.js" :status :modified :patch patch}]
+        c {:secrets ["secret"]}
+        shown (get-in (diff/result c "abc" nil files false {}) [:files 0])]
+    (is (= "@@ -1 +1,5 @@\n a\n+// \\x1b]0;\n+hidden();\n+// \\x07\n+b\\x0dc\\x9b2K ***\n" (:patch shown)))
+    (is (nil? (:warning shown)))
+    (testing "the code shown with a line comment"
+      (is (= "// \\x1b]0;"
+             (:code (first (diff/resolve-lines files [{:file "a.js" :line 2}]
+                                               (partial http/visible-text c)))))))))
+
 (deftest mr-diff
   (doseq [[adapter ref handler] [[:gitlab "group/project!12" gitlab-inline-server]
                                  [:github "owner/repo/pull/12" github-inline-server]]]
@@ -481,7 +494,10 @@
                 cli #(apply run-cli "--root" root "mr" "diff" ref %&)]
             (is (= (str merge-head "\ndiff --git a/old.clj b/new.clj\n--- a/old.clj\n+++ b/new.clj\n" line-patch)
                    (:out (cli "--file" "old.clj"))))
+            (is (= (str merge-head "\nWARNING: --file typo.clj matches no file in this diff")
+                   (str/trim (:out (cli "--file" "typo.clj")))))
             (let [stat (:out (cli "--stat" "--file" "new.clj" "--file" "large"))]
+              (is (not (str/includes? stat "matches no file")))
               (is (str/includes? stat "+2  -1  old.clj => new.clj"))
               (is (str/includes? stat "large  WARNING"))
               (is (not (str/includes? stat "@@"))))

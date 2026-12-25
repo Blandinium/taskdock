@@ -39,21 +39,26 @@
         partial (or omitted cut (not= 0 old new) (str/blank? patch)
                     (and additions (not= additions (:additions counts)))
                     (and deletions (not= deletions (:deletions counts))))]
-    (cond-> {:old-path (http/clean-log c old-path) :new-path (http/clean-log c new-path)
-             :status (:status file) :patch (http/clean-log c patch)
+    (cond-> {:old-path (http/visible-text c old-path) :new-path (http/visible-text c new-path)
+             :status (:status file) :patch (http/visible-text c patch)
              :additions (or additions (when-not partial (:additions counts)))
              :deletions (or deletions (when-not partial (:deletions counts)))}
       partial (assoc :warning (or omitted "patch missing or incomplete (possibly binary or metadata only)")))))
 
 (defn result
-  "Keep host-wide warnings even when filtering the result to specific paths."
+  "Keep host-wide warnings even when filtering the result to specific paths, and warn about
+  each requested path that matches no file, so a typo does not look like an unchanged file."
   [c sha since files partial? {:keys [file stat]}]
   (let [paths (set file)
         selected (filter #(or (empty? paths) (paths (:old-path %)) (paths (:new-path %))) files)
+        known (into #{} (mapcat (juxt :old-path :new-path)) files)
         rows (mapv #(file-data c %) selected)]
     {:sha sha :since since
-     :warnings (cond-> []
-                 partial? (conj "diff may be incomplete: the host limited the comparison or omitted files"))
+     :warnings (into (if partial?
+                       ["diff may be incomplete: the host limited the comparison or omitted files"]
+                       [])
+                     (map #(str "--file " % " matches no file in this diff"))
+                     (remove known (distinct file)))
      :files (if stat (mapv #(dissoc % :patch) rows) rows)}))
 
 (defn render
@@ -100,7 +105,7 @@
 
 (defn resolve-lines
   "Find each pin and its code, filling in the old coordinate for context lines.
-  clean-code scrubs host secrets and terminal controls from the preview."
+  clean-code scrubs host secrets and escapes terminal controls in the preview."
   [files comments clean-code]
   ;; A review often puts several comments in one file: parse each patch once.
   (let [lines (memoize hunk-lines)]

@@ -294,6 +294,17 @@
 
 (defn not-found? [e] (= 404 (status-of e)))
 
+(defn visible-text
+  "Scrub the client's known secrets and show control characters as escapes such as \\x1b.
+  For code under review: removing a control sequence, as clean-log does, could hide code."
+  [c text]
+  (when text
+    ;; CRLF is a line ending; a lone CR could overwrite the line on a terminal.
+    (-> (scrub c text)
+        (str/replace "\r\n" "\n")
+        (str/replace #"[\p{Cntrl}\x80-\x9f&&[^\t\n]]"
+                     #(str "\\x" (format "%02x" (int (first %))))))))
+
 (defn clean-log
   "Scrub the client's known secrets and remove terminal control sequences from log text."
   [c text]

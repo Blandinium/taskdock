@@ -494,6 +494,13 @@
   (is (= {"project_id" "p" "status_id" "open"} (tickets/query-map "project_id=p&status_id=open")))
   (is (= {"query_id" 12} (tickets/query-map "{\"query_id\" 12}"))))
 
+(deftest query-values-must-be-single
+  (doseq [q ["{\"labels\":[\"bug\",\"ui\"]}" "{:labels [\"bug\" \"ui\"]}" {:labels ["bug" "ui"]}
+             "{\"not\":{\"labels\":\"bug\"}}"]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"(labels|not) must be a single value"
+                          (tickets/query-map q)) (str q)))
+  (is (= {"labels" "bug,ui"} (tickets/query-map "{\"labels\":\"bug,ui\"}"))))
+
 (deftest invalid-query-text
   (doseq [q ["{" "{\"state\":}" "{:state}" "{} extra" "{} {}" "[]" "broken" "state=open&bad" "=open" ""]]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo

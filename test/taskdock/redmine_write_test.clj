@@ -291,6 +291,27 @@
           (let [entry (json/parse-string (last (str/split-lines (slurp (str audit)))) true)]
             (is (= {:op "create" :title "Another" :partial true} (:change entry)))))))))
 
+(deftest redmine-failed-create-link-can-be-retried
+  (tu/with-isolated-config
+    (let [state (atom {:reject? true :posts [] :relations []})]
+      (tu/with-fake-server [srv #(relation-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}
+                                         :gates {:grantable [:ticket-create :ticket-update]}}})
+              id (tu/add! root "Follow up #42")
+              run #(apply tu/run-cli "--root" root "--by" "redmine-test" %&)]
+          (is (zero? (:exit (run "claim" id))))
+          (is (zero? (:exit (run "grant" id "ticket-create,ticket-update" "--note" "Create and link"))))
+          (let [r (run-ticket root ["create"] ["--title" "New issue" "--text" "Details" "--item" id
+                                               "--link" "blocks:42"])]
+            (is (= 4 (:exit r)))
+            (is (str/includes? (:err r) "#43 was created, but a link failed")))
+          (is (re-find #"(?m)^.*Related.*#43" (:out (run "show" id))))
+          (swap! state assoc :reject? false)
+          (testing "the item's grant covers the created ticket"
+            (let [r (run-ticket root ["link"] ["43" "blocks:42" "--item" id])]
+              (is (zero? (:exit r)) (:err r)))))))))
+
 (deftest redmine-links
   (tu/with-isolated-config
     (let [state (atom {:posts [] :relations [{:issue_id 41 :issue_to_id 42 :relation_type "relates"}]})]

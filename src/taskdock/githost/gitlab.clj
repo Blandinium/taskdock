@@ -528,7 +528,7 @@
   (let [mr (http/json! c {:path path :omit-error-detail? true})
         {:keys [files] :as plan} (stable-diff c path mr sha)]
     (assoc (dissoc plan :files) :comments
-           (diff/resolve-lines files comments (partial http/clean-log c)))))
+           (diff/resolve-lines files comments (partial http/visible-text c)))))
 
 (defn- position
   "Build the host position; absent coordinates stay absent on added and deleted lines."

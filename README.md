@@ -2278,6 +2278,9 @@ language:
 | GitHub | search qualifiers, a string | the same |
 | GitLab | a map of `/issues` parameters | `key=value&key=value`, a JSON object or an EDN map |
 
+In a map or JSON object, each value must be a single value. Write several values the way the
+system expects them, such as `{"labels":"bug,ui"}` on GitLab; a list exits 1.
+
 `refs`, `tickets`, `mrs` and `status` reuse an answer for `:cache {:max-age "2m"}`. With `-q`
 they use the cached answer whatever its age, and never touch the network.
 
@@ -2628,7 +2631,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   Results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
 - `taskdock mr diff REF` prints the head commit SHA and the unified diff. `--stat` lists only the
   paths and line counts, and `--file PATH` limits the output to exact paths. A `WARNING` line
-  means that the host left out part of the diff.
+  means that the host left out part of the diff, or that a `--file` path matches no file in it.
+  Control characters are shown as escapes such as `\x1b`.
   - `--since SHA` shows only the changes after that commit. It exits 1 if the commit is no
     longer in the branch, for example after a rebase.
   - `--since-review` starts from the head at your last review or note. GitLab does not record

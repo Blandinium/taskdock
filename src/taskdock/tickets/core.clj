@@ -118,14 +118,25 @@
         (catch Exception _ nil))
       (invalid-query!)))
 
+(defn- check-query-values
+  "Refuse lists and maps as values: they have no single form as a URL parameter, and a filter
+  sent wrong looks like an empty result."
+  [q]
+  (doseq [[k v] q]
+    (when (coll? v)
+      (u/fail! u/exit-error (str "ticket query: " (if (keyword? k) (name k) k)
+                                 " must be a single value, not a list or map; write several"
+                                 " values the way the ticket system expects, such as \"bug,ui\""))))
+  q)
+
 (defn query-map
-  "Keep a Redmine or GitLab query map as is, or parse a JSON object, EDN map or key=value pairs."
+  "Take a Redmine or GitLab query map, or parse a JSON object, EDN map or key=value pairs."
   [q]
   (if (map? q)
-    q
+    (check-query-values q)
     (let [s (str/trim (str q))]
       (if (str/starts-with? s "{")
-        (read-query-map s)
+        (check-query-values (read-query-map s))
         (into {} (for [part (str/split s #"&" -1)
                        :let [[k v] (str/split part #"=" 2)]]
                    (if (or (str/blank? k) (nil? v))
