@@ -2066,6 +2066,45 @@
                  (select-keys (json/parse-string (:out (cli "show" item "--json")) true)
                               [:related :produced-mrs]))))))))
 
+(deftest mr-open-preserves-legacy-mentions-outside-related
+  (tu/with-isolated-config
+    (doseq [[title fields] [["Finish group/project!3" []]
+                            ["Finish export" ["--field" "Review=group/project!3"]]]]
+      (tu/with-fake-server [srv (partial field-server :gitlab (atom nil))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              id (apply tu/add! root title fields)
+              cli #(apply run-cli "--root" root "--by" "alice" %&)]
+          (is (zero? (:exit (cli "claim" id))))
+          (let [r (cli "mr" "open" "--repo" "group/project" "--source" "export" "--title" "Export"
+                       "--item" id "--approved" "Open it")
+                it (as-json (cli "show" id "--json"))]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:err r) "already mentions group/project!3"))
+            (is (= ["group/project!12"] (:related it)))
+            (is (nil? (:produced-mrs it)))))))))
+
+(deftest mr-open-checks-github-issue-numbers-for-earlier-prs
+  (tu/with-isolated-config
+    (doseq [[response expected] [[[200 {:number 3 :pull_request {}}] nil]
+                                 [[403 {}] nil]
+                                 [[200 {:number 3}] ["owner/repo/pull/12"]]]]
+      (let [state (atom nil)]
+        (tu/with-fake-server
+          [srv (fn [req]
+                 (if (= "/api/v3/repos/owner/repo/issues/3" (:uri req))
+                   response
+                   (field-server :github state req)))]
+          (let [cfg {:adapter :github :base-url (str (:url srv) "/api/v3") :token-env "PATH"}
+                root (tu/make-ws {:config {:git-host cfg :tickets (assoc cfg :repo "owner/repo")}})
+                id (tu/add! root "Follow up #3")
+                cli #(apply run-cli "--root" root "--by" "alice" %&)]
+            (is (zero? (:exit (cli "claim" id))))
+            (let [r (cli "mr" "open" "--repo" "owner/repo" "--source" "export" "--title" "Export"
+                         "--item" id "--approved" "Open it")]
+              (is (zero? (:exit r)) (:err r))
+              (is (= (nil? expected) (str/includes? (:err r) "already mentions #3")))
+              (is (= expected (:produced-mrs (as-json (cli "show" id "--json"))))))))))))
+
 (deftest mr-open-uses-the-related-field-under-the-write-lock
   (tu/with-isolated-config
     (doseq [[flag expected] [["--mr" nil] ["--produced-mr" ["group/project!3" "group/project!12"]]]]

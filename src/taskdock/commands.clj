@@ -1028,13 +1028,22 @@
                              (item/remove-field "Phase")))))})]
     {:text (:path it) :data {:id id :resources (:resources it) :path (:path it)}}))
 
+(defn- unclassified-mrs [ws doc entries known-issues]
+  ;; Use the same title and fields as the legacy completion summary. Read them
+  ;; from the locked document in case another session edited it during mr open.
+  (let [text (lookups/item-text (assoc (item/header doc) :doc doc))
+        {:keys [git-host tickets]} (:config ws)
+        possible-prs (when (= :github (:adapter tickets))
+                       (remove known-issues (tickets/refs tickets text)))]
+    (seq (remove (set entries) (concat (githost/refs git-host text) possible-prs)))))
+
 (defn add-related!
   "Append already checked entries to an item's Related field in one atomic rewrite. The current
   value is kept as it is. An entry equal to a whole entry already in it is skipped
   (item/related-entries splits the value). Returns the rewritten item, with :skipped, the
   entries that were already there. On MR creation, return any :unclassified refs that
   prevented starting a produced list. Explicit links always record the requested outputs."
-  [ws id entries & [{:keys [produced opened?]}]]
+  [ws id entries & [{:keys [produced opened? known-issues] :or {known-issues #{}}}]]
   (let [result (volatile! nil)
         it (files/rewrite!
             ws id
@@ -1042,12 +1051,9 @@
                        (let [cur (item/field doc "Related")
                              present (set (item/related-entries cur))
                              new (vec (distinct (remove present entries)))
-                             ;; A link may have arrived while mr open waited for the host.
-                             ;; Starting a list now would hide those earlier MRs from mrs.
                              outputs (item/produced-mrs doc)
                              unclassified (when (and opened? (nil? outputs))
-                                            (seq (remove (set entries)
-                                                         (githost/refs (get-in ws [:config :git-host]) cur))))
+                                            (unclassified-mrs ws doc entries known-issues))
                              _ (vreset! result {:skipped (vec (filter present entries))
                                                 :unclassified unclassified})
                              cur (when-not (u/no-value? cur) (str/trim cur))

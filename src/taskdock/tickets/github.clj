@@ -66,13 +66,15 @@
 
 (defn search-issues
   "Every issue the search q finds, in its order. GitHub's search returns at most 1000 results,
-  100 a page."
-  [c q]
+  100 a page. With :require-complete? reject a timeout on any page."
+  [c q & [{:keys [require-complete?]}]]
   (loop [page 1 acc []]
     (let [b (http/json! c {:path "/search/issues"
                            :query {"q" q "per_page" 100 "page" page "advanced_search" "true"}})
           items (:items b)
           acc (into acc items)]
+      (when (and require-complete? (:incomplete_results b))
+        (u/fail! u/exit-error "GitHub returned incomplete search results. Retry or narrow the search."))
       (if (or (< (count items) 100) (>= (count acc) (min 1000 (or (:total_count b) 0))))
         acc
         (recur (inc page) acc)))))
@@ -343,7 +345,7 @@
                           (when project (str "repo:" project " "))
                           (when open? "is:open ")
                           (pr-str text))]
-               (mapv ->ticket (search-issues @c q))))
+               (mapv ->ticket (search-issues @c q {:require-complete? true}))))
      :mine (fn [_opts] (mapv ->ticket (search-issues @c "is:issue is:open assignee:@me")))
      :get-tickets (fn [ids]
                     (let [rs (mapv #(parse-ref default-repo %) ids)

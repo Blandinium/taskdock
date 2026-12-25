@@ -144,14 +144,21 @@
                       flag)
                     " is unavailable for this ticket system")))))
 
-(defn- gate-checks [ws adapter it ref required approved]
-  (let [env {:tcfg (get-in ws [:config :tickets]) :tickets adapter}
-        named? (or (nil? ref)
-                   (and it
-                        (some #{(lookups/ticket-key env ref)}
-                              (map #(lookups/ticket-key env %)
-                                   (lookups/ticket-refs env (lookups/item-text it))))))]
-    (writes/gate-checks ws it named? required approved)))
+(defn- gate-checks [ws adapter it [{:keys [op ref links noop?]} :as plans] approved]
+  (if noop?
+    []
+    (let [env {:tcfg (get-in ws [:config :tickets]) :tickets adapter}
+          key-of #(lookups/ticket-key env %)
+          named (set (map key-of (when it (lookups/ticket-refs env (lookups/item-text it)))))
+          covered? (every? #(contains? named (key-of (:ref %))) links)]
+      (if (= :create op)
+        ;; The new ticket has no ref yet. Check the existing endpoints separately
+        ;; so an approval for the links can supplement a grant for creation.
+        (into (writes/gate-checks ws it true [(op-gate :create)] approved)
+              (when (seq links)
+                (writes/gate-checks ws it covered? [(op-gate :link)] approved)))
+        (writes/gate-checks ws it (and covered? (contains? named (key-of ref)))
+                            (mapv (comp op-gate :op) plans) approved)))))
 
 (defn- audit-change [plan]
   (case (:op plan)
@@ -342,12 +349,7 @@
         follow-up (when (and (not (:noop? plan)) (contains? opts :note))
                     ((:plan-write adapter) {:op :note :ref (:ref req) :text (cmd/opt! ctx :note)}))
         plans (cond-> [plan] follow-up (conj follow-up))
-        ;; Both trackers add relations with separate POSTs after creation.
-        ;; Refuse the entire operation before creating a ticket we cannot link.
-        required (when-not (:noop? plan)
-                   (cond-> (mapv (comp op-gate :op) plans)
-                     (and (= :create op) (seq (:links plan))) (conj (op-gate :link))))
-        checks (gate-checks ws adapter it (:ref req) required approved)]
+        checks (gate-checks ws adapter it plans approved)]
     (if (and (= :write mode) (not (:noop? plan)))
       (apply-ticket! {:ws ws :by by :item it :approved approved :adapter adapter} checks plans)
       (draft plans checks))))

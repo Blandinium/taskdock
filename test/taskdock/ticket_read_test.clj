@@ -34,6 +34,35 @@
                (map #(get (tu/query-params (:query %)) "q") @(:requests srv))))
         (is (every? #(= [:get "/search/issues"] ((juxt :method :uri) %)) @(:requests srv)))))))
 
+(deftest find-github-refuses-incomplete-searches
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [query]}]
+             (let [{:strs [q page]} (tu/query-params query)]
+               (if (and (str/includes? q "many") (= "1" page))
+                 [200 {:total_count 101 :items (mapv #(hash-map :number %) (range 1 101))}]
+                 [200 {:incomplete_results true :items []}])))]
+      (let [root (workspace srv {:adapter :github :repo "org/app"})]
+        (doseq [args [["empty"] ["many" "--json"]]]
+          (let [r (apply run-cli "ticket" "find" "--root" root args)]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "incomplete"))
+            (is (empty? (:out r)))))))))
+
+(deftest find-gitlab-keeps-project-local-issue-numbers-distinct
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [query]}]
+             (let [term (get (tu/query-params query) "search")]
+               [200 (for [project (if (= term "retry") [7 9] [9])]
+                      {:project_id project :iid 1 :title "Export" :state "opened"})]))]
+      (let [root (workspace srv {:adapter :gitlab})
+            find! #(-> (run-cli "ticket" "find" "--root" root "retry" "timeout" "--json" "--limit" %)
+                       :out (json/parse-string true))]
+        (is (= [["7" "#1" ["retry"]] ["9" "#1" ["retry" "timeout"]]]
+               (mapv (juxt :project :id :terms) (:tickets (find! 2)))))
+        (is (= 1 (:more (find! 1))))))))
+
 (deftest find-redmine-pages-and-restores-search-order
   (tu/with-isolated-config
     (tu/with-fake-server

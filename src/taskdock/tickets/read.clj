@@ -60,9 +60,11 @@
   (let [hits (for [term terms
                    ticket (search term project open?)]
                (assoc (select-keys ticket [:id :status :project :title :url]) :term term))
-        by-id (group-by :id hits)]
-    (for [id (distinct (map :id hits))
-          :let [group (by-id id)]]
+        ;; GitLab can return a project-local #N when references.full is absent.
+        ticket-key (juxt :project :id)
+        by-ticket (group-by ticket-key hits)]
+    (for [k (distinct (map ticket-key hits))
+          :let [group (by-ticket k)]]
       (assoc (dissoc (first group) :term) :terms (vec (distinct (map :term group)))))))
 
 (defn find-tickets

@@ -6,6 +6,7 @@
             [taskdock.commands :as cmd]
             [taskdock.githost.core :as host]
             [taskdock.githost.diff :as diff]
+            [taskdock.item :as item]
             [taskdock.lookups :as lookups]
             [taskdock.util :as u]
             [taskdock.writes :as writes])
@@ -461,6 +462,18 @@
                (some #(matching-note? adapter id text %) (:notes target))))
     :resolve (= after (:resolved (find-thread (live! adapter :mr-threads ref) thread)))))
 
+(defn- known-github-issues [ws it]
+  ;; GitHub issue numbers can also refer to pull requests. Resolve them before
+  ;; taking the item write lock. New or unreadable refs stay unclassified.
+  (if (and (= :github (get-in ws [:config :tickets :adapter]))
+           (nil? (item/produced-mrs (:doc it))))
+    (let [env (lookups/env ws false)
+          refs (lookups/ticket-refs env (lookups/item-text it))
+          found (lookups/tickets! env refs)]
+      (set (for [r refs :when (false? (:pull-request (get found (lookups/ticket-key env r))))]
+             r)))
+    #{}))
+
 (defn- apply-plan!
   "Apply, invalidate the old cache and audit the accepted write before verification."
   [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
@@ -499,7 +512,8 @@
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
     ;; The create response identifies the new MR even if the follow-up read fails.
     (let [linked (when (and it (= :open op))
-                   (try (cmd/add-related! ws (:id it) [ref] {:produced [ref] :opened? true})
+                   (try (cmd/add-related! ws (:id it) [ref] {:produced [ref] :opened? true
+                                                             :known-issues (known-github-issues ws it)})
                         (catch Exception e
                           (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
                                                      (:id it) " failed: " (ex-message e))))))

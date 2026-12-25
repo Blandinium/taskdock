@@ -315,7 +315,8 @@ exclude closed tickets. Quote several words to send them as one search term.
 Each tracker searches titles and descriptions. Jira and Redmine can also match notes. Jira does
 not index punctuation, so taskdock drops it: `"[export] fails"` finds tickets with both words.
 `--limit` controls how many tickets you see. The remaining count covers distinct results
-returned by the tracker. GitHub returns at most 1,000 results per term.
+returned by the tracker. GitHub returns at most 1,000 results per term. If GitHub reports
+an incomplete search, `ticket find` exits 1. Retry or narrow the search before creating a ticket.
 
 ### Write to a ticket
 
@@ -330,7 +331,9 @@ passed, in one of two ways:
 - `--approved "..."` carries your yes, in your words.
 
 On Jira and Redmine, `ticket create --link` checks both `ticket-create` and `ticket-update`
-before creating the ticket. If the tracker rejects a link, taskdock stops, reports the new
+before creating the ticket. For an item's `ticket-update` grant to cover the links, the
+item must name every existing ticket involved. This includes both tickets for `ticket link`.
+If the tracker rejects a link after creation, taskdock stops, reports the new
 ticket ID and marks the creation as partial in `writes.log`. The log
 lists only links the tracker accepted. Use `ticket link` to retry the remaining links.
 
@@ -2684,9 +2687,10 @@ repository. Use a project path or a configured project alias on GitLab, and `own
 GitHub. If you omit `--target`, taskdock asks the host for the default branch. If the branch
 pair already has an open merge request, the command prints its ref and refuses. On success
 it prints the new ref and URL. With `--item ID`, it also adds the ref to the claimed
-item's `Related` and `Produced MRs` fields. If the item has no `Produced MRs` yet and `Related`
-already names other merge requests, it adds the ref only to `Related` and prints a warning, so
-that `mrs` keeps counting the earlier ones. Then record the ones the item produced with
+item's `Related` and `Produced MRs` fields. If the item has no `Produced MRs` yet and its title
+or any field already names another merge request, taskdock adds the ref only to `Related`
+and warns so that `mrs` keeps counting the earlier ones. The same applies if taskdock cannot
+tell whether a GitHub ticket number refers to a pull request. Record the ones the item produced with
 `taskdock link ID --produced-mr REF,REF`.
 
 ```sh

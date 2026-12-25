@@ -178,6 +178,7 @@ Try several terms in one call. It searches open and closed tickets by default.
 
 `ticket set`, `ticket link`, `ticket create --link` and `ticket create --priority` work only on
 Jira and Redmine. `ticket create --link` needs both `ticket-create` and `ticket-update`.
+For a `ticket-update` grant to cover a link, the item must name every existing ticket involved.
 If a link fails after creation, retry the remaining links with `ticket link` on the reported
 ticket.
 

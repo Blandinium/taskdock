@@ -294,14 +294,15 @@
 (deftest link-an-existing-ticket
   (with-jira :cloud
     (fn [root state _]
-      (let [id (claim root "IN-5")
+      (let [id (claim root "IN-5" ["ticket-update" "Update IN-5"])
             args ["link" "IN-5" "blocked-by:IN-14" "--item" id]]
-        (testing "the draft names the link; the write needs ticket-update"
+        (testing "a grant for the source alone does not cover the link"
           (let [{:keys [exit out]} (apply ticket root args)]
             (is (= 0 exit))
             (is (str/includes? out "IN-5 — Existing task\nLink: blocked-by IN-14 The blocker"))
             (is (str/includes? out "ticket-update: not granted")))
-          (is (= 1 (:exit (apply ticket root (concat args [:write]))))))
+          (is (= 1 (:exit (apply ticket root (concat args [:write])))))
+          (is (empty? (:links @state))))
         (testing "apply links in the right direction and reads it back"
           (let [r (apply ticket root (concat args [:write "--approved" "Link it"]))]
             (is (= 0 (:exit r)) (pr-str r))

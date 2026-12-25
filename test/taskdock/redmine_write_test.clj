@@ -244,6 +244,30 @@
             (is (= ["grant" "approval" "Add the link"] (mapv entry [:basis :link-basis :approval])))
             (is (= [{:kind "blocks" :ref "#42"}] (get-in entry [:change :links])))))))))
 
+(deftest redmine-create-grants-must-cover-every-link
+  (tu/with-isolated-config
+    (let [state (atom {:posts []})]
+      (tu/with-fake-server [srv #(relation-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}
+                                         :gates {:grantable [:ticket-create :ticket-update]}}})
+              id (tu/add! root "Follow up #42")
+              run #(apply tu/run-cli "--root" root "--by" "redmine-test" %&)
+              create ["--title" "New issue" "--text" "Details" "--item" id
+                      "--link" "blocks:42,relates:41"]]
+          (is (zero? (:exit (run "claim" id))))
+          (is (zero? (:exit (run "grant" id "ticket-create,ticket-update" "--note" "Create and link"))))
+          (let [draft (run-ticket root ["draft" "create"] create)
+                write (run-ticket root ["create"] create)]
+            (is (str/includes? (:out draft) "ticket-create: granted"))
+            (is (str/includes? (:out draft) "ticket-update: not granted"))
+            (is (= 1 (:exit write)))
+            (is (str/includes? (:err write) "ticket-update"))
+            (is (not-any? #{:post} (map :method @(:requests srv)))))
+          (is (zero? (:exit (run "link" id "--ticket" "41" "-q"))))
+          (is (zero? (:exit (run-ticket root ["create"] create))))
+          (is (= [42 41] (mapv :issue_to_id (:posts @state)))))))))
+
 (deftest redmine-link-audit-only-records-accepted-posts
   (tu/with-isolated-config
     (let [state (atom {:reject-target 41 :posts []})]
