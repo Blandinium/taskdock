@@ -572,6 +572,27 @@
     (write-discussion! c path plan)
     (apply-write! c path plan)))
 
+(defn- delete-drafts!
+  "Delete the drafts that this command made. Returns the ids that may still be there."
+  [c draft-path ids]
+  ;; Clean up even after the claim or grant ended: nobody else knows about these drafts.
+  (binding [http/*before-write* nil]
+    (filterv (fn [id]
+               (try (http/json! c {:method :delete :path (str draft-path "/" id)
+                                   :omit-error-detail? true})
+                    false
+                    ;; A 404 means the draft is already gone.
+                    (catch Exception e (not (http/not-found? e)))))
+             ids)))
+
+(defn- abandon-review!
+  "Delete this command's drafts, then fail with the exit code and message of e."
+  [c draft-path ids e]
+  (let [remaining (delete-drafts! c draft-path ids)]
+    (u/fail! (or (u/exit-code e) u/exit-error)
+             (str (ex-message e) ". Review was not submitted; check pending drafts before retrying"
+                  (when (seq remaining) (str " (cleanup failed for " (str/join ", " remaining) ")"))))))
+
 (defn- stage-review!
   "Stage and check only this command's drafts; delete known drafts if staging fails."
   [c draft-path notes check!]
@@ -591,18 +612,9 @@
       (check! (set (map :id @created)))
       @created
       (catch Exception e
-        ;; Delete only the drafts this command made; never touch drafts the user had. A 404
-        ;; means the draft is already gone. Keep the original exit code, so a conflict is
-        ;; still reported as a conflict.
-        (let [remaining (filterv (fn [id]
-                                   (try (http/json! c {:method :delete :path (str draft-path "/" id)
-                                                       :omit-error-detail? true})
-                                        false
-                                        (catch Exception e (not (http/not-found? e)))))
-                                 (map :id @created))]
-          (u/fail! (or (u/exit-code e) u/exit-error)
-                   (str (ex-message e) ". Review was not submitted; check pending drafts before retrying"
-                        (when (seq remaining) (str " (cleanup failed for " (str/join ", " remaining) ")")))))))))
+        ;; Delete only the drafts this command made; never touch drafts the user had. Keep the
+        ;; original exit code, so a conflict is still reported as a conflict.
+        (abandon-review! c draft-path (map :id @created) e)))))
 
 (defn- publish-inline-review!
   "Publish the staged comments and any overall text in one GitLab review."
@@ -632,6 +644,8 @@
         ;; The request may have published some or all drafts before it failed. A retry could
         ;; post the review twice, so hand it to a person (exit-manual).
         (catch Exception e
+          ;; Taskdock itself refused to send it, so nothing was published.
+          (when (:http/refused? (ex-data e)) (abandon-review! c draft-path ids e))
           (u/fail! u/exit-manual
                    (str "GitLab did not confirm review publication: " (ex-message e)
                         ". Check the discussions and draft notes before retrying (draft IDs: "

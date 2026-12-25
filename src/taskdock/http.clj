@@ -91,9 +91,18 @@
 ;; server sent it.
 (def ^:dynamic *recorder* nil)
 
-;; Bound while applying a ticket plan or opening an MR. A plan may send multiple writes,
+;; Bound while applying a ticket or MR plan. A plan may send multiple writes,
 ;; read data between them or wait for Retry-After before sending again.
 (def ^:dynamic *before-write* nil)
+
+(defn- check-before-write!
+  "Run *before-write*. Mark its refusal with :http/refused?, so that an adapter can tell a
+  request that was never accepted from one with an unknown outcome."
+  []
+  (when *before-write*
+    (try (*before-write*)
+         (catch clojure.lang.ExceptionInfo e
+           (throw (ex-info (ex-message e) (assoc (ex-data e) :http/refused? true) e))))))
 
 (def ^:dynamic *max-retry-wait-ms* 60000)
 (def ^:dynamic *max-retries* 3)
@@ -220,7 +229,7 @@
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
       ;; Keep a local refusal out of the transport exception handler.
-      (when (and *before-write* (not= method :get)) (*before-write*))
+      (when (not= method :get) (check-before-write!))
       (let [resp (try
                    (send-request (cond-> {:method method :uri url
                                           :headers (cond-> (merge (:headers c) headers)

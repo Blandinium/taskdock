@@ -476,13 +476,9 @@
 
 (defn- apply-plan!
   "Apply, invalidate the old cache and audit the accepted write before verification."
-  [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
-  (let [write! #((:apply-write host) plan)
-        {:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
-         :as receipt} (if (= :open op)
-                        (writes/apply-checked! ws it checks
-                                               #(writes/gate-checks %1 %2 true [:open-mr] approved) write!)
-                        (do (writes/require-gates! checks) (write!)))
+  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
+  (let [{:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
+         :as receipt} (writes/apply-checked! ws it checks check-gates #((:apply-write host) plan))
         ref (or (:ref receipt) (:ref plan))
         thread-label (when (and as-thread discussion) (str "; thread " discussion))
         changed (reduce dissoc fields incomplete-fields)
@@ -660,12 +656,16 @@
                                                 fields? :open-mr
                                                 (= :merge op) :merge
                                                 :else :mr-comment)])
-        checks (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved)]
+        check-gates (fn [ws it]
+                      (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved))
+        checks (check-gates ws it)]
     (if (or (not apply?) (:noop? plan))
       (draft plan checks)
-      (let [result (if approval?
-                     (approve-and-resolve! env by it [{:gate :approve-mr :basis :human :granted true}] plan)
-                     (apply-plan! env by it approved checks plan))]
+      (let [human [{:gate :approve-mr :basis :human :granted true}]
+            result (if approval?
+                     ;; require-human! already decided this; gates do not apply to a person.
+                     (approve-and-resolve! (assoc env :check-gates (constantly human)) by it human plan)
+                     (apply-plan! (assoc env :check-gates check-gates) by it approved checks plan))]
         (if-let [sha (:sha plan)]
           (-> result
               (update :text str "\nHead: " sha)

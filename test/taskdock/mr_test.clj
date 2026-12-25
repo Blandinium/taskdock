@@ -1367,6 +1367,81 @@
                          (get-in delete-request [:json :variables :input]))))
                 (is (str/includes? (slurp (str audit)) head))))))))))
 
+(deftest mr-writes-recheck-authorization-before-a-retry
+  (tu/with-isolated-config
+    (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
+                                    [:github "owner/repo/pull/12" "/api/v3"]]
+            [op gate args] [["merge" :merge ["--sha" merge-head]]
+                            ["note" :mr-comment ["--text" "Ready"]]]
+            change [:release :forbid :none]]
+      (testing (str (name adapter) " " op " " (name change))
+        (let [state (atom {:checks "success" :approvals true})
+              on-write (atom nil)]
+          (tu/with-fake-server
+            [srv (fn [req]
+                   (if-let [f (and (remote-write? req) (first (reset-vals! on-write nil)))]
+                     (do (f) [429 {} {"Retry-After" "0"}])
+                     (if (and (= "note" op) (remote-write? req))
+                       [201 {:id 7}]
+                       (merge-server adapter state req))))]
+            (let [config {:git-host {:adapter adapter :token-env "PATH" :base-url (str (:url srv) host-url)}
+                          :gates {:grantable [gate]}}
+                  root (tu/make-ws {:config config})
+                  id (tu/add! root "Export")
+                  cli #(apply run-cli "--root" root "--by" "alice" %&)
+                  writes #(count (filter remote-write? @(:requests srv)))]
+              (is (zero? (:exit (cli "claim" id))))
+              (is (zero? (:exit (cli "link" id "--mr" ref "-q"))))
+              (is (zero? (:exit (cli "grant" id (name gate) "--note" "approved"))))
+              (reset! on-write
+                      (case change
+                        :release #(cli "release" id)
+                        :forbid #(spit (str (fs/path root "config.edn"))
+                                       (pr-str (assoc-in config [:gates :forbidden] [gate])))
+                        :none (fn [])))
+              (let [r (apply cli "mr" op ref "--item" id args)]
+                (if (= :none change)
+                  (is (= 2 (writes)) (:err r))
+                  (do (is (= 3 (:exit r)) (:err r))
+                      (is (= 1 (writes)))
+                      (is (not (fs/exists? (fs/path root "writes.log"))))))))))))))
+
+(deftest gitlab-review-deletes-its-drafts-when-authorization-ends
+  (tu/with-isolated-config
+    (doseq [stop-at ["/draft_notes" "/bulk_publish"]]
+      (testing stop-at
+        (let [state (atom {:pending [] :published []})
+              forbid (atom nil)]
+          (tu/with-fake-server
+            [srv (fn [{:keys [method uri] :as req}]
+                   (cond
+                     (= :delete method)
+                     (let [id (parse-long (last (str/split uri #"/")))]
+                       (swap! state update :pending (partial filterv #(not= id (:id %))))
+                       [204 nil])
+                     (not (and (= :post method) (str/ends-with? uri stop-at))) (gitlab-inline-server state req)
+                     ;; Refused while publishing: GitLab answers 429, so taskdock tries again.
+                     (= "/bulk_publish" stop-at) (do (@forbid) [429 {} {"Retry-After" "0"}])
+                     ;; Refused while staging: the first draft exists, the second is never sent.
+                     :else (let [response (gitlab-inline-server state req)] (@forbid) response)))]
+            (let [config {:git-host {:adapter :gitlab :base-url (:url srv)}}
+                  root (tu/make-ws {:config config})
+                  batch (str (fs/path root "review.json"))]
+              (reset! forbid #(spit (str (fs/path root "config.edn"))
+                                    (pr-str (assoc config :gates {:forbidden [:mr-comment]}))))
+              (spit batch (json/generate-string [{:file "new.clj" :line 51 :text "One"}
+                                                 {:file "new.clj" :line 21 :text "Two"}]))
+              (let [r (run-cli "--root" root "--by" "alice" "mr" "review" "group/project!12" "--comment"
+                               "--comments-file" batch "--sha" merge-head "--approved" "post review")]
+                (is (= 3 (:exit r)) (:err r))
+                (is (str/includes? (:err r) "authorization changed"))
+                (is (str/includes? (:err r) "Review was not submitted"))
+                (is (= 1 (count (filter #(str/ends-with? (:uri %) stop-at)
+                                        (filter #(= :post (:method %)) @(:requests srv))))))
+                (is (some #(= :delete (:method %)) @(:requests srv)))
+                (is (empty? (:pending @state)))
+                (is (empty? (:published @state)))))))))))
+
 (deftest mr-merge-without-checks
   (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
                                   [:github "owner/repo/pull/12" "/api/v3"]]]

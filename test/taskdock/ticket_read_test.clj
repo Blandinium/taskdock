@@ -43,7 +43,7 @@
                  [200 {:total_count 101 :items (mapv #(hash-map :number %) (range 1 101))}]
                  [200 {:incomplete_results true :items []}])))]
       (let [root (workspace srv {:adapter :github :repo "org/app"})]
-        (doseq [args [["empty"] ["many" "--json"]]]
+        (doseq [args [["empty"] ["many" "--limit" "100" "--json"]]]
           (let [r (apply run-cli "ticket" "find" "--root" root args)]
             (is (= 1 (:exit r)))
             (is (str/includes? (:err r) "incomplete"))
@@ -66,7 +66,7 @@
           (is (= {:more 0 :truncated true} (dissoc (result 1000) :tickets)))
           (is (= 10 (count @(:requests srv))))
           (is (str/includes? (:out (find! 1000)) "Search truncated"))
-          (is (str/ends-with? (:out (find! 20)) "at least 980 more"))
+          (is (str/ends-with? (:out (find! 20)) "at least 80 more"))
           (reset! total 1000)
           (is (= {:more 0} (dissoc (result 1000) :tickets))))))))
 
@@ -111,6 +111,11 @@
         page (fn [start f] (mapv f (range (inc start) (+ 101 start))))
         jira #(hash-map :key (str "PROJ-" %) :fields {:summary "Export"})]
     (case uri
+      "/search/issues"
+      [200 {:total_count 1000
+            :items (page (* 100 (dec (parse-long (q "page"))))
+                         #(hash-map :number % :repository_url "https://example.com/repos/org/app"
+                                    :title "Export" :state "open"))}]
       "/rest/api/3/search/jql"
       (let [start (parse-long (:nextPageToken json "0"))]
         [200 (cond-> {:issues (page start jira)}
@@ -136,6 +141,8 @@
              [{:adapter :jira :deployment :cloud} "/rest/api/3/search/jql" 100 2 100]
              [{:adapter :jira :deployment :datacenter} "/rest/api/2/search" 20 1 80]
              [{:adapter :jira :deployment :datacenter} "/rest/api/2/search" 100 2 100]
+             [{:adapter :github} "/search/issues" 20 1 80]
+             [{:adapter :github} "/search/issues" 100 2 100]
              [{:adapter :gitlab} "/api/v4/issues" 20 1 80]
              [{:adapter :gitlab} "/api/v4/issues" 100 2 100]
              [{:adapter :redmine} "/search.json" 20 1 30]

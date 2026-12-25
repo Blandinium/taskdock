@@ -314,9 +314,9 @@ exclude closed tickets. Quote several words to send them as one search term.
 
 Each tracker searches titles and descriptions. Jira and Redmine can also match notes. Jira does
 not index punctuation, so taskdock drops it: `"[export] fails"` finds tickets with both words.
-`--limit` controls how many tickets you see, followed by a count of the others. On Jira, GitLab
-and Redmine a search stops at the page that reaches the limit, so the count can read `at least
-80 more` (`"truncated": true` with `--json`). GitHub returns at most 1,000 results per term.
+`--limit` controls how many tickets you see, followed by a count of the others. A search stops
+at the page that reaches the limit, so the count can read `at least 80 more`
+(`"truncated": true` with `--json`). GitHub returns at most 1,000 results per term.
 When more match, taskdock flags the result as truncated even if you display all 1,000.
 The JSON `more` count covers only the tickets fetched. If GitHub reports a search timeout,
 `ticket find` exits 1. Retry or narrow the search before creating a ticket.
@@ -337,7 +337,7 @@ On Jira and Redmine, `ticket create --link` checks both `ticket-create` and `tic
 before creating the ticket. For an item's `ticket-update` grant to cover the links, the
 item must name every existing ticket involved. This includes both tickets for `ticket link`.
 Taskdock reloads workspace gates before each ticket write, including retries.
-With `--item`, it also rechecks the claim and grants.
+With `--item`, it also rechecks the claim and grants. Merge-request writes do the same.
 Releasing and reclaiming the item ends the original authorization, even for the same session.
 If the tracker rejects a link after creation, taskdock stops, reports the new
 ticket ID and marks the creation as partial in `writes.log`. The log

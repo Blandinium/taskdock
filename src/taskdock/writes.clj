@@ -89,8 +89,18 @@
       (u/fail! u/exit-error
                (str "missing or forbidden gates: " (str/join ", " (map (comp name :gate) missing)))))))
 
+(defn- still-authorized?
+  "Whether each gate still has the basis it was planned with. An approval covers its own
+  command, so a grant added meanwhile changes nothing. A grant that was relied on must still
+  stand: writes.log records it as the basis. A forbidden gate is never granted."
+  [planned current]
+  (every? true? (map (fn [before now]
+                       (and (:granted now)
+                            (or (= :approval (:basis before)) (= (:basis before) (:basis now)))))
+                     planned current)))
+
 (defn apply-checked!
-  "Run an authorized write while its claim and gate checks still match the plan.
+  "Run an authorized write while its claim and the basis of each gate still hold.
   Recheck before calling the adapter and on every HTTP write, including retries."
   [ws it checks check-gates write!]
   (require-gates! checks)
@@ -103,7 +113,7 @@
                      (when it
                        (files/check-state! current #{:in-progress} "write for")
                        (cmd/check-claim! it current))
-                     (when-not (= checks (check-gates ws current))
+                     (when-not (still-authorized? checks (check-gates ws current))
                        (u/fail! u/exit-conflict (str (when it (str (:id it) " ")) "authorization changed")))))]
     (recheck!)
     (binding [http/*before-write* recheck!]

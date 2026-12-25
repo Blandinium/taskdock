@@ -66,9 +66,9 @@
 
 (defn search-issues
   "Every issue the search q finds, in its order. GitHub's search returns at most 1000 results,
-  100 a page. Mark a capped result as truncated. With :require-complete? reject a
-  timeout on any page."
-  [c q & [{:keys [require-complete?]}]]
+  100 a page. With :limit, stop at the page that reaches it. Mark a result cut short by either
+  as truncated. With :require-complete? reject a timeout on any page read."
+  [c q & [{:keys [require-complete? limit]}]]
   (loop [page 1 acc []]
     (let [b (http/json! c {:path "/search/issues"
                            :query {"q" q "per_page" 100 "page" page "advanced_search" "true"}})
@@ -77,7 +77,7 @@
           acc (into acc items)]
       (when (and require-complete? (:incomplete_results b))
         (u/fail! u/exit-error "GitHub returned incomplete search results. Retry or narrow the search."))
-      (if (or (< (count items) 100) (>= (count acc) (min 1000 total)))
+      (if (or (< (count items) 100) (>= (count acc) (min 1000 total (or limit 1000))))
         (cond-> acc (< (count acc) total) (with-meta {:truncated? true}))
         (recur (inc page) acc)))))
 
@@ -340,16 +340,15 @@
      :create-opts #{:parent}
      :show (fn [ref] (show-issue cfg @c ref))
      :search (fn [q _opts] (mapv ->ticket (search-issues @c (str q))))
-     :find (fn [text project open? _limit]
-             ;; Read every page: search-issues stops at 1000, and a later page can report that
-             ;; the search was incomplete.
+     :find (fn [text project open? limit]
+             ;; GitHub allows only about 30 searches a minute, so read no more pages than needed.
              (when (and project (not (re-matches #"[\w.-]+/[\w.-]+" project)))
                (u/fail! u/exit-error "GitHub --project must be OWNER/REPO"))
              (let [q (str "is:issue in:title,body "
                           (when project (str "repo:" project " "))
                           (when open? "is:open ")
                           (pr-str text))
-                   issues (search-issues @c q {:require-complete? true})]
+                   issues (search-issues @c q {:require-complete? true :limit limit})]
                (with-meta (mapv ->ticket issues) (meta issues))))
      :mine (fn [_opts] (mapv ->ticket (search-issues @c "is:issue is:open assignee:@me")))
      :get-tickets (fn [ids]

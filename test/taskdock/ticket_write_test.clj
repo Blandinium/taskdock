@@ -258,6 +258,23 @@
           (is (= [:get :post] (mapv :method @(:requests srv))))
           (is (nil? (audit root))))))))
 
+(deftest ticket-grant-added-to-an-approved-write
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config cfg})
+          events (atom [])
+          id (claim root "#42")
+          adapter (stub events {})
+          apply-write (fn [plan]
+                        (is (zero? (:exit (td root "grant" id "ticket-update" "--note" "Update #42"))))
+                        ;; What http/request! does before it sends a write.
+                        (http/*before-write*)
+                        ((:apply-write adapter) plan))]
+      (with-redefs [tickets/adapter (constantly (assoc adapter :apply-write apply-write))]
+        (let [r (ticket root "assign" "#42" "bob" "--item" id "--approved" "Assign it" :write)]
+          (is (zero? (:exit r)) (:err r))
+          (is (= 1 (count (writes events))))
+          (is (= ["approval" "Assign it"] ((juxt :basis :approval) (last (audit root))))))))))
+
 (deftest create-gate-and-link
   (tu/with-isolated-config
     (doseq [grantable? [false true]]
