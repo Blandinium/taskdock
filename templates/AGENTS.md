@@ -176,8 +176,10 @@ taskdock ticket note REF --text-file F --item ITEM                 # the write, 
 Before `ticket create`, run `taskdock ticket find TEXT...` to check for existing tickets.
 Try several terms in one call. It searches open and closed tickets by default.
 
-`ticket set`, `ticket link`, `ticket create --link` and `ticket create --priority` work on
-Jira and Redmine. GitHub and GitLab support none of these.
+`ticket set`, `ticket link`, `ticket create --link` and `ticket create --priority` work only on
+Jira and Redmine. `ticket create --link` needs both `ticket-create` and `ticket-update`.
+If a link fails after creation, retry the remaining links with `ticket link` on the reported
+ticket.
 
 - Jira: set `parent` by ref and `priority` by name. Use `+a,-b` for `labels`, `fix-versions`
   and `component`.

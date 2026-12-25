@@ -6,7 +6,6 @@
             [taskdock.commands :as cmd]
             [taskdock.githost.core :as host]
             [taskdock.githost.diff :as diff]
-            [taskdock.item :as item]
             [taskdock.lookups :as lookups]
             [taskdock.util :as u]
             [taskdock.writes :as writes])
@@ -499,18 +498,13 @@
     (when (and review-error (= :approve op))
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
     ;; The create response identifies the new MR even if the follow-up read fails.
-    (let [;; An older item can hold its earlier MRs only in Related. Starting the produced list
-          ;; with just this one would hide them from the completion summary in `mrs`, so keep
-          ;; counting every mention until someone says which ones the item produced.
-          unsorted (when (and it (= :open op) (nil? (item/produced-mrs (:doc it))))
-                     (remove #{ref} (host/refs (get-in ws [:config :git-host]) (item/field (:doc it) "Related"))))
-          linked (when (and it (= :open op))
-                   (try (cmd/add-related! ws (:id it) [ref] (when (empty? unsorted) [ref]))
+    (let [linked (when (and it (= :open op))
+                   (try (cmd/add-related! ws (:id it) [ref] {:produced [ref] :opened? true})
                         (catch Exception e
                           (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
                                                      (:id it) " failed: " (ex-message e))))))
-          _ (when (seq unsorted)
-              (u/warn! (str (:id it) " already mentions " (str/join ", " unsorted) ", so " ref
+          _ (when-let [earlier (:unclassified linked)]
+              (u/warn! (str (:id it) " already mentions " (str/join ", " earlier) ", so " ref
                             " was added only to Related. Record the MRs this item produced: taskdock link "
                             (:id it) " --produced-mr REF,REF")))
           read-back (try

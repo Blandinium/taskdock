@@ -132,6 +132,19 @@
                      (invalid-query!)
                      [(str/trim k) (str/trim v)])))))))
 
+(defn post-links!
+  "Post relations in order. Keep the accepted links for audit even when a later POST
+  fails. The caller reports the failure after logging any successful writes."
+  [ref links post!]
+  (reduce (fn [receipt {:keys [kind] :as link}]
+            (try
+              (post! link)
+              (update receipt :accepted-links conj (select-keys link [:kind :ref]))
+              (catch Exception e
+                (reduced (assoc receipt :link-error (str kind ":" (:ref link) ": " (ex-message e)))))))
+          {:ref ref :accepted-links []}
+          (when ref links)))
+
 ;; Adapter constructors by keyword. Resolved lazily, so a workspace without a ticket system
 ;; loads no adapter code.
 (def ^:private constructors

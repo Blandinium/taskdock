@@ -157,8 +157,7 @@
   (case (:op plan)
     :create (cond-> (select-keys plan [:op :title])
               (seq (:components plan)) (assoc :components (:components plan))
-              (:parent plan) (assoc :parent (:parent plan))
-              (seq (:links plan)) (assoc :links (mapv #(select-keys % [:kind :ref]) (:links plan))))
+              (:parent plan) (assoc :parent (:parent plan)))
     :note {:op :note :first-line (or (first (str/split-lines (:text plan))) "")}
     :edit (cond-> {:op :edit}
             (contains? plan :after-title) (assoc :before (:before-title plan)
@@ -166,29 +165,38 @@
             (contains? plan :after-text)
             (assoc :description-first-line (or (first (str/split-lines (:after-text plan))) "")))
     :set (select-keys plan [:op :field :before :after])
-    :link {:op :link :links (mapv #(select-keys % [:kind :ref]) (:links plan))}
+    :link {:op :link}
     (select-keys plan [:op :before :after])))
 
-(defn- apply-plan! [{:keys [ws by approved item adapter]} checks plan]
-  (let [receipt ((:apply-write adapter) plan)
-        ref (or (:ref receipt) (:ref plan))
-        gate (op-gate (:op plan))
-        basis (:basis (some #(when (= gate (:gate %)) %) checks))]
-    ;; The server has changed now, whatever read-back says below: drop the stale cache entry
-    ;; first, so `refs` shows the new state at once rather than after :cache :max-age.
-    (lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} ref)
-    ;; Log the accepted write before read-back, which can fail or expose a workflow mismatch.
+(defn- audit! [{:keys [ws by approved item]} checks plan ref {:keys [accepted-links link-error]}]
+  (let [gate (op-gate (:op plan))
+        bases (into {} (map (juxt :gate :basis)) checks)
+        basis (bases gate)
+        link-basis (when (and (= :create (:op plan)) (seq accepted-links)) (bases :ticket-update))]
     (try
-      (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id item) :ref ref
-                                :change (cond-> (audit-change plan)
-                                          (seq (:custom-fields plan))
-                                          (assoc :custom-fields (mapv #(select-keys % [:id :name])
-                                                                      (:custom-fields plan))))
-                                :gate gate :basis basis
-                                :approval (when (= basis :approval) approved)})
+      (writes/append-audit!
+       ws (cond-> {:time (str (u/now)) :by by :item (:id item) :ref ref
+                   :change (cond-> (audit-change plan)
+                             (seq accepted-links) (assoc :links accepted-links)
+                             link-error (assoc :partial true)
+                             (seq (:custom-fields plan))
+                             (assoc :custom-fields (mapv #(select-keys % [:id :name])
+                                                         (:custom-fields plan))))
+                   :gate gate :basis basis
+                   :approval (when (or (= basis :approval) (= link-basis :approval)) approved)}
+            link-basis (assoc :link-basis link-basis)))
       (catch Exception e
         (u/fail! u/exit-error (str "ticket write was made, but writes.log could not be updated: "
-                                   (ex-message e)))))
+                                   (ex-message e)))))))
+
+(defn- apply-plan! [{:keys [ws adapter] :as env} checks plan]
+  (let [receipt ((:apply-write adapter) plan)
+        ref (or (:ref receipt) (:ref plan))]
+    ;; A rejected standalone link changed nothing. A create succeeded even if its
+    ;; first link failed. Invalidate and audit accepted writes before read-back.
+    (when (or (not= :link (:op plan)) (seq (:accepted-links receipt)))
+      (lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} ref)
+      (audit! env checks plan ref receipt))
     (writes/verify! (:verify-write adapter) plan receipt ref)))
 
 (defn- display [value]
@@ -334,7 +342,11 @@
         follow-up (when (and (not (:noop? plan)) (contains? opts :note))
                     ((:plan-write adapter) {:op :note :ref (:ref req) :text (cmd/opt! ctx :note)}))
         plans (cond-> [plan] follow-up (conj follow-up))
-        required (when-not (:noop? plan) (mapv (comp op-gate :op) plans))
+        ;; Both trackers add relations with separate POSTs after creation.
+        ;; Refuse the entire operation before creating a ticket we cannot link.
+        required (when-not (:noop? plan)
+                   (cond-> (mapv (comp op-gate :op) plans)
+                     (and (= :create op) (seq (:links plan))) (conj (op-gate :link))))
         checks (gate-checks ws adapter it (:ref req) required approved)]
     (if (and (= :write mode) (not (:noop? plan)))
       (apply-ticket! {:ws ws :by by :item it :approved approved :adapter adapter} checks plans)

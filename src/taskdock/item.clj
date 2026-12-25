@@ -251,7 +251,8 @@
   "Append a block at the end of the doc: a blank line, the heading line (such as
   `**Answers:** (2026-12-11 10:00)`), a blank line and the text, then a final line end.
   Trailing blank lines are dropped first so blocks are always one blank line apart; every other
-  line is kept byte for byte. New lines use the doc's own line ends."
+  line is kept byte for byte. Add a missing prompt marker before the block so field-like
+  lines in a note or answer never become item metadata."
   [doc heading text]
   (let [lines (loop [ls (:lines doc)]
                 (if (and (seq ls) (str/blank? (peek ls))) (recur (pop ls)) ls))
@@ -260,9 +261,10 @@
         lines (if-let [l (peek lines)]
                 (conj (pop lines) (if (str/ends-with? l "\r") l (mk-line doc l)))
                 lines)
+        marker (when-not (prompt-index doc) ["**Prompt:**" ""])
         body (str/split-lines (str/replace (str/trim (str text)) "\r\n" "\n"))]
     (assoc doc :lines (-> lines
-                          (into (map #(mk-line doc %) (concat (when (seq lines) [""]) [heading ""] body)))
+                          (into (map #(mk-line doc %) (concat (when (seq lines) [""]) marker [heading ""] body)))
                           (conj "")))))
 
 (defn new-item-text

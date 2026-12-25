@@ -580,15 +580,12 @@
         (missing-field-message (map :name missing))))))
 
 (defn- post-links! [c source links]
-  ;; Return failures in the receipt so a successful create is audited before verification.
-  (some (fn [{:keys [kind ref]}]
-          (try
-            (http/json! c {:method :post :path (str "/issues/" (num-of source) "/relations.json")
-                           :body {:relation {:issue_to_id (num-of ref)
-                                             :relation_type (if (= kind "blocked-by") "blocked" kind)}}})
-            nil
-            (catch Exception e (str kind ":" ref ": " (ex-message e)))))
-        links))
+  (core/post-links!
+   source links
+   (fn [{:keys [kind ref]}]
+     (http/json! c {:method :post :path (str "/issues/" (num-of source) "/relations.json")
+                    :body {:relation {:issue_to_id (num-of ref)
+                                      :relation_type (if (= kind "blocked-by") "blocked" kind)}}}))))
 
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id links
                               after-title after-text parent-id same-status? custom-fields] :as plan}]
@@ -596,7 +593,7 @@
                  {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})
         hint (partial blank-field-hint plan)]
     (case op
-      :link {:ref ref :link-error (post-links! c ref links)}
+      :link (post-links! c ref links)
       :create
       (let [fields (cond-> {:project_id project-id :tracker_id tracker-id
                             :subject title :description text}
@@ -609,8 +606,7 @@
         ;; evidence that the rule changed. A supplied value tells us nothing.
         (when (and id (seq (:cached-blank plan)))
           (update-required! (:required-cache plan) disj (:cached-blank plan)))
-        {:ref (when id (str "#" id))
-         :link-error (when (and id (seq links)) (post-links! c id links))})
+        (post-links! c (when id (str "#" id)) links))
       ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
       ;; note with the same text cannot satisfy verification, even after a secondary write.
       (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref "journals")))))

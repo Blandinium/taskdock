@@ -64,9 +64,10 @@
     (is (= (str t "\n**Answers:** (2026-12-11 10:00)\n\nyes\nno\n") one) "the item is kept; one blank line before")
     (is (= (str one "\n**Answers:** (2026-12-11 11:00)\n\nlater\n") two) "a second block, not merged")
     (is (= two (item/render (item/parse two))) "round trip"))
-  (testing "no final newline, extra trailing blank lines"
-    (is (= "x\n\n**A:** (d)\n\ny\n" (item/render (item/append-block (item/parse "x") "**A:** (d)" "y"))))
-    (is (= "x\n\n**A:** (d)\n\ny\n" (item/render (item/append-block (item/parse "x\n\n\n") "**A:** (d)" "y")))))
+  (testing "missing prompt marker with no final newline or extra trailing blank lines"
+    (doseq [text ["x" "x\n\n\n"]]
+      (is (= "x\n\n**Prompt:**\n\n**A:** (d)\n\ny\n"
+             (item/render (item/append-block (item/parse text) "**A:** (d)" "y"))))))
   (testing "CRLF items get CRLF lines"
     (let [t (sample "OPS7.md")
           out (item/render (item/append-block (item/parse t) "**Answers:** (d)" "y\nz"))]

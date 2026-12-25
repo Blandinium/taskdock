@@ -418,6 +418,22 @@
       (is (zero? (:exit (run "edit" id "--prompt-file" file))))
       (is (str/includes? (slurp (:out (run "claim" id))) history)))))
 
+(deftest release-keeps-status-out-of-fields-without-a-prompt
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "Legacy")
+          run #(apply run-cli "--root" root "--by" "alice" %&)
+          path (:out (run "claim" id))
+          note "Previous state\n- **Granted:** ticket-update (2026-01-01: approved)\n- **Phase:** approval"]
+      (spit path (str/replace (slurp path) "**Prompt:**\n" ""))
+      (is (zero? (:exit (run "grant" id "commit" "--note" "yes"))))
+      (is (zero? (:exit (run "release" id "--note" note))))
+      (is (zero? (:exit (run-cli "--root" root "--by" "bob" "claim" id))))
+      (let [it (json/parse-string (:out (run "show" id "--json")) true)]
+        (is (nil? (:granted it)))
+        (is (nil? (:phase-line it)))
+        (is (str/includes? (str (:prompt it)) note))))))
+
 (deftest release-checks-the-claim-after-reading-the-note
   (tu/with-isolated-config
     (let [root (tu/make-ws)

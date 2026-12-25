@@ -151,6 +151,7 @@
             (is (str/includes? out "Priority: High"))
             (is (str/includes? out "Assignee: Bob Lead"))
             (is (str/includes? out "Links:\n- blocks IN-28 The blocked one\n- blocked-by IN-14 The blocker"))
+            (is (str/includes? out "ticket-update: not granted"))
             (is (not (str/includes? out "same title")))
             (is (nil? (:created @state)))))
         (testing "apply creates the issue under the parent, with links in the right direction"

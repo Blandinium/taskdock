@@ -693,6 +693,20 @@
               (is (fs/exists? (fs/path root "in-progress" "T1.md")))
               (is (fs/exists? (fs/path root "open" "T2.md"))))))))))
 
+(deftest worker-test-results-need-an-explicit-marker
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)]
+        (with-redefs [worker/run (fn [{:keys [index]} prompt]
+                                   (is (str/includes? prompt "[tests=passed]"))
+                                   (is (str/includes? prompt "[tests=not-run]"))
+                                   (if (zero? index)
+                                     (str (ready) ", only 2 of 8 tests passed")
+                                     (str "READY " (git "rev-parse" "HEAD") " [tests=not-run] reviewed docs")))]
+          (is (zero? (:exit (start root "codex" "--grant" "commit"))))
+          (is (= ["clean HEAD" "clean HEAD; worker: tests not run"]
+                 (mapv :verification (:attempts (report root (:id (latest root))))))))))))
+
 (deftest opencode-failure-resume
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -704,7 +718,8 @@
                           (step "progress" (ready) "tool-calls") "\n"
                           (json/generate-string {:type "tool_use" :part {:output (ready)}}) "\n"
                           (step "final" (if (= 1 (count @calls)) "BLOCKED tests failed"
-                                            (str (ready) " private tests passed")) "stop")) 0])]
+                                            (str "READY " (git "rev-parse" "HEAD")
+                                                 " [tests=passed] private")) "stop")) 0])]
         (with-redefs [p/process (fake-opencode reply)]
           (is (= 1 (:exit (start root "opencode" "--grant" "commit"))))
           (let [{:keys [id by status]} (latest root)]

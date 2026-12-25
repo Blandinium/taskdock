@@ -229,8 +229,8 @@
        "The runner owns the claim, locks, grants, push and completion. Do not change Taskdock state or push. "
        "Only local scoped commits are authorized for you. No other remote writes. "
        "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
-       "On success reply on one line READY <full HEAD SHA> <summary and verification>. "
-       "End with 'tests passed' if the tests passed or 'tests not run' if you skipped them. "
+       "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
+       "Use [tests=not-run] instead if you skipped the tests. If any test failed reply BLOCKED tests failed. "
        "If blocked reply BLOCKED <reason>. Choose one exact reason: "
        (str/join ", " blockers) ". Never include credentials.\n"
        (when (not= head current-head)
@@ -300,12 +300,13 @@
       (catch Exception e
         (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
                       "Inspect the branch, commits and working tree")))
-    ;; The free-form item result may contain private data. Only retain fixed
-    ;; verification labels in the history.
+    ;; Never infer a pass from prose such as "only 2 of 8 tests passed". Older
+    ;; replies without a marker still confirm HEAD. Keep prose out of history.
     {:sha sha :summary summary
      :verification (str "clean HEAD"
-                        (when-let [tests (re-find #"\btests (?:passed|not run)$" summary)]
-                          (str "; worker: " tests)))}))
+                        (cond
+                          (str/starts-with? summary "[tests=passed] ") "; worker: tests passed"
+                          (str/starts-with? summary "[tests=not-run] ") "; worker: tests not run"))}))
 
 (defn- work! [{:keys [repo upstream] :as batch} it]
   (let [before (head batch)]

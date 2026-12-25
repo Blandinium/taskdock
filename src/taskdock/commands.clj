@@ -1032,26 +1032,34 @@
   "Append already checked entries to an item's Related field in one atomic rewrite. The current
   value is kept as it is. An entry equal to a whole entry already in it is skipped
   (item/related-entries splits the value). Returns the rewritten item, with :skipped, the
-  entries that were already there. Record produced MRs even for existing links."
-  [ws id entries & [produced]]
-  (let [skipped (volatile! [])
+  entries that were already there. On MR creation, return any :unclassified refs that
+  prevented starting a produced list. Explicit links always record the requested outputs."
+  [ws id entries & [{:keys [produced opened?]}]]
+  (let [result (volatile! nil)
         it (files/rewrite!
             ws id
             {:update (fn [doc]
                        (let [cur (item/field doc "Related")
                              present (set (item/related-entries cur))
                              new (vec (distinct (remove present entries)))
-                             _ (vreset! skipped (vec (filter present entries)))
+                             ;; A link may have arrived while mr open waited for the host.
+                             ;; Starting a list now would hide those earlier MRs from mrs.
+                             outputs (item/produced-mrs doc)
+                             unclassified (when (and opened? (nil? outputs))
+                                            (seq (remove (set entries)
+                                                         (githost/refs (get-in ws [:config :git-host]) cur))))
+                             _ (vreset! result {:skipped (vec (filter present entries))
+                                                :unclassified unclassified})
                              cur (when-not (u/no-value? cur) (str/trim cur))
                              add (not-empty (item/render-related new))
                              v (cond (nil? add) cur
                                      (str/blank? cur) add
                                      :else (str cur ", " add))]
                          (cond-> (item/set-field doc "Related" (or v "-") {:after "Added"})
-                           produced (item/set-field "Produced MRs"
-                                                    (item/render-produced (item/produced-mrs doc) produced)
-                                                    {:after "Related"}))))})]
-    (assoc it :skipped @skipped)))
+                           (and produced (not unclassified))
+                           (item/set-field "Produced MRs" (item/render-produced outputs produced)
+                                           {:after "Related"}))))})]
+    (merge it @result)))
 
 (defn link
   "Add tickets, merge requests, item ids and text to `Related:`, without duplicates, with the
@@ -1066,7 +1074,7 @@
         {:keys [related produced]} (related-entries! ctx ws (lookup ctx ws (files/load-all ws)) opts)]
     (when (and (empty? related) (nil? produced))
       (u/fail! u/exit-error "give --ticket REF, --mr REF, --produced-mr REF, --related-item ID or --related TEXT"))
-    (let [it (add-related! ws id related produced)]
+    (let [it (add-related! ws id related {:produced produced})]
       (doseq [e (:skipped it)] (u/warn! (str e ": already in Related")))
       ;; Print the path like every changing command; --json has the Related entries as a list.
       {:text (:path it)

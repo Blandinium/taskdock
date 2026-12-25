@@ -9,6 +9,7 @@
             [taskdock.githost.read :as mr-read]
             [taskdock.githost.write :as mr-write]
             [taskdock.http :as http]
+            [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli]]))
 
 (def ^:private date "2026-12-11T12:00:00Z")
@@ -2064,6 +2065,29 @@
           (is (= {:related [earlier ref] :produced-mrs nil}
                  (select-keys (json/parse-string (:out (cli "show" item "--json")) true)
                               [:related :produced-mrs]))))))))
+
+(deftest mr-open-uses-the-related-field-under-the-write-lock
+  (tu/with-isolated-config
+    (doseq [[flag expected] [["--mr" nil] ["--produced-mr" ["group/project!3" "group/project!12"]]]]
+      (tu/with-fake-server [srv (partial field-server :gitlab (atom nil))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              id (tu/add! root "Export")
+              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              rewrite! files/rewrite!]
+          (is (zero? (:exit (cli "claim" id))))
+          ;; Another link wins the write lock while the remote MR is being opened.
+          (let [r (with-redefs [files/rewrite!
+                                (fn [ws id opts]
+                                  (with-redefs [files/rewrite! rewrite!]
+                                    (is (zero? (:exit (cli "link" id flag "group/project!3" "-q"))))
+                                    (rewrite! ws id opts)))]
+                    (cli "mr" "open" "--repo" "group/project" "--source" "export" "--title" "Export"
+                         "--item" id "--approved" "Open it"))
+                it (json/parse-string (:out (cli "show" id "--json")) true)]
+            (is (zero? (:exit r)) (:err r))
+            (is (= (nil? expected) (str/includes? (:err r) "already mentions group/project!3")))
+            (is (= ["group/project!3" "group/project!12"] (:related it)))
+            (is (= expected (:produced-mrs it)))))))))
 
 (deftest mr-open-and-edit
   (doseq [[adapter repo ref]

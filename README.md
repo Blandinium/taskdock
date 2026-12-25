@@ -329,6 +329,11 @@ passed, in one of two ways:
   the gate for that item (see [Grants](#grants)); or
 - `--approved "..."` carries your yes, in your words.
 
+On Jira and Redmine, `ticket create --link` checks both `ticket-create` and `ticket-update`
+before creating the ticket. If the tracker rejects a link, taskdock stops, reports the new
+ticket ID and marks the creation as partial in `writes.log`. The log
+lists only links the tracker accepted. Use `ticket link` to retry the remaining links.
+
 Here a Claude Code session works on T1. You granted it `ticket-update` and `ticket-note` for
 T1 when it asked its questions:
 
@@ -2985,7 +2990,8 @@ reuses a verified result launches no worker. Times are UTC in text and Unix mill
 in JSON (`attempts`). An interrupted attempt has no known end time.
 
 The SHA is the verified HEAD, which may be unchanged. Verification shows the runner's
-check and any recognized test result reported by the worker. The report omits free-form
+check. It also shows the worker's test result when the reply includes `[tests=passed]`
+or `[tests=not-run]` immediately after the SHA. The report omits free-form
 worker replies and logs. Missing values appear as `-` or JSON `null`. Older checkpoints
 cannot distinguish completed and skipped items (`unknown`) or count earlier retries.
 

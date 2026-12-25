@@ -757,15 +757,10 @@
     :link (plan-link cfg c req)
     (u/fail! u/exit-error (str "Jira does not support " (name op)))))
 
-(defn- post-links!
-  "Link issue k by each link; the first error as text, or nil. The issue exists by now, so an
-  error must not hide its key: the caller reports it after the read-back."
-  [cfg c k links]
-  (try
-    (doseq [l links]
-      (http/json! c {:method :post :path (str (api cfg) "/issueLink") :body (link-body k l)}))
-    nil
-    (catch Exception e (ex-message e))))
+(defn- post-links! [cfg c k links]
+  (core/post-links! k links
+                    #(http/json! c {:method :post :path (str (api cfg) "/issueLink")
+                                    :body (link-body k %)})))
 
 (defn- apply-write [cfg c {:keys [op ref text project title labels components jira-type-id
                                   jira-transition-id jira-resolution jira-assignee-id
@@ -779,7 +774,7 @@
                                   jira-fields (assoc :fields jira-fields)
                                   jira-update (assoc :update jira-update))})
            {:ref ref})
-    :link {:ref ref :link-error (post-links! cfg c ref links)}
+    :link (post-links! cfg c ref links)
     :edit (do
             (http/json! c {:method :put
                            :path (str (api cfg) "/issue/" (http/enc ref))
@@ -809,7 +804,7 @@
                                                                    {:accountId jira-assignee-id}
                                                                    {:name jira-assignee-id}))))}})
                   k (:key issue)]
-              {:ref k :link-error (when (seq links) (post-links! cfg c k links))})
+              (post-links! cfg c k links))
     :status (do
               (http/json! c {:method :post
                              :path (str (api cfg) "/issue/" (http/enc ref) "/transitions")

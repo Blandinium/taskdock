@@ -191,7 +191,7 @@
           {:keys [issue_to_id relation_type] :as relation} (:relation json)]
       (swap! state update :posts conj relation)
       (cond
-        (:reject? @state) [422 nil]
+        (or (:reject? @state) (= issue_to_id (:reject-target @state))) [422 nil]
         (:ignore? @state) [201 {}]
         :else
         (do
@@ -207,6 +207,65 @@
       [status (cond-> body
                 (and (:issue body) (= "relations" (get (tu/query-params query) "include")))
                 (assoc-in [:issue :relations] (:relations @state)))])))
+
+(deftest redmine-create-checks-link-permission-before-posting
+  (tu/with-isolated-config
+    (let [state (atom {})]
+      (tu/with-fake-server [srv #(relation-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}
+                                         :gates {:forbidden [:ticket-update]}}})
+              create ["--title" "New issue" "--text" "Details"]
+              linked (conj create "--link" "blocks:42")
+              draft (run-ticket root ["draft" "create"] linked)
+              write (run-ticket root ["create"] linked "--approved" "Create it")]
+          (is (str/includes? (:out draft) "ticket-update: forbidden"))
+          (is (= 1 (:exit write)))
+          (is (str/includes? (:err write) "ticket-update"))
+          (is (empty? (filter #{:post} (map :method @(:requests srv)))))
+          (is (zero? (:exit (run-ticket root ["create"] create "--approved" "Create it")))))))))
+
+(deftest redmine-create-grant-does-not-cover-links
+  (tu/with-isolated-config
+    (let [state (atom {})]
+      (tu/with-fake-server [srv #(relation-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}
+                                         :gates {:grantable [:ticket-create]}}})
+              id (tu/add! root "Export")
+              run #(apply tu/run-cli "--root" root "--by" "redmine-test" %&)
+              create ["--title" "New issue" "--text" "Details" "--item" id "--link" "blocks:42"]]
+          (is (zero? (:exit (run "claim" id))))
+          (is (zero? (:exit (run "grant" id "ticket-create" "--note" "Create it"))))
+          (is (= 1 (:exit (run-ticket root ["create"] create))))
+          (is (nil? (:created @state)))
+          (is (zero? (:exit (run-ticket root ["create"] create "--approved" "Add the link"))))
+          (let [entry (json/parse-string (slurp (str (fs/path root "writes.log"))) true)]
+            (is (= ["grant" "approval" "Add the link"] (mapv entry [:basis :link-basis :approval])))
+            (is (= [{:kind "blocks" :ref "#42"}] (get-in entry [:change :links])))))))))
+
+(deftest redmine-link-audit-only-records-accepted-posts
+  (tu/with-isolated-config
+    (let [state (atom {:reject-target 41 :posts []})]
+      (tu/with-fake-server [srv #(relation-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}}})
+              audit (fs/path root "writes.log")
+              write! #(run-ticket root [%1] %2 "--approved" "Write test issues")]
+          (is (= 4 (:exit (write! "link" ["42" "blocks:41"]))))
+          (is (not (fs/exists? audit)))
+          (let [r (write! "create" ["--title" "Example" "--text" "Details"
+                                    "--link" "blocks:42,relates:41,blocked-by:42"])
+                entries (map #(json/parse-string % true) (str/split-lines (slurp (str audit))))]
+            (is (= 4 (:exit r)))
+            (is (str/includes? (:err r) "#43 was created, but"))
+            (is (= [41 42 41] (mapv :issue_to_id (:posts @state))))
+            (is (= ["#43"] (mapv :ref entries)))
+            (is (= {:op "create" :title "Example" :partial true :links [{:kind "blocks" :ref "#42"}]}
+                   (:change (last entries)))))
+          (is (= 4 (:exit (write! "create" ["--title" "Another" "--text" "Details" "--link" "blocks:41"]))))
+          (let [entry (json/parse-string (last (str/split-lines (slurp (str audit)))) true)]
+            (is (= {:op "create" :title "Another" :partial true} (:change entry)))))))))
 
 (deftest redmine-links
   (tu/with-isolated-config
