@@ -91,6 +91,10 @@
 ;; server sent it.
 (def ^:dynamic *recorder* nil)
 
+;; Bound only while applying a ticket plan. A plan may send multiple writes,
+;; read data between them or wait for Retry-After before sending again.
+(def ^:dynamic *before-write* nil)
+
 (def ^:dynamic *max-retry-wait-ms* 60000)
 (def ^:dynamic *max-retries* 3)
 
@@ -215,6 +219,8 @@
       :or {method :get timeout-ms 30000}}]
   (let [url (or url (str (:base c) path))]
     (loop [attempt 0]
+      ;; Keep a local refusal out of the transport exception handler.
+      (when (and *before-write* (not= method :get)) (*before-write*))
       (let [resp (try
                    (send-request (cond-> {:method method :uri url
                                           :headers (cond-> (merge (:headers c) headers)

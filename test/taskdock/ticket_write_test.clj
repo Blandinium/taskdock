@@ -4,7 +4,10 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.config :as config]
             [taskdock.http :as http]
+            [taskdock.item :as item]
+            [taskdock.store.files :as files]
             [taskdock.test-util :as tu]
             [taskdock.tickets.core :as tickets]
             [taskdock.tickets.adf :as adf]
@@ -200,6 +203,23 @@
             (is (= "approval" (:basis entry)))
             (is (= "Yes, assign #42 to bob" (:approval entry)))
             (is (= {:op "assign" :before "alice" :after "bob"} (:change entry)))))))))
+
+(deftest ticket-grant-removed-during-planning
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config cfg})
+          events (atom [])
+          id (claim root "#42" ["ticket-update" "Update #42"])
+          adapter (stub events {})
+          ws (config/load-workspace root {} {})
+          plan (fn [req]
+                 (files/rewrite! ws id {:update #(item/remove-field % "Granted")})
+                 ((:plan-write adapter) req))]
+      (with-redefs [tickets/adapter (constantly (assoc adapter :plan-write plan))]
+        (let [r (ticket root "assign" "#42" "bob" "--item" id :write)]
+          (is (= 3 (:exit r)))
+          (is (str/includes? (:err r) "authorization changed"))
+          (is (empty? (writes events)))
+          (is (nil? (audit root))))))))
 
 (deftest create-gate-and-link
   (tu/with-isolated-config

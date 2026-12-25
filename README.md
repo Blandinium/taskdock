@@ -333,6 +333,8 @@ passed, in one of two ways:
 On Jira and Redmine, `ticket create --link` checks both `ticket-create` and `ticket-update`
 before creating the ticket. For an item's `ticket-update` grant to cover the links, the
 item must name every existing ticket involved. This includes both tickets for `ticket link`.
+With `--item`, taskdock rechecks the claim and permissions before each ticket write.
+Releasing and reclaiming the item ends the original authorization, even for the same session.
 If the tracker rejects a link after creation, taskdock stops, reports the new
 ticket ID and marks the creation as partial in `writes.log`. The log
 lists only links the tracker accepted. Use `ticket link` to retry the remaining links.
@@ -2629,10 +2631,11 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   result with no text output. An uncached `--state all` search reads the full history
   (one API request per 100 entries; 20,000 pull requests take about 200 calls).
   Results use `:cache :max-age`. With `-q`, only cached results are used (exit 2 if absent).
-- `taskdock mr diff REF` prints the head commit SHA and the unified diff. `--stat` lists only the
-  paths and line counts, and `--file PATH` limits the output to exact paths. A `WARNING` line
-  means that the host left out part of the diff, or that a `--file` path matches no file in it.
-  Control characters are shown as escapes such as `\x1b`.
+- `taskdock mr diff REF` prints the head commit SHA and the unified diff. `--stat` lists paths
+  and line counts. Both views include GitLab file mode changes when reported by the host.
+  `--file PATH` matches the exact path before taskdock escapes backslashes and control
+  characters for display. A `WARNING` line means the host left out part of the diff or a
+  `--file` path matches no file in it. Control characters appear as escapes such as `\x1b`.
   - `--since SHA` shows only the changes after that commit. It exits 1 if the commit is no
     longer in the branch, for example after a rebase.
   - `--since-review` starts from the head at your last review or note. GitLab does not record
@@ -2999,8 +3002,9 @@ in JSON (`attempts`). An interrupted attempt has no known end time.
 
 The SHA is the verified HEAD, which may be unchanged. Verification shows the runner's
 check. It also shows the worker's test result when the reply includes `[tests=passed]`
-or `[tests=not-run]` immediately after the SHA. The report omits free-form
-worker replies and logs. Missing values appear as `-` or JSON `null`. Older checkpoints
+or `[tests=not-run]` immediately after the SHA. A failed, unknown or malformed test marker
+stops the run before publishing. The report omits free-form worker replies and logs.
+Missing values appear as `-` or JSON `null`. Older checkpoints
 cannot distinguish completed and skipped items (`unknown`) or count earlier retries.
 
 Stop takes effect between items, including after any

@@ -507,8 +507,9 @@
   (when-not (= diff-refs (current-diff-refs c path sha))
     (u/fail! u/exit-conflict "the merge request diff changed; review the new diff before commenting")))
 
-(defn- diff-file [{:keys [old_path new_path collapsed too_large diff new_file deleted_file]}]
+(defn- diff-file [{:keys [old_path new_path a_mode b_mode collapsed too_large diff new_file deleted_file]}]
   {:old-path old_path :new-path new_path
+   :old-mode a_mode :new-mode b_mode
    :status (cond new_file :added deleted_file :removed (not= old_path new_path) :renamed :else :modified)
    :omitted (cond too_large "GitLab omitted a large patch" collapsed "GitLab collapsed the patch")
    :patch (when-not (or collapsed too_large) diff)})

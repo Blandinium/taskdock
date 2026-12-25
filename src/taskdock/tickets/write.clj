@@ -8,7 +8,9 @@
   (grants on --item, or --approved) before it changes anything."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
+            [taskdock.http :as http]
             [taskdock.lookups :as lookups]
+            [taskdock.store.files :as files]
             [taskdock.tickets.core :as tickets]
             [taskdock.util :as u]
             [taskdock.writes :as writes]))
@@ -201,12 +203,14 @@
   {:error message}, so that the caller can still verify the ticket."
   [{:keys [ws item]} ref]
   (try
-    (cmd/add-related! ws (:id item) [ref])
+    (cmd/add-related! ws (:id item) [ref] {:claim item})
     (catch Exception e
       {:error (str "created " ref ", but linking it to " (:id item) " failed: " (ex-message e))})))
 
-(defn- apply-plan! [{:keys [ws adapter item] :as env} checks plan]
-  (let [receipt ((:apply-write adapter) plan)
+(defn- apply-plan! [{:keys [ws adapter item recheck!] :as env} checks plan]
+  (when recheck! (recheck!))
+  (let [receipt (binding [http/*before-write* recheck!]
+                  ((:apply-write adapter) plan))
         ref (or (:ref receipt) (:ref plan))]
     ;; A rejected standalone link changed nothing. A create succeeded even if its
     ;; first link failed. Invalidate and audit accepted writes before read-back.
@@ -317,9 +321,20 @@
                           (str ref " " (name field) ": " (display value))))
     :link (str ref " links: " (str/join ", " (map link-line links)))))
 
-(defn- apply-ticket! [env checks [plan follow-up]]
+(defn- apply-ticket! [{:keys [ws adapter item approved] :as env} checks [plan follow-up :as plans]]
   (writes/require-gates! checks)
-  (let [op (:op plan)
+  ;; Planning, including target lookups, can outlast the claim. Check the
+  ;; original claim and authorization basis again without holding a local
+  ;; write lock across network calls. Even a reclaim by the same user is new.
+  (let [recheck! (when item
+                   (fn []
+                     (let [current (files/get-item! ws (:id item))]
+                       (files/check-state! current #{:in-progress} "write tickets for")
+                       (cmd/check-claim! item current)
+                       (when-not (= checks (gate-checks ws adapter current plans approved))
+                         (u/fail! u/exit-conflict (str (:id item) " ticket authorization changed"))))))
+        env (assoc env :recheck! recheck!)
+        op (:op plan)
         result (apply-plan! env checks plan)
         comment (when follow-up
                   (try

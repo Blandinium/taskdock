@@ -393,7 +393,7 @@
                                  (when (deps/deferred? it (u/now))
                                    (u/fail! deferred-exit (str id " is not ready: not before " (:not-before it))))))}))
 
-(defn- check-claim!
+(defn check-claim!
   "Exit 3 if the original claim no longer owns the item."
   [claim current]
   (when-not (= (:claimed claim) (:claimed current))
@@ -1042,12 +1042,16 @@
   value is kept as it is. An entry equal to a whole entry already in it is skipped
   (item/related-entries splits the value). Returns the rewritten item, with :skipped, the
   entries that were already there. On MR creation, return any :unclassified refs that
-  prevented starting a produced list. Explicit links always record the requested outputs."
-  [ws id entries & [{:keys [produced opened? known-issues] :or {known-issues #{}}}]]
+  prevented starting a produced list. Explicit links always record the requested outputs.
+  With :claim, only link to the original in-progress claim."
+  [ws id entries & [{:keys [produced opened? known-issues claim] :or {known-issues #{}}}]]
   (let [result (volatile! nil)
         it (files/rewrite!
             ws id
-            {:update (fn [doc]
+            {:check (when claim (partial check-claim! claim))
+             :states (when claim #{:in-progress})
+             :verb "link"
+             :update (fn [doc]
                        (let [cur (item/field doc "Related")
                              present (set (item/related-entries cur))
                              new (vec (distinct (remove present entries)))

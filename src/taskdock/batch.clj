@@ -282,17 +282,33 @@
 (defn- stop-worker! [reason recovery]
   (u/fail! u/exit-error reason {::failure (str reason ". " recovery)}))
 
+(defn- test-outcome [summary]
+  ;; Legacy replies without a marker confirm HEAD only. Never infer a pass
+  ;; from prose, or treat a failed or malformed marker as a legacy reply.
+  (let [markers (re-seq #"(?i)\[tests\b" (or summary ""))]
+    (cond
+      (str/blank? summary) :malformed
+      (empty? markers) nil
+      (re-find #"(?i)\[tests\s*=\s*failed\]" summary) :failed
+      (next markers) :malformed
+      :else (if-let [[_ outcome] (re-matches #"\[tests=(passed|not-run)\] +\S.*" summary)]
+              (keyword outcome)
+              :malformed))))
+
 (defn- worker-result [batch prompt before]
   (let [answer (try (worker/run batch prompt)
                     (catch Exception e
                       (stop-worker! (str "worker process failed: "
                                          (or (::worker/failure (ex-data e)) "worker crashed or could not start"))
                                     "Check the worker CLI and its access")))
-        [_ sha summary] (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer ""))]
+        [_ sha summary] (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer ""))
+        tests (test-outcome summary)]
     (when-let [[_ reason] (re-matches #"BLOCKED (.+)" (or answer ""))]
       (stop-worker! (str "BLOCKED: " (or (some #{reason} blockers) "other blocker"))
                     "Review the item and resolve the blocker"))
-    (when (str/blank? summary)
+    (when (= :failed tests)
+      (stop-worker! "BLOCKED: tests failed" "Review the item and resolve the blocker"))
+    (when (= :malformed tests)
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (try
       (check! (= sha (head batch)) "reported SHA differs from HEAD")
@@ -300,13 +316,13 @@
       (catch Exception e
         (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
                       "Inspect the branch, commits and working tree")))
-    ;; Never infer a pass from prose such as "only 2 of 8 tests passed". Older
-    ;; replies without a marker still confirm HEAD. Keep prose out of history.
+    ;; Keep free-form prose out of history.
     {:sha sha :summary summary
      :verification (str "clean HEAD"
-                        (cond
-                          (str/starts-with? summary "[tests=passed] ") "; worker: tests passed"
-                          (str/starts-with? summary "[tests=not-run] ") "; worker: tests not run"))}))
+                        (case tests
+                          :passed "; worker: tests passed"
+                          :not-run "; worker: tests not run"
+                          nil))}))
 
 (defn- work! [{:keys [repo upstream] :as batch} it]
   (let [before (head batch)]
@@ -391,9 +407,14 @@
     (advance! verified sha (when (:push batch) sha) :done)))
 
 (defn- step! [{:keys [ws] :as ctx} {:keys [index items by ready] :as batch}]
-  (let [{:keys [state] :as it} (files/get-item! ws (items index))]
+  (let [{:keys [state] :as it} (files/get-item! ws (items index))
+        ;; Older runners could checkpoint a failed test marker before a
+        ;; failed push. Treat that work as unverified on resume.
+        batch (if (and ready (#{:failed :malformed} (test-outcome (:summary ready))))
+                (dissoc batch :ready)
+                batch)]
     ;; A done item with a verified result may still need its push, see finish-item!.
-    (if (or (= :dropped state) (and (= :done state) (not ready)))
+    (if (or (= :dropped state) (and (= :done state) (not (:ready batch))))
       (let [skipped (skip! batch it)]
         (cmd/session-end (assoc ctx :by by :args []))
         skipped)

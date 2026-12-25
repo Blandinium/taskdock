@@ -344,10 +344,12 @@
 (def ^:private project-field-includes "trackers,issue_custom_fields")
 
 (defn- plan-links [c links]
+  ;; #42 and #042 address the same issue. Compare numeric IDs before both
+  ;; the target lookup and the POST, keeping different relation kinds distinct.
   (mapv (fn [{:keys [ref] :as link}]
           (let [target (issue! c ref nil)]
             (assoc link :title (:subject target) :ref (str "#" (:id target)))))
-        (distinct links)))
+        (distinct (map #(update % :ref num-of) links))))
 
 (defn- linked? [{:keys [id relations]} {:keys [kind ref]}]
   ;; Redmine can store "blocked" as "blocks" with the endpoints swapped.

@@ -34,15 +34,28 @@
          (assoc s :cut true))))
    {:old 0 :new 0 :additions 0 :deletions 0} (str/split-lines (or patch ""))))
 
-(defn- file-data [c {:keys [old-path new-path patch additions deletions omitted] :as file}]
+(defn- display-path [path]
+  ;; A filename must occupy one column, even when it contains a newline or
+  ;; tab. Escape literal backslashes too so the displayed names stay distinct.
+  (when path
+    (str/replace path #"[\\\p{Cntrl}\x80-\x9f\u2028\u2029]"
+                 #(case %
+                    "\\" "\\\\"
+                    "\n" "\\n"
+                    "\r" "\\r"
+                    "\t" "\\t"
+                    (format (if (> (int (first %)) 255) "\\u%04x" "\\x%02x") (int (first %)))))))
+
+(defn- file-data [c {:keys [old-path new-path old-mode new-mode patch additions deletions omitted] :as file}]
   (let [{:keys [old new cut] :as counts} (stats patch)
         partial (or omitted cut (not= 0 old new) (str/blank? patch)
                     (and additions (not= additions (:additions counts)))
                     (and deletions (not= deletions (:deletions counts))))]
-    (cond-> {:old-path (http/visible-text c old-path) :new-path (http/visible-text c new-path)
+    (cond-> {:old-path (display-path (http/scrub c old-path)) :new-path (display-path (http/scrub c new-path))
              :status (:status file) :patch (http/visible-text c patch)
              :additions (or additions (when-not partial (:additions counts)))
              :deletions (or deletions (when-not partial (:deletions counts)))}
+      (and old-mode new-mode (not= old-mode new-mode)) (assoc :old-mode old-mode :new-mode new-mode)
       partial (assoc :warning (or omitted "patch missing or incomplete (possibly binary or metadata only)")))))
 
 (defn result
@@ -57,7 +70,7 @@
      :warnings (into (if partial?
                        ["diff may be incomplete: the host limited the comparison or omitted files"]
                        [])
-                     (map #(str "--file " % " matches no file in this diff"))
+                     (map #(str "--file " (display-path (http/scrub c %)) " matches no file in this diff"))
                      (remove known (distinct file)))
      :files (if stat (mapv #(dissoc % :patch) rows) rows)}))
 
@@ -66,11 +79,17 @@
   [{:keys [sha files warnings]} stat]
   (str/join "\n"
             (concat [sha] (map #(str "WARNING: " %) warnings)
-                    (for [{:keys [old-path new-path status additions deletions patch warning]} files]
+                    (for [{:keys [old-path new-path old-mode new-mode status additions deletions patch warning]} files]
                       (str (if stat
                              (str "+" (or additions "?") "  -" (or deletions "?") "  "
-                                  (when (not= old-path new-path) (str old-path " => ")) new-path)
+                                  (when (not= old-path new-path) (str old-path " => ")) new-path
+                                  (when new-mode (str "  mode " old-mode " => " new-mode)))
                              (str "diff --git a/" old-path " b/" new-path
+                                  (when new-mode
+                                    (case status
+                                      :added (str "\nnew file mode " new-mode)
+                                      :removed (str "\ndeleted file mode " old-mode)
+                                      (str "\nold mode " old-mode "\nnew mode " new-mode)))
                                   "\n--- " (if (= status :added) "/dev/null" (str "a/" old-path))
                                   "\n+++ " (if (= status :removed) "/dev/null" (str "b/" new-path))))
                            (when warning (str (if stat "  " "\n") "WARNING: " warning))
@@ -100,7 +119,7 @@
 (defn location
   "Describe the input path and side(s) for drafts and errors."
   [{:keys [file line old-line]}]
-  (str file ":" (when line (str "new " line))
+  (str (display-path file) ":" (when line (str "new " line))
        (when (and line old-line) ", ") (when old-line (str "old " old-line))))
 
 (defn resolve-lines
@@ -127,7 +146,7 @@
                             (when (and (nil? line) (:line pin))
                               (u/fail! u/exit-error
                                        (str (location comment) " is a context line; use --line " (:line pin)
-                                            " with --file " new-path)))
+                                            " with --file " (display-path new-path))))
                             ;; Strip only the diff marker, preserving indentation and blank lines.
                             (merge comment (dissoc pin :row)
                                    {:old-path old-path :new-path new-path

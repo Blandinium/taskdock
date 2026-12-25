@@ -444,6 +444,38 @@
              (:code (first (diff/resolve-lines files [{:file "a.js" :line 2}]
                                                (partial http/visible-text c)))))))))
 
+(deftest mr-diff-keeps-paths-on-one-line
+  (let [path "dir/a\tb\r\n+fake\\n\u001b"
+        shown "dir/a\\tb\\r\\n+fake\\\\n\\x1b"
+        patch "@@ -1 +1 @@\n-old\n+\tnew"
+        files [{:old-path path :new-path path :status :modified :patch patch}]
+        result (diff/result {} "abc" nil files false {:file [path]})]
+    (is (= shown (get-in result [:files 0 :new-path])))
+    (is (= (str "abc\ndiff --git a/" shown " b/" shown "\n--- a/" shown "\n+++ b/" shown "\n" patch)
+           (diff/render result false)))
+    (is (= (str "abc\n+1  -1  " shown)
+           (diff/render (diff/result {} "abc" nil files false {:stat true}) true)))
+    (is (= [(str "--file " shown " matches no file in this diff")]
+           (:warnings (diff/result {} "abc" nil [] false {:file [path]}))))))
+
+(deftest gitlab-mr-diff-includes-mode-changes
+  (tu/with-isolated-config
+    (let [file {:old_path "run" :new_path "run" :a_mode "100644" :b_mode "100755"
+                :diff "@@ -1 +1 @@\n-old\n+new"}
+          state (atom {})]
+      (tu/with-fake-server
+        [srv (fn [req]
+               (if (str/ends-with? (:uri req) "/diffs")
+                 [200 [file]]
+                 (gitlab-inline-server state req)))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              cli #(apply run-cli "--root" root "mr" "diff" "group/project!12" %&)]
+          (is (str/includes? (:out (cli)) "\nold mode 100644\nnew mode 100755\n--- a/run"))
+          (is (str/includes? (:out (cli "--stat")) "run  mode 100644 => 100755"))
+          (doseq [args [["--json"] ["--stat" "--json"]]]
+            (let [data (json/parse-string (:out (apply cli args)) true)]
+              (is (= ["100644" "100755"] (mapv (first (:files data)) [:old-mode :new-mode]))))))))))
+
 (deftest mr-diff
   (doseq [[adapter ref handler] [[:gitlab "group/project!12" gitlab-inline-server]
                                  [:github "owner/repo/pull/12" github-inline-server]]]

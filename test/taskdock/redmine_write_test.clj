@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.config :as config]
+            [taskdock.http :as http]
             [taskdock.test-util :as tu]))
 
 (def ^:private custom-fields
@@ -268,6 +269,46 @@
           (is (zero? (:exit (run-ticket root ["create"] create))))
           (is (= [42 41] (mapv :issue_to_id (:posts @state)))))))))
 
+(deftest recheck-claim-before-ticket-writes
+  (tu/with-isolated-config
+    (doseq [when-released [:planning :reclaimed :created]]
+      (let [state (atom {:posts []})]
+        (tu/with-fake-server [srv #(relation-handler state %)]
+          (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                     :create {:project "proj" :type "Bug"}}
+                                           :gates {:grantable [:ticket-create :ticket-update]}}})
+                id (tu/add! root "Follow up #42")
+                run #(apply tu/run-cli "--root" root "--by" "redmine-test" %&)
+                claim! (fn []
+                         (is (zero? (:exit (run "claim" id))))
+                         (is (zero? (:exit (run "grant" id "ticket-create,ticket-update" "--note" "Create and link")))))
+                request http/json!
+                release-after (if (= :created when-released) "/issues.json" "/issues/42.json")]
+            (claim!)
+            ;; End the claim as the selected request returns. A reclaim has
+            ;; the same owner and grants, but a different claim UUID.
+            (with-redefs [http/json! (fn [c opts]
+                                       (let [response (request c opts)]
+                                         (when (= release-after (:path opts))
+                                           (is (zero? (:exit (run "release" id))))
+                                           (when (= :reclaimed when-released) (claim!)))
+                                         response))]
+              (let [r (run-ticket root ["create"] ["--title" "New issue" "--text" "Details"
+                                                   "--item" id "--link" "blocks:42"])
+                    posts (filter #(= :post (:method %)) @(:requests srv))]
+                (if (= :created when-released)
+                  (do
+                    (is (= 4 (:exit r)))
+                    (is (str/includes? (:err r) "#43 was created"))
+                    (is (= ["/issues.json"] (mapv :uri posts)))
+                    (is (not (str/includes? (:out (run "show" id)) "#43")))
+                    (is (true? (get-in (json/parse-string (slurp (str (fs/path root "writes.log"))) true)
+                                       [:change :partial]))))
+                  (do
+                    (is (= 3 (:exit r)))
+                    (is (empty? posts))
+                    (is (not (fs/exists? (fs/path root "writes.log"))))))))))))))
+
 (deftest redmine-link-audit-only-records-accepted-posts
   (tu/with-isolated-config
     (let [state (atom {:reject-target 41 :posts []})]
@@ -321,7 +362,7 @@
               write! #(run-ticket root [%1] %2 "--approved" "Write test issues")
               link ["42" "blocked-by:41"]
               create ["--title" "New issue" "--text" "Details" "--link" "blocks:42,relates:41"
-                      "--link" "blocks:#42"]]
+                      "--link" "blocks:#42,blocks:042,relates:#041"]]
           (testing "drafts check targets and show gates without posting"
             (let [draft (run-ticket root ["draft" "link"] link)
                   new (run-ticket root ["draft" "create"] create)]

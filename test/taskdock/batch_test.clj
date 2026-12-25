@@ -569,6 +569,23 @@
                 (is (nil? (:session resumed))))
               (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))))
 
+(deftest resume-rechecks-old-test-markers
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (failing-origin!)]
+        (with-redefs [worker/run (fn [_ _] (ready))]
+          (is (str/includes? (:err (start root "codex" "--grant" "commit,push")) "git push failed")))
+        (let [id (:id (latest root))
+              path (fs/path (config/state-dir) "runs" (str id ".edn"))
+              old (assoc-in (config/read-edn-file path) [:ready :summary] "[tests=failed] private")]
+          (spit (str path) (pr-str old))
+          (git "config" "--unset" "remote.origin.receivepack")
+          (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
+            (is (str/includes? (:err (command root "resume" id)) "BLOCKED: tests failed"))
+            (is (zero? (:index (latest root))))
+            (is (empty? (git "ls-remote" "origin")))))))))
+
 (deftest codex-command
   (tu/with-isolated-config
     (let [process p/process
@@ -692,6 +709,29 @@
               (is (empty? (git "ls-remote" "origin")))
               (is (fs/exists? (fs/path root "in-progress" "T1.md")))
               (is (fs/exists? (fs/path root "open" "T2.md"))))))))))
+
+(deftest refuse-failed-or-invalid-test-markers
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (tu/temp-dir)
+            answer (atom nil)]
+        (git "init" "--bare" "-q" remote)
+        (git "remote" "add" "origin" remote)
+        (with-redefs [worker/run (fn [_ _] (str "READY " (git "rev-parse" "HEAD") " " @answer))]
+          (doseq [[reply reason] [["[tests=failed] private" "BLOCKED: tests failed"]
+                                  ["[tests=passed] private [tests=failed]" "BLOCKED: tests failed"]
+                                  ["[tests=unknown] private" "malformed worker reply"]
+                                  ["[tests=passed]" "malformed worker reply"]]]
+            (reset! answer reply)
+            (let [r (if-let [id (:id (latest root))]
+                      (command root "resume" id)
+                      (start root "codex" "--grant" "commit,push"))]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) reason))
+              (is (not (str/includes? (:err r) "private")))
+              (is (zero? (:index (latest root))))
+              (is (empty? (git "ls-remote" "origin"))))))))))
 
 (deftest worker-test-results-need-an-explicit-marker
   (when (fs/which "git")
