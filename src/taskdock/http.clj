@@ -91,7 +91,7 @@
 ;; server sent it.
 (def ^:dynamic *recorder* nil)
 
-;; Bound only while applying a ticket plan. A plan may send multiple writes,
+;; Bound while applying a ticket plan or opening an MR. A plan may send multiple writes,
 ;; read data between them or wait for Retry-After before sending again.
 (def ^:dynamic *before-write* nil)
 
@@ -315,6 +315,10 @@
     ;; CRLF is a line ending; a lone CR could overwrite the line on a terminal.
     (-> (scrub c text)
         (str/replace "\r\n" "\n")
+        ;; Double literal backslashes so source text like \u202e stays distinct
+        ;; from an actual direction override. Keep Git's EOF marker intact.
+        (str/replace #"(?m)(?!^\\ No newline at end of file$)\\"
+                     (constantly "\\\\"))
         ;; Java's \p{Cntrl} is ASCII only; \p{Cf} has the Unicode format characters.
         (str/replace #"[\p{Cntrl}\p{Cf}\x80-\x9f\u2028\u2029&&[^\t\n]]" escape-char))))
 

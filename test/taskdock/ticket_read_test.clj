@@ -49,6 +49,27 @@
             (is (str/includes? (:err r) "incomplete"))
             (is (empty? (:out r)))))))))
 
+(deftest find-github-reports-the-search-cap
+  (tu/with-isolated-config
+    (let [total (atom 1200)]
+      (tu/with-fake-server
+        [srv (fn [{:keys [query]}]
+               (let [page (parse-long (get (tu/query-params query) "page"))
+                     start (* 100 (dec page))]
+                 [200 {:total_count @total :incomplete_results false
+                       :items (for [n (range (inc start) (+ 101 start))]
+                                {:number n :repository_url "https://example.com/repos/org/app"
+                                 :title "Export" :state "open"})}]))]
+        (let [root (workspace srv {:adapter :github :repo "org/app"})
+              find! #(apply run-cli "ticket" "find" "--root" root "export" "--limit" %1 %&)
+              result #(json/parse-string (:out (find! % "--json")) true)]
+          (is (= {:more 0 :truncated true} (dissoc (result 1000) :tickets)))
+          (is (= 10 (count @(:requests srv))))
+          (is (str/includes? (:out (find! 1000)) "Search truncated"))
+          (is (str/ends-with? (:out (find! 20)) "at least 980 more"))
+          (reset! total 1000)
+          (is (= {:more 0} (dissoc (result 1000) :tickets))))))))
+
 (deftest find-gitlab-keeps-project-local-issue-numbers-distinct
   (tu/with-isolated-config
     (tu/with-fake-server

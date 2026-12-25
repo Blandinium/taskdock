@@ -4,7 +4,9 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [taskdock.commands :as cmd]
+            [taskdock.config :as config]
             [taskdock.gates :as gates]
+            [taskdock.http :as http]
             [taskdock.item :as item]
             [taskdock.store.files :as files]
             [taskdock.util :as u])
@@ -86,6 +88,26 @@
     (when (seq missing)
       (u/fail! u/exit-error
                (str "missing or forbidden gates: " (str/join ", " (map (comp name :gate) missing)))))))
+
+(defn apply-checked!
+  "Run an authorized write while its claim and gate checks still match the plan.
+  Recheck before calling the adapter and on every HTTP write, including retries."
+  [ws it checks check-gates write!]
+  (require-gates! checks)
+  ;; A slow lookup or Retry-After can outlast a claim or a workspace permission.
+  ;; Refresh the gates without changing the adapter or target of the approved plan.
+  (let [recheck! (fn []
+                   (let [fresh (config/load-workspace (:root ws) {} nil)
+                         ws (assoc-in ws [:config :gates] (get-in fresh [:config :gates]))
+                         current (when it (files/get-item! ws (:id it)))]
+                     (when it
+                       (files/check-state! current #{:in-progress} "write for")
+                       (cmd/check-claim! it current))
+                     (when-not (= checks (check-gates ws current))
+                       (u/fail! u/exit-conflict (str (when it (str (:id it) " ")) "authorization changed")))))]
+    (recheck!)
+    (binding [http/*before-write* recheck!]
+      (write!))))
 
 (defn verify!
   "Return the verifier's result, or fail when the read-back contradicts the intended write."

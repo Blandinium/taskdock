@@ -285,13 +285,14 @@
 (defn- test-outcome [summary]
   ;; Legacy replies without a marker confirm HEAD only. Never infer a pass
   ;; from prose, or treat a failed or malformed marker as a legacy reply.
-  ;; Prose may mention a [tests] heading: only a marker with a result counts, or any
-  ;; bracket that opens the summary, where the marker belongs.
-  (let [markers (re-seq #"(?i)^\[tests\b|\[tests\s*(?:[=:]|(?:passed|failed|not-run)\b)" (or summary ""))]
+  ;; Recognize whitespace mistakes before checking the exact spelling. A [tests]
+  ;; heading in the prose after a marker is still ordinary text.
+  (let [markers (re-seq #"(?iU)^\s*(?:\[\s*tests\b|tests\s*=)|\[\s*tests\s*(?:[=:]|(?:passed|failed|not-run)\b)"
+                        (or summary ""))]
     (cond
       (str/blank? summary) :malformed
       (empty? markers) nil
-      (re-find #"(?i)\[tests\s*=\s*failed\]" summary) :failed
+      (re-find #"(?iU)\[\s*tests\s*=\s*failed\s*\]" summary) :failed
       (next markers) :malformed
       :else (if-let [[_ outcome] (re-matches #"\[tests=(passed|not-run)\] +\S.*" summary)]
               (keyword outcome)

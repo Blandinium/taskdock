@@ -316,8 +316,10 @@ Each tracker searches titles and descriptions. Jira and Redmine can also match n
 not index punctuation, so taskdock drops it: `"[export] fails"` finds tickets with both words.
 `--limit` controls how many tickets you see, followed by a count of the others. On Jira, GitLab
 and Redmine a search stops at the page that reaches the limit, so the count can read `at least
-80 more` (`"truncated": true` with `--json`). GitHub returns at most 1,000 results per term. If GitHub reports
-an incomplete search, `ticket find` exits 1. Retry or narrow the search before creating a ticket.
+80 more` (`"truncated": true` with `--json`). GitHub returns at most 1,000 results per term.
+When more match, taskdock flags the result as truncated even if you display all 1,000.
+The JSON `more` count covers only the tickets fetched. If GitHub reports a search timeout,
+`ticket find` exits 1. Retry or narrow the search before creating a ticket.
 
 ### Write to a ticket
 
@@ -334,7 +336,8 @@ passed, in one of two ways:
 On Jira and Redmine, `ticket create --link` checks both `ticket-create` and `ticket-update`
 before creating the ticket. For an item's `ticket-update` grant to cover the links, the
 item must name every existing ticket involved. This includes both tickets for `ticket link`.
-With `--item`, taskdock rechecks the claim and permissions before each ticket write.
+Taskdock reloads workspace gates before each ticket write, including retries.
+With `--item`, it also rechecks the claim and grants.
 Releasing and reclaiming the item ends the original authorization, even for the same session.
 If the tracker rejects a link after creation, taskdock stops, reports the new
 ticket ID and marks the creation as partial in `writes.log`. The log
@@ -2639,6 +2642,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   characters for display. A `WARNING` line means the host left out part of the diff or a
   `--file` path matches no file in it. Control characters appear as escapes such as `\x1b`,
   and so do invisible characters such as text direction overrides (`\u202e`).
+  Diffs and line comment previews double literal backslashes in code, so the six
+  characters `\u202e` appear as `\\u202e`.
   - `--since SHA` shows only the changes after that commit. It exits 1 if the commit is no
     longer in the branch, for example after a rebase.
   - `--since-review` starts from the head at your last review or note. GitLab does not record
@@ -2697,7 +2702,11 @@ repository. Use a project path or a configured project alias on GitLab, and `own
 GitHub. If you omit `--target`, taskdock asks the host for the default branch. If the branch
 pair already has an open merge request, the command prints its ref and refuses. On success
 it prints the new ref and URL. With `--item ID`, it also adds the ref to the claimed
-item's `Related` and `Produced MRs` fields. If the item has no `Produced MRs` yet and its title
+item's `Related` and `Produced MRs` fields. Taskdock rechecks the claim and gates before
+opening the MR. If the claim ends while the host is opening it, taskdock reports the new
+ref and URL and leaves the item unchanged.
+
+If the item has no `Produced MRs` yet and its title
 or any field already names another merge request, taskdock adds the ref only to `Related`
 and warns so that `mrs` keeps counting the earlier ones. The same applies if taskdock cannot
 tell whether a GitHub ticket number refers to a pull request. Record the ones the item produced with

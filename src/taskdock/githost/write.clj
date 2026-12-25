@@ -477,9 +477,12 @@
 (defn- apply-plan!
   "Apply, invalidate the old cache and audit the accepted write before verification."
   [{:keys [ws host] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
-  (writes/require-gates! checks)
-  (let [{:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
-         :as receipt} ((:apply-write host) plan)
+  (let [write! #((:apply-write host) plan)
+        {:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
+         :as receipt} (if (= :open op)
+                        (writes/apply-checked! ws it checks
+                                               #(writes/gate-checks %1 %2 true [:open-mr] approved) write!)
+                        (do (writes/require-gates! checks) (write!)))
         ref (or (:ref receipt) (:ref plan))
         thread-label (when (and as-thread discussion) (str "; thread " discussion))
         changed (reduce dissoc fields incomplete-fields)
@@ -512,7 +515,7 @@
       (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
     ;; The create response identifies the new MR even if the follow-up read fails.
     (let [linked (when (and it (= :open op))
-                   (try (cmd/add-related! ws (:id it) [ref] {:produced [ref] :opened? true
+                   (try (cmd/add-related! ws (:id it) [ref] {:claim it :produced [ref] :opened? true
                                                              :known-issues (known-github-issues ws it)})
                         (catch Exception e
                           (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "

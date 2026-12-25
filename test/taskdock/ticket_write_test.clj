@@ -221,6 +221,43 @@
           (is (empty? (writes events)))
           (is (nil? (audit root))))))))
 
+(defn- forbid-ticket-write! [root gate]
+  (let [path (fs/path root "config.edn")]
+    (spit (str path) (pr-str (assoc-in (config/read-edn-file path) [:gates :forbidden] [gate])))))
+
+(deftest ticket-gate-forbidden-during-planning
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config cfg})
+          events (atom [])
+          id (claim root "#42" ["ticket-update" "Update #42"])
+          adapter (stub events {})
+          plan (fn [req]
+                 (forbid-ticket-write! root :ticket-update)
+                 ((:plan-write adapter) req))]
+      (with-redefs [tickets/adapter (constantly (assoc adapter :plan-write plan))]
+        (let [r (ticket root "assign" "#42" "bob" "--item" id :write)]
+          (is (= 3 (:exit r)) r)
+          (is (str/includes? (:err r) "authorization changed"))
+          (is (empty? (writes events)))
+          (is (nil? (audit root))))))))
+
+(deftest ticket-gate-forbidden-before-retry-without-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)]
+      (tu/with-fake-server
+        [srv (fn [{:keys [method]}]
+               (if (= :get method)
+                 [200 {:title "Example"}]
+                 (do (forbid-ticket-write! root :ticket-note)
+                     [429 {} {"Retry-After" "0"}])))]
+        (let [path (fs/path root "config.edn")]
+          (spit (str path) (pr-str (assoc-in cfg [:tickets :base-url] (:url srv)))))
+        (let [r (ticket root "note" "#42" "--text" "Ready" "--approved" "Post it" :write)]
+          (is (= 3 (:exit r)) r)
+          (is (str/includes? (:err r) "authorization changed"))
+          (is (= [:get :post] (mapv :method @(:requests srv))))
+          (is (nil? (audit root))))))))
+
 (deftest create-gate-and-link
   (tu/with-isolated-config
     (doseq [grantable? [false true]]

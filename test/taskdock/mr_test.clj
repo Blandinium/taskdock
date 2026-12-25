@@ -455,6 +455,17 @@
     (is (= (str "@@ -1 +1 @@\n-old\n+\u00e9 \u65e5 " shown "\n") (:patch file)))
     (is (= (str "caf\u00e9" shown ".clj") (:new-path file)))))
 
+(deftest mr-diff-distinguishes-literal-escapes-from-controls
+  (let [literal "\\u202e\\x1b\\u{e0001}"
+        controls (str "\u202e\u001b" (String. (Character/toChars 0xe0001)))
+        escaped "\\\\u202e\\\\x1b\\\\u{e0001}"
+        files [{:old-path "a" :new-path "a" :patch (str "@@ -1 +1 @@\n-" literal "\n+" controls)}]
+        result (diff/result {} "abc" nil files false {})]
+    (is (= (str "@@ -1 +1 @@\n-" escaped "\n+" literal) (get-in result [:files 0 :patch])))
+    (is (= [escaped literal]
+           (mapv :code (diff/resolve-lines files [{:file "a" :old-line 1} {:file "a" :line 1}]
+                                           (partial http/visible-text {})))))))
+
 (deftest mr-diff-keeps-paths-on-one-line
   (let [path "dir/a\tb\r\n+fake\\n\u001b"
         shown "dir/a\\tb\\r\\n+fake\\\\n\\x1b"
@@ -2163,6 +2174,43 @@
               (is (zero? (:exit r)) (:err r))
               (is (= (nil? expected) (str/includes? (:err r) "already mentions #3")))
               (is (= expected (:produced-mrs (as-json (cli "show" id "--json"))))))))))))
+
+(deftest mr-open-rechecks-the-original-claim
+  (tu/with-isolated-config
+    (doseq [release-after [:get :post]]
+      (tu/with-fake-server [srv (partial field-server :gitlab (atom nil))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}
+                                         :gates {:grantable [:open-mr]}}})
+              id (tu/add! root "Export")
+              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              claim! (fn []
+                       (is (zero? (:exit (cli "claim" id))))
+                       (is (zero? (:exit (cli "grant" id "open-mr" "--note" "approved")))))
+              request http/request!]
+          (claim!)
+          ;; Reclaim as the same owner with identical grants, either after the duplicate
+          ;; lookup or after GitLab accepts the MR but before the local item rewrite.
+          (with-redefs [http/request!
+                        (fn [c opts]
+                          (let [response (request c opts)]
+                            (when (and (str/ends-with? (:path opts) "/merge_requests")
+                                       (= release-after (:method opts :get)))
+                              (is (zero? (:exit (cli "release" id))))
+                              (claim!))
+                            response))]
+            (let [r (cli "mr" "open" "--repo" "group/project" "--source" "export"
+                         "--title" "Export" "--item" id)
+                  posts (filter remote-write? @(:requests srv))
+                  it (as-json (cli "show" id "--json"))]
+              (is (empty? (:related it)))
+              (is (nil? (:produced-mrs it)))
+              (is (str/includes? (:err r) "no longer held by this claim") r)
+              (if (= :get release-after)
+                (do (is (= 3 (:exit r))) (is (empty? posts)))
+                (do (is (= 1 (:exit r)))
+                    (is (= 1 (count posts)))
+                    (is (str/includes? (:err r) "opened group/project!12"))
+                    (is (str/includes? (slurp (str (fs/path root "writes.log"))) "group/project!12")))))))))))
 
 (deftest mr-open-uses-the-related-field-under-the-write-lock
   (tu/with-isolated-config

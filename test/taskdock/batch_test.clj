@@ -579,7 +579,7 @@
           (is (str/includes? (:err (start root "codex" "--grant" "commit,push")) "git push failed")))
         (let [id (:id (latest root))
               path (fs/path (config/state-dir) "runs" (str id ".edn"))
-              old (assoc-in (config/read-edn-file path) [:ready :summary] "[tests=failed] private")]
+              old (assoc-in (config/read-edn-file path) [:ready :summary] "[ tests=failed ] private")]
           (spit (str path) (pr-str old))
           (git "config" "--unset" "remote.origin.receivepack")
           (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
@@ -748,6 +748,8 @@
         (git "remote" "add" "origin" remote)
         (with-redefs [worker/run (fn [_ _] (str "READY " (git "rev-parse" "HEAD") " " @answer))]
           (doseq [[reply reason] [["[tests=failed] private" "BLOCKED: tests failed"]
+                                  ["[ tests=failed ] private" "BLOCKED: tests failed"]
+                                  ["[ tests=passed ] private" "malformed worker reply"]
                                   ["[tests=passed] private [tests=failed]" "BLOCKED: tests failed"]
                                   ["[tests=unknown] private" "malformed worker reply"]
                                   ["[tests=passed]" "malformed worker reply"]]]
@@ -766,6 +768,11 @@
                              [:not-run "[tests=not-run] Rename [tests/unit]"]
                              [nil "Fix the [tests] heading"]
                              [:failed "[tests=passed] private [tests=failed]"]
+                             [:failed "[tests=passed] private [\ttests = failed ]"]
+                             [:failed "[\u00a0tests=failed ] private"]
+                             [:malformed "tests=failed private"]
+                             [:malformed "  [ tests ] private"]
+                             [:malformed "[tests=passed] private [ tests=unknown ]"]
                              [:malformed "[tests=passed] private [tests=not-run]"]
                              [:malformed "[tests] private"]
                              [:malformed "private [tests failed]"]

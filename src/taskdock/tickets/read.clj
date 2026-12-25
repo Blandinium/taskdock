@@ -94,15 +94,16 @@
           (matches (:find (adapter! cfg)) terms scope (= state "open") (inc limit))
           tickets (vec (take limit found))
           more (- (count found) (count tickets))
+          footer (cond
+                   (pos? more) (str (when truncated? "at least ") more " more")
+                   truncated? "Search truncated. Narrow the search to see more results."
+                   (empty? tickets) "No matching tickets.")
           rows (for [{:keys [id status project title url terms]} tickets]
                  (cond-> (mapv #(str/replace (display %) #"[\r\n\t]+" " ")
                                [id status project title url])
                    (next args) (conj (str "matched: " (str/join ", " (map pr-str terms))))))]
       {:data (cond-> {:tickets tickets :more more} truncated? (assoc :truncated true))
-       :text (if (empty? tickets)
-               "No matching tickets."
-               (str (str/join "\n" (report/table rows ""))
-                    (when (pos? more) (str "\n" (when truncated? "at least ") more " more"))))})))
+       :text (str/join "\n" (concat (report/table rows "") (when footer [footer])))})))
 
 (defn show
   "Show a fresh ticket and its notes, optionally limited to the latest N."
