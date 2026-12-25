@@ -492,7 +492,10 @@
   (is (= {:state "opened"} (tickets/query-map "{:state \"opened\"}")))
   (is (= {"search" "a=b" "labels" ""} (tickets/query-map "search=a=b&labels=")))
   (is (= {"project_id" "p" "status_id" "open"} (tickets/query-map "project_id=p&status_id=open")))
-  (is (= {"query_id" 12} (tickets/query-map "{\"query_id\" 12}"))))
+  (is (= {"query_id" 12} (tickets/query-map "{\"query_id\" 12}")))
+  (testing "a trailing or doubled & adds no filter"
+    (is (= {"a" "b"} (tickets/query-map "a=b&")))
+    (is (= {"a" "b" "c" "d"} (tickets/query-map "&a=b&&c=d")))))
 
 (deftest query-values-must-be-single
   (doseq [q ["{\"labels\":[\"bug\",\"ui\"]}" "{:labels [\"bug\" \"ui\"]}" {:labels ["bug" "ui"]}
@@ -502,7 +505,7 @@
   (is (= {"labels" "bug,ui"} (tickets/query-map "{\"labels\":\"bug,ui\"}"))))
 
 (deftest invalid-query-text
-  (doseq [q ["{" "{\"state\":}" "{:state}" "{} extra" "{} {}" "[]" "broken" "state=open&bad" "=open" ""]]
+  (doseq [q ["{" "{\"state\":}" "{:state}" "{} extra" "{} {}" "[]" "broken" "state=open&bad" "=open" "" "&"]]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo
                           #"--query.*JSON object.*EDN map.*key=value.*status_id=open&project_id=proj-a"
                           (tickets/query-map q)) q)))

@@ -137,14 +137,15 @@
                         (paged c (str path "/notes") {"order_by" "created_at" "sort" "asc"})))))
 
 (defn search*
-  "Issues for a query map (see the ns docstring)."
-  [c q]
+  "Issues for a query map (see the ns docstring). opts: see paged, whose metadata is kept."
+  [c q & [opts]]
   (let [q (into {} (map (fn [[k v]] [(name k) v]) q))
         [path params] (cond
                         (q "project_id") [(issues-path (q "project_id")) (dissoc q "project_id")]
                         (q "group_id") [(str "/groups/" (http/enc (q "group_id")) "/issues") (dissoc q "group_id")]
-                        :else ["/issues" q])]
-    (mapv #(->ticket % c) (paged c path params))))
+                        :else ["/issues" q])
+        issues (paged c path params opts)]
+    (with-meta (mapv #(->ticket % c) issues) (meta issues))))
 
 (defn- ci [value]
   (str/lower-case (str/trim (str value))))
@@ -312,10 +313,12 @@
      :apply-write (fn [plan] (apply-write cfg @c plan))
      :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
      :search (fn [q _opts] (search* @c (core/query-map q)))
-     :find (fn [text project open?]
+     :find (fn [text project open? limit]
              (search* @c (cond-> {"scope" "all" "search" text "in" "title,description"
                                   "state" (if open? "opened" "all")}
-                           project (assoc "project_id" project))))
+                           project (assoc "project_id" project))
+                      ;; paged reads 100 issues a page.
+                      {:max-pages (inc (quot (dec limit) 100))}))
      :mine (fn [_opts] (search* @c {"scope" "assigned_to_me" "state" "opened"}))
      :get-tickets (fn [ids]
                     (let [rs (mapv #(parse-ref dp %) ids)

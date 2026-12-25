@@ -376,7 +376,7 @@
       :run ticket-read/find-tickets
       :spec {:project (s "project or repository (default: ticket create's project, otherwise all accessible projects)")
              :state (s "open or all (default: all, including closed tickets)")
-             :limit {:coerce :long :desc "maximum tickets to display (default: 20), then a count of the rest"}}}
+             :limit {:coerce :long :desc "maximum tickets to display (default: 20), then a count of the rest found"}}}
      {:cmd ["ticket" "show"] :max-args 1 :group "Tickets" :usage "ticket show REF [--json] [--notes N]"
       :desc "show one ticket's description, details and notes from the server"
       :run ticket-read/show

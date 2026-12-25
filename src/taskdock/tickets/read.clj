@@ -55,17 +55,22 @@
        (when (seq notes)
          (str "\n\nNotes:\n" (str/join "\n\n" (map note-text notes))))))
 
-(defn- matches [search terms project open?]
+(defn- matches
+  "{:tickets, :truncated?} for all terms: distinct tickets with the :terms that found them.
+  :truncated? means that a search stopped at limit, so more tickets match."
+  [search terms project open? limit]
   ;; Preserve the tracker's order within each term, even when later terms match earlier hits.
-  (let [hits (for [term terms
-                   ticket (search term project open?)]
+  (let [results (mapv #(search % project open? limit) terms)
+        hits (for [[term tickets] (map vector terms results)
+                   ticket tickets]
                (assoc (select-keys ticket [:id :status :project :title :url]) :term term))
         ;; GitLab can return a project-local #N when references.full is absent.
         ticket-key (juxt :project :id)
         by-ticket (group-by ticket-key hits)]
-    (for [k (distinct (map ticket-key hits))
-          :let [group (by-ticket k)]]
-      (assoc (dissoc (first group) :term) :terms (vec (distinct (map :term group)))))))
+    {:truncated? (boolean (some (comp :truncated? meta) results))
+     :tickets (for [k (distinct (map ticket-key hits))
+                    :let [group (by-ticket k)]]
+                (assoc (dissoc (first group) :term) :terms (vec (distinct (map :term group)))))}))
 
 (defn find-tickets
   "Search each term separately and limit the combined list of distinct tickets."
@@ -84,18 +89,20 @@
       (u/fail! u/exit-error "--limit must be a positive integer"))
     (let [cfg (get-in (cmd/ws! ctx) [:config :tickets])
           scope (or project (get-in cfg [:create :project]) (:repo cfg) (:project cfg))
-          results (matches (:find (adapter! cfg)) terms scope (= state "open"))
-          tickets (vec (take limit results))
-          more (- (count results) (count tickets))
+          ;; One more than we show, so that a search cut short always leaves a rest to report.
+          {found :tickets truncated? :truncated?}
+          (matches (:find (adapter! cfg)) terms scope (= state "open") (inc limit))
+          tickets (vec (take limit found))
+          more (- (count found) (count tickets))
           rows (for [{:keys [id status project title url terms]} tickets]
                  (cond-> (mapv #(str/replace (display %) #"[\r\n\t]+" " ")
                                [id status project title url])
                    (next args) (conj (str "matched: " (str/join ", " (map pr-str terms))))))]
-      {:data {:tickets tickets :more more}
+      {:data (cond-> {:tickets tickets :more more} truncated? (assoc :truncated true))
        :text (if (empty? tickets)
                "No matching tickets."
                (str (str/join "\n" (report/table rows ""))
-                    (when (pos? more) (str "\n" more " more"))))})))
+                    (when (pos? more) (str "\n" (when truncated? "at least ") more " more"))))})))
 
 (defn show
   "Show a fresh ticket and its notes, optionally limited to the latest N."

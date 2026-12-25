@@ -5,6 +5,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is]]
+            [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.test-util :as tu :refer [run-cli add!]]
@@ -586,6 +587,33 @@
             (is (zero? (:index (latest root))))
             (is (empty? (git "ls-remote" "origin")))))))))
 
+(deftest resume-after-push-rechecks-old-test-markers
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (failing-origin!)
+            pushed #(git "--git-dir" remote "rev-parse" "refs/heads/feature")]
+        (with-redefs [worker/run (fn [_ _]
+                                   (git "commit" "-qm" "change" "--allow-empty")
+                                   (ready))]
+          (is (str/includes? (:err (start root "codex" "--grant" "commit,push")) "git push failed")))
+        ;; An older runner that pushed its commit, then stopped before it closed the item.
+        (git "config" "--unset" "remote.origin.receivepack")
+        (git "push" "-q" "origin" "feature")
+        (let [id (:id (latest root))
+              sha (git "rev-parse" "HEAD")
+              path (fs/path (config/state-dir) "runs" (str id ".edn"))
+              calls (atom 0)]
+          (is (= sha (pushed)))
+          (spit (str path) (pr-str (assoc-in (config/read-edn-file path) [:ready :summary]
+                                             "[tests=unknown] private")))
+          (with-redefs [worker/run (fn [_ _] (swap! calls inc) (ready))]
+            (let [r (command root "resume" id)]
+              (is (zero? (:exit r)) r)))
+          (is (= 2 @calls) "the worker runs again for T1, then for T2")
+          (is (= "done" (:status (latest root))))
+          (is (= sha (pushed))))))))
+
 (deftest codex-command
   (tu/with-isolated-config
     (let [process p/process
@@ -732,6 +760,17 @@
               (is (not (str/includes? (:err r) "private")))
               (is (zero? (:index (latest root))))
               (is (empty? (git "ls-remote" "origin"))))))))))
+
+(deftest test-markers-allow-prose-about-tests
+  (doseq [[outcome summary] [[:passed "[tests=passed] Fix the [tests] heading in the docs"]
+                             [:not-run "[tests=not-run] Rename [tests/unit]"]
+                             [nil "Fix the [tests] heading"]
+                             [:failed "[tests=passed] private [tests=failed]"]
+                             [:malformed "[tests=passed] private [tests=not-run]"]
+                             [:malformed "[tests] private"]
+                             [:malformed "private [tests failed]"]
+                             [:malformed "private [tests=passed]"]]]
+    (is (= outcome (#'batch/test-outcome summary)) summary)))
 
 (deftest worker-test-results-need-an-explicit-marker
   (when (fs/which "git")

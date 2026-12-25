@@ -3,7 +3,9 @@
   text, and `adapter`, which builds the adapter a workspace config names.
 
   An adapter is a map of functions:
-  - `(:find a) text project open?`: tickets matching one term, across projects if project is nil.
+  - `(:find a) text project open? limit`: tickets matching one term, across projects if project
+    is nil. Stop paging once there are `limit` of them (a last page can hold more); the
+    metadata then says :truncated? when the server had more.
   - `(:search a) query opts` and `(:mine a) opts`: tickets, in the order the system returns them.
     opts `{:notes? true}` asks for each ticket's last note where that costs extra requests.
   - `(:get-tickets a) refs`: one ticket per ref, in the same order; `{:id :missing true}` for a
@@ -39,6 +41,7 @@
   (:require [cheshire.core :as json]
             [clojure.edn :as edn]
             [clojure.string :as str]
+            [taskdock.http :as http]
             [taskdock.util :as u]))
 
 ;; How each tracker's refs look in free text. The lookbehind `(?<![\w/])` keeps `#12` from
@@ -137,22 +140,42 @@
     (let [s (str/trim (str q))]
       (if (str/starts-with? s "{")
         (check-query-values (read-query-map s))
-        (into {} (for [part (str/split s #"&" -1)
-                       :let [[k v] (str/split part #"=" 2)]]
-                   (if (or (str/blank? k) (nil? v))
-                     (invalid-query!)
-                     [(str/trim k) (str/trim v)])))))))
+        ;; A trailing or doubled & adds no filter. Text without any filter is refused: it
+        ;; would match every ticket.
+        (let [parts (remove str/blank? (str/split s #"&"))]
+          (when (empty? parts) (invalid-query!))
+          (into {} (for [part parts
+                         :let [[k v] (str/split part #"=" 2)]]
+                     (if (or (str/blank? k) (nil? v))
+                       (invalid-query!)
+                       [(str/trim k) (str/trim v)]))))))))
+
+(defn- refused?
+  "true when the failed write certainly changed nothing: taskdock stopped it before sending
+  (no HTTP status) or the server answered with a 3xx or 4xx. After a timeout, a lost
+  connection, a 5xx or an unreadable answer, the write may have taken effect."
+  [e]
+  (let [status (http/status-of e)]
+    (boolean (and (u/exit-code e)
+                  (or (nil? status) (and (number? status) (< status 500)))))))
 
 (defn post-links!
-  "Post relations in order. Keep the accepted links for audit even when a later POST
-  fails. The caller reports the failure after logging any successful writes."
+  "Post relations in order and stop at the first failure. The receipt keeps the accepted
+  links, and a failed one that may exist anyway as :unconfirmed-links, for the audit. The
+  caller reports the failure after logging these writes."
   [ref links post!]
   (reduce (fn [receipt {:keys [kind] :as link}]
             (try
               (post! link)
               (update receipt :accepted-links conj (select-keys link [:kind :ref]))
               (catch Exception e
-                (reduced (assoc receipt :link-error (str kind ":" (:ref link) ": " (ex-message e)))))))
+                (let [unconfirmed? (not (refused? e))]
+                  (reduced
+                   (cond-> (assoc receipt :link-error
+                                  (str kind ":" (:ref link) ": " (ex-message e)
+                                       (when unconfirmed?
+                                         ". The link may exist: check the ticket before you retry")))
+                     unconfirmed? (assoc :unconfirmed-links [(select-keys link [:kind :ref])])))))))
           {:ref ref :accepted-links []}
           (when ref links)))
 

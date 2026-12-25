@@ -177,16 +177,18 @@
     :link {:op :link}
     (select-keys plan [:op :before :after])))
 
-(defn- audit! [{:keys [ws by approved item]} checks plan ref {:keys [accepted-links link-error]}]
+(defn- audit! [{:keys [ws by approved item]} checks plan ref {:keys [accepted-links unconfirmed-links link-error]}]
   (let [gate (op-gate (:op plan))
         bases (into {} (map (juxt :gate :basis)) checks)
         basis (bases gate)
-        link-basis (when (and (= :create (:op plan)) (seq accepted-links)) (bases :ticket-update))]
+        link-basis (when (and (= :create (:op plan)) (or (seq accepted-links) (seq unconfirmed-links)))
+                     (bases :ticket-update))]
     (try
       (writes/append-audit!
        ws (cond-> {:time (str (u/now)) :by by :item (:id item) :ref ref
                    :change (cond-> (audit-change plan)
                              (seq accepted-links) (assoc :links accepted-links)
+                             (seq unconfirmed-links) (assoc :unconfirmed-links unconfirmed-links)
                              link-error (assoc :partial true)
                              (seq (:custom-fields plan))
                              (assoc :custom-fields (mapv #(select-keys % [:id :name])
@@ -213,8 +215,10 @@
                   ((:apply-write adapter) plan))
         ref (or (:ref receipt) (:ref plan))]
     ;; A rejected standalone link changed nothing. A create succeeded even if its
-    ;; first link failed. Invalidate and audit accepted writes before read-back.
-    (when (or (not= :link (:op plan)) (seq (:accepted-links receipt)))
+    ;; first link failed. A link that timed out may exist, so it counts as a write too.
+    ;; Invalidate and audit these writes before read-back.
+    (when (or (not= :link (:op plan)) (seq (:accepted-links receipt))
+              (seq (:unconfirmed-links receipt)))
       (lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} ref)
       (audit! env checks plan ref receipt))
     ;; Record a created ticket on the item before read-back, which fails when a ticket link

@@ -338,7 +338,9 @@
      :create-opts #{:parent}
      :show (fn [ref] (show-issue cfg @c ref))
      :search (fn [q _opts] (mapv ->ticket (search-issues @c (str q))))
-     :find (fn [text project open?]
+     :find (fn [text project open? _limit]
+             ;; Read every page: search-issues stops at 1000, and a later page can report that
+             ;; the search was incomplete.
              (when (and project (not (re-matches #"[\w.-]+/[\w.-]+" project)))
                (u/fail! u/exit-error "GitHub --project must be OWNER/REPO"))
              (let [q (str "is:issue in:title,body "

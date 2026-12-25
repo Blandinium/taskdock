@@ -6,7 +6,8 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.config :as config]
             [taskdock.http :as http]
-            [taskdock.test-util :as tu]))
+            [taskdock.test-util :as tu]
+            [taskdock.tickets.core :as tickets]))
 
 (def ^:private custom-fields
   [{:id 11 :name "Release channel" :multiple false :is_required false
@@ -193,6 +194,7 @@
       (swap! state update :posts conj relation)
       (cond
         (or (:reject? @state) (= issue_to_id (:reject-target @state))) [422 nil]
+        (= issue_to_id (:unclear-target @state)) [504 nil]
         (:ignore? @state) [201 {}]
         :else
         (do
@@ -331,6 +333,37 @@
           (is (= 4 (:exit (write! "create" ["--title" "Another" "--text" "Details" "--link" "blocks:41"]))))
           (let [entry (json/parse-string (last (str/split-lines (slurp (str audit)))) true)]
             (is (= {:op "create" :title "Another" :partial true} (:change entry)))))))))
+
+(deftest redmine-link-audit-records-unconfirmed-posts
+  (tu/with-isolated-config
+    (let [state (atom {:unclear-target 41 :posts []})]
+      (tu/with-fake-server [srv #(relation-handler state %)]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}}})
+              write! #(run-ticket root [%1] %2 "--approved" "Write test issues")
+              entry #(json/parse-string (last (str/split-lines (slurp (str (fs/path root "writes.log"))))) true)
+              r (write! "link" ["42" "blocks:41"])]
+          (is (= 4 (:exit r)))
+          (is (str/includes? (:err r) "The link may exist"))
+          (is (= {:op "link" :partial true :unconfirmed-links [{:kind "blocks" :ref "#41"}]}
+                 (:change (entry))))
+          (is (= 4 (:exit (write! "create" ["--title" "Example" "--text" "Details"
+                                            "--link" "blocks:42,relates:41"]))))
+          (is (= {:op "create" :title "Example" :partial true :links [{:kind "blocks" :ref "#42"}]
+                  :unconfirmed-links [{:kind "relates" :ref "#41"}]}
+                 (:change (entry)))))))))
+
+(deftest failed-links-are-unconfirmed-unless-refused
+  (doseq [[unconfirmed? e] [[true (ex-info "timeout" {:taskdock/exit 1 :http/status :unreachable})]
+                            [true (ex-info "bad gateway" {:taskdock/exit 1 :http/status 502})]
+                            [true (ex-info "unreadable answer" {})]
+                            [false (ex-info "rejected" {:taskdock/exit 1 :http/status 422})]
+                            [false (ex-info "claim ended before the write" {:taskdock/exit 3})]]]
+    (let [link {:kind "blocks" :ref "#41"}
+          receipt (tickets/post-links! "#42" [link] (fn [_] (throw e)))]
+      (is (= (when unconfirmed? [link]) (:unconfirmed-links receipt)) (ex-message e))
+      (is (empty? (:accepted-links receipt)))
+      (is (str/includes? (:link-error receipt) (ex-message e))))))
 
 (deftest redmine-failed-create-link-can-be-retried
   (tu/with-isolated-config

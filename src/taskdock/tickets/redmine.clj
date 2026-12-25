@@ -70,26 +70,44 @@
         acc
         (recur (count acc) acc)))))
 
-(defn- search-ids [c text project open?]
-  (loop [ids []]
-    (let [params (cond-> {"issues" 1 "q" text "limit" 100 "offset" (count ids)}
+(defn- search-ids
+  "Issue ids from the search, starting at offset and reading pages until there are `limit` of
+  them. Returns {:ids :offset}; :offset is where to continue, nil when the search is done."
+  [c text project open? offset limit]
+  (loop [offset offset ids []]
+    (let [params (cond-> {"issues" 1 "q" text "limit" 100 "offset" offset}
                    project (assoc "id" project "scope" "")
                    open? (assoc "open_issues" 1))
           {:keys [results total_count]} (http/json! c {:path "/search.json" :query params})
-          ids (into ids (map :id) results)]
-      (if (or (empty? results) (>= (count ids) (or total_count 0)))
-        (distinct ids)
-        (recur ids)))))
+          ids (into ids (map :id) results)
+          offset (+ offset (count results))]
+      (cond
+        (or (empty? results) (>= offset (or total_count 0))) {:ids ids}
+        (>= (count ids) limit) {:ids ids :offset offset}
+        :else (recur offset ids)))))
 
-(defn- find-issues [c text project open?]
-  ;; Search returns formatted titles without project or status. Fetch the issue fields
-  ;; in batches and restore search order, since /issues.json sorts by its own criteria.
-  (mapcat (fn [ids]
-            (let [params (cond-> {"issue_id" (str/join "," ids) "status_id" (if open? "open" "*")}
-                           project (assoc "project_id" project "subproject_id" "!*"))
-                  by-id (into {} (map (juxt :id identity)) (all-issues c params))]
-              (keep by-id ids)))
-          (partition-all 100 (search-ids c text project open?))))
+(defn- fetch-in-order
+  "The issues with these ids, in this order: /issues.json sorts by its own criteria."
+  [c ids project open?]
+  (let [params (cond-> {"issue_id" (str/join "," ids) "status_id" (if open? "open" "*")}
+                 project (assoc "project_id" project "subproject_id" "!*"))
+        by-id (into {} (map (juxt :id identity)) (all-issues c params))]
+    (keep by-id ids)))
+
+(defn- find-issues
+  "Issues matching text, in search order. Stops once there are `limit` of them; the metadata
+  then says :truncated? when the search had more."
+  [c text project open? limit]
+  ;; Search returns formatted titles without project or status, so fetch the issue fields in
+  ;; batches. The fetch can drop hits, such as those of a subproject: then search further.
+  (loop [offset 0 seen #{} acc []]
+    (let [{:keys [ids offset]} (search-ids c text project open? offset limit)
+          fresh (remove seen (distinct ids))
+          acc (into acc (mapcat #(fetch-in-order c % project open?)) (partition-all 100 fresh))]
+      (cond
+        (nil? offset) acc
+        (>= (count acc) limit) (with-meta acc {:truncated? true})
+        :else (recur offset (into seen fresh) acc)))))
 
 (defn- num-of
   "The number in a Redmine ref (`#123` -> 123), or nil."
@@ -700,7 +718,9 @@
      :create-opts #{:parent :links :priority}
      :show (fn [ref] (show-issue cfg @c closed ref))
      :statuses (fn [] (issue-statuses @c))
-     :find (fn [text project open?] (tickets (find-issues @c text project open?)))
+     :find (fn [text project open? limit]
+             (let [issues (find-issues @c text project open? limit)]
+               (with-meta (tickets issues) (meta issues))))
      :search (fn [q opts]
                (let [q (core/query-map q)]
                  (tickets (cond->> (all-issues @c (into {} (map (fn [[k v]] [(name k) v]) q)))

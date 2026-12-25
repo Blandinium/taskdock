@@ -300,16 +300,23 @@
 
 (defn not-found? [e] (= 404 (status-of e)))
 
+(defn escape-char
+  "The escape that stands for the first character of s: \\x1b, \\u202e or \\u{e0001}."
+  [s]
+  (let [n (.codePointAt ^String s 0)]
+    (format (cond (<= n 0xff) "\\x%02x" (<= n 0xffff) "\\u%04x" :else "\\u{%x}") n)))
+
 (defn visible-text
-  "Scrub the client's known secrets and show control characters as escapes such as \\x1b.
+  "Scrub the client's known secrets and show control characters, and invisible ones such as
+  text direction overrides and zero-width spaces, as escapes such as \\x1b and \\u202e.
   For code under review: removing a control sequence, as clean-log does, could hide code."
   [c text]
   (when text
     ;; CRLF is a line ending; a lone CR could overwrite the line on a terminal.
     (-> (scrub c text)
         (str/replace "\r\n" "\n")
-        (str/replace #"[\p{Cntrl}\x80-\x9f&&[^\t\n]]"
-                     #(str "\\x" (format "%02x" (int (first %))))))))
+        ;; Java's \p{Cntrl} is ASCII only; \p{Cf} has the Unicode format characters.
+        (str/replace #"[\p{Cntrl}\p{Cf}\x80-\x9f\u2028\u2029&&[^\t\n]]" escape-char))))
 
 (defn clean-log
   "Scrub the client's known secrets and remove terminal control sequences from log text."

@@ -84,32 +84,38 @@
 
 (defn- search-cloud
   "All issues of jql on Cloud, following nextPageToken. Stops when a token repeats: some Cloud
-  sites have been seen to hand back the same token forever."
-  [c jql]
+  sites have been seen to hand back the same token forever. With a limit, see search*."
+  [c jql limit]
   (loop [token nil seen #{} acc []]
     (let [b (http/json! c {:method :post :path "/rest/api/3/search/jql"
                            :body (cond-> {:jql jql :fields fields :maxResults 100}
                                    token (assoc :nextPageToken token))})
           acc (into acc (:issues b))
           nt (:nextPageToken b)]
-      (if (or (nil? nt) (:isLast b) (seen nt) (empty? (:issues b)))
-        acc
-        (recur nt (conj seen nt) acc)))))
+      (cond
+        (or (nil? nt) (:isLast b) (seen nt) (empty? (:issues b))) acc
+        (and limit (>= (count acc) limit)) (with-meta acc {:truncated? true})
+        :else (recur nt (conj seen nt) acc)))))
 
 (defn- search-dc
-  "All issues of jql on Data Center, page by page with startAt."
-  [c jql]
+  "All issues of jql on Data Center, page by page with startAt. With a limit, see search*."
+  [c jql limit]
   (loop [start 0 acc []]
     (let [b (http/json! c {:method :post :path "/rest/api/2/search"
                            :body {:jql jql :fields fields :maxResults 100 :startAt start}})
           issues (:issues b)
           acc (into acc issues)]
-      (if (or (empty? issues) (>= (count acc) (or (:total b) 0)))
-        acc
-        (recur (count acc) acc)))))
+      (cond
+        (or (empty? issues) (>= (count acc) (or (:total b) 0))) acc
+        (and limit (>= (count acc) limit)) (with-meta acc {:truncated? true})
+        :else (recur (count acc) acc)))))
 
-(defn- search* [cfg c jql]
-  (mapv #(->ticket cfg %) ((if (cloud? cfg) search-cloud search-dc) c jql)))
+(defn- search*
+  "Tickets matching jql. With a limit, stop at the page that reaches it; the metadata then says
+  :truncated? when there was more."
+  [cfg c jql & [limit]]
+  (let [issues ((if (cloud? cfg) search-cloud search-dc) c jql limit)]
+    (with-meta (mapv #(->ticket cfg %) issues) (meta issues))))
 
 (defn- get-one
   "One issue by key, or {:id key :missing true} when Jira says it does not exist."
@@ -908,11 +914,12 @@
      :create-opts #{:parent :links :priority :assignee :components}
      :show (fn [ref] (show-issue cfg @c ref))
      :statuses (fn [] (issue-statuses cfg @c))
-     :find (fn [text project open?]
+     :find (fn [text project open? limit]
              (search* cfg @c (str (text-clause text)
                                   (when project (str " AND project = " (jql-str project)))
                                   (when open? " AND statusCategory != Done")
-                                  " ORDER BY updated DESC")))
+                                  " ORDER BY updated DESC")
+                      limit))
      :search (fn [jql _opts] (search* cfg @c jql))
      :mine (fn [_opts] (search* cfg @c "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC"))
      :get-tickets (fn [ids] (get-tickets* cfg @c (map str/upper-case ids)))

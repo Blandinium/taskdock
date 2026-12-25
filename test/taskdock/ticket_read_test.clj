@@ -83,6 +83,53 @@
         (is (= {"issues" "1" "q" "retry" "id" "demo"} (select-keys q ["issues" "q" "id" "open_issues"])))
         (is (= ["9,4" "*" "demo"] (mapv issues ["issue_id" "status_id" "project_id"])))))))
 
+(defn- many-issues
+  "A fake tracker with 1000 matches, 100 a page, for each API that ticket find pages through."
+  [{:keys [uri query json]}]
+  (let [q (tu/query-params query)
+        page (fn [start f] (mapv f (range (inc start) (+ 101 start))))
+        jira #(hash-map :key (str "PROJ-" %) :fields {:summary "Export"})]
+    (case uri
+      "/rest/api/3/search/jql"
+      (let [start (parse-long (:nextPageToken json "0"))]
+        [200 (cond-> {:issues (page start jira)}
+               (< start 900) (assoc :nextPageToken (str (+ 100 start))))])
+      "/rest/api/2/search"
+      [200 {:issues (page (:startAt json) jira) :total 1000}]
+      "/api/v4/issues"
+      (let [n (parse-long (q "page"))]
+        [200 (page (* 100 (dec n)) #(hash-map :project_id 7 :iid % :title "Export" :state "opened"))
+         {"X-Next-Page" (if (< n 10) (str (inc n)) "")}])
+      "/search.json"
+      [200 {:total_count 1000 :results (page (parse-long (q "offset")) #(hash-map :id %))}]
+      ;; Drop the odd issues, as Redmine does with hits outside the project.
+      "/issues.json"
+      [200 {:issues (for [id (map parse-long (str/split (q "issue_id") #",")) :when (even? id)]
+                      {:id id :subject "Export" :status {:name "New"}})}]
+      "/issue_statuses.json" [200 {:issue_statuses []}])))
+
+(deftest find-stops-paging-at-the-limit
+  (tu/with-isolated-config
+    (doseq [[config search-uri limit pages more]
+            [[{:adapter :jira :deployment :cloud} "/rest/api/3/search/jql" 20 1 80]
+             [{:adapter :jira :deployment :cloud} "/rest/api/3/search/jql" 100 2 100]
+             [{:adapter :jira :deployment :datacenter} "/rest/api/2/search" 20 1 80]
+             [{:adapter :jira :deployment :datacenter} "/rest/api/2/search" 100 2 100]
+             [{:adapter :gitlab} "/api/v4/issues" 20 1 80]
+             [{:adapter :gitlab} "/api/v4/issues" 100 2 100]
+             [{:adapter :redmine} "/search.json" 20 1 30]
+             [{:adapter :redmine} "/search.json" 60 2 40]]]
+      (testing (str config " --limit " limit)
+        (tu/with-fake-server [srv many-issues]
+          (let [root (workspace srv config)
+                find! #(apply run-cli "ticket" "find" "export" "--root" root "--limit" (str limit) %&)
+                r (find! "--json")
+                data (json/parse-string (:out r) true)]
+            (is (zero? (:exit r)) (:err r))
+            (is (= pages (count (filter #(= search-uri (:uri %)) @(:requests srv)))))
+            (is (= [limit more true] [(count (:tickets data)) (:more data) (:truncated data)]))
+            (is (= (str "at least " more " more") (last (str/split-lines (:out (find!))))))))))))
+
 (deftest find-jira-quotes-jql-and-reports-no-matches
   (tu/with-isolated-config
     (tu/with-fake-server

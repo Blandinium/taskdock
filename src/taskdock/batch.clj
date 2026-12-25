@@ -285,7 +285,9 @@
 (defn- test-outcome [summary]
   ;; Legacy replies without a marker confirm HEAD only. Never infer a pass
   ;; from prose, or treat a failed or malformed marker as a legacy reply.
-  (let [markers (re-seq #"(?i)\[tests\b" (or summary ""))]
+  ;; Prose may mention a [tests] heading: only a marker with a result counts, or any
+  ;; bracket that opens the summary, where the marker belongs.
+  (let [markers (re-seq #"(?i)^\[tests\b|\[tests\s*(?:[=:]|(?:passed|failed|not-run)\b)" (or summary ""))]
     (cond
       (str/blank? summary) :malformed
       (empty? markers) nil
@@ -381,7 +383,7 @@
   (let [id (items index)
         c (assoc ctx :by by :args [id])
         it (files/get-item! ws id)
-        finished? (and (:ready batch) (= :done (:state it)))
+        finished? (and (get-in batch [:ready :item-digest]) (= :done (:state it)))
         claimed (when-not finished? (acquire! ctx batch id))
         ;; A release and reclaim changes the claim UUID even for the same
         ;; session. Re-run the worker for any new claim or changed input.
@@ -409,12 +411,12 @@
 (defn- step! [{:keys [ws] :as ctx} {:keys [index items by ready] :as batch}]
   (let [{:keys [state] :as it} (files/get-item! ws (items index))
         ;; Older runners could checkpoint a failed test marker before a
-        ;; failed push. Treat that work as unverified on resume.
-        batch (if (and ready (#{:failed :malformed} (test-outcome (:summary ready))))
-                (dissoc batch :ready)
-                batch)]
+        ;; failed push. Treat that work as unverified on resume: without the digest the
+        ;; worker runs again. Keep the SHA, so work! recognises this run's own push.
+        unverified? (and ready (#{:failed :malformed} (test-outcome (:summary ready))))
+        batch (cond-> batch unverified? (update :ready dissoc :item-digest))]
     ;; A done item with a verified result may still need its push, see finish-item!.
-    (if (or (= :dropped state) (and (= :done state) (not (:ready batch))))
+    (if (or (= :dropped state) (and (= :done state) (not (get-in batch [:ready :item-digest]))))
       (let [skipped (skip! batch it)]
         (cmd/session-end (assoc ctx :by by :args []))
         skipped)

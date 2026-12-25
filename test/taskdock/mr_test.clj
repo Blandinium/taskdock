@@ -444,6 +444,17 @@
              (:code (first (diff/resolve-lines files [{:file "a.js" :line 2}]
                                                (partial http/visible-text c)))))))))
 
+(deftest mr-diff-shows-invisible-characters
+  (let [cp #(String. (Character/toChars %))
+        hidden (apply str (map cp [0x202e 0x2066 0x200b 0xfeff 0x2028 0xe0001]))
+        shown "\\u202e\\u2066\\u200b\\ufeff\\u2028\\u{e0001}"
+        path (str "caf\u00e9" hidden ".clj")
+        files [{:old-path path :new-path path :status :modified
+                :patch (str "@@ -1 +1 @@\n-old\n+\u00e9 \u65e5 " hidden "\n")}]
+        file (get-in (diff/result {} "abc" nil files false {}) [:files 0])]
+    (is (= (str "@@ -1 +1 @@\n-old\n+\u00e9 \u65e5 " shown "\n") (:patch file)))
+    (is (= (str "caf\u00e9" shown ".clj") (:new-path file)))))
+
 (deftest mr-diff-keeps-paths-on-one-line
   (let [path "dir/a\tb\r\n+fake\\n\u001b"
         shown "dir/a\\tb\\r\\n+fake\\\\n\\x1b"

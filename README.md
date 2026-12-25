@@ -314,8 +314,9 @@ exclude closed tickets. Quote several words to send them as one search term.
 
 Each tracker searches titles and descriptions. Jira and Redmine can also match notes. Jira does
 not index punctuation, so taskdock drops it: `"[export] fails"` finds tickets with both words.
-`--limit` controls how many tickets you see. The remaining count covers distinct results
-returned by the tracker. GitHub returns at most 1,000 results per term. If GitHub reports
+`--limit` controls how many tickets you see, followed by a count of the others. On Jira, GitLab
+and Redmine a search stops at the page that reaches the limit, so the count can read `at least
+80 more` (`"truncated": true` with `--json`). GitHub returns at most 1,000 results per term. If GitHub reports
 an incomplete search, `ticket find` exits 1. Retry or narrow the search before creating a ticket.
 
 ### Write to a ticket
@@ -337,7 +338,8 @@ With `--item`, taskdock rechecks the claim and permissions before each ticket wr
 Releasing and reclaiming the item ends the original authorization, even for the same session.
 If the tracker rejects a link after creation, taskdock stops, reports the new
 ticket ID and marks the creation as partial in `writes.log`. The log
-lists only links the tracker accepted. Use `ticket link` to retry the remaining links.
+lists the links the tracker accepted. A link whose request timed out or got a server error may
+exist, so the log lists it under `unconfirmed-links`: check the ticket first. Use `ticket link` to retry the remaining links.
 
 Here a Claude Code session works on T1. You granted it `ticket-update` and `ticket-note` for
 T1 when it asked its questions:
@@ -1532,7 +1534,7 @@ taskdock ticket find TEXT... [--project P] [--state open|all] [--limit N] [--jso
 
 | Flag | What it does |
 |---|---|
-| `--limit` | maximum tickets to display (default: 20), then a count of the rest |
+| `--limit` | maximum tickets to display (default: 20), then a count of the rest found |
 | `--project` | project or repository (default: ticket create's project, otherwise all accessible projects) |
 | `--state` | open or all (default: all, including closed tickets) |
 
@@ -2635,7 +2637,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   and line counts. Both views include GitLab file mode changes when reported by the host.
   `--file PATH` matches the exact path before taskdock escapes backslashes and control
   characters for display. A `WARNING` line means the host left out part of the diff or a
-  `--file` path matches no file in it. Control characters appear as escapes such as `\x1b`.
+  `--file` path matches no file in it. Control characters appear as escapes such as `\x1b`,
+  and so do invisible characters such as text direction overrides (`\u202e`).
   - `--since SHA` shows only the changes after that commit. It exits 1 if the commit is no
     longer in the branch, for example after a rebase.
   - `--since-review` starts from the head at your last review or note. GitLab does not record

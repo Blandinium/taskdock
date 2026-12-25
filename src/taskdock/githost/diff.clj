@@ -38,13 +38,13 @@
   ;; A filename must occupy one column, even when it contains a newline or
   ;; tab. Escape literal backslashes too so the displayed names stay distinct.
   (when path
-    (str/replace path #"[\\\p{Cntrl}\x80-\x9f\u2028\u2029]"
+    (str/replace path #"[\\\p{Cntrl}\p{Cf}\x80-\x9f\u2028\u2029]"
                  #(case %
                     "\\" "\\\\"
                     "\n" "\\n"
                     "\r" "\\r"
                     "\t" "\\t"
-                    (format (if (> (int (first %)) 255) "\\u%04x" "\\x%02x") (int (first %)))))))
+                    (http/escape-char %)))))
 
 (defn- file-data [c {:keys [old-path new-path old-mode new-mode patch additions deletions omitted] :as file}]
   (let [{:keys [old new cut] :as counts} (stats patch)
