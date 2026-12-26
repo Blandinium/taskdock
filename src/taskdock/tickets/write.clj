@@ -299,9 +299,10 @@
         fields (case op
                  ;; A nil assignee is an explicit `none`; without the key the server chooses.
                  :create [:title :project :type :labels :components :text :parent :priority
-                          :assignee-display :jira-assignee-id :jira-type-id
+                          ;; :text-format decides what Jira makes of the same text.
+                          :jira-description :assignee-display :jira-assignee-id :jira-type-id
                           :project-id :tracker-id :priority-id]
-                 :note [:text]
+                 :note [:text :jira-comment]
                  ;; Jira's texts are rendered from documents, and the rendering leaves things out,
                  ;; such as which file is embedded. So cover the text given and both documents.
                  :edit (cond-> []

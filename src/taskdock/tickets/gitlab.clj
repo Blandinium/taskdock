@@ -212,7 +212,8 @@
                (find-user! c (resolve-alias (:users cfg) target)))
         ids (if user [(:id user)] [])
         current (assignees issue)]
-    {:before (not-empty (str/join ", " (map :username current))) :after (:username user)
+    {:before (not-empty (str/join ", " (map :username current))) :before-id (mapv :id current)
+     :after (:username user) :assignee-id (:id user)
      :noop? (= ids (mapv :id current)) :body {:assignee_ids ids}}))
 
 (defn- lf

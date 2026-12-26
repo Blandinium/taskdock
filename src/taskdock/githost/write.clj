@@ -388,7 +388,7 @@
 (defn- hashed-change
   "The part of a plan that --draft-hash covers: the operation, the target, what is sent and,
   for an edit, the old values. Left out are the title, checks, approvals and readiness."
-  [env {:keys [op ref fields current comments] :as plan}]
+  [env {:keys [op ref fields people current comments] :as plan}]
   (cond-> (select-keys plan [:op :ref :repo :source :target :fields :thread :before :after :text
                              :event :note-only :as-thread :sha :method :squash
                              :delete-source-branch :no-checks
@@ -400,6 +400,9 @@
                                                :let [v (get current k)]]
                                            ;; Hosts list people in no fixed order.
                                            [k (if (#{:assignees :reviewers} k) (sort (username-set v)) v)])))
+    ;; A username can pass to another account, and GitLab takes ids.
+    (seq people) (assoc :people-ids (update-vals people #(mapv :id %))
+                        :before-people-ids (update-vals (select-keys (:people-ids current) (keys people)) sort))
     (seq comments) (assoc :comments (mapv #(select-keys % [:file :old-path :new-path :line :old-line :code :text])
                                           comments))))
 

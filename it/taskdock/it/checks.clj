@@ -59,10 +59,11 @@
 
 ;; ------------------------------------------------------------- recording
 
-;; Keys whose values name a person. Their values are replaced by stable placeholders, so a
-;; fixture still shows that two comments came from the same person.
+;; Keys that name a person, in a map that describes one (see person-parents). Their values are
+;; replaced by stable placeholders, so a fixture still shows that two comments came from the
+;; same person.
 (def person-keys #{:displayName :emailAddress :login :username :email :mail :firstname :lastname
-                   :name :avatarUrls :avatar_url :avatarUrl :accountId :self :html_url :web_url :url})
+                   :name :avatarUrls :avatar_url :avatarUrl :accountId :key :self :html_url :web_url :url})
 
 ;; Parent keys whose maps describe a person (Redmine `{:id :name}`, Jira `author` or project `lead`,
 ;; GitLab ...).
@@ -78,13 +79,16 @@
         fix-str (fn [s] (reduce (fn [acc sec] (str/replace acc sec "***"))
                                 (cond-> s host (str/replace host "example.com"))
                                 secrets))
+        ;; Any URL in a person's map can hold their id: Jira nests its avatar URLs by size, and
+        ;; GitHub has the login in followers_url and others.
+        scrub-urls (fn [x] (walk/postwalk #(if (and (string? %) (re-find #"(?i)^https?://" %)) (person %) %) x))
         scrub-person (fn [m] (into {} (map (fn [[k x]]
                                              [k (cond
-                                                  (not (string? x)) x
+                                                  (not (string? x)) (scrub-urls x)
                                                   (#{:mail :email :emailAddress} k) "alice@example.com"
                                                   (= :api_key k) "***"
                                                   (person-keys k) (person x)
-                                                  :else x)])
+                                                  :else (scrub-urls x))])
                                            m)))]
     (walk/postwalk
      (fn [x]

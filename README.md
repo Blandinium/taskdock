@@ -356,7 +356,7 @@ before it writes anything, when the operation, the ticket, a new value, a `--not
 the old value of a changed field is different. So a text file that was edited after your yes, or
 a description that someone changed on the server, needs a new draft and a new yes. The hash also
 covers what a draft shows only by name or not at all: the project that a short ref such as `#12`
-resolves to, account ids, the Jira transition, files embedded in a replaced description, the
+resolves to, account ids, the Jira transition, the formatting that Jira gets, files embedded in a replaced description, the
 labels a status change adds and removes, the target branch of a merge, and the diff that a line
 comment belongs to. The new draft can therefore look the same as the old one. The refusal does
 not print the new hash. Values that can change without changing the write, such as

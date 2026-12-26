@@ -390,7 +390,9 @@
   (assoc (->mr mr c) :title (str/replace-first (:title mr) draft-prefix "")
          :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)
          :assignees (assignees mr)
-         :reviewers (mapv :username (:reviewers mr))))
+         :reviewers (mapv :username (:reviewers mr))
+         :people-ids {:assignees (mapv :id (or (:assignees mr) (some-> (:assignee mr) vector)))
+                      :reviewers (mapv :id (:reviewers mr))}))
 
 (defn- lookup-user
   "Match a single exact GitLab username and keep the ID needed for writes."

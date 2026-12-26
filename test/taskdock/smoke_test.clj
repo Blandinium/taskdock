@@ -47,7 +47,10 @@
            (ck/scrub-response "/rest/api/3/issue/PROJ-123" {:key "PROJ-123" :summary "Fix it"} nil [])))))
 
 (deftest project-and-component-leads-are-scrubbed
-  (let [lead {:accountId "abc123" :displayName "Alice Liddell" :active true}
+  (let [lead {:accountId "abc123" :key "abc123" :displayName "Alice Liddell" :active true
+              :avatarUrls {:48x48 "https://avatar.example.org/abc123/48"
+                           :24x24 "https://avatar.example.org/abc123/24"}
+              :followers_url "https://api.example.org/users/abc123/followers"}
         project (ck/scrub-response "/rest/api/3/project/PROJ" {:key "PROJ" :lead lead} nil [])
         components (ck/scrub-response "/rest/api/3/project/PROJ/components"
                                       [{:id "1" :lead lead :assignee lead :realAssignee lead}] nil [])]

@@ -28,7 +28,8 @@
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   GitLab notes carry a :system boolean. A plain note has nil :resolved.
   Both lookups use the same error and missing maps as
-  :mr-info. `:mr-fields` reads editable fields for planning and verification.
+  :mr-info. `:mr-fields` reads editable fields for planning and verification,
+  on GitLab with the account ids of :assignees and :reviewers under :people-ids.
   `:lookup-user` takes a username and returns `{:username :id}` or nil if unknown.
   On GitLab, `(:viewer a)` returns the token owner's :id and :username for comparison
   with the :reviewers in the metadata of :mr-info.

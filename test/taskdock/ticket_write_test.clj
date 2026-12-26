@@ -1218,6 +1218,38 @@
             (is (= (hash "#42") (hash "alice/one#42")) "two spellings of one ticket")
             (check-stale srv one (ws "alice/two") ["note" "#42" "--text" "Note"] (fn []))))))))
 
+(deftest draft-hash-covers-gitlab-account-ids
+  (doseq [change [{:bob 9} {:alice 9}]]
+    (testing (pr-str change)
+      (tu/with-isolated-config
+        (let [ids (atom {:alice 1 :bob 2})
+              handler (fn [{:keys [uri]}]
+                        [200 (if (= uri "/api/v4/users")
+                               [{:id (:bob @ids) :username "bob"}]
+                               {:title "Example" :state "opened"
+                                :assignees [{:id (:alice @ids) :username "alice"}]})])]
+          (tu/with-fake-server [srv handler]
+            (let [root (tu/make-ws {:config {:tickets {:adapter :gitlab :base-url (:url srv)}}})]
+              (check-stale srv root root ["assign" "alice/project#42" "bob"]
+                           #(swap! ids merge change)))))))))
+
+(deftest draft-hash-covers-the-jira-text-format
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv #(jira-handler (atom {}) %)]
+      (let [ws #(tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv) :deployment :cloud
+                                                :text-format %}}})
+            text "See [the plan](https://example.com/plan)"]
+        (doseq [args [["create" "--project" "PROJ" "--type" "Task" "--title" "Example" "--text" text]
+                      ["note" "PROJ-1" "--text" text]]]
+          (testing (first args)
+            (let [cli #(apply tu/run-cli (concat ["--root" %1 "--by" "alice" "ticket"] %2))
+                  hash (tu/draft-hash (:out (cli (ws :plain) (cons "draft" args))))
+                  stale (cli (ws :markdown) (concat args ["--approved" "yes" "--draft-hash" hash]))]
+              (is (some? hash))
+              (is (= 3 (:exit stale)) (pr-str stale))
+              (is (str/includes? (:err stale) "the change differs from the draft"))
+              (is (not-any? jira-write? @(:requests srv))))))))))
+
 (deftest draft-hash-covers-every-label-a-status-change-removes
   (doseq [[adapter label] [[:gitlab identity] [:github #(hash-map :name %)]]]
     (testing (name adapter)

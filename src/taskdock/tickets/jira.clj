@@ -685,7 +685,7 @@
       (u/fail! u/exit-error (str "Jira cannot search for punctuation only: " s)))
     (str "text ~ " (jql-str words))))
 
-(defn- plan-create [cfg c {:keys [project type parent priority assignee links title components]
+(defn- plan-create [cfg c {:keys [project type parent priority assignee links title text components]
                            :as req}]
   (let [types (issue-types cfg c project)
         names (mapv :name types)
@@ -703,6 +703,7 @@
       (when (and user (str/blank? (str (jira-user-id cfg user))))
         (u/fail! u/exit-error (str "Jira user has no assignable id: " assignee)))
       (cond-> (assoc req :type (:name chosen) :jira-type-id (:id chosen)
+                     :jira-description (jira-text cfg text)
                      :duplicates (duplicates cfg c project title))
         parent (merge (plan-parent cfg c parent (boolean (:subtask chosen))))
         priority (assoc :priority (plan-priority cfg c priority))
@@ -781,12 +782,12 @@
       (empty? new) (assoc :noop? true :links planned
                           :after (str/join ", " (map #(str (:kind %) " " (:ref %)) planned))))))
 
-(defn- plan-write [cfg c {:keys [op ref target] :as req}]
+(defn- plan-write [cfg c {:keys [op ref target text] :as req}]
   (case op
     :note (let [ticket (get-one cfg c ref)]
             (when (:missing ticket)
               (u/fail! u/exit-error (str "Jira ticket not found: " ref)))
-            (assoc req :title (:title ticket)))
+            (assoc req :title (:title ticket) :jira-comment (jira-text cfg text)))
     :create (plan-create cfg c req)
     :edit (plan-edit cfg c req)
     :status (plan-status cfg c ref target)
@@ -800,7 +801,7 @@
                     #(http/json! c {:method :post :path (str (api cfg) "/issueLink")
                                     :body (link-body k %)})))
 
-(defn- apply-write [cfg c {:keys [op ref text project title labels components jira-type-id
+(defn- apply-write [cfg c {:keys [op ref project title labels components jira-type-id jira-comment
                                   jira-transition-id jira-resolution jira-assignee-id
                                   after-title jira-description parent jira-parent-field priority
                                   links jira-fields jira-update] :as plan}]
@@ -823,13 +824,13 @@
             {:ref ref})
     :note (let [comment (http/json! c {:method :post
                                        :path (str (api cfg) "/issue/" (http/enc ref) "/comment")
-                                       :body {:body (jira-text cfg text)}})]
+                                       :body {:body jira-comment}})]
             {:ref ref :comment-id (:id comment)})
     :create (let [issue (http/json! c {:method :post :path (str (api cfg) "/issue")
                                        :body {:fields (cond-> {:project {:key project}
                                                                :issuetype {:id jira-type-id}
                                                                :summary title
-                                                               :description (jira-text cfg text)}
+                                                               :description jira-description}
                                                         (seq labels) (assoc :labels labels)
                                                         (seq components)
                                                         (assoc :components (mapv #(hash-map :name %) components))

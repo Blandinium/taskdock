@@ -2794,6 +2794,22 @@
               (check-stale srv root root ["merge" ref "--sha" merge-head]
                            #(swap! state assoc :target "release")))))))))
 
+(deftest gitlab-edit-draft-hash-covers-account-ids
+  (doseq [[flag field] [["--assignee" :assignees] ["--reviewer" :reviewers]]
+          change [{:dana 9} {:carol 9}]]
+    (testing (str flag " " change)
+      (tu/with-isolated-config
+        (let [ids (atom {:carol 1 :dana 2})
+              handler (fn [{:keys [uri]}]
+                        [200 (if (= uri "/api/v4/users")
+                               [{:id (:dana @ids) :username "dana"}]
+                               {:title "Example" :web_url "https://example.com/group/project/-/merge_requests/12"
+                                field [{:id (:carol @ids) :username "carol"}]})])]
+          (tu/with-fake-server [srv handler]
+            (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :token-env "PATH" :base-url (:url srv)}}})]
+              (check-stale srv root root ["edit" "group/project!12" flag "dana"]
+                           #(swap! ids merge change)))))))))
+
 (deftest gitlab-line-comment-draft-hash-covers-the-diff
   (doseq [change [{:base "other-base"} {:old-path "older.clj"}]]
     (testing (pr-str change)
