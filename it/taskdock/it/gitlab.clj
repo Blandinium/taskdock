@@ -216,8 +216,9 @@
         responses (atom [])
         run! (fn [op & args]
                (let [{:keys [exit out err]}
-                     (apply run-cli "ticket" op "--root" root "--by" "gitlab-it"
-                            "--approved" "write to the disposable GitLab project" args)]
+                     (apply run-cli (ck/approved-args run-cli
+                                                      (concat ["ticket" op "--root" root "--by" "gitlab-it"] args)
+                                                      "write to the disposable GitLab project"))]
                  (expect! (zero? exit) err)
                  out))
         record! (fn [{:keys [method url body]}]
@@ -273,8 +274,14 @@
                      (apply run-cli "mr" command "--root" root "--by" "gitlab-it" args)]
                  (expect! (zero? exit) err)
                  out))
-        write! (fn [command & args]
-                 (apply run! command ref "--approved" "write to the disposable GitLab project" args))]
+        approved! (fn [command & args]
+                    (let [{:keys [exit out err]}
+                          (apply run-cli (ck/approved-args run-cli
+                                                           (concat ["mr" command "--root" root "--by" "gitlab-it"] args)
+                                                           "write to the disposable GitLab project"))]
+                      (expect! (zero? exit) err)
+                      out))
+        write! (fn [command & args] (apply approved! command ref args))]
     (try
       (spit tf token)
       (expect! (zero? (:exit (run-cli "init" root))) "could not initialize MR write workspace")
@@ -294,7 +301,7 @@
                                                              :content "Write check"}]}})
                             (expect! (str/includes? (apply run! "draft" "open" args) "write-check -> main")
                                      "draft did not resolve the default branch")
-                            (let [out (apply run! "open" "--approved" "disposable project" args)
+                            (let [out (apply approved! "open" args)
                                   opened (re-find #"grp/server!\d+" out)
                                   duplicate (apply run-cli "mr" "draft" "open" "--root" root
                                                    "--by" "gitlab-it" args)]
@@ -304,7 +311,7 @@
                               opened)))]
         (check! "mr edit title, description and draft status"
                 #(let [args [opened "--title" "Updated write check" "--text" "Updated details" "--ready"]]
-                   (apply run! "edit" "--approved" "disposable project" args)
+                   (apply approved! "edit" args)
                    (expect! (str/includes? (apply run! "edit" args) "Nothing to do")
                             "repeated edit did not become a no-op"))))
       (check! "mr note"

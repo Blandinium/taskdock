@@ -39,6 +39,17 @@
     (flush)
     v))
 
+(defn approved-args
+  "Args for a write with --approved and the hash of its draft, as after a yes. args start with
+  `ticket` or `mr` and the verb; run-cli makes the draft. A no-op draft has no hash."
+  [run-cli [group verb & more :as args] approval]
+  (let [;; The draft only reads: keep its responses out of the recorded fixtures.
+        {:keys [exit out err]} (binding [http/*recorder* nil]
+                                 (apply run-cli group "draft" verb more))
+        _ (when-not (zero? exit) (throw (ex-info (str "draft failed: " err) {})))
+        hash (second (re-find #"\nDraft hash: ([0-9a-f]+)" out))]
+    (concat args ["--approved" approval] (when hash ["--draft-hash" hash]))))
+
 (defn summary!
   "Print the totals; returns the exit code (0 only if nothing failed)."
   []

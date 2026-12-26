@@ -137,7 +137,7 @@
 (defn- run-ticket
   "Run `ticket WORDS... ARGS... OPTIONS...`; words is [\"draft\" op] for a draft, [op] for a write."
   [root words args & options]
-  (apply tu/run-cli (concat ["ticket"] words ["--by" "redmine-test" "--root" root] args options)))
+  (apply tu/run-approved (concat ["ticket"] words ["--by" "redmine-test" "--root" root] args options)))
 
 (deftest redmine-built-in-fields
   (tu/with-isolated-config

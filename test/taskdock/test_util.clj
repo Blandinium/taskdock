@@ -32,6 +32,35 @@
                 (reset! exit (cli/run (map str args)))))]
     {:exit @exit :out (str/trim out) :err (str/trim (str err))}))
 
+(def ^:private drafting?
+  "True while run-approved makes its draft, so fake servers do not record those requests. An
+  atom, not a binding: the server handles requests on its own threads."
+  (atom false))
+
+(defn draft-args
+  "The args of the `ticket draft` or `mr draft` command for a write's args."
+  [args]
+  (let [[before [group & more]] (split-with (complement #{"ticket" "mr"}) (map str args))
+        [head [_ _ & tail]] (split-with (complement #{"--approved"}) more)]
+    (concat before [group "draft"] head tail)))
+
+(defn draft-hash
+  "The hash in the output of a draft, as text or --json, or nil."
+  [out]
+  (second (re-find #"(?:\nDraft hash: |\"draft-hash\":\")([0-9a-f]{12})" out)))
+
+(defn run-approved
+  "Run a write the way an agent does after a yes: when args have --approved but no --draft-hash,
+  make the draft first and pass its hash. Any other command runs as it is. When there is no
+  draft to approve, the write runs without a hash, so a test sees its own error."
+  [& args]
+  (let [args (map str args)
+        hash (when (and (some #{"--approved"} args) (not-any? #{"--draft-hash" "approve"} args))
+               (reset! drafting? true)
+               (try (draft-hash (:out (apply run-cli (draft-args args))))
+                    (finally (reset! drafting? false))))]
+    (apply run-cli (concat args (when hash ["--draft-hash" hash])))))
+
 (defn make-ws
   "A workspace in a temp folder. opts: :prefix, :config (merged into config.edn),
   :name (register it under this name in the user config)."
@@ -112,7 +141,7 @@
                      r {:method (:request-method req) :uri (:uri req) :query (:query-string req)
                         :headers (:headers req) :body body
                         :json (try (json/parse-string body true) (catch Exception _ nil))}]
-                 (swap! requests conj r)
+                 (when-not @drafting? (swap! requests conj r))
                  (let [resp (handler r)]
                    (if (vector? resp)
                      (let [[status b headers] resp]

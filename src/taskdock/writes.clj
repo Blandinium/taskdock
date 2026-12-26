@@ -1,8 +1,9 @@
 (ns taskdock.writes
-  "Shared text input, item grants, gate checks and audit for remote writes."
+  "Shared text input, item grants, gate checks, draft hashes and audit for remote writes."
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.string :as str]
+            [clojure.walk :as walk]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.gates :as gates]
@@ -13,7 +14,8 @@
   (:import [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
-           [java.nio.file StandardOpenOption]))
+           [java.nio.file StandardOpenOption]
+           [java.security MessageDigest]))
 
 (defn text-input!
   "Read inline text, a UTF-8 file or stdin, requiring exactly one source."
@@ -88,6 +90,35 @@
     (when (seq missing)
       (u/fail! u/exit-error
                (str "missing or forbidden gates: " (str/join ", " (map (comp name :gate) missing)))))))
+
+(defn draft-hash
+  "A short hash of a planned write, shown with the draft and given back as --draft-hash.
+  server is the base URL of the ticket system or git host: the same ref elsewhere is another
+  target. changes holds only what the write sends or replaces. A value that can change without
+  changing the write, such as a check result, would make a good approval fail."
+  [server changes]
+  (let [;; Map order depends on how a plan was built, so sort the keys.
+        sorted (walk/postwalk #(if (map? %) (into (sorted-map) %) %) changes)
+        bytes (.digest (MessageDigest/getInstance "SHA-256")
+                       (.getBytes (json/generate-string [server sorted]) StandardCharsets/UTF_8))]
+    ;; 12 hex digits: short enough to copy, and a chance match is out of the question.
+    (subs (apply str (map #(format "%02x" %) bytes)) 0 12)))
+
+(defn require-draft!
+  "Refuse a write that is not the one the user saw. planned is the hash of the write as planned
+  now, nil when there is nothing to do; given is --draft-hash. A gate that relies on --approved
+  needs the hash, because that yes was for one draft. Item grants cover any change, so there
+  the hash is optional, but it is checked when given."
+  [checks planned given]
+  (require-gates! checks)
+  (cond
+    ;; Do not print the planned hash: an agent could copy it without showing the new draft.
+    (and given (not= planned (str/lower-case given)))
+    (u/fail! u/exit-conflict (str "the change differs from the draft with this --draft-hash; nothing was written. "
+                                  "Run the draft again and show it to the user"))
+    (and (nil? given) (some #(= :approval (:basis %)) checks))
+    (u/fail! u/exit-error (str "--approved needs --draft-hash with the hash from the draft that the user approved. "
+                               "If you do not have it, run the draft again and show it to the user"))))
 
 (defn- still-authorized?
   "Whether each gate still has the basis it was planned with. An approval covers its own

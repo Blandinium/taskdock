@@ -5,7 +5,8 @@
   `ticket <verb>` writes. They are separate commands, not one command with a flag, because
   permission rules (Claude Code's, among others) match the start of a command: a rule can allow
   `taskdock ticket draft` and ask before `taskdock ticket`. The write still checks the gates
-  (grants on --item, or --approved) before it changes anything."
+  (grants on --item, or --approved) before it changes anything. The draft prints a hash of the
+  planned change. The write plans again and refuses when --draft-hash names another change."
   (:require [clojure.string :as str]
             [taskdock.commands :as cmd]
             [taskdock.lookups :as lookups]
@@ -287,7 +288,33 @@
                                   duplicates))))
        "\nDescription:\n" text))
 
-(defn- draft [plans checks]
+(defn- hashed-change
+  "The part of a plan that --draft-hash covers: the operation, the target, what is sent and,
+  for a change, the old values. Left out are warnings, duplicates, defaults that the server
+  applies, and the titles of the ticket and its links."
+  [{:keys [op] :as plan}]
+  (let [fields (case op
+                 ;; A nil assignee is an explicit `none`; without the key the server chooses.
+                 :create [:title :project :type :labels :components :text :parent :priority
+                          :assignee-display :jira-assignee-id]
+                 :note [:text]
+                 ;; Jira's :after-text is rendered from what is sent, so cover the text given too.
+                 :edit (cond-> []
+                         (contains? plan :after-title) (into [:before-title :after-title])
+                         (contains? plan :after-text) (into [:before-text :after-text :text]))
+                 :link []
+                 ;; Two users can share a display name, so the assignee's id counts as well.
+                 [:field :before :after :jira-resolution :jira-assignee-id :assignee-id])]
+    (cond-> (select-keys plan (into [:op :ref] fields))
+      (seq (:links plan)) (assoc :links (mapv #(select-keys % [:kind :ref]) (:links plan)))
+      (seq (:custom-fields plan))
+      (assoc :custom-fields
+             (mapv (fn [{:keys [id before value]}]
+                     ;; Redmine can return the values of a multiselect in any order.
+                     {:id id :before (if (sequential? before) (sort before) before) :value value})
+                   (:custom-fields plan))))))
+
+(defn- draft [plans checks draft-hash]
   (let [[plan follow-up] plans
         {:keys [op ref title before after text noop? field links]} plan
         target (str ref " — " title)
@@ -320,8 +347,9 @@
                                                   (cond forbidden "forbidden"
                                                         granted "granted"
                                                         :else "not granted")))
-                                           checks)))))
-     :data {:draft (not noop?) :no-op (boolean noop?) :changes
+                                           checks))))
+                (when draft-hash (str "\nDraft hash: " draft-hash)))
+     :data {:draft (not noop?) :no-op (boolean noop?) :draft-hash draft-hash :changes
             (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display :assignee-default
@@ -387,10 +415,16 @@
         follow-up (when (and (not (:noop? plan)) (contains? opts :note))
                     ((:plan-write adapter) {:op :note :ref (:ref req) :text (cmd/opt! ctx :note)}))
         plans (cond-> [plan] follow-up (conj follow-up))
-        checks (gate-checks ws adapter it plans approved)]
+        checks (gate-checks ws adapter it plans approved)
+        draft-hash (when-not (:noop? plan)
+                     (writes/draft-hash (:base-url tcfg) (mapv hashed-change plans)))]
+    ;; Also when there is nothing to do any more: a --note would be dropped without a word.
+    (when (= :write mode)
+      (writes/require-draft! checks draft-hash
+                             (when (contains? opts :draft-hash) (cmd/opt! ctx :draft-hash))))
     (if (and (= :write mode) (not (:noop? plan)))
       (apply-ticket! {:ws ws :by by :item it :approved approved :adapter adapter} checks plans)
-      (draft plans checks))))
+      (draft plans checks draft-hash))))
 
 (defn create "Create a ticket, optionally linking it to the current item." [ctx]
   (run-write ctx :create :write))

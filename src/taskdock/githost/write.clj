@@ -385,10 +385,23 @@
        (when-let [names (:assignees fields)] (str "\nAssignees: " (str/join ", " names)))
        (when-let [names (:reviewers fields)] (str "\nReviewers: " (str/join ", " names)))))
 
+(defn- hashed-change
+  "The part of a plan that --draft-hash covers: the operation, the target, what is sent and,
+  for an edit, the old values. Left out are the title, checks, approvals and readiness."
+  [{:keys [op fields current comments] :as plan}]
+  (cond-> (select-keys plan [:op :ref :repo :source :target :fields :thread :before :after :text
+                             :event :note-only :as-thread :sha :method :squash
+                             :delete-source-branch :no-checks])
+    (= :edit op) (assoc :before (into {} (for [k (keys fields)
+                                               :let [v (get current k)]]
+                                           ;; Hosts list people in no fixed order.
+                                           [k (if (#{:assignees :reviewers} k) (sort (username-set v)) v)])))
+    (seq comments) (assoc :comments (mapv #(select-keys % [:file :line :old-line :code :text]) comments))))
+
 (defn- draft
-  "Show the intended change and gate status, or report a no-op."
+  "Show the intended change, gate status and draft hash, or report a no-op."
   [{:keys [op ref title thread before after text noop? event note-only unapprove threads already-approved as-thread
-           comments sha] :as plan} checks]
+           comments sha] :as plan} checks draft-hash]
   (let [{:keys [gate granted forbidden]} (first checks)]
     {:text (if noop?
              (case op
@@ -430,10 +443,13 @@
                                            "\n  | " (:code comment) "\n" (:text comment))))))
                   "\nGates:\n" (name gate) ": "
                   (cond forbidden "forbidden" granted "granted" :else "not granted")
+                  (when draft-hash (str "\nDraft hash: " draft-hash))
                   (when (seq comments) (str "\nTo post, use --sha " sha))))
-     :data {:draft (not noop?) :no-op (boolean noop?)
-            :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch :diff-refs
-                              :host-deletes-branch?)] :gates checks}}))
+     :data (cond-> {:draft (not noop?) :no-op (boolean noop?)
+                    :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch :diff-refs
+                                      :host-deletes-branch?)] :gates checks}
+             ;; An approval has no hash: only the user runs it, with --sha.
+             (not= :approve op) (assoc :draft-hash draft-hash))}))
 
 (defn- matching-note?
   "Match the server-issued ID and text after host normalization."
@@ -695,9 +711,14 @@
         short (when-not (or approved (= :open op)) (resolve-short-ref! env it plan required))
         check-gates (fn [ws it]
                       (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan short)) required approved))
-        checks (check-gates ws it)]
+        checks (check-gates ws it)
+        draft-hash (when-not (or approval? (:noop? plan))
+                     (writes/draft-hash (:base-url hcfg) [(hashed-change plan)]))]
+    (when (and apply? (not approval?))
+      (writes/require-draft! checks draft-hash
+                             (when (contains? opts :draft-hash) (cmd/opt! ctx :draft-hash))))
     (if (or (not apply?) (:noop? plan))
-      (draft plan checks)
+      (draft plan checks draft-hash)
       (let [human [{:gate :approve-mr :basis :human :granted true}]
             result (if approval?
                      ;; require-human! already decided this; gates do not apply to a person.

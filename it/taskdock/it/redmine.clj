@@ -156,8 +156,9 @@
         responses (atom [])
         run! (fn [op & args]
                (let [{:keys [exit out err]}
-                     (apply run-cli "ticket" op "--root" root "--by" "redmine-it"
-                            "--approved" "write to the disposable Redmine project" args)]
+                     (apply run-cli (ck/approved-args run-cli
+                                                      (concat ["ticket" op "--root" root "--by" "redmine-it"] args)
+                                                      "write to the disposable Redmine project"))]
                  (expect! (zero? exit) err)
                  out))
         record! (fn [{:keys [method url body]}]

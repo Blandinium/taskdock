@@ -348,7 +348,17 @@ passed, in one of two ways:
 
 - `--item ID` names the item the session works on, the item names the ticket, and you granted
   the gate for that item (see [Grants](#grants)); or
-- `--approved "..."` carries your yes, in your words.
+- `--approved "..."` carries your yes, in your words. It also needs `--draft-hash HASH`, the
+  hash below the gates of the draft you said yes to.
+
+The hash ties the write to that draft. The write plans the change again and refuses with exit 3,
+before it writes anything, when the operation, the ticket, a new value, a `--note` comment or
+the old value of a changed field is different. So a text file that was edited after your yes, or
+a description that someone changed on the server, needs a new draft and a new yes. The refusal
+does not print the new hash. Values that can change without changing the write, such as
+warnings or the list of duplicates, do not count. When grants cover every gate, the hash is
+optional, but it is checked if given.
+A draft with nothing to do has no hash. With `--json` the draft has it as `draft-hash`.
 
 On Jira and Redmine, `ticket create --link` checks both `ticket-create` and `ticket-update`
 before creating the ticket. For an item's `ticket-update` grant to cover the links, the
@@ -391,6 +401,7 @@ Seen while fixing T1. Exporting an empty file drops the header row.
 Related: PROJ-123
 Gates:
 ticket-create: not granted
+Draft hash: 3f9c1a7be204
 ```
 
 A new ticket is seen by the whole team, so `ticket-create` cannot be granted ahead. The session
@@ -400,7 +411,7 @@ shows you the draft and asks. Without your yes, the write refuses:
 $ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744
 taskdock: missing or forbidden gates: ticket-create
 $ taskdock ticket create ... --item T1 --by claude-20261210-1608-a744 \
-    --approved "yes, create the export ticket"
+    --draft-hash 3f9c1a7be204 --approved "yes, create the export ticket"
 PROJ-126 https://example.atlassian.net/browse/PROJ-126
 ~/todo/in-progress/T1.md
 ```
@@ -415,6 +426,7 @@ PROJ-123 — Login times out after 30 s
 Status: In Progress -> In Review
 Gates:
 ticket-update: granted
+Draft hash: b07d52e8c316
 $ taskdock ticket status PROJ-123 "In Review" --item T1 --by claude-20261210-1608-a744
 PROJ-123 status: In Review
 ```
@@ -433,6 +445,7 @@ Ready for review: the fix is in server!2701.
 Gates:
 ticket-update: granted
 ticket-note: granted
+Draft hash: 6a41f0d9927c
 $ taskdock ticket assign PROJ-123 bob --note "Ready for review: the fix is in server!2701." \
     --item T1 --by claude-20261210-1608-a744
 PROJ-123 assignee: Bob Smith
@@ -448,6 +461,7 @@ Comment:
 Fixed: the session timeout now comes from config.
 Gates:
 ticket-note: granted
+Draft hash: e85b3c61d0fa
 $ taskdock ticket note PROJ-123 --text "Fixed: the session timeout now comes from config." \
     --item T1 --by claude-20261210-1608-a744
 Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=201#comment-201
@@ -822,7 +836,7 @@ Global flags work with every command, before, inside or after it:
 | 0 | ok (also: a draft was shown) |
 | 1 | usage or other error |
 | 2 | not available (held, nothing ready, timeout, no cache with -q) |
-| 3 | state conflict (another session took the item, or another --by claimed it) |
+| 3 | state conflict (another session took the item, another --by claimed it, or the change differs from the approved draft) |
 | 4 | needs a manual fix |
 
 ### Items: lifecycle
@@ -1421,7 +1435,7 @@ taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--it
 Open a merge request; checks the gates first.
 
 ```text
-taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--assignee USER]... [--reviewer USER]... [--item ID] [--approved WORDS]
+taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft] [--assignee USER]... [--reviewer USER]... [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1429,6 +1443,7 @@ taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T 
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee usernames, comma list; repeatable |
 | `--draft` | open as a draft |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--repo` | project path, GitLab alias or GitHub owner/repo |
 | `--reviewer` | reviewer usernames, comma list; repeatable. GitLab Community Edition keeps only one reviewer |
@@ -1443,7 +1458,7 @@ taskdock mr open --repo R --source BRANCH [--target BRANCH] --title T [--text T 
 Edit a merge request; checks the gates first.
 
 ```text
-taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--assignee USER]... [--reviewer USER]... [--item ID] [--approved WORDS]
+taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] [--assignee USER]... [--reviewer USER]... [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1451,6 +1466,7 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee usernames, comma list; repeatable |
 | `--draft` | mark as draft |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--ready` | mark as ready for review |
 | `--reviewer` | reviewer usernames, comma list; repeatable. GitLab Community Edition keeps only one reviewer |
@@ -1463,12 +1479,13 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 Post a merge request comment; checks the gates first.
 
 ```text
-taskdock mr note REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) --sha SHA] [--item ID] [--approved WORDS]
+taskdock mr note REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) --sha SHA] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--file` | file path in the diff |
 | `--item` | item for grants and audit |
 | `--line` | line number on the new side |
@@ -1483,12 +1500,13 @@ taskdock mr note REF (--text T | --text-file F) [--thread | --file PATH (--line 
 Reply to a review thread or a general GitLab comment; checks the gates first.
 
 ```text
-taskdock mr reply REF THREAD (--text T | --text-file F) [--item ID] [--approved WORDS]
+taskdock mr reply REF THREAD (--text T | --text-file F) [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -1498,12 +1516,13 @@ taskdock mr reply REF THREAD (--text T | --text-file F) [--item ID] [--approved 
 Resolve or reopen a merge request thread; checks the gates first.
 
 ```text
-taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--approved WORDS]
+taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--unresolve` | reopen the thread |
 
@@ -1512,7 +1531,7 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--approved WORDS]
 Submit a merge request review; overall text is required except for GitLab reviews with line comments; checks the gates first.
 
 ```text
-taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA] [--item ID] [--approved WORDS]
+taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1520,6 +1539,7 @@ taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F
 | `--approved` | the user's approval in their words |
 | `--comment` | submit a comment (default with --comments-file, otherwise choose --comment or --request-changes) |
 | `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--request-changes` | request changes (on GitLab the token owner must be a reviewer) |
 | `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to post a review with line comments |
@@ -1532,13 +1552,14 @@ taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F
 Merge an open, approved, conflict-free merge request with passing checks (or --no-checks if none exist); checks the gates first.
 
 ```text
-taskdock mr merge REF --sha SHA [--no-checks] [--squash] [--delete-source-branch] [--item ID] [--approved WORDS]
+taskdock mr merge REF --sha SHA [--no-checks] [--squash] [--delete-source-branch] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
 | `--delete-source-branch` | delete the source branch after merging |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--no-checks` | allow merging only when the host confirms no pipeline or checks for the head |
 | `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to merge |
@@ -1725,7 +1746,7 @@ taskdock ticket draft link REF TYPE:REF [--item ID]
 Create a ticket; checks the gates first.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID] [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1734,6 +1755,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
 | `--component` | components, comma list; repeatable (Jira) |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item for grants and audit |
 | `--label` | labels, comma list; repeatable |
@@ -1752,12 +1774,13 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 Post a ticket comment; checks the gates first.
 
 ```text
-taskdock ticket note REF (--text T | --text-file F) [--item ID] [--approved WORDS]
+taskdock ticket note REF (--text T | --text-file F) [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -1767,12 +1790,13 @@ taskdock ticket note REF (--text T | --text-file F) [--item ID] [--approved WORD
 Replace a ticket's title or description; checks the gates first.
 
 ```text
-taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--approved WORDS]
+taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--text` | the new description, in full |
 | `--text-file` | file with the new description, or - for stdin |
@@ -1783,12 +1807,13 @@ taskdock ticket edit REF [--title T] [--text T | --text-file F] [--item ID] [--a
 Change a ticket's status; checks the gates first.
 
 ```text
-taskdock ticket status REF STATUS [--field NAME=VALUE]... [--note T] [--item ID] [--approved WORDS]
+taskdock ticket status REF STATUS [--field NAME=VALUE]... [--note T] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |
@@ -1798,12 +1823,13 @@ taskdock ticket status REF STATUS [--field NAME=VALUE]... [--note T] [--item ID]
 Change a ticket's assignee; checks the gates first.
 
 ```text
-taskdock ticket assign REF USER [--note T] [--item ID] [--approved WORDS]
+taskdock ticket assign REF USER [--note T] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--note` | comment to post after the change |
 
@@ -1812,12 +1838,13 @@ taskdock ticket assign REF USER [--note T] [--item ID] [--approved WORDS]
 Change parent, priority or fix-versions on Jira or Redmine. Redmine takes one target version and also supports custom fields by name or ID. On Jira, labels, fix-versions and component take +x,-y (start with + or put -- before a first -y); checks the gates first.
 
 ```text
-taskdock ticket set REF FIELD VALUE [--field NAME=VALUE]... [--item ID] [--approved WORDS]
+taskdock ticket set REF FIELD VALUE [--field NAME=VALUE]... [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--field` | additional custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item for grants and audit |
 
@@ -1826,12 +1853,13 @@ taskdock ticket set REF FIELD VALUE [--field NAME=VALUE]... [--item ID] [--appro
 Add a typed link between two tickets: blocks:REF, blocked-by:REF or relates:REF (Jira and Redmine; unavailable on GitHub and GitLab); changes no item; checks the gates first.
 
 ```text
-taskdock ticket link REF TYPE:REF [--item ID] [--approved WORDS]
+taskdock ticket link REF TYPE:REF [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 
 ### Resources and locks
@@ -2778,7 +2806,7 @@ a second reviewer. `mr edit` reads the list back and names any missing reviewers
 
 `mr edit` sends only changed fields. Use `--draft` or `--ready` to change review status
 and `--text ""` to clear the description. If the requested values are already set,
-the command exits 0 without writing. Both commands need the `open-mr` gate to write. Pass the user's approval with `--approved WORDS` or use a grant on a claimed item
+the command exits 0 without writing. Both commands need the `open-mr` gate to write. Pass the user's approval with `--approved WORDS` and the hash of the draft with `--draft-hash HASH`, or use a grant on a claimed item
 with `--item ID` when the workspace makes that gate grantable. For edits, the item must name
 the merge request. Taskdock reads back changed fields; a mismatch exits 4. For example,
 GitHub can silently drop an assignee who cannot be assigned in that repository. Check
@@ -2807,7 +2835,10 @@ taskdock mr note 'group/project!12' --text-file comment.md --item T12
 
 Each `mr draft VERB` reads live state and shows the proposed change and its gate. `mr VERB`
 makes the change and needs the `mr-comment` gate. Pass the user's approval with
-`--approved WORDS`. If the workspace includes `:mr-comment` in `:gates :grantable`, you can
+`--approved WORDS`, together with `--draft-hash HASH` from the draft they approved. Every
+merge request write except `mr approve` checks the hash the way ticket writes do (see
+[Write to a ticket](#write-to-a-ticket)); a new head changes the hash of a merge or of line
+comments. If the workspace includes `:mr-comment` in `:gates :grantable`, you can
 pass `--item ID` to use a grant on an item claimed by your session that names the MR.
 Use an explicit pull request ref such as `owner/repo/pull/12` in the item for GitHub.
 Applied writes are logged in `writes.log`, then verified against the host. A read-back mismatch
@@ -2865,7 +2896,7 @@ beside the current head SHA even when you approved an earlier commit.
 
 ```sh
 taskdock mr draft merge 'group/project!12' --squash --delete-source-branch
-taskdock mr merge 'group/project!12' --sha REVIEWED_SHA --squash --delete-source-branch --approved "Merge after CI passes"
+taskdock mr merge 'group/project!12' --sha REVIEWED_SHA --squash --delete-source-branch --draft-hash HASH --approved "Merge after CI passes"
 ```
 
 Both commands check live state. The MR must be open, ready for review, conflict-free,

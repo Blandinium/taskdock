@@ -67,7 +67,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `githost.review` | who needs to act on a merge request, for `mrs`: activity since the last note or review (pure) |
 | `githost.diff` | unified diffs: the output of `mr diff`, and line coordinates for line comments |
 | `githost.{gitlab,github}` | merge-request adapters: reads and writes |
-| `writes` | shared by ticket and MR writes: text input, item grants, gate checks, audit |
+| `writes` | shared by ticket and MR writes: text input, item grants, gate checks, the hash that ties a write to its draft, audit |
 | `http` | JSON requests, tokens, 429 retries, the parallel pool; job logs (redirects handled without forwarding auth, `clean-log`); secrets scrubbed from errors |
 | `lookups` | live ticket and MR state for items, ticket-to-MR search cache, canonical refs, `-q` |
 | `views` | `refs`, `tickets`, `mrs`, MR states in `status` |

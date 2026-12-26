@@ -42,7 +42,7 @@
                        (= op :assign) (assoc :assignee after))))})
 
 (defn- td [root & args]
-  (apply tu/run-cli (concat args ["--root" root "--by" "alice-1"])))
+  (apply tu/run-approved (concat args ["--root" root "--by" "alice-1"])))
 
 (defn- ticket
   "Run `ticket OP ARGS` (the write) when args hold the marker :write, and `ticket draft OP ARGS`
@@ -128,7 +128,7 @@
     (let [root (tu/make-ws {:config (assoc cfg :user {:by "alice"})})
           events (atom [])
           by "claude-0b9d2f4e-1111-4222-8333-444455556666"
-          cli #(apply tu/run-cli "--root" root "--by" %&)
+          cli #(apply tu/run-approved "--root" root "--by" %&)
           create ["create" "--title" "Example" "--text" "Description"]
           sessions #(json/parse-string (:out (cli by "session" "list" "--json")) true)]
       (with-redefs [tickets/adapter (constantly (stub events {}))]

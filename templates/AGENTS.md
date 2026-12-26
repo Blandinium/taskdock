@@ -162,6 +162,13 @@ VERB ...` prints the draft and writes nothing: show it to the user. Then `taskdo
 is granted for the item (`--item ITEM`; the grant covers only tickets the item names) or with
 the user's yes for this write, in their words: `--approved "..."`.
 
+The draft shows a `Draft hash:` line below its gates. With `--approved`, pass the hash of the draft the user
+said yes to: `--draft-hash HASH`. The write plans the change again and exits 3 without writing
+when it differs, for example because the text file or the ticket changed since. Then run the
+draft again, show it to the user and ask again: the earlier yes does not cover the new draft, so
+never take a hash from a draft the user has not seen. When grants cover every gate the hash is
+optional, but it is checked if you give it.
+
 ```sh
 taskdock ticket draft create --title T --text-file F --item ITEM   # unrelated bug, or work split off
 taskdock ticket draft assign REF USER --note "..." --item ITEM     # hand the rest on, or ask for review
@@ -171,6 +178,7 @@ taskdock ticket draft edit REF --text-file F --item ITEM           # the descrip
 taskdock ticket draft set REF priority High --item ITEM
 taskdock ticket draft link REF blocked-by:OTHER --item ITEM        # also blocks:REF, relates:REF
 taskdock ticket note REF --text-file F --item ITEM                 # the write, same arguments
+taskdock ticket create --title T --text-file F --item ITEM --draft-hash HASH --approved "..."   # after a yes
 ```
 
 Before `ticket create`, run `taskdock ticket find TEXT...` to check for existing tickets.
@@ -219,10 +227,10 @@ To wait for CI, run `taskdock mr wait REF [--timeout D]` the way you run `start 
 on timeout. "No checks yet" counts as pending. Use it in place of `gh pr checks --watch`,
 `glab ci status` or a loop of your own. The `mr` writes work like the ticket writes:
 `taskdock mr draft VERB ...` reads the live merge request and prints the draft and its gate;
-`taskdock mr VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
-requests the item names (`link` them first; in text you write by hand, use full GitLab refs
-like `group/widget!123` or configured aliases); `mr open --item` records the new one in
-`Related` and `Produced MRs`. If it warns that it used only `Related`, record every MR the item
+`taskdock mr VERB ...` writes, under the same rules, `--draft-hash` included: a grant
+(`--item ITEM`) covers only merge requests the item names (`link` them first; in text you write
+by hand, use full GitLab refs like `group/widget!123` or configured aliases); `mr open --item`
+records the new one in `Related` and `Produced MRs`. If it warns that it used only `Related`, record every MR the item
 produced with `link ITEM --produced-mr REF,REF`. Use the same command for an existing MR the
 item produced. Once recorded, only produced MRs count in the `mrs` completion summary.
 
@@ -355,7 +363,7 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
 taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE:REF
-taskdock ticket VERB ... (same arguments as the draft) [--approved W]
+taskdock ticket VERB ... (same arguments as the draft) [--draft-hash HASH] [--approved W]   # --approved needs the hash
 taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
 taskdock mr show REF    taskdock mr show --brief REF...
 taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
@@ -366,7 +374,7 @@ taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
 taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
 taskdock mr draft review REF (--comment | --request-changes) [--text-file F] [--comments-file F]
-taskdock mr VERB ... [--sha REVIEWED_SHA] [--approved W]   # --sha for line comments and merge (never mr approve)
+taskdock mr VERB ... [--sha REVIEWED_SHA] [--draft-hash HASH] [--approved W]   # --sha for line comments and merge (never mr approve)
 taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--reviewing] [--all-workspaces]
 taskdock status [--all-workspaces]    taskdock list    taskdock next [-n N]
 taskdock lock take NAMES --item ID --why T [--wait [--timeout D]]    taskdock lock release NAMES

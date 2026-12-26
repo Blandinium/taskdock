@@ -64,6 +64,9 @@
   {:item (s "item for grants and audit")
    :approved (s "the user's approval in their words")})
 
+(def draft-hash-spec
+  {:draft-hash (s "hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs")})
+
 (def ticket-text-spec {:text (s "full text") :text-file (s "file with the full text, or - for stdin")})
 
 (defn- agent-spawn
@@ -88,8 +91,8 @@
 
 ;; The seven ticket writes. Each verb makes two commands: `ticket draft VERB` shows the draft
 ;; and never writes; `ticket VERB` writes. Both take the same arguments, so they share :args,
-;; :spec and the plan; only the write adds --approved. See taskdock.tickets.write for why a
-;; draft has its own command rather than a flag.
+;; :spec and the plan; only the write adds --approved and --draft-hash. See
+;; taskdock.tickets.write for why a draft has its own command rather than a flag.
 (def ^:private ticket-verbs
   [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
@@ -141,9 +144,9 @@
       :spec (merge spec ticket-draft-spec)})
    (for [{:keys [verb args write write-desc spec max-args]} ticket-verbs]
      {:cmd ["ticket" verb] :max-args max-args :group "Ticket writes"
-      :usage (str "ticket " verb " " args " [--item ID] [--approved WORDS]")
+      :usage (str "ticket " verb " " args " [--item ID] [--draft-hash HASH] [--approved WORDS]")
       :desc (str write-desc "; checks the gates first") :run write
-      :spec (merge spec ticket-write-spec)})))
+      :spec (merge spec ticket-write-spec draft-hash-spec)})))
 
 (def ^:private mr-people-spec
   {:assignee (many "assignee usernames, comma list; repeatable")
@@ -211,10 +214,12 @@
       :spec (merge spec ticket-draft-spec)})
    (for [{:keys [verb args write-args what spec max-args]} mr-verbs]
      {:cmd ["mr" verb] :max-args max-args :group "Merge request writes"
-      :usage (str "mr " verb " " (or write-args args) " [--item ID] [--approved WORDS]")
+      :usage (str "mr " verb " " (or write-args args) " [--item ID]"
+                  (when-not (= "approve" verb) " [--draft-hash HASH]") " [--approved WORDS]")
       :desc (str what "; checks the gates first")
       :run (partial mr-write/run-write (keyword verb) :write)
-      :spec (merge spec ticket-write-spec)})))
+      ;; Only the user runs approve, and its --sha already pins what they reviewed.
+      :spec (merge spec ticket-write-spec (when-not (= "approve" verb) draft-hash-spec))})))
 
 ;; Every command, in help order. :cmd is the words that name it (one to three), :group its help
 ;; heading, :run the function that takes the ctx, :spec its own flags. :no-ws means it runs
@@ -460,7 +465,7 @@
   [[u/exit-ok "ok (also: a draft was shown)"]
    [u/exit-error "usage or other error"]
    [u/exit-unavailable "not available (held, nothing ready, timeout, no cache with -q)"]
-   [u/exit-conflict "state conflict (another session took the item, or another --by claimed it)"]
+   [u/exit-conflict "state conflict (another session took the item, another --by claimed it, or the change differs from the approved draft)"]
    [u/exit-manual "needs a manual fix"]])
 
 (defn- wrap

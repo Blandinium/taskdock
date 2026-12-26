@@ -9,7 +9,7 @@
             [taskdock.test-util :as tu]))
 
 (defn- td [root & args]
-  (apply tu/run-cli (concat args ["--root" root "--by" "alice-1"])))
+  (apply tu/run-approved (concat args ["--root" root "--by" "alice-1"])))
 
 (defn- ticket
   "`ticket ARGS` (the write) when args hold the marker :write, else `ticket draft ARGS`. The

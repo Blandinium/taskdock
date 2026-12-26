@@ -12,7 +12,7 @@
             [taskdock.http :as http]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
-            [taskdock.test-util :as tu :refer [run-cli]]))
+            [taskdock.test-util :as tu :refer [run-approved run-cli]]))
 
 (def ^:private date "2026-12-11T12:00:00Z")
 
@@ -584,7 +584,7 @@
             (let [gitlab? (= :gitlab adapter)
                   cfg {:adapter adapter :base-url (if gitlab? (:url srv) (str (:url srv) "/api/v3"))}
                   root (tu/make-ws {:config {:git-host cfg}})
-                  cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                  cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
                   batch (str (fs/path root "review.json"))
                   pin ["--file" "new.clj" "--line" "21" "--text" "Check context"]
                   review ["--comment" "--text" "Review summary" "--comments-file" batch]]
@@ -678,7 +678,7 @@
     (let [state (atom {:pending [] :published []})]
       (tu/with-fake-server [srv (partial gitlab-inline-server state)]
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
-              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+              cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
               batch (str (fs/path root "review.json"))
               comments (mapv #(hash-map :file "new.clj" :line 51 :text (str "Comment " %)) (range 20))
               args ["group/project!12" "--request-changes" "--text" "Review summary" "--comments-file" batch]]
@@ -1187,7 +1187,7 @@
         (let [cfg {:adapter :gitlab :base-url (:url srv)}
               root (tu/make-ws {:config {:git-host cfg}})
               ref "group/project!12"
-              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+              cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
               apply! #(cli "merge" ref "--sha" merge-head "--approved" "merge the reviewed head")
               start! (fn [& responses]
                        (reset! state ready)
@@ -1246,7 +1246,7 @@
         (tu/with-fake-server [srv (partial merge-server adapter state)]
           (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
                                                       :base-url (str (:url srv) host-url)}}})
-                cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
                 apply! #(apply cli "merge" ref "--sha" merge-head
                                "--approved" "merge the reviewed head" %&)
                 writes #(filter remote-write? @(:requests srv))
@@ -1389,7 +1389,7 @@
                           :gates {:grantable [gate]}}
                   root (tu/make-ws {:config config})
                   id (tu/add! root "Export")
-                  cli #(apply run-cli "--root" root "--by" "alice" %&)
+                  cli #(apply run-approved "--root" root "--by" "alice" %&)
                   writes #(count (filter remote-write? @(:requests srv)))]
               (is (zero? (:exit (cli "claim" id))))
               (is (zero? (:exit (cli "link" id "--mr" ref "-q"))))
@@ -1432,7 +1432,7 @@
                           :gates {:grantable [:merge]}}
                   root (tu/make-ws {:config config})
                   id (tu/add! root "Export")
-                  cli #(apply run-cli "--root" root "--by" "alice" %&)
+                  cli #(apply run-approved "--root" root "--by" "alice" %&)
                   audit (fs/path root "writes.log")]
               (is (zero? (:exit (cli "claim" id))))
               (is (zero? (:exit (cli "link" id "--mr" ref "-q"))))
@@ -1487,8 +1487,8 @@
                                     (pr-str (assoc config :gates {:forbidden [:mr-comment]}))))
               (spit batch (json/generate-string [{:file "new.clj" :line 51 :text "One"}
                                                  {:file "new.clj" :line 21 :text "Two"}]))
-              (let [r (run-cli "--root" root "--by" "alice" "mr" "review" "group/project!12" "--comment"
-                               "--comments-file" batch "--sha" merge-head "--approved" "post review")]
+              (let [r (run-approved "--root" root "--by" "alice" "mr" "review" "group/project!12" "--comment"
+                                    "--comments-file" batch "--sha" merge-head "--approved" "post review")]
                 (is (= 3 (:exit r)) (:err r))
                 (is (str/includes? (:err r) "authorization changed"))
                 (is (str/includes? (:err r) "Review was not submitted"))
@@ -1507,7 +1507,7 @@
         (tu/with-fake-server [srv (partial merge-server adapter state)]
           (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
                                                       :base-url (str (:url srv) host-url)}}})
-                cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
                 draft #(apply cli "draft" "merge" ref %&)
                 apply! #(apply cli "merge" ref "--sha" merge-head
                                "--approved" "merge without CI" %&)]
@@ -1654,7 +1654,7 @@
     (let [state (atom {:supported true :reviewers [{:id 2 :username "bob"} {:id 3 :username "carol"}]})]
       (tu/with-fake-server [srv (partial gitlab-reviews state)]
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
-              cli #(apply run-cli "--root" root "--by" "bob" "mr" %&)
+              cli #(apply run-approved "--root" root "--by" "bob" "mr" %&)
               ref "group/project!12"
               args [ref "--request-changes" "--text" "Please revise"]]
           ;; The agent name matches a reviewer, but the GitLab token belongs to alice.
@@ -1690,7 +1690,7 @@
                   batch (str (fs/path root "review.json"))
                   comments [{:file "old.clj" :old_line 10 :body "Keep this case"}
                             {:file "new.clj" :line 51 :body "Check the addition"}]
-                  cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                  cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
                   args [ref "--comments-file" batch "--text" "Please revise"]
                   draft #(apply cli "draft" "review" "--request-changes" %)
                   write #(apply cli "review" "--request-changes" "--approved" "post review" "--sha" merge-head args)]
@@ -1739,7 +1739,7 @@
           (tu/with-fake-server [srv (partial inline-review-server adapter state)]
             (let [cfg {:adapter adapter :base-url (if gitlab? (:url srv) (str (:url srv) "/api/v3"))}
                   root (tu/make-ws {:config {:git-host cfg}})
-                  cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                  cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
                   batch (str (fs/path root "review.json"))
                   line {:file "new.clj" :line 51 :text "Check the added line"}]
               (is (= 1 (:exit (cli "draft" "review" ref "--comment"))))
@@ -1775,8 +1775,8 @@
         (let [state (atom {:supported true :reviewer-fallback own-state})]
           (tu/with-fake-server [srv (partial gitlab-reviews state)]
             (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
-                  result (run-cli "--root" root "--by" "alice" "mr" "review" "group/project!12"
-                                  "--request-changes" "--text" "Please update" "--approved" "post it")
+                  result (run-approved "--root" root "--by" "alice" "mr" "review" "group/project!12"
+                                       "--request-changes" "--text" "Please update" "--approved" "post it")
                   cursors (for [req @(:requests srv)
                                 :when (str/includes? (get-in req [:json :query] "") "reviewers(")]
                             (get-in req [:json :variables :after]))]
@@ -1799,7 +1799,7 @@
                                                        (= :github adapter)
                                                        (assoc :base-url (str (:url srv) "/api/v3")
                                                               :token-env "PATH"))}})
-                cli #(apply run-cli "--root" root "--by" %&)
+                cli #(apply run-approved "--root" root "--by" %&)
                 human #(apply cli "alice" %&)
                 approve #(apply human "mr" "approve" ref "--sha" merge-head %&)
                 agent #(apply cli "agent" %&)
@@ -1953,7 +1953,7 @@
                  (gitlab-writes state request)))]
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}
                                          :gates {:grantable [:mr-comment]}}})
-              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              cli #(apply run-approved "--root" root "--by" "alice" %&)
               short "project!12"
               full "group/project!12"
               item (tu/add! root "Track review" "--mr" short)
@@ -2000,7 +2000,7 @@
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
                                                     :project-aliases {"pinned" "other/project"}}
                                          :gates {:grantable [:commit :mr-comment]}}})
-              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              cli #(apply run-approved "--root" root "--by" "alice" %&)
               item! (fn [related & [gate]]
                       (let [id (tu/add! root "Track review" "--related" related)]
                         (is (zero? (:exit (cli "claim" id))))
@@ -2074,7 +2074,7 @@
                 item (tu/add! root (str "Review " named-ref))
                 other (tu/add! root "Review unrelated changes")
                 audit (fs/path root "writes.log")
-                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                cli #(apply run-approved "--root" root "--by" "alice" %&)
                 writes #(filter remote-write? @(:requests srv))]
             (doseq [id [item other]]
               (is (zero? (:exit (cli "claim" id))))
@@ -2124,7 +2124,7 @@
               (is (not (str/includes? (slurp (str audit)) "Reply"))))
             (testing "a write without an item records the session; a draft does not"
               (swap! state dissoc :mismatch?)
-              (let [as-new #(apply run-cli "--root" root "--by" "claude-1" %&)]
+              (let [as-new #(apply run-approved "--root" root "--by" "claude-1" %&)]
                 (is (zero? (:exit (as-new "mr" "draft" "note" ref "--text" "Note"))))
                 (is (nil? (session/read-session "claude-1")))
                 (let [r (as-new "mr" "note" ref "--text" " Note\n" "--approved" "yes")]
@@ -2136,7 +2136,7 @@
   (tu/with-isolated-config
     (tu/with-fake-server [srv (partial gitlab-writes (atom {:resolved true}))]
       (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
-            cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+            cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
             ref "group/project!12"
             args ["reply" ref "plain" "--text" "Welcome"]
             draft (apply cli "draft" args)]
@@ -2159,7 +2159,7 @@
           ref "group/project!12"]
       (tu/with-fake-server [srv (partial gitlab-reviews state)]
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
-              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+              cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
               unresolved #(as-json (cli "threads" ref "--unresolved" "--json"))]
           (doseq [args [["note" ref "--file" "a.clj" "--line" "1"]
                         ["review" ref "--comment" "--comments-file" "batch.json"]]]
@@ -2198,7 +2198,7 @@
     (let [state (atom {})]
       (tu/with-fake-server [srv (partial github-reviews state)]
         (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (str (:url srv) "/api/v3")}}})
-              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)]
+              cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)]
           (doseq [args [["note" "owner/repo/pull/12"]
                         ["review" "owner/repo/pull/12" "--request-changes"]]
                   invocation [(cons "draft" args) (into args ["--approved" "post thread"])]]
@@ -2313,7 +2313,7 @@
                         (field-server :gitlab state req)))]
         (tu/with-fake-server [srv handler]
           (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
-                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                cli #(apply run-approved "--root" root "--by" "alice" %&)
                 item (when with-item? (tu/add! root "Update export"))
                 _ (when item (is (zero? (:exit (cli "claim" item)))))
                 result (apply cli "mr" "open" "--repo" "group/project" "--source" "export"
@@ -2341,7 +2341,7 @@
                                          :gates {:grantable [:open-mr]}}})
               item (tu/add! root "Older export")
               path (str (fs/path root "open" (str item ".md")))
-              cli #(apply run-cli "--root" root "--by" "alice" %&)]
+              cli #(apply run-approved "--root" root "--by" "alice" %&)]
           ;; Before `Produced MRs` existed, `mr open` recorded its MR only in Related.
           (spit path (str/replace (slurp path) "**Related:** -" (str "**Related:** " earlier)))
           (is (zero? (:exit (cli "claim" item))))
@@ -2361,7 +2361,7 @@
       (tu/with-fake-server [srv (partial field-server :gitlab (atom nil))]
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
               id (apply tu/add! root title fields)
-              cli #(apply run-cli "--root" root "--by" "alice" %&)]
+              cli #(apply run-approved "--root" root "--by" "alice" %&)]
           (is (zero? (:exit (cli "claim" id))))
           (let [r (cli "mr" "open" "--repo" "group/project" "--source" "export" "--title" "Export"
                        "--item" id "--approved" "Open it")
@@ -2385,7 +2385,7 @@
           (let [cfg {:adapter :github :base-url (str (:url srv) "/api/v3") :token-env "PATH"}
                 root (tu/make-ws {:config {:git-host cfg :tickets (assoc cfg :repo "owner/repo")}})
                 id (tu/add! root "Follow up #3")
-                cli #(apply run-cli "--root" root "--by" "alice" %&)]
+                cli #(apply run-approved "--root" root "--by" "alice" %&)]
             (is (zero? (:exit (cli "claim" id))))
             (let [r (cli "mr" "open" "--repo" "owner/repo" "--source" "export" "--title" "Export"
                          "--item" id "--approved" "Open it")]
@@ -2400,7 +2400,7 @@
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}
                                          :gates {:grantable [:open-mr]}}})
               id (tu/add! root "Export")
-              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              cli #(apply run-approved "--root" root "--by" "alice" %&)
               claim! (fn []
                        (is (zero? (:exit (cli "claim" id))))
                        (is (zero? (:exit (cli "grant" id "open-mr" "--note" "approved")))))
@@ -2436,7 +2436,7 @@
       (tu/with-fake-server [srv (partial field-server :gitlab (atom nil))]
         (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
               id (tu/add! root "Export")
-              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              cli #(apply run-approved "--root" root "--by" "alice" %&)
               rewrite! files/rewrite!]
           (is (zero? (:exit (cli "claim" id))))
           ;; Another link wins the write lock while the remote MR is being opened.
@@ -2466,7 +2466,7 @@
                                            :gates {:grantable [:open-mr]}}})
                 item (tu/add! root "Update export")
                 audit (fs/path root "writes.log")
-                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                cli #(apply run-approved "--root" root "--by" "alice" %&)
                 mr #(apply cli "mr" %&)
                 open-args ["--repo" repo "--source" "export" "--title" "Export"
                            "--text" "\nOriginal description\n" "--draft" "--item" item]
@@ -2566,7 +2566,7 @@
             (let [cfg {:adapter adapter :base-url (str (:url srv) (when (= adapter :github) "/api/v3"))}
                   root (tu/make-ws {:config {:git-host cfg}})
                   audit (fs/path root "writes.log")
-                  mr #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                  mr #(apply run-approved "--root" root "--by" "alice" "mr" %&)
                   open-args ["--repo" repo "--source" "export" "--title" "Export"
                              "--assignee" "alice, Bob" "--assignee" "alice,carol" "--reviewer" "dana"]
                   writes #(vec (filter remote-write? @(:requests srv)))]
@@ -2663,6 +2663,93 @@
                 (let [n (count (writes))]
                   (is (= 0 (:exit (mr "edit" ref "--reviewer" "dana" "--approved" "Finish setting reviewers"))))
                   (is (= [:post] (mapv :method (drop n (writes))))))))))))))
+
+(defn- check-draft-hash
+  "A write with --approved needs the hash of its own draft: without one, or with the hash of the
+  draft for other-args, it is refused and sends nothing. args and other-args start with the verb."
+  [root srv args other-args]
+  (let [cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+        hash-of #(let [{:keys [exit out err]} (apply cli "draft" %)]
+                   (is (zero? exit) err)
+                   (tu/draft-hash out))
+        write #(apply cli (concat args ["--approved" "yes"] %&))
+        writes #(count (filter remote-write? @(:requests srv)))
+        sent (writes)
+        hash (hash-of args)
+        other (hash-of other-args)]
+    (testing (first args)
+      (is (some? hash))
+      (is (not= hash other))
+      (let [missing (write)
+            stale (write "--draft-hash" other)]
+        (is (= [1 3] (map :exit [missing stale])))
+        (is (str/includes? (:err missing) "--approved needs --draft-hash"))
+        (is (str/includes? (:err stale) "Run the draft again and show it to the user"))
+        (is (not-any? #(str/includes? (:err %) hash) [missing stale])))
+      (is (= sent (writes)))
+      (is (= 0 (:exit (write "--draft-hash" hash))))
+      (is (< sent (writes))))))
+
+(deftest mr-writes-need-the-hash-of-the-approved-draft
+  (doseq [[adapter ref thread writes-handler reviews-handler]
+          [[:gitlab "group/project!12" "thread/1" gitlab-writes gitlab-reviews]
+           [:github "owner/repo/pull/12" "PRRT_a" github-writes github-reviews]]]
+    (testing (name adapter)
+      (let [with-server (fn [handler f]
+                          (tu/with-isolated-config
+                            (tu/with-fake-server [srv handler]
+                              (f (tu/make-ws {:config {:user {:by "alice"}
+                                                       :git-host {:adapter adapter :token-env "PATH"
+                                                                  :base-url (str (:url srv)
+                                                                                 (when (= :github adapter) "/api/v3"))}}})
+                                 srv))))]
+        (with-server (partial writes-handler (atom {:resolved false}))
+          (fn [root srv]
+            (check-draft-hash root srv ["note" ref "--text" "Note"] ["note" ref "--text" "Other"])
+            (check-draft-hash root srv ["reply" ref thread "--text" "Reply"] ["note" ref "--text" "Reply"])
+            (check-draft-hash root srv ["resolve" ref thread] ["note" ref "--text" "Note"])))
+        (with-server (partial reviews-handler (atom {:resolved false :supported true}))
+          (fn [root srv]
+            (check-draft-hash root srv ["review" ref "--comment" "--text" "Fine"]
+                              ["review" ref "--request-changes" "--text" "Fine"])
+            (testing "approve has --sha and no hash"
+              (let [cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+                    draft (cli "draft" "approve" ref)]
+                (is (zero? (:exit draft)))
+                (is (not (str/includes? (:out draft) "Draft hash")))
+                (is (not (contains? (as-json (cli "draft" "approve" ref "--json")) :draft-hash)))
+                (is (str/includes? (:err (cli "approve" ref "--sha" merge-head "--draft-hash" "000000000000"))
+                                   "unknown flag: --draft-hash"))
+                (is (= 0 (:exit (cli "approve" ref "--sha" merge-head))))))))
+        (let [state (atom nil)
+              repo (if (= :gitlab adapter) "group/project" "owner/repo")
+              open-args ["open" "--repo" repo "--source" "export" "--title" "Export"]]
+          (with-server (partial field-server adapter state)
+            (fn [root srv]
+              (check-draft-hash root srv open-args (conj open-args "--draft"))
+              (check-draft-hash root srv ["edit" ref "--title" "New" "--text" "New"]
+                                ["edit" ref "--title" "New"])
+              (testing "the old value of a changed field counts, of another field it does not"
+                (let [hash #(tu/draft-hash (:out (run-cli "--root" root "--by" "alice" "mr" "draft" "edit"
+                                                          ref "--title" "Newer")))
+                      before (hash)]
+                  (swap! state assoc :body "Changed" :description "Changed")
+                  (is (= before (hash)))
+                  (swap! state assoc :title "Renamed")
+                  (is (not= before (hash))))))))
+        (let [state (atom {:checks "success" :approvals true})]
+          (with-server (partial merge-server adapter state)
+            (fn [root srv]
+              (testing "approvals are not part of the change, a new head is"
+                (let [hash #(tu/draft-hash (:out (run-cli "--root" root "--by" "alice" "mr" "draft" "merge" ref)))
+                      before (hash)]
+                  (swap! state assoc :required 1)
+                  (is (= before (hash)))
+                  (swap! state assoc :head sha256-head)
+                  (is (not= before (hash)))
+                  (swap! state dissoc :required :head)))
+              (check-draft-hash root srv ["merge" ref "--sha" merge-head]
+                                ["merge" ref "--sha" merge-head "--squash"]))))))))
 
 (defn- wait-server
   "Serve one merge request whose checks follow `rounds`: each detail read takes the next
