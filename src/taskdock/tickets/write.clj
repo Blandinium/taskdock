@@ -258,8 +258,8 @@
 
 (defn- create-details
   "The draft of a new ticket: each field it sets, then the description."
-  [{:keys [title project type labels components parent parent-title priority assignee assignee-display links
-           duplicates text] :as plan}]
+  [{:keys [title project type labels components parent parent-title priority assignee assignee-display
+           assignee-default links duplicates text] :as plan}]
   (str "Create: " title "\nProject: " project
        "\nType: " (display type)
        ;; An adapter without labels (Redmine) leaves :labels out of its plan; so does the draft.
@@ -268,7 +268,10 @@
        (when (seq components) (str "\nComponents: " (str/join ", " components)))
        (when parent (str "\nParent: " parent (when parent-title (str " " parent-title))))
        (when priority (str "\nPriority: " priority))
-       (when (contains? plan :assignee) (str "\nAssignee: " (display (or assignee-display assignee))))
+       ;; Not given is not the same as `none`: the server may then assign someone by itself.
+       "\nAssignee: " (if (contains? plan :assignee)
+                        (display (or assignee-display assignee))
+                        (str "not set (" (or assignee-default "the server applies its default") ")"))
        (when (seq links) (str "\nLinks:\n" (str/join "\n" (map #(str "- " (link-line %)) links))))
        (custom-field-lines plan)
        (when (seq duplicates)
@@ -315,7 +318,7 @@
      :data {:draft (not noop?) :no-op (boolean noop?) :changes
             (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
                                    :before-title :after-title :before-text :after-text
-                                   :parent :parent-title :priority :assignee :assignee-display
+                                   :parent :parent-title :priority :assignee :assignee-display :assignee-default
                                    :links :duplicates :field :custom-fields :missing-fields :warnings])
                   plans)
             :gates checks}}))

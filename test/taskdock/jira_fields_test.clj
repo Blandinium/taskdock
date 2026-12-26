@@ -112,7 +112,13 @@
       [200 [{:name "1.0"} {:name "2.0"}]]
 
       (= path "/project/IN/components")
-      [200 [{:id "1" :name "Backend"} {:id "2" :name "Integration"} {:id "3" :name "Legacy"}]]
+      [200 [{:id "1" :name "Backend" :assigneeType "PROJECT_DEFAULT"}
+            {:id "2" :name "Integration" :assigneeType "COMPONENT_LEAD"}
+            {:id "3" :name "Legacy"}]]
+
+      ;; :project is [status body]; without it the account may not read the project.
+      (= path "/project/IN")
+      (:project @state [403 {:errorMessages ["No permission"]}])
 
       (= path "/issueLinkType")
       [200 {:issueLinkTypes [{:name "Blocks" :inward "is blocked by" :outward "blocks"}
@@ -189,6 +195,55 @@
                 (:err r))))
         (testing "without the flag, no components"
           (is (not (str/includes? (:out (ticket root "create" "--title" "T" "--text" "B")) "Components:"))))))))
+
+(deftest create-draft-shows-the-default-assignee
+  (doseq [deployment [:cloud :datacenter]]
+    (with-jira deployment
+      (fn [root state srv]
+        (let [lead {:assigneeType "PROJECT_LEAD"
+                    :lead {:accountId "acc-alice" :name "alice" :displayName "Alice Example" :active true}}
+              unknown "not set (the server applies its default)"
+              named "not set (the project's default is its lead, Alice Example)"
+              draft (fn [& extra]
+                      (let [{:keys [exit out] :as r}
+                            (apply ticket root "create" "--title" "T" "--text" "B" extra)]
+                        (is (= 0 exit) (pr-str r))
+                        (second (re-find #"(?m)^Assignee: (.*)$" out))))
+              project-reads #(count (filter (fn [r] (str/ends-with? (:uri r) "/project/IN")) @(:requests srv)))]
+          (testing "a refused or failed project read does not stop the draft"
+            (is (= unknown (draft)))
+            (is (= 1 (project-reads)))
+            (doseq [status [401 404 500]]
+              (swap! state assoc :project [status {:message "no"}])
+              (is (= unknown (draft)) (str status))))
+          (testing "the project's default"
+            (doseq [[project line] [[lead named]
+                                    [{:assigneeType "UNASSIGNED" :lead (:lead lead)}
+                                     "not set (the project's default is unassigned)"]
+                                    [(assoc-in lead [:lead :active] false) unknown]
+                                    [(dissoc lead :lead) unknown]
+                                    [(dissoc lead :assigneeType) unknown]]]
+              (swap! state assoc :project [200 project])
+              (is (= line (draft)))))
+          (swap! state assoc :project [200 lead])
+          (testing "a component names the lead only when it leaves the choice to the project"
+            (is (= named (draft "--component" "backend")))
+            (is (= unknown (draft "--component" "Integration")))
+            (is (= unknown (draft "--component" "Backend,Integration")))
+            (is (= unknown (draft "--component" "Legacy")) "no assigneeType"))
+          (testing "none and a named user are shown as given, without the project read"
+            (let [n (project-reads)]
+              (is (= "none" (draft "--assignee" "none")))
+              (is (= "Bob Lead" (draft "--assignee" "bob")))
+              (is (= n (project-reads)))))
+          (testing "the write sends an assignee only when one was given"
+            (is (nil? (:created @state)))
+            (doseq [[extra sent?] [[[] false] [["--assignee" "none"] true]]]
+              (let [r (apply ticket root "create" "--title" "T" "--text" "B" :write
+                             "--approved" "Create it" extra)]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (= sent? (contains? (:created @state) :assignee)))
+                (is (nil? (:assignee (:created @state))))))))))))
 
 (deftest create-takes-default-components-from-config
   (tu/with-isolated-config

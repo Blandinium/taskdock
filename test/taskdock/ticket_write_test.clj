@@ -512,7 +512,7 @@
     (tu/with-fake-server [srv #(jira-handler (atom {}) %)]
       (let [a (jira/adapter {:base-url (:url srv) :deployment deployment})
             plan ((:plan-write a) {:op :create :project "PROJ" :type "Bug"})
-            requests @(:requests srv)]
+            requests (filter #(str/includes? (:uri %) "/createmeta/") @(:requests srv))]
         (is (= "2" (:jira-type-id plan)))
         (is (= (repeat 2 (str "/rest/api/" api-version "/issue/createmeta/PROJ/issuetypes"))
                (map :uri requests)))

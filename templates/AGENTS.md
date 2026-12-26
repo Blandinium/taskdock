@@ -190,7 +190,9 @@ ticket.
 
 `create` needs a fresh yes unless `ticket-create` is grantable below (a new ticket is seen by
 the whole team); `--item` adds the new ticket to the item's `Related`. `create` also takes
-`--parent REF` on Jira, Redmine and GitHub, and `--assignee USER` on Jira. Jira refuses a title
+`--parent REF` on Jira, Redmine and GitHub, and `--assignee USER` on Jira. Without
+`--assignee`, the server may assign the ticket by its own default; the draft's `Assignee:` line
+says what is known. `--assignee none` leaves it unassigned. Jira refuses a title
 that an open ticket in the project already has unless you give `--allow-duplicate`. If the user also wants a
 taskdock item for it, `add` it on their word. When `assign` matches no one or several people,
 ask the user which one.

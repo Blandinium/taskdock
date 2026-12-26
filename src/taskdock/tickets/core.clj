@@ -25,7 +25,9 @@
     (:create, :note, :status or :assign), :ref for existing tickets, :text for create/note,
     :title/:project/:type/:labels for create, and :target for status/assign. Return a plan
     containing the request, the live ticket :title, and display values :before/:after for
-    status/assign (nil is unassigned). Create shows the resolved project/type/labels.
+    status/assign (nil is unassigned). Create shows the resolved project/type/labels. When a
+    create request has no :assignee, :assignee-default may say in words what the server will do
+    (only when that is certain); the draft shows it.
     Use :noop? when already at the target. Adapter-specific data stays in the plan, e.g.
     a Jira transition and resolution, a Redmine status id or a GitHub label update.
   - `(:apply-write a) plan`: make a single write using that plan. Return a receipt including

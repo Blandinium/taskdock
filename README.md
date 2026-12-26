@@ -384,6 +384,7 @@ Create: Export drops the last row on empty files
 Project: PROJ
 Type: Task
 Labels: none
+Assignee: not set (the project's default is its lead, Alice Example)
 Description:
 Seen while fixing T1. Exporting an empty file drops the header row.
 
@@ -2386,9 +2387,10 @@ A project, and on Jira and Redmine a type. They come from config, and flags over
 `--project` comes first, then `:create :project`, then `:repo` (GitHub) or `:project` (GitLab).
 Without a project anywhere the command exits 1. An unknown type exits 1 and lists the valid ones.
 The text goes in as it is, in the system's own markup. `--mention PROJ-12` ends the text with a
-line `Related: PROJ-12`. When creating a GitHub or GitLab ticket in another project, a short
-mention such as `42` or `#42` is written as `owner/repo#42` to keep it pointing to the default
-repo or project.
+line `Related: PROJ-12`. Without `--assignee` the draft shows `Assignee: not set (...)`, because
+the server may still assign the ticket to someone by its own default. When creating a GitHub or
+GitLab ticket in another project, a short mention such as `42` or `#42` is written as
+`owner/repo#42` to keep it pointing to the default repo or project.
 
 ### Jira
 
@@ -2427,8 +2429,11 @@ token; Data Center with a personal access token. taskdock picks Cloud when there
   `Parent: KEY summary`. Cloud uses the `parent` field in every project type; Data Center uses
   `parent` for a sub-task and the Epic Link field under an epic (not tested against a live Data
   Center server). `--priority` takes a Jira priority name, `--assignee` a name, an email, an alias,
-  `me` or `none`. `--link TYPE:REF` (`blocks`, `blocked-by`, `relates`) links the new issue.
-  Before a create, taskdock searches the project for an open issue with the same summary; the
+  `me` or `none`. Without `--assignee`, Jira applies the default assignee of the project or
+  component. The draft names the project lead when that is certain, and otherwise says
+  `not set (the server applies its default)`: when a component may have its own default, the lead
+  is inactive or your account cannot read the project. `--link TYPE:REF` (`blocks`,
+  `blocked-by`, `relates`) links the new issue. Before a create, taskdock searches the project for an open issue with the same summary; the
   draft lists it and the write refuses unless `--allow-duplicate`.
 - **Set.** `ticket set REF FIELD VALUE` changes `parent`, `priority`, `labels`,
   `fix-versions` or `component`. Labels, fix versions and components take `+x,-y` (a bare name

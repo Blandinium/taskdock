@@ -573,9 +573,9 @@
   (mapv :name (http/json! c {:path (str (api cfg) "/project/" (http/enc project) "/versions")})))
 
 (defn- project-components
-  "All component names of project. Cloud (API 3) and Data Center (API 2) both return a list."
+  "All components of project. Cloud (API 3) and Data Center (API 2) both return a list."
   [cfg c project]
-  (mapv :name (http/json! c {:path (str (api cfg) "/project/" (http/enc project) "/components")})))
+  (http/json! c {:path (str (api cfg) "/project/" (http/enc project) "/components")}))
 
 (defn- known-name
   "The name in known that matches wanted without case, or exit 1 with the known names. what is
@@ -586,10 +586,31 @@
                                  "; " many ": " (or (not-empty (str/join ", " known)) "none")))))
 
 (defn- plan-components
-  "The component names as project has them, without repeats, or exit 1 on an unknown name."
-  [cfg c project names]
-  (let [known (project-components cfg c project)]
-    (vec (distinct (map #(known-name ["component" "components"] project known %) names)))))
+  "The component names as project has them, without repeats, or exit 1 on an unknown name.
+  known: the project's components (see project-components)."
+  [project known names]
+  (vec (distinct (map #(known-name ["component" "components"] project (map :name known) %) names))))
+
+(defn- default-assignee
+  "What Jira does with a new issue in project that names no assignee, as a phrase for the draft,
+  or nil when that is not certain. components: the chosen components, as Jira returns them."
+  [cfg c project components]
+  ;; A component can have a default assignee of its own, which wins over the project's. Only
+  ;; PROJECT_DEFAULT leaves the choice to the project.
+  (when (every? #(= "PROJECT_DEFAULT" (:assigneeType %)) components)
+    (let [{:keys [assigneeType lead]}
+          (try
+            (http/json! c {:path (str (api cfg) "/project/" (http/enc project))})
+            ;; This read only informs: a refused or failed request must not stop the draft.
+            (catch Exception e
+              (when-not (http/status-of e) (throw e))))
+          lead-name (jira-user-display cfg lead)]
+      (case assigneeType
+        "UNASSIGNED" "the project's default is unassigned"
+        ;; Jira cannot assign to a deactivated lead, so do not promise that.
+        "PROJECT_LEAD" (when (and lead-name (not (false? (:active lead))))
+                         (str "the project's default is its lead, " lead-name))
+        nil))))
 
 (def ^:private link-kinds
   "How taskdock's link types map to Jira. Jira's POST /issueLink takes the blocker as
@@ -674,16 +695,21 @@
                         "Jira issue type is required: pass --type or set :tickets :create :type in the config")
                     "; valid types: " (if (seq names) (str/join ", " names) "none"))))
     (let [user (when (and assignee (not= "none" (str/lower-case assignee)))
-                 (choose-user cfg c {:project project} assignee))]
+                 (choose-user cfg c {:project project} assignee))
+          known (when (seq components) (project-components cfg c project))
+          component-names (plan-components project known components)]
       (when (and user (str/blank? (str (jira-user-id cfg user))))
         (u/fail! u/exit-error (str "Jira user has no assignable id: " assignee)))
       (cond-> (assoc req :type (:name chosen) :jira-type-id (:id chosen)
                      :duplicates (duplicates cfg c project title))
         parent (merge (plan-parent cfg c parent (boolean (:subtask chosen))))
         priority (assoc :priority (plan-priority cfg c priority))
-        (seq components) (assoc :components (plan-components cfg c project components))
+        (seq components) (assoc :components component-names)
         assignee (assoc :assignee-display (jira-user-display cfg user)
                         :jira-assignee-id (jira-user-id cfg user))
+        (nil? assignee) (assoc :assignee-default
+                               (default-assignee cfg c project
+                                                 (filter #(some #{(:name %)} component-names) known)))
         (seq links) (assoc :links (plan-links cfg c links))))))
 
 (defn- show-list [xs] (not-empty (str/join ", " xs)))
@@ -736,7 +762,7 @@
       :components (let [project (get-in f [:project :key])
                         cur (mapv :name (:components f))
                         ;; Only the added names need checking: a removed one may be gone already.
-                        added (plan-components cfg c project (:add changes))
+                        added (plan-components project (project-components cfg c project) (:add changes))
                         after (apply-changes cur {:add added :remove (:remove changes)})]
                     (noop (assoc base :before (show-list cur) :after (show-list after) :value (show-list after)
                                  :jira-after after
