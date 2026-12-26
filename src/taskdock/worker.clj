@@ -9,19 +9,28 @@
             [taskdock.fsx :as fsx]
             [taskdock.util :as u]))
 
+(def ^:private reasoning-levels
+  ;; Claude only warns about an unknown level and runs at its default, so check here.
+  {"codex" ["low" "medium" "high" "xhigh"]
+   "claude" ["low" "medium" "high" "xhigh" "max"]})
+
 (defn validate!
   "Check both new plans and saved settings before the runner claims an item."
   [{:keys [agent reasoning]}]
   (case agent
-    "codex" (when (and (some? reasoning) (not (#{"low" "medium" "high" "xhigh"} reasoning)))
-              (u/fail! u/exit-error "bad --reasoning"))
+    ("codex" "claude")
+    (let [levels (reasoning-levels agent)]
+      (when (and (some? reasoning) (not (some #{reasoning} levels)))
+        (u/fail! u/exit-error (str "bad --reasoning for " agent ": use " (str/join ", " levels)))))
     "opencode" (when (some? reasoning)
-                 (u/fail! u/exit-error "--reasoning is only supported for codex"))
-    (u/fail! u/exit-error "agent run supports codex and opencode")))
+                 (u/fail! u/exit-error "--reasoning is only supported for codex and claude"))
+    (u/fail! u/exit-error "agent run supports codex, claude and opencode")))
 
 (defn- failure! [message]
   ;; Only runner-generated messages may cross the process boundary into run state.
   (u/fail! u/exit-error message {::failure message}))
+
+(def ^:private uuid-pattern #"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
 (defn- codex-session!
   "Read all of Codex's stdout and save the session ID. The answer comes from the -o file, so
@@ -34,27 +43,47 @@
                   (let [event (try (json/parse-string line true) (catch Exception _ nil))
                         id (when (and (map? event) (= "thread.started" (:type event))) (:thread_id event))]
                     (when (and on-session (string? id)
-                               (re-matches #"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}" id))
+                               (re-matches uuid-pattern id))
                       (on-session id)
                       true))))
             false (line-seq reader))))
 
-(defn- events [proc batch step]
+(defn- events
+  "Fold step over the JSON events on stdout, to the end. session-id finds the native session
+  ID in an event; id-pattern says what a valid one looks like. When step sets :stop?, kill
+  the worker and read no further."
+  [proc {:keys [on-session]} session-id id-pattern step]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
-  (let [recorded (volatile! false)]
+  (let [saving (volatile! nil)
+        ;; Save on another thread. A slow disk must not delay the next event: it can be the
+        ;; one that says to stop the worker.
+        save! (fn [id]
+                (future (try (on-session id)
+                             ;; Without a checkpoint the run cannot continue.
+                             (catch Exception e
+                               (p/destroy-tree proc)
+                               (throw e)))))
+        result (try
+                 (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
+                   (reduce (fn [state event]
+                             (let [state (step state event)
+                                   id (session-id event)]
+                               ;; Kill first: until then the worker can run commands.
+                               (when (:stop? state) (p/destroy-tree proc))
+                               (when (and on-session (not @saving)
+                                          (string? id) (re-matches id-pattern id))
+                                 (vreset! saving (save! id)))
+                               (if (:stop? state) (reduced state) state)))
+                           nil (json/parsed-seq reader true)))
+                 (catch Exception _
+                   (when (p/alive? proc) (p/destroy-tree proc))
+                   {:failure "invalid JSON or unreadable output"}))]
+    ;; The runner writes the same checkpoint next, so wait for this save on every path.
     (try
-      (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
-        (reduce (fn [state event]
-                  (when (and (:on-session batch) (not @recorded))
-                    (let [id (or (:sessionID event) (get-in event [:part :sessionID]))]
-                      (when (and (string? id) (re-matches #"ses_[A-Za-z0-9]{8,64}" id))
-                        ((:on-session batch) id)
-                        (vreset! recorded true))))
-                  (step state event)) nil (json/parsed-seq reader true)))
-      (catch Exception _
-        (when (p/alive? proc) (p/destroy-tree proc))
-        {:failure "invalid JSON or unreadable output"}))))
+      (some-> @saving deref)
+      result
+      (catch Exception _ {:failure "could not save the session"}))))
 
 (defn- codex [{:keys [repo reasoning] :as batch} prompt]
   (let [out (fs/create-temp-file)]
@@ -100,24 +129,67 @@
       "error" {:failure (or (opencode-errors (:type error)) "unknown error")}
       nil)))
 
+(defn- final-answer!
+  "Wait for the worker to exit and return its answer. Fail on a nonzero exit, a failure found
+  in its events or a blank answer."
+  [agent proc result]
+  (let [exit (:exit @proc)
+        failure (or (:failure result)
+                    (when (and (zero? exit) (str/blank? (:answer result))) "missing final answer"))]
+    (when (or failure (not (zero? exit)))
+      (failure! (str agent " run failed"
+                     (when-not (zero? exit) (str " with exit " exit))
+                     (when failure (str ": " failure)))))
+    (str/trim (:answer result))))
+
 (defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
   ;; both it and permission diagnostics on stderr may contain private data.
   (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
-                        "opencode" "run" "--standalone" "--format" "json")
-        result (events proc batch opencode-event)
-        exit (:exit @proc)
-        failure (or (:failure result)
-                    (when (and (zero? exit) (str/blank? (:answer result))) "missing final answer"))]
-    (when (or failure (not (zero? exit)))
-      (failure! (str "opencode run failed"
-                     (when-not (zero? exit) (str " with exit " exit))
-                     (when failure (str ": " failure)))))
-    (str/trim (:answer result))))
+                        "opencode" "run" "--standalone" "--format" "json")]
+    (final-answer! "opencode" proc
+                   (events proc batch #(or (:sessionID %) (get-in % [:part :sessionID]))
+                           #"ses_[A-Za-z0-9]{8,64}" opencode-event))))
+
+(defn- claude-event [state {:keys [type subtype is_error api_error_status result permissionMode]}]
+  (cond
+    ;; When auto mode is unavailable, Claude goes on in manual mode, which honors broad
+    ;; permission rules that auto mode ignores. The first init can still say auto, with the
+    ;; real mode in a status event right after it, so check every event that has a mode.
+    (or permissionMode (= "init" subtype))
+    (if (= "auto" permissionMode)
+      (assoc state :auto? true)
+      {:failure (or (:failure state) "auto mode is unavailable") :stop? true})
+
+    ;; Claude can end a turn while a background command runs, then continue with a new
+    ;; turn and another result. The last result is the answer, but a later success must not
+    ;; hide an error. Assistant text and tool output can quote READY, so they never count.
+    (and (= "result" type) (not (:failure state)))
+    (cond
+      ;; An API error can say subtype "success", so is_error must be false as well. The
+      ;; result text of an error is the provider's message. Keep only the status.
+      (not (and (false? is_error) (= "success" subtype)))
+      (assoc state :failure (if (integer? api_error_status)
+                              (str "API status " api_error_status)
+                              "error result"))
+      (not (:auto? state)) (assoc state :failure "auto mode was not confirmed")
+      :else (assoc state :answer (when (string? result) result)))
+
+    :else state))
+
+(defn- claude [{:keys [repo reasoning] :as batch} prompt]
+  ;; Without a permission host, `none` denies what auto mode does not allow, so the run
+  ;; cannot hang on a question. stream-json needs --verbose. The prompt goes on stdin.
+  (let [proc (apply p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
+                    (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
+                             "--permission-mode" "auto" "--permission-prompts" "none"]
+                            (when reasoning ["--effort" reasoning])))]
+    (final-answer! "claude" proc (events proc batch :session_id uuid-pattern claude-event))))
 
 (defn run
   "Start one worker in the saved checkout with the supplied item prompt."
   [{:keys [agent] :as batch} prompt]
   (case agent
     "codex" (codex batch prompt)
+    "claude" (claude batch prompt)
     "opencode" (opencode batch prompt)))

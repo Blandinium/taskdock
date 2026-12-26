@@ -1,5 +1,5 @@
 (ns taskdock.batch-test
-  "End-to-end batch commands with local repositories and fake Codex and OpenCode workers."
+  "End-to-end batch commands with local repositories and fake Codex, Claude Code and OpenCode workers."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
@@ -151,9 +151,28 @@
         (is (nil? (latest root)))
         (is (fs/exists? (fs/path root "open" "T1.md")))))))
 
+(deftest claude-preview
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            draft #(command root "run" "draft" %1 "--branch" "feature" "--grant" "commit"
+                            "--items" "T1-T2" "--json" "--reasoning" %2)
+            result (draft "claude" "max")]
+        (is (zero? (:exit result)) result)
+        (is (= {:agent "claude" :items ["T1" "T2"] :reasoning "max"}
+               (select-keys (json/parse-string (:out result) true) [:agent :items :reasoning])))
+        (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
+          (doseq [r [(draft "codex" "max")
+                     (draft "claude" "extreme")
+                     (start root "claude" "--grant" "commit" "--reasoning" "extreme")]]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "bad --reasoning"))))
+        (is (nil? (latest root)))
+        (is (fs/exists? (fs/path root "open" "T1.md")))))))
+
 (deftest pause-resume
   (when (fs/which "git")
-    (doseq [agent ["codex" "opencode"]]
+    (doseq [agent ["codex" "claude" "opencode"]]
       (tu/with-isolated-config
         (let [root (setup!)
               workers (atom [])]
@@ -544,7 +563,7 @@
 
 (deftest retry-push
   (when (fs/which "git")
-    (doseq [agent ["codex" "opencode"]]
+    (doseq [agent ["codex" "claude" "opencode"]]
       (tu/with-isolated-config
         (let [root (setup!)
               remote (failing-origin!)
@@ -699,6 +718,145 @@
                              (catch Exception e (ex-message e)))]
             (is (str/includes? message expected) message)
             (is (not (str/includes? message "private")))))))))
+
+(defn- fake-claude
+  "Stand in for the claude CLI: check argv, print the events, then exit. The prompt arrives on
+  stdin and is echoed as the last result when out is nil."
+  [flags out exit]
+  (let [process p/process]
+    (fn [opts & args]
+      (is (= (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
+                      "--permission-mode" "auto" "--permission-prompts" "none"] flags)
+             args))
+      (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
+      (process (assoc opts :extra-env {"EVENTS" (or out "")}) "bb" "-e"
+               (pr-str '(let [in (slurp *in*)
+                              out (System/getenv "EVENTS")]
+                          (println (if (seq out)
+                                     out
+                                     "{\"type\":\"system\",\"subtype\":\"init\",\"permissionMode\":\"auto\"}"))
+                          (when-not (seq out)
+                            (println (cheshire.core/generate-string
+                                      {:type "result" :subtype "success" :is_error false :result in})))
+                          (System/exit (parse-long (first *command-line-args*)))))
+               (str exit)))))
+
+(defn- result-event [text & [fields]]
+  (merge {:type "result" :subtype "success" :is_error false :result text} fields))
+
+(defn- lines [& events]
+  (str/join "\n" (map json/generate-string events)))
+
+(def ^:private claude-init {:type "system" :subtype "init" :permissionMode "auto"})
+
+(deftest claude-command
+  (tu/with-isolated-config
+    (let [message "Work on this item only.\nNo questions."
+          batch {:agent "claude" :repo config/*cwd*}]
+      (with-redefs [p/process (fake-claude [] nil 0)]
+        (is (= message (worker/run batch message))))
+      (with-redefs [p/process (fake-claude ["--effort" "max"] nil 0)]
+        (is (= message (worker/run (assoc batch :reasoning "max") message)))))))
+
+(deftest claude-last-result
+  (tu/with-isolated-config
+    (let [id (str (random-uuid))
+          init (assoc claude-init :session_id id)
+          answer "READY 123 verified"]
+      (doseq [[first-text last-text] [["WAITING" answer] [answer "WAITING"]]]
+        (let [sessions (atom [])
+              out (lines init (result-event first-text {:session_id id})
+                         init (result-event last-text {:session_id id}))]
+          (with-redefs [p/process (fake-claude [] out 0)]
+            (is (= last-text (worker/run {:agent "claude" :repo config/*cwd*
+                                          :on-session #(swap! sessions conj %)} "test")))
+            (is (= [id] @sessions))))))))
+
+(deftest claude-diagnostics
+  (tu/with-isolated-config
+    (let [good (result-event "READY 123 private")
+          api-error (result-event "private provider message" {:is_error true :api_error_status 404})]
+      (doseq [[out exit expected]
+              [[(lines good) 1 "claude run failed with exit 1"]
+               [(lines api-error) 1 "exit 1: API status 404"]
+               [(lines api-error) 0 "claude run failed: API status 404"]
+               [(lines good api-error) 0 "API status 404"]
+               ;; A background command can start another turn after an error.
+               [(lines api-error claude-init good) 0 "claude run failed: API status 404"]
+               [(lines (assoc api-error :api_error_status "private")) 0 "error result"]
+               [(lines (dissoc good :is_error)) 0 "error result"]
+               [(lines (assoc good :subtype "private_subtype")) 0 "error result"]
+               [(lines (result-event " ")) 0 "missing final answer"]
+               [(lines (result-event {:text "private"})) 0 "missing final answer"]
+               ;; READY in assistant text or tool output is not an answer.
+               [(lines {:type "assistant" :message {:content [{:type "text" :text "READY 123 private"}]}}
+                       {:type "user" :message {:content [{:type "tool_result" :content "READY 123 private"}]}})
+                0 "missing final answer"]
+               [(str (lines good) "\nprivate invalid output") 0 "invalid JSON"]]]
+        (with-redefs [p/process (fake-claude [] (str (lines claude-init) "\n" out) exit)]
+          (let [message (try (worker/run {:agent "claude" :repo config/*cwd*} "private prompt")
+                             (catch Exception e (ex-message e)))]
+            (is (str/includes? message expected) message)
+            (is (not (str/includes? message "private")))))))))
+
+(deftest claude-needs-auto-mode
+  (tu/with-isolated-config
+    (let [process p/process
+          good (result-event "READY 123 private")
+          manual {:type "system" :subtype "status" :permissionMode "default"}
+          run #(try (worker/run {:agent "claude" :repo config/*cwd*} "test")
+                    (catch Exception e (ex-message e)))]
+      ;; Claude 2.1.358 first reports auto, then the real mode in a status event.
+      (doseq [events [[claude-init manual good]
+                      [(assoc claude-init :permissionMode "default") good]
+                      [(dissoc claude-init :permissionMode) good]
+                      [claude-init good (assoc claude-init :permissionMode "default") good]]]
+        (let [started (atom nil)]
+          ;; This worker would go on for a minute: the runner must kill it.
+          (with-redefs [p/process (fn [opts & _]
+                                    (reset! started
+                                            (process opts "bb" "-e"
+                                                     "(println (first *command-line-args*)) (Thread/sleep 60000)"
+                                                     (apply lines events))))]
+            (let [begin (System/nanoTime)
+                  message (run)]
+              (is (str/includes? message "auto mode is unavailable") message)
+              (is (not (str/includes? message "private")))
+              (is (< (/ (- (System/nanoTime) begin) 1e9) 30))
+              (is (not (p/alive? @started)))))))
+      (with-redefs [p/process (fake-claude [] (lines good) 0)]
+        (is (str/includes? (run) "auto mode was not confirmed"))))))
+
+(deftest claude-stops-before-a-slow-save
+  (tu/with-isolated-config
+    (let [process p/process
+          id (str (random-uuid))
+          init (assoc claude-init :session_id id)
+          run (fn [events on-session]
+                (let [started (promise)]
+                  (with-redefs [p/process (fn [opts & _]
+                                            (let [proc (process opts "bb" "-e"
+                                                                "(println (first *command-line-args*)) (Thread/sleep 60000)"
+                                                                (apply lines events))]
+                                              (deliver started proc)
+                                              proc))]
+                    (try (worker/run {:agent "claude" :repo config/*cwd*
+                                      :on-session #(on-session @started %)} "test")
+                         (catch Exception e (ex-message e))))))]
+      ;; The mode can be wrong in the event that has the ID, or in the one after it.
+      (doseq [events [[(assoc init :permissionMode "default")]
+                      [init {:type "system" :subtype "status" :permissionMode "default"}]]]
+        (let [saved (atom nil)
+              ;; This save only finishes once the worker is dead, or after 20 seconds.
+              message (run events (fn [proc id]
+                                    (let [dead? (.waitFor ^Process (:proc proc) 20
+                                                          java.util.concurrent.TimeUnit/SECONDS)]
+                                      (reset! saved [id dead?]))))]
+          (is (str/includes? message "auto mode is unavailable") message)
+          (is (= [id true] @saved) "killed during the save, which still completes")))
+      (let [message (run [init] (fn [_ _] (throw (ex-info "private path" {}))))]
+        (is (str/includes? message "could not save the session") message)
+        (is (not (str/includes? message "private")))))))
 
 (deftest worker-stop-reasons
   (when (fs/which "git")
