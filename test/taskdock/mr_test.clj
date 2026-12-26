@@ -10,6 +10,7 @@
             [taskdock.githost.read :as mr-read]
             [taskdock.githost.write :as mr-write]
             [taskdock.http :as http]
+            [taskdock.session :as session]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli]]))
 
@@ -1927,7 +1928,8 @@
                 (is (= [:post (if (= :gitlab adapter) :put :post)] (mapv :method writes)))
                 (is (= head (get-in (first writes) [:json (if (= :gitlab adapter) :sha :commit_id)])))
                 (is (approval?))
-                (is (:resolved @state))))))))))
+                (is (:resolved @state))))
+            (is (nil? (session/read-session "alice")) "approving never records the human")))))))
 
 (deftest gitlab-offline-refs
   (tu/with-isolated-config
@@ -2043,7 +2045,16 @@
               (is (= ["grant" "approval" "grant" "grant" "approval"] (map :basis entries)))
               (is (every? #(re-matches #"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" (:time %)) entries))
               (is (every? #(= "mr-comment" (:gate %)) entries))
-              (is (not (str/includes? (slurp (str audit)) "Reply"))))))))))
+              (is (not (str/includes? (slurp (str audit)) "Reply"))))
+            (testing "a write without an item records the session; a draft does not"
+              (swap! state dissoc :mismatch?)
+              (let [as-new #(apply run-cli "--root" root "--by" "claude-1" %&)]
+                (is (zero? (:exit (as-new "mr" "draft" "note" ref "--text" "Note"))))
+                (is (nil? (session/read-session "claude-1")))
+                (let [r (as-new "mr" "note" ref "--text" " Note\n" "--approved" "yes")]
+                  (is (zero? (:exit r)) (:err r)))
+                (is (some #(= ["claude-1" "claude" "live"] ((juxt :id :agent :state) %))
+                          (as-json (as-new "session" "list" "--json"))))))))))))
 
 (deftest gitlab-reply-to-general-comment
   (tu/with-isolated-config

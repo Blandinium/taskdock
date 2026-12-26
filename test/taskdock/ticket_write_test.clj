@@ -7,6 +7,7 @@
             [taskdock.config :as config]
             [taskdock.http :as http]
             [taskdock.item :as item]
+            [taskdock.session :as session]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu]
             [taskdock.tickets.core :as tickets]
@@ -121,6 +122,31 @@
         (is (= 1 (:exit (ticket root "note" "#42" "--text" "hello" "--text-file" "-"))))
         (is (empty? (writes events)))
         (is (nil? (audit root)))))))
+
+(deftest writes-record-the-session
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config (assoc cfg :user {:by "alice"})})
+          events (atom [])
+          by "claude-0b9d2f4e-1111-4222-8333-444455556666"
+          cli #(apply tu/run-cli "--root" root "--by" %&)
+          create ["create" "--title" "Example" "--text" "Description"]
+          sessions #(json/parse-string (:out (cli by "session" "list" "--json")) true)]
+      (with-redefs [tickets/adapter (constantly (stub events {}))]
+        (testing "a draft records nothing"
+          (is (zero? (:exit (apply cli by "ticket" "draft" create))))
+          (is (empty? (session/all-sessions))))
+        (testing "a write without an item shows the session under its agent"
+          (is (zero? (:exit (apply cli by "ticket" (conj create "--approved" "yes")))))
+          (is (= [[by "claude" "live"]] (map (juxt :id :agent :state) (sessions)))))
+        (testing "a write after session end reopens the session; a draft does not"
+          (is (str/includes? (:out (cli by "session" "end")) (str "session " by " ended")))
+          (is (zero? (:exit (apply cli by "ticket" "draft" create))))
+          (is (empty? (sessions)))
+          (is (zero? (:exit (cli by "ticket" "note" "#42" "--text" "hello" "--approved" "yes"))))
+          (is (= [by] (map :id (sessions)))))
+        (testing "the human is never recorded"
+          (is (zero? (:exit (cli "alice" "ticket" "note" "#42" "--text" "hello" "--approved" "yes"))))
+          (is (nil? (session/read-session "alice"))))))))
 
 (deftest bare-ticket-refs
   (tu/with-isolated-config

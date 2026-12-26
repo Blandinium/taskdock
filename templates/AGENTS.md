@@ -123,8 +123,8 @@ claim.
    releases your locks and queue places in every workspace, and lists the items you still
    have in progress. Repo locks of those items outlive it until the item is closed, blocked or
    released, so nobody else edits a clone with your uncommitted changes. If the user then gives
-   you more work, go on with the same id: the next `claim`, `start`, `grant`, `ask` or
-   `lock take` reopens the session. End it again when done.
+   you more work, go on with the same id: the next `claim`, `start`, `grant`, `ask`,
+   `lock take`, or ticket or merge request write reopens the session. End it again when done.
 
 "Pick up the next item" = `claim`. "Next 3 items" = claim, finish and close them one after the
 other. Never claim several at once.

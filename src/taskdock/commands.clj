@@ -46,8 +46,8 @@
   by)
 
 (defn session!
-  "by! for a command that changes state: also records the session and the workspace it used
-  (`session end` cleans up there later)."
+  "by! for a command that changes state, here or on a ticket or git host: also records the
+  session and the workspace it used (`session end` cleans up there later)."
   [ctx]
   (let [by (by! ctx)]
     (session/touch! by (:ws ctx))
@@ -1496,7 +1496,7 @@
                                      (str (str/join ", " (map #(str (:id %) " (" (:ws-name %) ")") items))
                                           ". Close, block or release them, or tell the user.")
                                      "-"))
-                              (str "session " by (if ended " ended" " has no session file; nothing to mark"))]))
+                              (str "session " by (if ended " ended" " was not recorded; nothing to end"))]))
      :data {:by by :released released :kept kept :dequeued (count dequeued)
             :in-progress (mapv #(hash-map :id (:id %) :workspace (:ws-name %) :path (:path %)) items)
             :ended (boolean ended)}}))

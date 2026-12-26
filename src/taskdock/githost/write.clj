@@ -631,7 +631,8 @@
             (when-not (and (string? (:sha opts)) (re-matches #"(?i)[0-9a-f]{7,64}" (:sha opts)))
               (u/fail! u/exit-error "--sha takes 7 to 64 hexadecimal characters from the start of the reviewed head SHA")))
         ws (or ws (cmd/ws! ctx))
-        by (cmd/by! ctx)
+        ;; A draft changes nothing, so it does not record the session.
+        by (if apply? (cmd/session! ctx) (cmd/by! ctx))
         hcfg (get-in ws [:config :git-host])
         adapter (or (host/adapter hcfg)
                     (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))

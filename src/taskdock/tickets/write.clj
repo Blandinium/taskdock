@@ -360,8 +360,9 @@
 (defn- run-write
   "Plan op from the command line, then show its draft (mode :draft) or apply it (mode :write)."
   [ctx op mode]
-  (let [by (cmd/by! ctx)
-        ws (cmd/ws! ctx)
+  (let [ws (cmd/ws! ctx)
+        ;; A draft changes nothing, so it does not record the session.
+        by (if (= :write mode) (cmd/session! ctx) (cmd/by! ctx))
         {:keys [opts]} ctx
         _ (when (:q opts)
             (u/fail! u/exit-error "ticket writes require live ticket data; remove -q"))

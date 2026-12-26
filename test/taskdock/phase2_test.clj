@@ -331,6 +331,19 @@
         (run-cli "lock" "take" "staging-3" "--root" b "--by" "other-1")
         (testing "an unknown --by is recorded with agent other"
           (is (= "other" (:agent (session/read-session "other-1")))))
+        (testing "an unknown --by that starts with a known agent name is recorded with that agent"
+          (doseq [[by agent] [["claude-0b9d2f4e-1111-4222-8333-444455556666" "claude"]
+                              ["codex-1" "codex"]
+                              ["claude" "other"]
+                              ["claudette-1" "other"]
+                              ["-claude-1" "other"]]]
+            (session/touch! by nil)
+            (is (= agent (:agent (session/read-session by))) by)))
+        (testing "session end without a session file is not an error"
+          (let [r (run-cli "session" "end" "--by=claude-unseen" "--root" a)]
+            (is (zero? (:exit r)) (:err r))
+            (is (str/includes? (:out r) "session claude-unseen was not recorded; nothing to end"))
+            (is (nil? (session/read-session "claude-unseen")))))
         (is (= #{"me" "infra"} (set (map :name (:workspaces (session/read-session id))))))
         (let [l (json/parse-string (:out (run-cli "session" "list" "--root" a "--json")) true)]
           (is (some #(= id (:id %)) l))

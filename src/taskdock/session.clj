@@ -14,6 +14,7 @@
   (:require [babashka.fs :as fs]
             [clojure.edn :as edn]
             [clojure.string :as str]
+            [taskdock.agents :as agents]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.util :as u]))
@@ -49,6 +50,13 @@
   (fsx/ensure-dir! (sessions-dir))
   (fsx/create-exclusive! (session-path id) (pr-str (base id agent))))
 
+(defn- agent-of
+  "The agent kind an unrecorded id names: the part before its first `-` when that is a known
+  agent (`claude-$CLAUDE_CODE_SESSION_ID`), else `other`."
+  [id]
+  (let [[prefix more] (str/split id #"-" 2)]
+    (if (and more (contains? agents/facts (keyword prefix))) prefix "other")))
+
 (defn update!
   "Read the session file, apply f, write it back when it changed. Returns the new map.
   Two commands of one session can run at once (a background wait and a foreground command), and
@@ -57,7 +65,7 @@
   a lost queue time only costs a waiter its place."
   [by f]
   (let [cur (read-session by)
-        new (f (or cur (base by "other")))]
+        new (f (or cur (base by (agent-of by))))]
     (when (not= cur new) (write! by new))
     new))
 
@@ -65,11 +73,11 @@
   {:name (:name ws) :root (str (:root ws)) :locks-dir (str (:locks-dir ws))})
 
 (defn touch!
-  "Note that session by used ws. The first command of an unknown --by records it with agent
-  `other`. An ended session is marked live again: an agent such as Claude Code keeps
-  its id (`claude-$CLAUDE_CODE_SESSION_ID`) after `session end` when the user gives it more work,
-  and its new locks must not look stale. The human (:user :by) is not a session and is never
-  recorded."
+  "Note that session by used ws. The first state change of an unknown --by records it with
+  the agent its id names (`agent-of`). An ended session is marked live again: an agent such as
+  Claude Code keeps its id (`claude-$CLAUDE_CODE_SESSION_ID`) after `session end` when the user
+  gives it more work, and its new locks must not look stale. The human (:user :by) is not a
+  session and is never recorded."
   [by ws]
   (when-not (= by (get-in ws [:config :user :by]))
     (let [e (when ws (ws-entry ws))

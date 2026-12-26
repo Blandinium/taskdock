@@ -662,7 +662,10 @@ your answers), `waiting-items` (its waits are not met yet), `waiting-locks`, `wo
 
 A session id says who acts: every command that changes something takes `--by`. An agent gets
 one from `taskdock session new --agent codex`, or uses its own session id when it has one; you
-use `:user :by` from the config. Sessions are kept in your state folder, not in a workspace, so
+use `:user :by` from the config. The first change with a new id records the session, also when
+that is a ticket or merge request write without an item; a draft records nothing. An id that
+starts with a known agent name and a `-`, such as `claude-UUID`, is listed under that agent,
+any other id under `other`. Sessions are kept in your state folder, not in a workspace, so
 one id works in every workspace. `taskdock session end` releases a session's locks and queue
 places everywhere and lists the items it still has in progress. It keeps the repo locks of
 those items (`kept: app (T1, approval)`) until the item is closed, blocked or released, or the
