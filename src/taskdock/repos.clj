@@ -30,7 +30,7 @@
 ;; command timeout would then kill taskdock and leave the locks behind. Tests bind it lower.
 (def ^:dynamic *git-timeout-ms* 10000)
 
-(defn- deadline
+(defn deadline
   "The System/nanoTime at which git calls that start now must be finished."
   []
   (+ (System/nanoTime) (* 1000000 *git-timeout-ms*)))
@@ -38,12 +38,13 @@
 (defn- ms-left [deadline]
   (quot (- deadline (System/nanoTime)) 1000000))
 
-(defn- run-git
+(defn run-git
   "Run git with args: {:exit :out :err}, or nil when it is not finished by the deadline; it is
-  killed then. Throws when git is missing."
-  [deadline & args]
+  killed then. opts are extra babashka.process options, such as :env. Throws when git is
+  missing."
+  [deadline opts & args]
   (when (pos? (ms-left deadline))
-    (let [proc (apply p/process {:in "" :out :string :err :string} *git* args)
+    (let [proc (apply p/process (merge {:in "" :out :string :err :string} opts) *git* args)
           ;; Wait in another thread: that bounds reading the output too, which could go on after
           ;; the kill when git is stuck in the kernel on a dead mount.
           r (deref (future @proc) (max 1 (ms-left deadline)) nil)]
@@ -84,7 +85,7 @@
    (try
     ;; --untracked-files=all: by default git shows an untracked folder as one line, which would
     ;; hide a new file in an old untracked folder. -z: paths come unquoted.
-     (let [r (run-git deadline "-C" (str dir)
+     (let [r (run-git deadline nil "-C" (str dir)
                       "status" "--porcelain=v2" "-z" "--untracked-files=all")]
        (when (and r (zero? (:exit r)))
          (let [{:keys [tracked? untracked submodules]} (parse-status (:out r))

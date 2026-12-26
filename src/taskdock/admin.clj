@@ -16,6 +16,7 @@
             [taskdock.session :as session]
             [taskdock.store.files :as files]
             [taskdock.util :as u]
+            [taskdock.version :as version]
             [taskdock.workspaces :as wss]))
 
 ;; *file* is only bound while the namespace loads, so keep it for later.
@@ -370,9 +371,11 @@
 (defn doctor
   "Check the workspace (or with --all-workspaces every registered one) and report every
   problem; exit 4 if any is an error. --fix repairs what is safe to repair without a person:
-  missing id markers and stale queue entries."
+  missing id markers and stale queue entries. The first line is the version in use, so the
+  output can go into a bug report as it is."
   [ctx]
-  (let [ucfg (:user-config ctx)
+  (let [v (version/info)
+        ucfg (:user-config ctx)
         all? (get-in ctx [:opts :all-workspaces])
         wss (if all? (wss/scope (:ws ctx) ucfg true) [(cmd/ws! ctx)])
         _ (when (empty? wss) (cmd/ws! ctx))
@@ -391,8 +394,9 @@
         bad? (some #(#{:error :fixable} (:level (second %))) left)
         label (fn [[w p]] (str (when (and all? w) (str (:name w) ": "))
                                (name (if (= :fixable (:level p)) :error (:level p))) ": " (:msg p)))]
-    {:text (str/join "\n" (concat (map label left) fixed [(if bad? "problems found" "ok")]))
-     :data {:problems (mapv (fn [[w p]] (cond-> (select-keys p [:level :msg]) w (assoc :workspace (:name w)))) left)
+    {:text (str/join "\n" (concat [(version/line v)] (map label left) fixed [(if bad? "problems found" "ok")]))
+     :data {:version v
+            :problems (mapv (fn [[w p]] (cond-> (select-keys p [:level :msg]) w (assoc :workspace (:name w)))) left)
             :fixed fixed}
      :exit (if bad? u/exit-manual u/exit-ok)}))
 

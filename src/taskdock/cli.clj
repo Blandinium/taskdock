@@ -19,6 +19,7 @@
             [taskdock.tickets.read :as ticket-read]
             [taskdock.tickets.write :as ticket-write]
             [taskdock.util :as u]
+            [taskdock.version :as version]
             [taskdock.views :as views]
             [taskdock.workspaces :as wss]))
 
@@ -446,6 +447,13 @@
       :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
       :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])))
 
+;; `taskdock --version`. Not in `commands`, because it is a flag, but it runs like one, so -h,
+;; --json and stray arguments work as they do for every command. :no-user-config: it must answer
+;; on a machine whose setup is broken, as that is when a bug report needs it.
+(def version-command
+  {:cmd ["--version"] :usage "--version" :desc "print the commit, its date and the babashka version"
+   :run version/version :no-ws true :no-user-config true :spec {}})
+
 ;; Every exit code with its meaning. `taskdock -h` and the README command reference both print
 ;; this list.
 (def exit-codes
@@ -488,6 +496,7 @@
   []
   (str "taskdock: a todo queue for parallel coding agents\n\n"
        "Usage: taskdock <command> [flags]   (taskdock <command> -h for its flags)\n"
+       "       taskdock --version             (" (:desc version-command) ")\n"
        alias-help "\n"
        (str/join "" (for [cs (partition-by :group commands)]
                       (str "\n" (:group (first cs)) ":\n"
@@ -547,6 +556,7 @@
   `taskdock -h` with each command's description, usage line and flags."
   []
   (str alias-help "\n\n"
+       "`taskdock --version`: " (:desc version-command) ".\n\n"
        "Global flags work with every command, before, inside or after it:\n\n"
        (flag-table global-spec)
        "\n| Exit code | Meaning |\n|---|---|\n"
@@ -680,6 +690,7 @@
   --by a take`) or after it. Reads tokens from the start: global flags (with their values) are
   set aside, other words are collected, up to max-command-words. It stops early
   at `--` or at a flag that is not global: only global flags may come before the command.
+  `--version` where the command would start is version-command.
 
   Returns {:cmd c :args a} where a is what the command parses (the global flags set aside, then
   the words after the command name, then the rest of argv), or, when no command matches,
@@ -692,7 +703,9 @@
       (if-let [c (find-command words)]
         ;; Words past the command name are its first positional args, ahead of the rest of argv.
         {:cmd c :args (vec (concat pre (drop (count (:cmd c)) words) ts))}
-        {:words words :stop t :pre pre})
+        (if (and (= t "--version") (empty? words))
+          {:cmd version-command :args (into pre more)}
+          {:words words :stop t :pre pre}))
       (cond
         (not (flag-token? t)) (recur more pre (conj words (if (empty? words) (get command-aliases t t) t)))
         ;; A global value flag takes the next token whatever it is, so `--by list` makes `list`
@@ -795,7 +808,7 @@
             (seq extra) (u/fail! u/exit-error (str "unexpected argument: " (str/join " " extra)
                                                    ". Run taskdock " (str/join " " (:cmd c)) " -h"))
             :else
-            (let [ucfg (config/user-config)
+            (let [ucfg (when-not (:no-user-config c) (config/user-config))
                   found (when-not (:no-ws c) (config/find-workspace opts ucfg))
                   ws (when found (config/load-workspace (:root found) ucfg found))
                   ;; An id from another registered workspace selects that workspace for this

@@ -711,6 +711,10 @@
         (is (str/includes? (slurp agents-path) "Also read `RULES.md`"))
         (is (= local-rules (slurp rules-path)))))))
 
+;; What doctor says after its first line, the version in use.
+(defn- doctor-report [r]
+  (str/replace (:out r) #"^taskdock .*, babashka .*\R" ""))
+
 (deftest refresh-and-doctor-agents-md
   (tu/with-isolated-config
     (let [root (tu/make-ws)
@@ -722,7 +726,7 @@
               ref (run-cli "refresh" "draft" "--root" root)
               app (run-cli "refresh" "--root" root)]
           (is (zero? (:exit doc)))
-          (is (= "ok" (:out doc)))
+          (is (= "ok" (doctor-report doc)))
           (is (zero? (:exit ref)))
           (is (= "up to date" (:out ref)))
           (is (zero? (:exit app)))
@@ -756,7 +760,7 @@
             (is (= "wrote: AGENTS.md" (:out app)))
             (is (str/includes? (slurp agents-path) "when its merge request is merged.")))
           (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))))
-          (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
+          (is (= "ok" (doctor-report (run-cli "doctor" "--root" root))))))
 
       (testing "refresh shows a placeholder when the user has no configured id"
         (let [root (tu/make-ws {:config {:user {}}})
@@ -796,7 +800,7 @@
             (is (= (admin/template "CLAUDE.md") (slurp claude-path)))
             (is (fs/exists? copilot-path)))
           (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))))
-          (is (= "ok" (:out (run-cli "doctor" "--root" root))))))
+          (is (= "ok" (doctor-report (run-cli "doctor" "--root" root))))))
 
       (testing "--apply is gone: an unknown flag, and nothing is written"
         (spit agents-path "edited\n")
@@ -812,7 +816,7 @@
           (is (str/includes? (:out doc) "warn: AGENTS.md is missing"))
           (is (str/includes? (:out doc) "taskdock refresh")))
         (is (zero? (:exit (run-cli "refresh" "--root" root))))
-        (is (= "ok" (:out (run-cli "doctor" "--root" root)))))
+        (is (= "ok" (doctor-report (run-cli "doctor" "--root" root)))))
 
       (testing "unified-diff line-ending fallback"
         (let [d (admin/unified-diff "AGENTS.md" "a\r\nb\r\n" "a\nb\n")]

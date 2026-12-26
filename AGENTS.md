@@ -71,6 +71,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `http` | JSON requests, tokens, 429 retries, the parallel pool; job logs (redirects handled without forwarding auth, `clean-log`); secrets scrubbed from errors |
 | `lookups` | live ticket and MR state for items, ticket-to-MR search cache, canonical refs, `-q` |
 | `views` | `refs`, `tickets`, `mrs`, MR states in `status` |
+| `version` | the version in use, from the git commit of the running checkout: `--version` and the first line of `doctor` |
 | `util` | errors with exit codes, time, durations, host name |
 
 ## Naming rules
