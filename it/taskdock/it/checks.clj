@@ -64,9 +64,10 @@
 (def person-keys #{:displayName :emailAddress :login :username :email :mail :firstname :lastname
                    :name :avatarUrls :avatar_url :avatarUrl :accountId :self :html_url :web_url :url})
 
-;; Parent keys whose maps describe a person (Redmine `{:id :name}`, Jira `author`, GitLab ...).
+;; Parent keys whose maps describe a person (Redmine `{:id :name}`, Jira `author` or project `lead`,
+;; GitLab ...).
 (def person-parents #{:author :assignee :assigned_to :user :reporter :creator :updateAuthor
-                      :assignees :closed_by :merged_by :owner})
+                      :assignees :closed_by :merged_by :owner :lead :realAssignee})
 
 (defn scrub-json
   "Replace people, hosts and secrets in a parsed response. host: the server's host:port (or

@@ -146,6 +146,8 @@
         labels (label-names issue)
         next-labels (cond-> (filterv #(not (managed (fold %))) labels)
                       (and label (not reason)) (conj label))
+        ;; The write sends the whole list, but only these differ from the live labels.
+        changed (fn [from to] (vec (sort (remove (comp (set (map fold to)) fold) from))))
         state-change? (or (not= state (:state issue))
                           (and reason (not= reason (:state_reason issue))))
         body (cond-> {}
@@ -153,6 +155,7 @@
                (and state-change? reason) (assoc :state_reason reason)
                (not= (set (map fold labels)) (set (map fold next-labels))) (assoc :labels next-labels))]
     {:before (issue-status issue managed) :after (or label target) :noop? (empty? body)
+     :label-changes {:add (changed next-labels labels) :remove (changed labels next-labels)}
      :body body :expected-state state :expected-reason reason
      :managed-labels (set (keys managed))
      :expected-labels (if (and label (not reason)) #{(fold label)} #{})}))

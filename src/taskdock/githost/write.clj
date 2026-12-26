@@ -323,7 +323,7 @@
         expected (:sha opts)
         _ (when (and apply? (nil? expected))
             (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft merge"))
-        {:keys [url title state draft checks mergeability mergeability-hint] :as detail}
+        {:keys [url title state draft target checks mergeability mergeability-hint] :as detail}
         (live! adapter :mr-detail ref :merge)
         {:keys [sha approved? approval-basis ready? readiness-status no-checks?]} (:merge (meta detail))]
     (cond
@@ -348,7 +348,7 @@
       (when-not (:no-checks opts)
         (u/fail! u/exit-error "no pipeline or checks found; use --no-checks only for a repository without CI")))
     ;; Every refusal above has passed: keep the values checked, so the draft can show them.
-    (merge (cond-> {:op :merge :ref ref :url url :title title :sha sha
+    (merge (cond-> {:op :merge :ref ref :url url :title title :sha sha :target target
                     :checks checks
                     :approvals (cond-> (select-keys (:approvals detail) [:given :required])
                                  approval-basis (assoc :confirmed-by approval-basis))
@@ -388,15 +388,20 @@
 (defn- hashed-change
   "The part of a plan that --draft-hash covers: the operation, the target, what is sent and,
   for an edit, the old values. Left out are the title, checks, approvals and readiness."
-  [{:keys [op fields current comments] :as plan}]
+  [env {:keys [op ref fields current comments] :as plan}]
   (cond-> (select-keys plan [:op :ref :repo :source :target :fields :thread :before :after :text
                              :event :note-only :as-thread :sha :method :squash
-                             :delete-source-branch :no-checks])
+                             :delete-source-branch :no-checks
+                             ;; The base of a GitLab line comment moves without a new head.
+                             :diff-refs])
+    ;; widget!12 means another MR once its project alias in the config changes.
+    ref (assoc :ref (lookups/mr-key env ref))
     (= :edit op) (assoc :before (into {} (for [k (keys fields)
                                                :let [v (get current k)]]
                                            ;; Hosts list people in no fixed order.
                                            [k (if (#{:assignees :reviewers} k) (sort (username-set v)) v)])))
-    (seq comments) (assoc :comments (mapv #(select-keys % [:file :line :old-line :code :text]) comments))))
+    (seq comments) (assoc :comments (mapv #(select-keys % [:file :old-path :new-path :line :old-line :code :text])
+                                          comments))))
 
 (defn- draft
   "Show the intended change, gate status and draft hash, or report a no-op."
@@ -415,7 +420,8 @@
                   (case op
                     (:open :edit) (field-draft plan)
                     :resolve (str "\nResolution: " (resolution before) " -> " (resolution after))
-                    :merge (str "\nMerge method: " (:method plan)
+                    :merge (str "\nTarget branch: " (:target plan)
+                                "\nMerge method: " (:method plan)
                                 "\nDelete source branch: " (if (:delete-source-branch plan) "yes" "no")
                                 "\nHead: " (:sha plan)
                                 (merge-checks-draft plan))
@@ -713,7 +719,7 @@
                       (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan short)) required approved))
         checks (check-gates ws it)
         draft-hash (when-not (or approval? (:noop? plan))
-                     (writes/draft-hash (:base-url hcfg) [(hashed-change plan)]))]
+                     (writes/draft-hash (:base-url hcfg) [(hashed-change env plan)]))]
     (when (and apply? (not approval?))
       (writes/require-draft! checks draft-hash
                              (when (contains? opts :draft-hash) (cmd/opt! ctx :draft-hash))))

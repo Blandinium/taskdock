@@ -354,8 +354,12 @@ passed, in one of two ways:
 The hash ties the write to that draft. The write plans the change again and refuses with exit 3,
 before it writes anything, when the operation, the ticket, a new value, a `--note` comment or
 the old value of a changed field is different. So a text file that was edited after your yes, or
-a description that someone changed on the server, needs a new draft and a new yes. The refusal
-does not print the new hash. Values that can change without changing the write, such as
+a description that someone changed on the server, needs a new draft and a new yes. The hash also
+covers what a draft shows only by name or not at all: the project that a short ref such as `#12`
+resolves to, account ids, the Jira transition, files embedded in a replaced description, the
+labels a status change adds and removes, the target branch of a merge, and the diff that a line
+comment belongs to. The new draft can therefore look the same as the old one. The refusal does
+not print the new hash. Values that can change without changing the write, such as
 warnings or the list of duplicates, do not count. When grants cover every gate, the hash is
 optional, but it is checked if given.
 A draft with nothing to do has no hash. With `--json` the draft has it as `draft-hash`.

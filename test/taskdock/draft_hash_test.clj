@@ -152,8 +152,11 @@
                          (hash {} "link" "PROJ-1" "blocks:PROJ-2") (hash {} "link" "PROJ-1" "blocked-by:PROJ-2"))))
         (testing "live values that the write replaces or resolves"
           (doseq [[args plans] [[edit [{:before-title "X"} {:before-text "X"}]]
-                                [assign [{:before "carol"} {:jira-assignee-id "1"} {:assignee-id 2}]]
-                                [["status" "PROJ-1" "Closed"] [{:jira-resolution "Done"}]]
+                                [assign [{:before "carol"} {:before-id 1} {:jira-assignee-id "1"} {:assignee-id 2}]]
+                                [["status" "PROJ-1" "Closed"]
+                                 [{:jira-resolution "Done"} {:jira-transition-id "21"} {:status-id 5}
+                                  {:label-changes {:add [] :remove ["Doing"]}}
+                                  {:label-changes {:add [] :remove ["Blocked" "Doing"]}}]]
                                 [set-field [{:before "Low"} {:after "Highest"} {:custom-fields [field]}
                                             {:custom-fields [(assoc field :before ["a"])]}
                                             {:custom-fields [(assoc field :value "d")]}]]

@@ -1189,3 +1189,84 @@
         (let [{:keys [exit err]} (ticket root "edit" "#42" "--title" "X")]
           (is (= 1 exit))
           (is (str/includes? err "ticket edit is not available")))))))
+
+(defn- check-stale
+  "The hash of a draft no longer covers the same command after change!: the write exits 3 and
+  sends nothing. draft-root and write-root are the same workspace, or two with another config."
+  [srv draft-root write-root args change!]
+  (let [cli #(apply tu/run-cli (concat ["--root" %1 "--by" "alice" "ticket"] %2))
+        draft (cli draft-root (cons "draft" args))
+        _ (change!)
+        stale (cli write-root (concat args ["--approved" "yes" "--draft-hash" (tu/draft-hash (:out draft))]))]
+    (is (zero? (:exit draft)) (:err draft))
+    (is (= 3 (:exit stale)) (pr-str stale))
+    (is (str/includes? (:err stale) "the change differs from the draft"))
+    (is (not-any? (comp #{:post :put :patch} :method) @(:requests srv)))
+    draft))
+
+(deftest draft-hash-covers-the-resolved-project
+  (doseq [[adapter setting path] [[:gitlab :project #"/api/v4/projects/alice%2F\w+/issues/42"]
+                                  [:github :repo #"/repos/alice/\w+/issues/42"]]]
+    (testing (name adapter)
+      (tu/with-isolated-config
+        (tu/with-fake-server [srv (fn [{:keys [uri]}]
+                                    (if (re-matches path uri) [200 {:title "Example" :state "open"}] [404 {}]))]
+          (let [ws #(tu/make-ws {:config {:tickets {:adapter adapter :base-url (:url srv) setting %}}})
+                one (ws "alice/one")
+                hash #(tu/draft-hash (:out (ticket one "note" % "--text" "Note")))]
+            (is (some? (hash "#42")))
+            (is (= (hash "#42") (hash "alice/one#42")) "two spellings of one ticket")
+            (check-stale srv one (ws "alice/two") ["note" "#42" "--text" "Note"] (fn []))))))))
+
+(deftest draft-hash-covers-every-label-a-status-change-removes
+  (doseq [[adapter label] [[:gitlab identity] [:github #(hash-map :name %)]]]
+    (testing (name adapter)
+      (tu/with-isolated-config
+        (let [open (if (= :gitlab adapter) "opened" "open")
+              labels (atom ["Doing" "other"])]
+          (tu/with-fake-server [srv (fn [_] [200 {:title "Example" :state open :labels (mapv label @labels)}])]
+            (let [root (tu/make-ws {:config {:tickets {:adapter adapter :base-url (:url srv)
+                                                       :status-labels ["Doing" "Blocked" "Review"]}}})
+                  args ["status" "alice/project#42" "Review"]
+                  hash #(tu/draft-hash (:out (apply ticket root args)))
+                  before (hash)]
+              (swap! labels conj "unrelated")
+              (is (= before (hash)) "the write leaves other labels alone")
+              (let [draft (check-stale srv root root args #(swap! labels conj "Blocked"))]
+                (is (str/includes? (:out draft) "\nLabels: add Review; remove Doing\n")))
+              (is (str/includes? (:out (apply ticket root args))
+                                 "\nLabels: add Review; remove Blocked, Doing\n")))))))))
+
+(deftest draft-hash-covers-what-jira-text-leaves-out
+  (doseq [deployment [:cloud :datacenter]]
+    (testing (name deployment)
+      (tu/with-isolated-config
+        (let [user (fn [id nm] {(if (= :cloud deployment) :accountId :name) id :displayName nm})
+              transition (fn [id] {:id id :name "Finish" :to {:name "Done"} :fields {}})
+              state (atom {:status "To Do" :transitions [(transition "21") (transition "31")]
+                           :assignee (user "alice-1" "Alice Example") :assignable [(user "bob" "Bob Example")]})]
+          (tu/with-fake-server [srv #(jira-workflow-handler state %)]
+            (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv) :deployment deployment}}})]
+              (testing "another account with the same display name"
+                (doseq [target ["Bob Example" "none"]]
+                  (check-stale srv root root ["assign" "PROJ-1" target]
+                               #(swap! state update :assignee
+                                       (fn [{:keys [displayName] :as u}]
+                                         (user (str (or (:accountId u) (:name u)) "x") displayName))))))
+              (testing "another transition to the same status"
+                (check-stale srv root root ["status" "PROJ-1" "Done"]
+                             #(swap! state update :transitions (comp vec rest))))))))))
+  (testing "another file embedded in the description"
+    (tu/with-isolated-config
+      (let [doc (fn [id] {:type "doc" :version 1
+                          :content [{:type "paragraph" :content [{:type "text" :text "See the picture"}]}
+                                    {:type "mediaSingle"
+                                     :content [{:type "media" :attrs {:type "file" :id id :collection ""}}]}]})
+            state (atom {:summary "Example" :description (doc "file-1")})]
+        (tu/with-fake-server [srv #(jira-edit-handler state %)]
+          (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv) :deployment :cloud}}})
+                title-hash #(tu/draft-hash (:out (ticket root "edit" "PROJ-1" "--title" "New")))
+                before (title-hash)]
+            (check-stale srv root root ["edit" "PROJ-1" "--text" "New text"]
+                         #(swap! state assoc :description (doc "file-2")))
+            (is (= before (title-hash)) "a title change does not replace the description")))))))

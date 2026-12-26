@@ -498,7 +498,7 @@
                  (when (str/blank? target)
                    (u/fail! u/exit-error "assignee is required"))
                  (find-member c (get-in issue [:project :id]) (resolve-alias (:users cfg) target))))]
-    (assoc req :before (:name current) :after (:name user) :assignee-id (:id user)
+    (assoc req :before (:name current) :before-id (:id current) :after (:name user) :assignee-id (:id user)
            :noop? (= (:id current) (:id user)))))
 
 (defn- lf
@@ -557,7 +557,7 @@
               :parent [:parent :parent_issue_id (parent-choice cfg c issue value)])
             current (read-key issue)
             before (if (= field :parent) (some->> (:id current) (str "#")) (:name current))]
-        (assoc req :before before :after (:name choice)
+        (assoc req :before before :before-id (:id current) :after (:name choice)
                :read-key read-key :field-id (:id choice)
                :issue-fields {write-key (:id choice)}
                :noop? (and same-custom? (= (:id current) (:id choice))))))))

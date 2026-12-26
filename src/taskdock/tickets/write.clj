@@ -290,29 +290,49 @@
 
 (defn- hashed-change
   "The part of a plan that --draft-hash covers: the operation, the target, what is sent and,
-  for a change, the old values. Left out are warnings, duplicates, defaults that the server
-  applies, and the titles of the ticket and its links."
-  [{:keys [op] :as plan}]
-  (let [fields (case op
+  for a change, the old values. Names and rendered text can stand for more than one thing, so
+  the ids and documents behind them count too. Left out are warnings, duplicates, defaults that
+  the server applies, and the titles of the ticket and its links."
+  [adapter {:keys [op] :as plan}]
+  (let [;; #12 means another ticket once the default project in the config changes.
+        canonical #(lookups/ticket-key {:tickets adapter} %)
+        fields (case op
                  ;; A nil assignee is an explicit `none`; without the key the server chooses.
                  :create [:title :project :type :labels :components :text :parent :priority
-                          :assignee-display :jira-assignee-id]
+                          :assignee-display :jira-assignee-id :jira-type-id
+                          :project-id :tracker-id :priority-id]
                  :note [:text]
-                 ;; Jira's :after-text is rendered from what is sent, so cover the text given too.
+                 ;; Jira's texts are rendered from documents, and the rendering leaves things out,
+                 ;; such as which file is embedded. So cover the text given and both documents.
                  :edit (cond-> []
                          (contains? plan :after-title) (into [:before-title :after-title])
-                         (contains? plan :after-text) (into [:before-text :after-text :text]))
+                         (contains? plan :after-text) (into [:before-text :after-text :text
+                                                             :jira-before-description
+                                                             :jira-description]))
                  :link []
-                 ;; Two users can share a display name, so the assignee's id counts as well.
-                 [:field :before :after :jira-resolution :jira-assignee-id :assignee-id])]
+                 ;; Two users can share a display name, two Jira transitions can reach one status,
+                 ;; and a status change can replace more labels than :before names.
+                 [:field :before :before-id :after :jira-transition-id :jira-resolution
+                  :jira-assignee-id :assignee-id :status-id :field-id :label-changes])]
     (cond-> (select-keys plan (into [:op :ref] fields))
-      (seq (:links plan)) (assoc :links (mapv #(select-keys % [:kind :ref]) (:links plan)))
+      (:ref plan) (update :ref canonical)
+      (:parent plan) (update :parent canonical)
+      (seq (:links plan)) (assoc :links (mapv #(update (select-keys % [:kind :ref]) :ref canonical)
+                                              (:links plan)))
       (seq (:custom-fields plan))
       (assoc :custom-fields
              (mapv (fn [{:keys [id before value]}]
                      ;; Redmine can return the values of a multiselect in any order.
                      {:id id :before (if (sequential? before) (sort before) before) :value value})
                    (:custom-fields plan))))))
+
+(defn- label-line
+  "The labels that a status change adds and removes, or nil when it touches none."
+  [{:keys [add remove]}]
+  (when (or (seq add) (seq remove))
+    (str "\nLabels: " (str/join "; " (cond-> []
+                                       (seq add) (conj (str "add " (str/join ", " add)))
+                                       (seq remove) (conj (str "remove " (str/join ", " remove))))))))
 
 (defn- draft [plans checks draft-hash]
   (let [[plan follow-up] plans
@@ -335,7 +355,8 @@
                                 target)
                   (= op :link) (str target "\nLink: " (str/join "\nLink: " (map link-line links)))
                   :else (str target "\n" (if (= op :status) "Status" "Assignee")
-                             ": " (display before) " -> " (display after)))]
+                             ": " (display before) " -> " (display after)
+                             (label-line (:label-changes plan))))]
     {:text (str (when-not noop? "Draft\n") details
                 (when (and (not noop?) (not= op :create)) (custom-field-lines plan))
                 (apply str (map #(str "\nWarning: " %) (:warnings plan)))
@@ -350,7 +371,8 @@
                                            checks))))
                 (when draft-hash (str "\nDraft hash: " draft-hash)))
      :data {:draft (not noop?) :no-op (boolean noop?) :draft-hash draft-hash :changes
-            (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components :before :after
+            (mapv #(select-keys % [:op :ref :title :text :project :type :labels :components
+                                   :before :after :label-changes
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display :assignee-default
                                    :links :duplicates :field :custom-fields :missing-fields :warnings])
@@ -417,7 +439,7 @@
         plans (cond-> [plan] follow-up (conj follow-up))
         checks (gate-checks ws adapter it plans approved)
         draft-hash (when-not (:noop? plan)
-                     (writes/draft-hash (:base-url tcfg) (mapv hashed-change plans)))]
+                     (writes/draft-hash (:base-url tcfg) (mapv #(hashed-change adapter %) plans)))]
     ;; Also when there is nothing to do any more: a --note would be dropped without a word.
     (when (= :write mode)
       (writes/require-draft! checks draft-hash

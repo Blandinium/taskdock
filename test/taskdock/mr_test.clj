@@ -364,11 +364,11 @@
   [state {:keys [uri method json query]}]
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)
         head (get @state :head merge-head)
-        refs {:base_sha "base" :start_sha "start" :head_sha head}]
+        refs {:base_sha (get @state :base "base") :start_sha "start" :head_sha head}]
     (case [method suffix]
       [:get ""] [200 {:sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"
                       :reviewers (get @state :reviewers [gitlab-viewer])}]
-      [:get "/diffs"] [200 [{:old_path "old.clj" :new_path "new.clj" :diff line-patch}]]
+      [:get "/diffs"] [200 [{:old_path (get @state :old-path "old.clj") :new_path "new.clj" :diff line-patch}]]
       [:post "/discussions"] (let [note (assoc json :id 101 :author {:id 1})]
                                (swap! state assoc :single {:id "line" :notes [note]})
                                [201 (:single @state)])
@@ -1079,7 +1079,7 @@
   (let [{:keys [closed draft checks approvals conflicts unknown-head head moved merged
                 branch-moved unverified pipeline-sha pipeline-ref pipeline-parents
                 mergeable merge-status required review-decision ce check-data commit-statuses
-                check-suites private-fork]} @state
+                check-suites private-fork target]} @state
         sha (when-not unknown-head (or head merge-head))
         gitlab-path "/api/v4/projects/group%2Fproject/merge_requests/12"
         github-path "/api/v3/repos/owner/repo/pulls/12"]
@@ -1093,6 +1093,7 @@
       (= uri gitlab-path)
       [200 (cond-> {:title "Merge export" :web_url "https://example.com/group/project/-/merge_requests/12"
                     :state (cond (and merged (not unverified)) "merged" closed "closed" :else "opened")
+                    :target_branch (or target "main")
                     :draft draft :sha sha :has_conflicts conflicts
                     :detailed_merge_status (or merge-status (if approvals "mergeable" "not_approved"))}
              private-fork (assoc :source_project_id 99 :target_project_id 12)
@@ -1136,6 +1137,7 @@
                    {:pullRequest (cond-> {:title "Merge export" :url "https://example.com/owner/repo/pull/12"
                                           :state (if closed "CLOSED" "OPEN") :isDraft draft
                                           :headRefOid sha :headRefName "topic/export"
+                                          :baseRefName (or target "main")
                                           :isCrossRepository true :headRepository {:id "fork-repo"}
                                           :reviewDecision (cond (= :none review-decision) nil
                                                                 approvals "APPROVED"
@@ -1285,6 +1287,7 @@
             (let [draft (cli "draft" "merge" ref "--squash" "--delete-source-branch")]
               (is (zero? (:exit draft)) (:err draft))
               (is (str/includes? (:out draft) "squash"))
+              (is (str/includes? (:out draft) "\nTarget branch: main\n"))
               (is (str/includes? (:out draft) "Delete source branch: yes"))
               (is (str/includes? (:out draft) merge-head))
               (is (str/includes? (:out draft) "merge: not granted"))
@@ -2750,6 +2753,57 @@
                   (swap! state dissoc :required :head)))
               (check-draft-hash root srv ["merge" ref "--sha" merge-head]
                                 ["merge" ref "--sha" merge-head "--squash"]))))))))
+
+(defn- check-stale
+  "The hash of a draft no longer covers the same command after change!: the write exits 3 and
+  sends nothing. draft-root and write-root are the same workspace, or two with another config."
+  [srv draft-root write-root args change!]
+  (let [cli #(apply run-cli "--root" %1 "--by" "alice" "mr" %&)
+        draft (apply cli draft-root "draft" args)
+        _ (change!)
+        sent (count (filter remote-write? @(:requests srv)))
+        stale (apply cli write-root (concat args ["--approved" "yes" "--draft-hash" (tu/draft-hash (:out draft))]))]
+    (is (zero? (:exit draft)) (:err draft))
+    (is (= 3 (:exit stale)) (pr-str stale))
+    (is (str/includes? (:err stale) "the change differs from the draft"))
+    (is (= sent (count (filter remote-write? @(:requests srv)))))))
+
+(deftest mr-draft-hash-covers-the-resolved-project
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv (fn [{:keys [uri]}]
+                                (if-let [[_ project] (re-matches #"/api/v4/projects/(.+)/merge_requests/12" uri)]
+                                  [200 {:title "Example" :web_url (str "https://example.com/" project)}]
+                                  [404 {}]))]
+      (let [ws #(tu/make-ws {:config {:git-host {:adapter :gitlab :token-env "PATH" :base-url (:url srv)
+                                                 :project-aliases {"widget" %}}}})
+            one (ws "group/one")
+            two (ws "group/two")
+            hash #(tu/draft-hash (:out (run-cli "--root" one "--by" "alice" "mr" "draft" "note" % "--text" "Note")))]
+        (is (some? (hash "widget!12")))
+        (is (= (hash "widget!12") (hash "group/one!12")) "two spellings of one merge request")
+        (check-stale srv one two ["note" "widget!12" "--text" "Note"] (fn []))))))
+
+(deftest merge-draft-hash-covers-the-target-branch
+  (doseq [[adapter ref api] [[:gitlab "group/project!12" ""] [:github "owner/repo/pull/12" "/api/v3"]]]
+    (testing (name adapter)
+      (tu/with-isolated-config
+        (let [state (atom {:checks "success" :approvals true})]
+          (tu/with-fake-server [srv (partial merge-server adapter state)]
+            (let [root (tu/make-ws {:config {:git-host {:adapter adapter :token-env "PATH"
+                                                        :base-url (str (:url srv) api)}}})]
+              (check-stale srv root root ["merge" ref "--sha" merge-head]
+                           #(swap! state assoc :target "release")))))))))
+
+(deftest gitlab-line-comment-draft-hash-covers-the-diff
+  (doseq [change [{:base "other-base"} {:old-path "older.clj"}]]
+    (testing (pr-str change)
+      (tu/with-isolated-config
+        (let [state (atom {:pending [] :published []})]
+          (tu/with-fake-server [srv (partial gitlab-inline-server state)]
+            (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :token-env "PATH" :base-url (:url srv)}}})]
+              (check-stale srv root root ["note" "group/project!12" "--file" "new.clj" "--line" "21"
+                                          "--text" "Check" "--sha" merge-head]
+                           #(swap! state merge change)))))))))
 
 (defn- wait-server
   "Serve one merge request whose checks follow `rounds`: each detail read takes the next

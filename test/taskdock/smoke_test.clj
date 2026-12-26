@@ -45,3 +45,12 @@
   (testing "other responses keep their top-level fields"
     (is (= {:key "PROJ-123" :summary "Fix it"}
            (ck/scrub-response "/rest/api/3/issue/PROJ-123" {:key "PROJ-123" :summary "Fix it"} nil [])))))
+
+(deftest project-and-component-leads-are-scrubbed
+  (let [lead {:accountId "abc123" :displayName "Alice Liddell" :active true}
+        project (ck/scrub-response "/rest/api/3/project/PROJ" {:key "PROJ" :lead lead} nil [])
+        components (ck/scrub-response "/rest/api/3/project/PROJ/components"
+                                      [{:id "1" :lead lead :assignee lead :realAssignee lead}] nil [])]
+    (is (not (re-find #"Alice|abc123" (pr-str project components))) (pr-str project components))
+    (is (= "PROJ" (:key project)))
+    (is (true? (get-in project [:lead :active])))))

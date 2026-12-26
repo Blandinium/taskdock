@@ -178,6 +178,7 @@
                  add-label? (assoc :add_labels after)
                  (seq remove-labels) (assoc :remove_labels (str/join "," remove-labels)))]
       {:before (active-status issue cfg) :after after :noop? (empty? body)
+       :label-changes {:add (if add-label? [after] []) :remove (vec (sort remove-labels))}
        :body body :gitlab-state state :gitlab-status-labels (if label? #{after} #{})})))
 
 (defn- assignees [issue]

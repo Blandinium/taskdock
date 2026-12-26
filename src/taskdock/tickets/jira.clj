@@ -405,7 +405,8 @@
     (if (= "none" lower)
       (if (nil? cur-user)
         {:op :assign :ref ref :title title :before nil :after nil :noop? true}
-        {:op :assign :ref ref :title title :before cur-display :after nil :jira-assignee-id nil})
+        {:op :assign :ref ref :title title :before cur-display :before-id cur-id
+         :after nil :jira-assignee-id nil})
       (let [chosen (choose-user cfg c ref trimmed)
             next-id (jira-user-id cfg chosen)
             next-display (jira-user-display cfg chosen)]
@@ -413,8 +414,8 @@
           (u/fail! u/exit-error (str "Jira user has no assignable id for " ref)))
         (if (= cur-id next-id)
           {:op :assign :ref ref :title title :before cur-display :after cur-display :noop? true}
-          {:op :assign :ref ref :title title :before cur-display :after next-display
-           :jira-assignee-id next-id})))))
+          {:op :assign :ref ref :title title :before cur-display :before-id cur-id
+           :after next-display :jira-assignee-id next-id})))))
 
 (defn- markdown? [cfg] (= :markdown (:text-format cfg)))
 
@@ -457,7 +458,8 @@
     (cond-> (assoc req :title title :before-title title
                    :before-text (shown-text cfg current))
       title? (assoc :after-title new-title)
-      text? (assoc :after-text (shown-text cfg doc) :jira-description doc)
+      text? (assoc :after-text (shown-text cfg doc) :jira-description doc
+                   :jira-before-description current)
       (not (or title? text?)) (assoc :noop? true))))
 
 ;; ---- Parent, priority, labels, fix versions, components, links and duplicates ----
