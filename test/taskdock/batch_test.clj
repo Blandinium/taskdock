@@ -734,7 +734,9 @@
                               out (System/getenv "EVENTS")]
                           (println (if (seq out)
                                      out
-                                     (cheshire.core/generate-string
+                                     "{\"type\":\"system\",\"subtype\":\"init\",\"permissionMode\":\"auto\"}"))
+                          (when-not (seq out)
+                            (println (cheshire.core/generate-string
                                       {:type "result" :subtype "success" :is_error false :result in})))
                           (System/exit (parse-long (first *command-line-args*)))))
                (str exit)))))
@@ -744,6 +746,8 @@
 
 (defn- lines [& events]
   (str/join "\n" (map json/generate-string events)))
+
+(def ^:private claude-init {:type "system" :subtype "init" :permissionMode "auto"})
 
 (deftest claude-command
   (tu/with-isolated-config
@@ -757,7 +761,7 @@
 (deftest claude-last-result
   (tu/with-isolated-config
     (let [id (str (random-uuid))
-          init {:type "system" :subtype "init" :session_id id}
+          init (assoc claude-init :session_id id)
           answer "READY 123 verified"]
       (doseq [[first-text last-text] [["WAITING" answer] [answer "WAITING"]]]
         (let [sessions (atom [])
@@ -777,6 +781,8 @@
                [(lines api-error) 1 "exit 1: API status 404"]
                [(lines api-error) 0 "claude run failed: API status 404"]
                [(lines good api-error) 0 "API status 404"]
+               ;; A background command can start another turn after an error.
+               [(lines api-error claude-init good) 0 "claude run failed: API status 404"]
                [(lines (assoc api-error :api_error_status "private")) 0 "error result"]
                [(lines (dissoc good :is_error)) 0 "error result"]
                [(lines (assoc good :subtype "private_subtype")) 0 "error result"]
@@ -787,11 +793,39 @@
                        {:type "user" :message {:content [{:type "tool_result" :content "READY 123 private"}]}})
                 0 "missing final answer"]
                [(str (lines good) "\nprivate invalid output") 0 "invalid JSON"]]]
-        (with-redefs [p/process (fake-claude [] out exit)]
+        (with-redefs [p/process (fake-claude [] (str (lines claude-init) "\n" out) exit)]
           (let [message (try (worker/run {:agent "claude" :repo config/*cwd*} "private prompt")
                              (catch Exception e (ex-message e)))]
             (is (str/includes? message expected) message)
             (is (not (str/includes? message "private")))))))))
+
+(deftest claude-needs-auto-mode
+  (tu/with-isolated-config
+    (let [process p/process
+          good (result-event "READY 123 private")
+          manual {:type "system" :subtype "status" :permissionMode "default"}
+          run #(try (worker/run {:agent "claude" :repo config/*cwd*} "test")
+                    (catch Exception e (ex-message e)))]
+      ;; Claude 2.1.358 first reports auto, then the real mode in a status event.
+      (doseq [events [[claude-init manual good]
+                      [(assoc claude-init :permissionMode "default") good]
+                      [(dissoc claude-init :permissionMode) good]
+                      [claude-init good (assoc claude-init :permissionMode "default") good]]]
+        (let [started (atom nil)]
+          ;; This worker would go on for a minute: the runner must kill it.
+          (with-redefs [p/process (fn [opts & _]
+                                    (reset! started
+                                            (process opts "bb" "-e"
+                                                     "(println (first *command-line-args*)) (Thread/sleep 60000)"
+                                                     (apply lines events))))]
+            (let [begin (System/nanoTime)
+                  message (run)]
+              (is (str/includes? message "auto mode is unavailable") message)
+              (is (not (str/includes? message "private")))
+              (is (< (/ (- (System/nanoTime) begin) 1e9) 30))
+              (is (not (p/alive? @started)))))))
+      (with-redefs [p/process (fake-claude [] (lines good) 0)]
+        (is (str/includes? (run) "auto mode was not confirmed"))))))
 
 (deftest worker-stop-reasons
   (when (fs/which "git")

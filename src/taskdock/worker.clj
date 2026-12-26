@@ -50,7 +50,8 @@
 
 (defn- events
   "Fold step over the JSON events on stdout, to the end. session-id finds the native session
-  ID in an event; id-pattern says what a valid one looks like."
+  ID in an event; id-pattern says what a valid one looks like. When step sets :stop?, kill
+  the worker and read no further."
   [proc batch session-id id-pattern step]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
@@ -63,7 +64,11 @@
                       (when (and (string? id) (re-matches id-pattern id))
                         ((:on-session batch) id)
                         (vreset! recorded true))))
-                  (step state event)) nil (json/parsed-seq reader true)))
+                  (let [state (step state event)]
+                    (if (:stop? state)
+                      (do (p/destroy-tree proc) (reduced state))
+                      state)))
+                nil (json/parsed-seq reader true)))
       (catch Exception _
         (when (p/alive? proc) (p/destroy-tree proc))
         {:failure "invalid JSON or unreadable output"}))))
@@ -134,19 +139,31 @@
                    (events proc batch #(or (:sessionID %) (get-in % [:part :sessionID]))
                            #"ses_[A-Za-z0-9]{8,64}" opencode-event))))
 
-(defn- claude-event [state {:keys [type subtype is_error api_error_status result]}]
-  ;; Claude can end a turn while a background command runs, then continue with a new
-  ;; turn and another result. The last result replaces any earlier one. Assistant text and
-  ;; tool output can quote READY, so no other event counts.
-  (if (= "result" type)
-    ;; An API error can say subtype "success", so is_error must be false as well.
-    (if (and (false? is_error) (= "success" subtype))
-      {:answer (when (string? result) result)}
-      ;; The result text of an error is the provider's message. Keep only the status.
-      {:failure (if (integer? api_error_status)
-                  (str "API status " api_error_status)
-                  "error result")})
-    state))
+(defn- claude-event [state {:keys [type subtype is_error api_error_status result permissionMode]}]
+  (cond
+    ;; When auto mode is unavailable, Claude goes on in manual mode, which honors broad
+    ;; permission rules that auto mode ignores. The first init can still say auto, with the
+    ;; real mode in a status event right after it, so check every event that has a mode.
+    (or permissionMode (= "init" subtype))
+    (if (= "auto" permissionMode)
+      (assoc state :auto? true)
+      {:failure (or (:failure state) "auto mode is unavailable") :stop? true})
+
+    ;; Claude can end a turn while a background command runs, then continue with a new
+    ;; turn and another result. The last result is the answer, but a later success must not
+    ;; hide an error. Assistant text and tool output can quote READY, so they never count.
+    (and (= "result" type) (not (:failure state)))
+    (cond
+      ;; An API error can say subtype "success", so is_error must be false as well. The
+      ;; result text of an error is the provider's message. Keep only the status.
+      (not (and (false? is_error) (= "success" subtype)))
+      (assoc state :failure (if (integer? api_error_status)
+                              (str "API status " api_error_status)
+                              "error result"))
+      (not (:auto? state)) (assoc state :failure "auto mode was not confirmed")
+      :else (assoc state :answer (when (string? result) result)))
+
+    :else state))
 
 (defn- claude [{:keys [repo reasoning] :as batch} prompt]
   ;; Without a permission host, `none` denies what auto mode does not allow, so the run

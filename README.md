@@ -2986,7 +2986,8 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
 - **Claude Code**: `claude -p --permission-mode auto --permission-prompts none` requires
   version 2.1.259 or later. `--reasoning` takes `low`, `medium`, `high`, `xhigh` or `max`.
   In auto mode a classifier reviews actions; it depends on your model, provider and
-  organization settings. Anything it or your `permissions` settings do not allow is denied
+  organization settings. If auto mode is unavailable, the runner stops the worker and the run
+  fails. Anything the classifier or your `permissions` settings do not allow is denied
   without a prompt, so check that the worker can read the workspace instructions, edit, run
   checks and commit. The run loads your user and project settings, hooks, MCP servers and
   `CLAUDE.md` without a trust dialog, so only run it in a checkout you trust. Your Claude
