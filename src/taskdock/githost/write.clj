@@ -474,29 +474,41 @@
              r)))
     #{}))
 
+(defn- audit-entry
+  "The writes.log entry for a plan. extra adds what the receipt says about the change."
+  [by it approved checks {:keys [comments] :as plan} ref changed extra]
+  (let [{:keys [gate basis]} (first checks)]
+    {:time (str (u/now)) :by by :item (:id it) :ref ref
+     :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
+                                               :event :unapprove :sha :method :as-thread
+                                               :squash :delete-source-branch :no-checks])
+                            extra)
+               (seq comments) (assoc :lines (mapv #(select-keys % [:file :line :old-line]) comments))
+               (seq changed) (assoc :fields (sort (keys changed))))
+     :gate gate :basis basis
+     :approval (when (= basis :approval) approved)}))
+
 (defn- apply-plan!
-  "Apply, invalidate the old cache and audit the accepted write before verification."
+  "Apply, invalidate the old cache and audit the accepted write before verification. A write
+  with an unknown outcome is audited as :unconfirmed."
   [{:keys [ws host check-gates] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
   (let [{:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
-         :as receipt} (writes/apply-checked! ws it checks check-gates #((:apply-write host) plan))
+         :as receipt} (writes/apply-checked!
+                       ws it checks check-gates #((:apply-write host) plan)
+                       (fn []
+                         (lookups/forget-mr! env (:ref plan))
+                         (writes/append-audit! ws (audit-entry by it approved checks plan (:ref plan) fields
+                                                               {:unconfirmed true}))))
         ref (or (:ref receipt) (:ref plan))
         thread-label (when (and as-thread discussion) (str "; thread " discussion))
         changed (reduce dissoc fields incomplete-fields)
         verified-plan (cond-> plan (seq incomplete-fields) (assoc :fields changed))
-        partial? (or review-error branch-error people-error (and status-error (seq (:people plan))))
-        {:keys [gate basis]} (first checks)]
+        partial? (or review-error branch-error people-error (and status-error (seq (:people plan))))]
     (lookups/forget-mr! env ref)
     (try
-      (writes/append-audit! ws {:time (str (u/now)) :by by :item (:id it) :ref ref
-                                :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
-                                                                          :event :unapprove :sha :method :as-thread
-                                                                          :squash :delete-source-branch :no-checks])
-                                                       (select-keys receipt [:note-only :dismissed]))
-                                          partial? (assoc :partial true)
-                                          (seq comments) (assoc :lines (mapv #(select-keys % [:file :line :old-line]) comments))
-                                          (seq changed) (assoc :fields (sort (keys changed))))
-                                :gate gate :basis basis
-                                :approval (when (= basis :approval) approved)})
+      (writes/append-audit! ws (audit-entry by it approved checks plan ref changed
+                                            (cond-> (select-keys receipt [:note-only :dismissed])
+                                              partial? (assoc :partial true))))
       (catch Exception e
         (u/fail! u/exit-error (str "MR write was made, but writes.log could not be updated: "
                                    (ex-message e)))))

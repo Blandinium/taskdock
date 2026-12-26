@@ -258,6 +258,29 @@
           (is (= [:get :post] (mapv :method @(:requests srv))))
           (is (nil? (audit root))))))))
 
+(deftest ticket-write-with-an-unknown-outcome-is-audited
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          state (atom {:id 42 :subject "Example" :description "Before" :status {:id 1 :name "New"}
+                       :project {:id 7} :tracker {:id 4}})]
+      (tu/with-fake-server
+        [srv (fn [{:keys [method uri json]}]
+               (cond
+                 (= :put method) (do (swap! state merge (:issue json))
+                                     (forbid-ticket-write! root :ticket-update)
+                                     [503 {} {"Retry-After" "0"}])
+                 (= "/issues/42.json" uri) [200 {:issue @state}]
+                 :else [404 {}]))]
+        (spit (str (fs/path root "config.edn"))
+              (pr-str {:tickets {:adapter :redmine :base-url (:url srv)}}))
+        (let [r (ticket root "edit" "#42" "--title" "After" "--approved" "Rename it" :write)]
+          (is (= 4 (:exit r)) r)
+          (is (str/includes? (:err r) "may have taken effect"))
+          (is (= "After" (:subject @state)))
+          (is (= 1 (count (filter #(= :put (:method %)) @(:requests srv)))))
+          (is (= [["#42" "approval" "Rename it" {:op "edit" :before "Example" :after "After" :unconfirmed true}]]
+                 (map (juxt :ref :basis :approval :change) (audit root)))))))))
+
 (deftest ticket-grant-added-to-an-approved-write
   (tu/with-isolated-config
     (let [root (tu/make-ws {:config cfg})

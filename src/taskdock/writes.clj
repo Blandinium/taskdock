@@ -101,8 +101,10 @@
 
 (defn apply-checked!
   "Run an authorized write while its claim and the basis of each gate still hold.
-  Recheck before calling the adapter and on every HTTP write, including retries."
-  [ws it checks check-gates write!]
+  Recheck before calling the adapter and on every HTTP write, including retries.
+  If a recheck stops a write that an earlier attempt may have made, call record-unconfirmed!,
+  which clears the cache and audits the write, before failing."
+  [ws it checks check-gates write! record-unconfirmed!]
   (require-gates! checks)
   ;; A slow lookup or Retry-After can outlast a claim or a workspace permission.
   ;; Refresh the gates without changing the adapter or target of the approved plan.
@@ -116,8 +118,18 @@
                      (when-not (still-authorized? checks (check-gates ws current))
                        (u/fail! u/exit-conflict (str (when it (str (:id it) " ")) "authorization changed")))))]
     (recheck!)
-    (binding [http/*before-write* recheck!]
-      (write!))))
+    (try
+      (binding [http/*before-write* recheck!]
+        (write!))
+      (catch clojure.lang.ExceptionInfo e
+        (when (:http/outcome-unknown? (ex-data e))
+          (try (record-unconfirmed!)
+               ;; Keep the warning about the write itself: it matters more than the log.
+               (catch Exception log-error
+                 (u/fail! u/exit-manual (str (ex-message e) ". Recording it in writes.log failed: "
+                                             (ex-message log-error))
+                          (ex-data e)))))
+        (throw e)))))
 
 (defn verify!
   "Return the verifier's result, or fail when the read-back contradicts the intended write."

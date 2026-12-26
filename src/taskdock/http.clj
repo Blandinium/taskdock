@@ -97,12 +97,25 @@
 
 (defn- check-before-write!
   "Run *before-write*. Mark its refusal with :http/refused?, so that an adapter can tell a
-  request that was never accepted from one with an unknown outcome."
-  []
+  request that was never accepted from one with an unknown outcome. When an earlier attempt got
+  a 503 (maybe-applied?), that attempt may have changed the server: the refusal then carries
+  :http/outcome-unknown? instead, and the 503 as its status."
+  [client-name maybe-applied?]
   (when *before-write*
     (try (*before-write*)
-         (catch clojure.lang.ExceptionInfo e
-           (throw (ex-info (ex-message e) (assoc (ex-data e) :http/refused? true) e))))))
+         (catch Exception e
+           (cond
+             maybe-applied?
+             (u/fail! u/exit-manual
+                      (str client-name ": the write may have taken effect: the server answered HTTP 503, "
+                           "and taskdock did not retry because " (or (ex-message e) (.getName (class e)))
+                           ". Check the server before you write again")
+                      {:http/status 503 :http/outcome-unknown? true})
+
+             (ex-data e)
+             (throw (ex-info (ex-message e) (assoc (ex-data e) :http/refused? true) e))
+
+             :else (throw e))))))
 
 (def ^:dynamic *max-retry-wait-ms* 60000)
 (def ^:dynamic *max-retries* 3)
@@ -227,9 +240,9 @@
   [c {:keys [method path url query body headers timeout-ms omit-error-detail? error-hint raw-log?]
       :or {method :get timeout-ms 30000}}]
   (let [url (or url (str (:base c) path))]
-    (loop [attempt 0]
+    (loop [attempt 0, maybe-applied? false]
       ;; Keep a local refusal out of the transport exception handler.
-      (when (not= method :get) (check-before-write!))
+      (when (not= method :get) (check-before-write! (:name c) maybe-applied?))
       (let [resp (try
                    (send-request (cond-> {:method method :uri url
                                           :headers (cond-> (merge (:headers c) headers)
@@ -260,7 +273,10 @@
           ;; create a duplicate. A 429 explicitly rejects the request before processing it.
           (and (or (= 429 status) (and (= 503 status) (not= :post method)))
                (get-in resp [:headers "retry-after"]) (< attempt *max-retries*))
-          (do (Thread/sleep (long (retry-after-ms resp))) (recur (inc attempt)))
+          (do (Thread/sleep (long (retry-after-ms resp)))
+              ;; A proxy can answer 503 after the server made the change. A later 429
+              ;; rejects only its own attempt, so keep what an earlier one left open.
+              (recur (inc attempt) (or maybe-applied? (= 503 status))))
 
           raw-log?
           (if (or (<= 200 status 299) (redirect-statuses status))

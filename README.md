@@ -339,6 +339,9 @@ item must name every existing ticket involved. This includes both tickets for `t
 Taskdock reloads workspace gates before each ticket write, including retries.
 With `--item`, it also rechecks the claim and grants. Merge-request writes do the same.
 Releasing and reclaiming the item ends the original authorization, even for the same session.
+If the server answered an earlier attempt with HTTP 503, that attempt may have taken effect.
+When the recheck then stops the retry, the command exits 4 and the log marks the write as
+`unconfirmed`: check the server before you write again.
 If the tracker rejects a link after creation, taskdock stops, reports the new
 ticket ID and marks the creation as partial in `writes.log`. The log
 lists the links the tracker accepted. A link whose request timed out or got a server error may

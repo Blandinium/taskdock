@@ -1406,6 +1406,61 @@
                       (is (= 1 (writes)))
                       (is (not (fs/exists? (fs/path root "writes.log"))))))))))))))
 
+(deftest mr-merge-with-an-unknown-outcome-is-audited
+  (tu/with-isolated-config
+    (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
+                                    [:github "owner/repo/pull/12" "/api/v3"]]
+            change [:release :forbid :none]
+            ;; A 429 after the 503 says nothing about the first attempt.
+            statuses [[503] [503 429]]]
+      (testing (str (name adapter) " " (name change) " " statuses)
+        (let [state (atom {:checks "success" :approvals true})
+              pending (atom statuses)
+              end-authorization (atom nil)]
+          (tu/with-fake-server
+            [srv (fn [req]
+                   (let [status (when (remote-write? req) (ffirst (swap-vals! pending (comp vec rest))))]
+                     (when (= 503 status)
+                       ;; The host merges, but its proxy answers 503.
+                       (merge-server adapter state req))
+                     (when (and status (empty? @pending)) (@end-authorization))
+                     (if status
+                       [status {} {"Retry-After" "0"}]
+                       (merge-server adapter state req))))]
+            (let [config {:git-host {:adapter adapter :token-env "PATH" :base-url (str (:url srv) host-url)}
+                          :gates {:grantable [:merge]}}
+                  root (tu/make-ws {:config config})
+                  id (tu/add! root "Export")
+                  cli #(apply run-cli "--root" root "--by" "alice" %&)
+                  audit (fs/path root "writes.log")]
+              (is (zero? (:exit (cli "claim" id))))
+              (is (zero? (:exit (cli "link" id "--mr" ref "-q"))))
+              (is (zero? (:exit (cli "grant" id "merge" "--note" "approved"))))
+              ;; Cache the open state, so the last check fails if the write leaves it there.
+              (is (not (str/includes? (:out (cli "refs" id)) "MERGED")))
+              (reset! end-authorization
+                      (case change
+                        :release #(cli "release" id)
+                        :forbid #(spit (str (fs/path root "config.edn"))
+                                       (pr-str (assoc-in config [:gates :forbidden] [:merge])))
+                        :none (fn [])))
+              (let [r (cli "mr" "merge" ref "--item" id "--sha" merge-head)
+                    writes (count (filter remote-write? @(:requests srv)))
+                    entries (when (fs/exists? audit)
+                              (map #(json/parse-string % true) (str/split-lines (slurp (str audit)))))]
+                (is (:merged @state))
+                (if (= :none change)
+                  (do (is (= (inc (count statuses)) writes) (:err r))
+                      (is (not-any? (comp :unconfirmed :change) entries)))
+                  (do (is (= 4 (:exit r)) (:err r))
+                      (is (str/includes? (:err r) "may have taken effect"))
+                      (is (= (count statuses) writes))
+                      (is (= [[ref id "merge" "grant" "merge" true]]
+                             (map (juxt :ref :item :gate :basis (comp :op :change) (comp :unconfirmed :change))
+                                  entries)))
+                      ;; The next view reads the merged state from the host.
+                      (is (str/includes? (:out (cli "refs" id)) "MERGED"))))))))))))
+
 (deftest gitlab-review-deletes-its-drafts-when-authorization-ends
   (tu/with-isolated-config
     (doseq [stop-at ["/draft_notes" "/bulk_publish"]]

@@ -175,28 +175,33 @@
     :link {:op :link}
     (select-keys plan [:op :before :after])))
 
-(defn- audit! [{:keys [ws by approved item]} checks plan ref {:keys [accepted-links unconfirmed-links link-error]}]
+(defn- audit-entry
+  "The writes.log entry for a plan and the receipt of its write."
+  [{:keys [by approved item]} checks plan ref {:keys [accepted-links unconfirmed-links link-error unconfirmed]}]
   (let [gate (op-gate (:op plan))
         bases (into {} (map (juxt :gate :basis)) checks)
         basis (bases gate)
         link-basis (when (and (= :create (:op plan)) (or (seq accepted-links) (seq unconfirmed-links)))
                      (bases :ticket-update))]
-    (try
-      (writes/append-audit!
-       ws (cond-> {:time (str (u/now)) :by by :item (:id item) :ref ref
-                   :change (cond-> (audit-change plan)
-                             (seq accepted-links) (assoc :links accepted-links)
-                             (seq unconfirmed-links) (assoc :unconfirmed-links unconfirmed-links)
-                             link-error (assoc :partial true)
-                             (seq (:custom-fields plan))
-                             (assoc :custom-fields (mapv #(select-keys % [:id :name])
-                                                         (:custom-fields plan))))
-                   :gate gate :basis basis
-                   :approval (when (or (= basis :approval) (= link-basis :approval)) approved)}
-            link-basis (assoc :link-basis link-basis)))
-      (catch Exception e
-        (u/fail! u/exit-error (str "ticket write was made, but writes.log could not be updated: "
-                                   (ex-message e)))))))
+    (cond-> {:time (str (u/now)) :by by :item (:id item) :ref ref
+             :change (cond-> (audit-change plan)
+                       (seq accepted-links) (assoc :links accepted-links)
+                       (seq unconfirmed-links) (assoc :unconfirmed-links unconfirmed-links)
+                       link-error (assoc :partial true)
+                       unconfirmed (assoc :unconfirmed true)
+                       (seq (:custom-fields plan))
+                       (assoc :custom-fields (mapv #(select-keys % [:id :name])
+                                                   (:custom-fields plan))))
+             :gate gate :basis basis
+             :approval (when (or (= basis :approval) (= link-basis :approval)) approved)}
+      link-basis (assoc :link-basis link-basis))))
+
+(defn- audit! [{:keys [ws] :as env} checks plan ref receipt]
+  (try
+    (writes/append-audit! ws (audit-entry env checks plan ref receipt))
+    (catch Exception e
+      (u/fail! u/exit-error (str "ticket write was made, but writes.log could not be updated: "
+                                 (ex-message e))))))
 
 (defn- link-created!
   "Add a created ticket to the item's Related field. Returns the rewritten item, or
@@ -208,14 +213,19 @@
       {:error (str "created " ref ", but linking it to " (:id item) " failed: " (ex-message e))})))
 
 (defn- apply-plan! [{:keys [ws adapter item check-gates] :as env} checks plan]
-  (let [receipt (writes/apply-checked! ws item checks check-gates #((:apply-write adapter) plan))
+  (let [forget! #(lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} %)
+        receipt (writes/apply-checked!
+                 ws item checks check-gates #((:apply-write adapter) plan)
+                 (fn []
+                   (forget! (:ref plan))
+                   (writes/append-audit! ws (audit-entry env checks plan (:ref plan) {:unconfirmed true}))))
         ref (or (:ref receipt) (:ref plan))]
     ;; A rejected standalone link changed nothing. A create succeeded even if its
     ;; first link failed. A link that timed out may exist, so it counts as a write too.
     ;; Invalidate and audit these writes before read-back.
     (when (or (not= :link (:op plan)) (seq (:accepted-links receipt))
               (seq (:unconfirmed-links receipt)))
-      (lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} ref)
+      (forget! ref)
       (audit! env checks plan ref receipt))
     ;; Record a created ticket on the item before read-back, which fails when a ticket link
     ;; did: the item's grants must cover the new ticket for a retry with `ticket link`.
