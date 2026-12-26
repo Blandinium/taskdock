@@ -1983,6 +1983,82 @@
           (is (= 1 (:exit (cli "link" other "--mr" short))))
           (is (= 1 (count (filter remote-write? @(:requests srv))))))))))
 
+(deftest grants-cover-short-gitlab-refs-in-item-text
+  (tu/with-isolated-config
+    (let [full "group/project!12"
+          found (atom nil)
+          on-search (atom nil)
+          state (atom {})]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri] :as request}]
+               (if (= "/api/v4/projects" uri)
+                 (do (when-let [f @on-search] (f))
+                     (if (= :fail @found)
+                       [500 {}]
+                       [200 (mapv #(hash-map :path_with_namespace %) @found)]))
+                 (gitlab-writes state request)))]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
+                                                    :project-aliases {"pinned" "other/project"}}
+                                         :gates {:grantable [:commit :mr-comment]}}})
+              cli #(apply run-cli "--root" root "--by" "alice" %&)
+              item! (fn [related & [gate]]
+                      (let [id (tu/add! root "Track review" "--related" related)]
+                        (is (zero? (:exit (cli "claim" id))))
+                        (is (zero? (:exit (cli "grant" id (or gate "mr-comment") "--note" "granted"))))
+                        id))
+              ;; Run one note command and count its searches and writes.
+              note (fn [projects id ref & args]
+                     (reset! found projects)
+                     (reset! (:requests srv) [])
+                     (let [r (apply cli "mr" "note" ref "--item" id "--text" "Note" args)]
+                       (assoc r
+                              :searches (count (filter #(= "/api/v4/projects" (:uri %)) @(:requests srv)))
+                              :writes (count (filter remote-write? @(:requests srv))))))
+              refused? (fn [{:keys [exit err writes]}]
+                         (and (= 1 exit) (zero? writes)
+                              (str/includes? err "missing or forbidden gates: mr-comment")))
+              item (item! "review of project!12")]
+          (testing "a unique match is covered, with one search for the plan and its rechecks"
+            (doseq [ref ["project!12" full]
+                    :let [r (note ["group/project" "group/project-docs"] item ref)]]
+              (is (= (str full " comment 55") (:out r)) (:err r))
+              (is (= [1 1] ((juxt :searches :writes) r)))
+              (is (= "" (:err r))))
+            (is (= "grant" (:basis (json/parse-string (last (str/split-lines (slurp (str (fs/path root "writes.log")))))
+                                                      true)))))
+          (testing "the draft shows the grant"
+            (is (str/includes? (:out (cli "mr" "draft" "note" full "--item" item "--text" "Note"))
+                               "mr-comment: granted")))
+          (testing "ambiguous names and failed searches are refused with a hint"
+            (doseq [[projects why] [[["group/project" "other/project"] "ambiguous GitLab project project"]
+                                    [[] "unknown project project"]
+                                    [:fail "HTTP 500"]]
+                    :let [r (note projects item full)]]
+              (is (refused? r))
+              (is (str/includes? (:err r) why))
+              (is (str/includes? (:err r) (str "taskdock link " item " --mr '" full "'")))))
+          (testing "a unique match in another project is refused"
+            (let [r (note ["other/project"] item full)]
+              (is (refused? r))
+              (is (= 1 (:searches r)))))
+          (testing "an approval needs no search"
+            (let [r (note :fail item full "--approved" "yes, post it")]
+              (is (zero? (:exit r)) (:err r))
+              (is (= [0 1] ((juxt :searches :writes) r)))))
+          (testing "refs that cannot match, and items without the grant, cause no search"
+            (doseq [id [(item! "widget!12, project!13, project!121, my-project!12, sub/project!12, pinned!12")
+                        (item! "review of project!12" "commit")]
+                    :let [r (note ["group/project"] id full)]]
+              (is (refused? r))
+              (is (zero? (:searches r)))))
+          (testing "the rechecks still need the short ref in the item"
+            (let [path (:out (cli "path" item))]
+              (reset! on-search #(spit path (str/replace (slurp path) "project!12" "nothing")))
+              (let [r (note ["group/project"] item full)]
+                (is (not (zero? (:exit r))))
+                (is (str/includes? (:err r) "authorization changed"))
+                (is (= [1 0] ((juxt :searches :writes) r)))))))))))
+
 (deftest mr-comment-writes
   (doseq [[adapter handler ref named-ref thread]
           [[:gitlab gitlab-writes "project!12" "group/project!12" "thread/1"]

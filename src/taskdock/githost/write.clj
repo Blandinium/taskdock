@@ -138,12 +138,33 @@
                              :noop? (= (:resolved target) desired)))))
 
 (defn- named-by-item?
-  "Compare canonical MR refs, including project aliases and full URLs on the target host."
-  [env it {:keys [ref url]}]
+  "Compare canonical MR refs, including project aliases and full URLs on the target host.
+  short is the item's unaliased short ref that resolved to the target, or nil."
+  [env it {:keys [ref url]} short]
   (let [key (lookups/mr-key env ref)]
     (when it
-      (some #(and (same-host? % url) (= key (lookups/mr-key env %)))
+      (some #(and (same-host? % url) (or (= short %) (= key (lookups/mr-key env %))))
             (lookups/mr-refs env (lookups/item-text it))))))
+
+(defn- resolve-short-ref!
+  "The item's unaliased short ref (`widget!12`) that a live search resolves to the plan's MR,
+  or nil. Searches only when a recorded grant depends on it, and only for the target's own
+  project name and MR number. A failed or ambiguous search warns and leaves the gate closed."
+  [{:keys [ws] adapter :host :as env} it {:keys [ref] :as plan} required]
+  (when (and it
+             (not (named-by-item? env it plan nil))
+             (some #(= :grant (:basis %)) (writes/gate-checks ws it true required nil)))
+    (let [key (lookups/mr-key env ref)
+          ;; No offline key means that no alias pins the name. An alias takes precedence.
+          candidate? #(and (nil? ((:ref-key adapter) %)) (str/ends-with? key (str "/" %)))]
+      (when-let [short (first (filter candidate? (lookups/mr-refs env (lookups/item-text it))))]
+        (try
+          (when (= key (host/pin-ref! adapter short false)) short)
+          (catch Exception e
+            (u/warn! (str (:id it) " names " short ", but its grant does not cover " key ": "
+                          (ex-message e) ". If the item means this merge request, link the full ref: "
+                          "taskdock link " (:id it) " --mr " (u/shell-quote key)))
+            nil))))))
 
 (defn- open-thread-ids
   "List unresolved review threads, skipping conversation notes without a resolution state."
@@ -669,8 +690,11 @@
                                                 fields? :open-mr
                                                 (= :merge op) :merge
                                                 :else :mr-comment)])
+        ;; Search once, before the rechecks that run ahead of every HTTP write. They still read
+        ;; the item again, so the short ref must still be there. An approval needs no search.
+        short (when-not (or approved (= :open op)) (resolve-short-ref! env it plan required))
         check-gates (fn [ws it]
-                      (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan)) required approved))
+                      (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan short)) required approved))
         checks (check-gates ws it)]
     (if (or (not apply?) (:noop? plan))
       (draft plan checks)

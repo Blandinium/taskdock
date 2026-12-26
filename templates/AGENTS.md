@@ -220,7 +220,8 @@ on timeout. "No checks yet" counts as pending. Use it in place of `gh pr checks 
 `glab ci status` or a loop of your own. The `mr` writes work like the ticket writes:
 `taskdock mr draft VERB ...` reads the live merge request and prints the draft and its gate;
 `taskdock mr VERB ...` writes, under the same rules: a grant (`--item ITEM`) covers only merge
-requests the item names (`link` them first); `mr open --item` records the new one in
+requests the item names (`link` them first; in text you write by hand, use full GitLab refs
+like `group/widget!123` or configured aliases); `mr open --item` records the new one in
 `Related` and `Produced MRs`. If it warns that it used only `Related`, record every MR the item
 produced with `link ITEM --produced-mr REF,REF`. Use the same command for an existing MR the
 item produced. Once recorded, only produced MRs count in the `mrs` completion summary.

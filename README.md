@@ -2290,6 +2290,11 @@ server: a ref it does not know exits 1; a ref it cannot check (server down, no r
 with a warning. For GitLab, `add --mr` and `link --mr` save discovered refs in full and refuse
 unresolved names. With `-q` they ask no server, so give a full ref or a configured alias.
 
+When you write a GitLab merge request into an item by hand, use its full ref
+(`group/project!12`) or a name in `:project-aliases`. With any other short ref, `taskdock mrs`
+does not show the item next to the merge request, and a grant covers the merge request only if
+a live project search finds exactly that project (see [Git hosts](#git-hosts)).
+
 | System | Ticket refs | Merge request refs |
 |---|---|---|
 | Jira | `PROJ-123` | - |
@@ -2610,6 +2615,9 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   `'example-group/widget!123'` directly or pin the name with
   `:project-aliases {"widget" "example-group/widget"}`. A draft and a later write each
   resolve the name afresh. Use the full ref if project visibility might change.
+  An item's grant also covers a merge request that the item names only by such a short ref, if
+  the search finds exactly one project and it is the target's. If the name is ambiguous or the
+  search fails, the grant does not count, and a warning shows how to link the full ref.
 - `taskdock mrs` groups your open GitLab merge requests or GitHub pull requests by who
   needs to act. Each row shows the items that mention it, the reason and each reviewer's state.
   - **NEEDS YOU** lists requests with changes requested, a merge conflict, failed checks,
