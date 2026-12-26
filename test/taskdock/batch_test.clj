@@ -827,6 +827,37 @@
       (with-redefs [p/process (fake-claude [] (lines good) 0)]
         (is (str/includes? (run) "auto mode was not confirmed"))))))
 
+(deftest claude-stops-before-a-slow-save
+  (tu/with-isolated-config
+    (let [process p/process
+          id (str (random-uuid))
+          init (assoc claude-init :session_id id)
+          run (fn [events on-session]
+                (let [started (promise)]
+                  (with-redefs [p/process (fn [opts & _]
+                                            (let [proc (process opts "bb" "-e"
+                                                                "(println (first *command-line-args*)) (Thread/sleep 60000)"
+                                                                (apply lines events))]
+                                              (deliver started proc)
+                                              proc))]
+                    (try (worker/run {:agent "claude" :repo config/*cwd*
+                                      :on-session #(on-session @started %)} "test")
+                         (catch Exception e (ex-message e))))))]
+      ;; The mode can be wrong in the event that has the ID, or in the one after it.
+      (doseq [events [[(assoc init :permissionMode "default")]
+                      [init {:type "system" :subtype "status" :permissionMode "default"}]]]
+        (let [saved (atom nil)
+              ;; This save only finishes once the worker is dead, or after 20 seconds.
+              message (run events (fn [proc id]
+                                    (let [dead? (.waitFor ^Process (:proc proc) 20
+                                                          java.util.concurrent.TimeUnit/SECONDS)]
+                                      (reset! saved [id dead?]))))]
+          (is (str/includes? message "auto mode is unavailable") message)
+          (is (= [id true] @saved) "killed during the save, which still completes")))
+      (let [message (run [init] (fn [_ _] (throw (ex-info "private path" {}))))]
+        (is (str/includes? message "could not save the session") message)
+        (is (not (str/includes? message "private")))))))
+
 (deftest worker-stop-reasons
   (when (fs/which "git")
     (doseq [[answer expected]

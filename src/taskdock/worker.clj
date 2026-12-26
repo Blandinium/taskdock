@@ -52,26 +52,38 @@
   "Fold step over the JSON events on stdout, to the end. session-id finds the native session
   ID in an event; id-pattern says what a valid one looks like. When step sets :stop?, kill
   the worker and read no further."
-  [proc batch session-id id-pattern step]
+  [proc {:keys [on-session]} session-id id-pattern step]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
-  (let [recorded (volatile! false)]
+  (let [saving (volatile! nil)
+        ;; Save on another thread. A slow disk must not delay the next event: it can be the
+        ;; one that says to stop the worker.
+        save! (fn [id]
+                (future (try (on-session id)
+                             ;; Without a checkpoint the run cannot continue.
+                             (catch Exception e
+                               (p/destroy-tree proc)
+                               (throw e)))))
+        result (try
+                 (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
+                   (reduce (fn [state event]
+                             (let [state (step state event)
+                                   id (session-id event)]
+                               ;; Kill first: until then the worker can run commands.
+                               (when (:stop? state) (p/destroy-tree proc))
+                               (when (and on-session (not @saving)
+                                          (string? id) (re-matches id-pattern id))
+                                 (vreset! saving (save! id)))
+                               (if (:stop? state) (reduced state) state)))
+                           nil (json/parsed-seq reader true)))
+                 (catch Exception _
+                   (when (p/alive? proc) (p/destroy-tree proc))
+                   {:failure "invalid JSON or unreadable output"}))]
+    ;; The runner writes the same checkpoint next, so wait for this save on every path.
     (try
-      (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
-        (reduce (fn [state event]
-                  (when (and (:on-session batch) (not @recorded))
-                    (let [id (session-id event)]
-                      (when (and (string? id) (re-matches id-pattern id))
-                        ((:on-session batch) id)
-                        (vreset! recorded true))))
-                  (let [state (step state event)]
-                    (if (:stop? state)
-                      (do (p/destroy-tree proc) (reduced state))
-                      state)))
-                nil (json/parsed-seq reader true)))
-      (catch Exception _
-        (when (p/alive? proc) (p/destroy-tree proc))
-        {:failure "invalid JSON or unreadable output"}))))
+      (some-> @saving deref)
+      result
+      (catch Exception _ {:failure "could not save the session"}))))
 
 (defn- codex [{:keys [repo reasoning] :as batch} prompt]
   (let [out (fs/create-temp-file)]
