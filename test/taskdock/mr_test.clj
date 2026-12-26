@@ -2041,6 +2041,7 @@
             (let [entries (map #(json/parse-string % true) (str/split-lines (slurp (str audit))))]
               (is (= ["note" "reply" "resolve" "resolve" "note"] (map #(get-in % [:change :op]) entries)))
               (is (= ["grant" "approval" "grant" "grant" "approval"] (map :basis entries)))
+              (is (every? #(re-matches #"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" (:time %)) entries))
               (is (every? #(= "mr-comment" (:gate %)) entries))
               (is (not (str/includes? (slurp (str audit)) "Reply"))))))))))
 

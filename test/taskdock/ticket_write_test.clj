@@ -11,7 +11,8 @@
             [taskdock.test-util :as tu]
             [taskdock.tickets.core :as tickets]
             [taskdock.tickets.adf :as adf]
-            [taskdock.tickets.jira :as jira]))
+            [taskdock.tickets.jira :as jira]
+            [taskdock.util :as u]))
 
 (def ^:private cfg
   {:tickets {:adapter :github :repo "alice/project" :create {:labels ["default"]}}})
@@ -197,12 +198,29 @@
             (is (= 0 (:exit r)) (pr-str r))
             (is (str/includes? (:out r) "assignee: bob")))
           (let [entry (last (audit root))]
-            (is (string? (:time entry)))
+            (is (re-matches #"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ" (:time entry)))
             (is (= "alice-1" (:by entry)))
             (is (= "#42" (:ref entry)))
             (is (= "approval" (:basis entry)))
             (is (= "Yes, assign #42 to bob" (:approval entry)))
             (is (= {:op "assign" :before "alice" :after "bob"} (:change entry)))))))))
+
+(deftest audit-time-is-utc-and-old-entries-stay
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config cfg})
+          log (fs/path root "writes.log")
+          old "{\"time\":\"2026-12-22T12:18:53.383648240\",\"by\":\"alice-1\"}\n"
+          zone (java.util.TimeZone/getDefault)]
+      (spit (str log) old)
+      (try
+        (java.util.TimeZone/setDefault (java.util.TimeZone/getTimeZone "GMT+05:30"))
+        (with-redefs [tickets/adapter (constantly (stub (atom []) {}))]
+          (binding [u/*now* (java.time.LocalDateTime/of 2030 1 6 2 0 0 123456789)]
+            (is (zero? (:exit (ticket root "assign" "#42" "bob" "--approved" "Assign it" :write))))))
+        (finally (java.util.TimeZone/setDefault zone)))
+      (is (= "2030-01-05T20:30:00Z" (:time (last (audit root)))))
+      (is (= 2 (count (audit root))))
+      (is (str/starts-with? (slurp (str log)) old)))))
 
 (deftest ticket-grant-removed-during-planning
   (tu/with-isolated-config
@@ -320,7 +338,8 @@
             (is (str/includes? (:out r) ref-url))
             (is (str/includes? (:out (td root "show" id)) "Related:** #1, alice/project#42"))
             (is (= ["default"] (get-in (first (writes events)) [2 :labels])))
-            (is (= {:op "create" :title "Example"} (:change (first (audit root)))))))))))
+            (is (= {:op "create" :title "Example" :project "alice/project" :labels ["default"]}
+                   (:change (first (audit root)))))))))))
 
 (deftest follow-up-ticket-for-done-item
   (tu/with-isolated-config

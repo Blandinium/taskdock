@@ -2,7 +2,9 @@
   "Jira parent, priority, assignee, components, typed links and the duplicate check on create, and `ticket set`
   and `ticket link` on an existing ticket, against a fake Jira that keeps its issues in an atom.
   Also: the adapters that refuse these options, and the GitHub and Redmine parent."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.test-util :as tu]))
 
@@ -144,12 +146,17 @@
                                                    :create {:project "IN" :type "Task"}}}})]
           (f root state srv))))))
 
+(defn- last-change
+  "The change in the newest writes.log entry."
+  [root]
+  (-> (slurp (str (fs/path root "writes.log"))) str/split-lines last (json/parse-string true) :change))
+
 (deftest create-with-parent-priority-assignee-and-links
   (with-jira :cloud
     (fn [root state _]
       (let [args ["create" "--title" "New CI job" "--text" "Body" "--parent" "IN-3"
                   "--priority" "high" "--assignee" "bob" "--link" "blocks:IN-28"
-                  "--link" "blocked-by:IN-14"]]
+                  "--link" "blocked-by:IN-14" "--label" "ci,nightly"]]
         (testing "the draft shows each field and writes nothing"
           (let [{:keys [exit out]} (apply ticket root args)]
             (is (= 0 exit) out)
@@ -172,7 +179,12 @@
             (is (= [["Blocks" "IN-100" "IN-28"] ["Blocks" "IN-14" "IN-100"]] (:links @state)))
             (is (= [{:type {:name "Blocks"} :outwardIssue {:key "IN-28"}}
                     {:type {:name "Blocks"} :inwardIssue {:key "IN-14"}}]
-                   (get-in @state [:issues "IN-100" :issuelinks])))))))))
+                   (get-in @state [:issues "IN-100" :issuelinks])))
+            (testing "and logs what was sent, with the names Jira uses"
+              (is (= {:op "create" :title "New CI job" :project "IN" :type "Task" :priority "High"
+                      :assignee "Bob Lead" :labels ["ci" "nightly"] :parent "IN-3"
+                      :links [{:kind "blocks" :ref "IN-28"} {:kind "blocked-by" :ref "IN-14"}]}
+                     (last-change root))))))))))
 
 (deftest create-with-components
   (with-jira :cloud
@@ -243,7 +255,11 @@
                              "--approved" "Create it" extra)]
                 (is (= 0 (:exit r)) (pr-str r))
                 (is (= sent? (contains? (:created @state) :assignee)))
-                (is (nil? (:assignee (:created @state))))))))))))
+                (is (nil? (:assignee (:created @state))))
+                (testing "the log tells an explicit none (null) from no assignee given"
+                  (is (= (cond-> {:op "create" :title "T" :project "IN" :type "Task"}
+                           sent? (assoc :assignee nil))
+                         (last-change root))))))))))))
 
 (deftest create-takes-default-components-from-config
   (tu/with-isolated-config

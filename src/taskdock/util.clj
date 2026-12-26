@@ -2,8 +2,9 @@
   "Small helpers: errors with exit codes, time, durations, host name."
   (:require [babashka.fs :as fs]
             [clojure.string :as str])
-  (:import [java.time LocalDateTime Duration]
-           [java.time.format DateTimeFormatter]))
+  (:import [java.time LocalDateTime Duration Instant ZoneId]
+           [java.time.format DateTimeFormatter]
+           [java.time.temporal ChronoUnit]))
 
 ;; Exit codes (README, Command reference). Scripts and agents branch on these, so they never change.
 (def exit-ok 0)          ; done
@@ -53,6 +54,16 @@
 (defn date-str ([] (date-str (now))) ([t] (fmt t "yyyy-MM-dd")))
 (defn stamp-str ([] (stamp-str (now))) ([t] (fmt t "yyyy-MM-dd HH:mm")))
 (defn month-str ([] (month-str (now))) ([t] (fmt t "yyyy-MM")))
+
+(defn utc-str
+  "The current time in UTC to the second, like `2026-12-22T12:18:53Z`, for logs that may be read
+  in another time zone. A bound `*now*` counts as local time."
+  []
+  ;; Read the instant itself: when clocks go back, a local time in the repeated hour fits two.
+  (let [instant (if *now*
+                  (.toInstant (.atZone ^LocalDateTime *now* (ZoneId/systemDefault)))
+                  (Instant/now))]
+    (str (.truncatedTo ^Instant instant ChronoUnit/SECONDS))))
 
 (defn parse-not-before
   "Parse a whole local date (midnight) or timestamp. Unlike parse-stamp, never fall

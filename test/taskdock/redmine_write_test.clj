@@ -178,7 +178,10 @@
               (is (str/includes? (:out (write! "set" args)) "Nothing to do")))
             (is (str/includes? (:out (write! "set" ["42" "parent" "Other issue"])) "Nothing to do"))
             (is (= 0 (:exit (write! "create" create))))
-            (is (= 4 (:priority_id (:created @state)))))
+            (is (= 4 (:priority_id (:created @state))))
+            (is (= {:op "create" :title "Example" :project "proj" :type "Bug" :priority "High"}
+                   (-> (slurp (str (fs/path root "writes.log"))) str/split-lines last
+                       (json/parse-string true) :change))))
           (testing "a custom field can share a name and a PUT with a built-in"
             (is (= 0 (:exit (write! "set" ["42" "14" "custom"]))))
             (is (= "custom" (get-in @state [:field-values 14])))
@@ -328,11 +331,12 @@
             (is (str/includes? (:err r) "#43 was created, but"))
             (is (= [41 42 41] (mapv :issue_to_id (:posts @state))))
             (is (= ["#43"] (mapv :ref entries)))
-            (is (= {:op "create" :title "Example" :partial true :links [{:kind "blocks" :ref "#42"}]}
+            (is (= {:op "create" :title "Example" :project "proj" :type "Bug" :partial true
+                    :links [{:kind "blocks" :ref "#42"}]}
                    (:change (last entries)))))
           (is (= 4 (:exit (write! "create" ["--title" "Another" "--text" "Details" "--link" "blocks:41"]))))
           (let [entry (json/parse-string (last (str/split-lines (slurp (str audit)))) true)]
-            (is (= {:op "create" :title "Another" :partial true} (:change entry)))))))))
+            (is (= {:op "create" :title "Another" :project "proj" :type "Bug" :partial true} (:change entry)))))))))
 
 (deftest redmine-link-audit-records-unconfirmed-posts
   (tu/with-isolated-config
@@ -349,7 +353,8 @@
                  (:change (entry))))
           (is (= 4 (:exit (write! "create" ["--title" "Example" "--text" "Details"
                                             "--link" "blocks:42,relates:41"]))))
-          (is (= {:op "create" :title "Example" :partial true :links [{:kind "blocks" :ref "#42"}]
+          (is (= {:op "create" :title "Example" :project "proj" :type "Bug" :partial true
+                  :links [{:kind "blocks" :ref "#42"}]
                   :unconfirmed-links [{:kind "relates" :ref "#41"}]}
                  (:change (entry)))))))))
 

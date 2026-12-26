@@ -162,7 +162,13 @@
 
 (defn- audit-change [plan]
   (case (:op plan)
-    :create (cond-> (select-keys plan [:op :title])
+    ;; Only what was sent: an option that was not given has no key.
+    :create (cond-> (select-keys plan [:op :title :project])
+              (:type plan) (assoc :type (:type plan))
+              (:priority plan) (assoc :priority (:priority plan))
+              ;; The resolved name, as in an assign entry; nil is an explicit `none`.
+              (contains? plan :assignee) (assoc :assignee (:assignee-display plan))
+              (seq (:labels plan)) (assoc :labels (:labels plan))
               (seq (:components plan)) (assoc :components (:components plan))
               (:parent plan) (assoc :parent (:parent plan)))
     :note {:op :note :first-line (or (first (str/split-lines (:text plan))) "")}
@@ -183,7 +189,7 @@
         basis (bases gate)
         link-basis (when (and (= :create (:op plan)) (or (seq accepted-links) (seq unconfirmed-links)))
                      (bases :ticket-update))]
-    (cond-> {:time (str (u/now)) :by by :item (:id item) :ref ref
+    (cond-> {:time (u/utc-str) :by by :item (:id item) :ref ref
              :change (cond-> (audit-change plan)
                        (seq accepted-links) (assoc :links accepted-links)
                        (seq unconfirmed-links) (assoc :unconfirmed-links unconfirmed-links)

@@ -454,8 +454,13 @@ Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=201#comm
 ```
 
 After each write taskdock reads the ticket back to check the change took. Every applied write
-gets a line in `writes.log` in the workspace: the time, the session, the item, the ticket, the
-change, and the grant or your words. The item now names both tickets:
+gets a line in `writes.log` in the workspace: the time in UTC (`2026-12-22T12:18:53Z`), the
+session, the item, the ticket, the change, and the grant or your words. For a new ticket, the
+change holds the title, project, type, priority, assignee, labels, components, parent and links
+that were sent. A field that was not given is left out; `"assignee":null` means
+`--assignee none`. Lines from older versions have a local time without a zone.
+
+The item now names both tickets:
 
 ```sh
 $ taskdock show T1

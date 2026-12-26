@@ -478,7 +478,7 @@
   "The writes.log entry for a plan. extra adds what the receipt says about the change."
   [by it approved checks {:keys [comments] :as plan} ref changed extra]
   (let [{:keys [gate basis]} (first checks)]
-    {:time (str (u/now)) :by by :item (:id it) :ref ref
+    {:time (u/utc-str) :by by :item (:id it) :ref ref
      :change (cond-> (merge (select-keys plan [:op :thread :before :after :repo :source :target
                                                :event :unapprove :sha :method :as-thread
                                                :squash :delete-source-branch :no-checks])
