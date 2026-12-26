@@ -154,6 +154,8 @@
            :description (:description issue)
            :assignees (vec (keep :name [(:assigned_to issue)]))
            :versions (vec (keep :name [(:fixed_version issue)]))
+           :type (get-in issue [:tracker :name])
+           :priority (get-in issue [:priority :name])
            :custom-fields (into [] (comp (remove (comp blank-field? :value))
                                          (map #(select-keys % [:id :name :value])))
                                 custom-fields)

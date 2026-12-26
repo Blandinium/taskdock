@@ -540,10 +540,14 @@ item. See [Linking tickets](#linking-tickets).
 
 `taskdock ticket show REF` reads one ticket from Redmine, Jira, GitHub or GitLab. It shows
 the description, status, assignees, versions, and any custom fields, attachment names and
-related tickets exposed by the tracker. On GitHub and GitLab, uploaded files linked in
-the description or notes stay inline. Notes are shown oldest first. Use `--notes N` to
-show only the latest N, or `--notes 0` to hide them. Redmine journal field changes appear
-with their note, even if the journal entry has no text. GitLab system notes are marked.
+related tickets exposed by the tracker. It also shows the type and priority on Jira and Redmine
+(where the type is the tracker), labels on Jira, GitHub and GitLab, and components on Jira.
+A ticket without a value for one of these four has no line for it.
+
+On GitHub and GitLab, uploaded files linked in the description or notes stay inline. Notes are
+shown oldest first. Use `--notes N` to show only the latest N, or `--notes 0` to hide them.
+Redmine journal field changes appear with their note, even if the journal entry has no text.
+GitLab system notes are marked.
 
 Use `--json` for structured output. Jira Cloud rich text is shown as Markdown-like text
 in the terminal and kept as Jira's ADF in JSON. The command always reads from the server;

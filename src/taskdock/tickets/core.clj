@@ -14,6 +14,8 @@
     :custom-fields (maps with :id, :name, :value), :attachments (filenames),
     :related (maps with :ref and :type), and :notes (oldest first: :id, :author, :at, :text,
     plus optional :system and :changes). Jira Cloud keeps ADF descriptions and notes as maps.
+    Where the tracker has them, also :type and :priority (names; Redmine's tracker is the type)
+    and :labels and :components (lists of names). An adapter leaves out a key it does not support.
   - `(:statuses a)` (Redmine and Jira): statuses in server order with :id, :name, :closed
     and, on Jira, the :category key. Jira's done category counts as closed.
   - `(:url a) ref`, `(:refs a) text`, `(:ref-key a) ref` (the canonical form of a ref, so two

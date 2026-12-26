@@ -245,6 +245,59 @@
     (is (zero? exit) err)
     (json/parse-string out true)))
 
+(defn- detail-lines
+  "The type, priority, labels and components lines of ticket show's text output, in order."
+  [root ref]
+  (let [{:keys [exit out err]} (run-cli "ticket" "show" "--root" root ref)]
+    (is (zero? exit) err)
+    (filterv #(re-find #"^(Type|Priority|Labels|Components):" %) (str/split-lines out))))
+
+(deftest show-prints-type-priority-labels-and-components
+  (tu/with-isolated-config
+    (doseq [[config ref path full bare lines data empty-data]
+            [[{:adapter :jira :deployment :cloud} "PROJ-1" "/rest/api/3/issue/PROJ-1"
+              {:key "PROJ-1" :fields {:summary "A ticket" :issuetype {:name "Task"} :priority {:name "High"}
+                                      :labels ["docs" "export"] :components [{:name "API"} {:name "UI"}]}}
+              {:key "PROJ-1" :fields {:summary "A ticket" :priority nil :labels [] :components []}}
+              ["Type: Task" "Priority: High" "Labels: docs, export" "Components: API, UI"]
+              {:type "Task" :priority "High" :labels ["docs" "export"] :components ["API" "UI"]}
+              {:type nil :priority nil :labels [] :components []}]
+             [{:adapter :jira :deployment :datacenter} "PROJ-1" "/rest/api/2/issue/PROJ-1"
+              {:key "PROJ-1" :fields {:summary "A ticket" :issuetype {:name "Bug"} :priority {:name "Low"}
+                                      :labels ["docs"] :components [{:name "API"}]}}
+              {:key "PROJ-1" :fields {:summary "A ticket"}}
+              ["Type: Bug" "Priority: Low" "Labels: docs" "Components: API"]
+              {:type "Bug" :priority "Low" :labels ["docs"] :components ["API"]}
+              {:type nil :priority nil :labels [] :components []}]
+             [{:adapter :redmine} "#1" "/issues/1.json"
+              {:issue {:id 1 :subject "A ticket" :status {:name "New" :is_closed false}
+                       :tracker {:id 2 :name "Feature"} :priority {:id 3 :name "Urgent"}}}
+              {:issue {:id 1 :subject "A ticket" :status {:name "New" :is_closed false}}}
+              ["Type: Feature" "Priority: Urgent"]
+              {:type "Feature" :priority "Urgent"}
+              {:type nil :priority nil}]
+             [{:adapter :github :repo "org/app"} "#1" "/repos/org/app/issues/1"
+              {:number 1 :title "A ticket" :state "open" :labels [{:name "bug"} {:name "docs"}]}
+              {:number 1 :title "A ticket" :state "open" :labels []}
+              ["Labels: bug, docs"] {:labels ["bug" "docs"]} {:labels []}]
+             [{:adapter :gitlab :project "org/app"} "#1" "/api/v4/projects/org%2Fapp/issues/1"
+              {:iid 1 :title "A ticket" :state "opened" :labels ["bug" "docs"]}
+              {:iid 1 :title "A ticket" :state "opened" :labels []}
+              ["Labels: bug, docs"] {:labels ["bug" "docs"]} {:labels []}]]
+            [issue lines data] [[full lines data] [bare [] empty-data]]]
+      (testing (str config " " data)
+        (tu/with-fake-server
+          [srv (fn [{:keys [uri]}]
+                 (cond
+                   (= path uri) [200 issue]
+                   (str/ends-with? uri "/parent") [404 {:message "No parent"}]
+                   (str/includes? uri "/rest/api/") [200 {:comments [] :total 0}]
+                   :else [200 []]))]
+          (let [root (workspace srv config)]
+            (is (= lines (detail-lines root ref)))
+            ;; An adapter without a field leaves its key out, so compare the keys too.
+            (is (= data (select-keys (show-json root ref) [:type :priority :labels :components])))))))))
+
 (deftest redmine-shows-full-ticket-and-journal-changes
   (tu/with-isolated-config
     (tu/with-fake-server

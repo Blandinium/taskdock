@@ -127,6 +127,7 @@
                         (mapv :username (:assignees issue))
                         (vec (keep identity [(:assignee ticket)])))
            :versions (vec (keep identity [(:version ticket)]))
+           :labels (vec (:labels issue))
            :custom-fields [] :attachments []
            :related (mapv (fn [related]
                             {:ref (related-ref c related) :type (:link_type related)})

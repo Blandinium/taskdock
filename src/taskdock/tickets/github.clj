@@ -252,6 +252,7 @@
            :description (:body issue)
            :assignees (or (not-empty (assignees issue)) (vec (keep identity [(:assignee ticket)])))
            :versions (vec (keep identity [(:version ticket)]))
+           :labels (label-names issue)
            :custom-fields [] :attachments []
            :related (issue-relations c path issue)
            :notes (mapv (fn [{:keys [id body user created_at]}]

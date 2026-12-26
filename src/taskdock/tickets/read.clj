@@ -32,13 +32,24 @@
        (when-let [body (not-empty (body-text text))] (str "\n" body))
        (when (seq changes) (str "\n" (str/join "\n" (map change-line changes))))))
 
-(defn- render [{:keys [id title status project assignees versions url description custom-fields
-                       attachments related notes]}]
+(defn- optional-line
+  "A detail line for a name or a list of names. Empty without a value: not every tracker has the
+  field, so a `-` would suggest one that can be set."
+  [label value]
+  (when-let [text (not-empty (if (coll? value) (str/join ", " value) value))]
+    (str "\n" label ": " text)))
+
+(defn- render [{:keys [id title type status priority project assignees versions labels components url
+                       description custom-fields attachments related notes]}]
   (str id "  " title
+       (optional-line "Type" type)
        "\nStatus: " (display status)
+       (optional-line "Priority" priority)
        "\nProject: " (display project)
        "\nAssignees: " (display (not-empty (str/join ", " assignees)))
        "\nVersions: " (display (not-empty (str/join ", " versions)))
+       (optional-line "Labels" labels)
+       (optional-line "Components" components)
        "\nURL: " (display url)
        (when (seq custom-fields)
          (str "\n\nCustom fields:\n"
