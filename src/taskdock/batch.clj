@@ -11,6 +11,7 @@
             [taskdock.gates :as gates]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
+            [taskdock.session :as session]
             [taskdock.store.files :as files]
             [taskdock.util :as u]
             [taskdock.worker :as worker]
@@ -161,8 +162,15 @@
       (assoc-in batch [:history id] (conj (pop attempts) (merge (peek attempts) fields)))
       batch)))
 
-(defn- begin-attempt [{:keys [items index by agent] :as batch}]
-  (let [owner (or by (str agent "-" (random-uuid)))]
+(defn- new-owner! [agent]
+  ;; Register the selected agent before claim touches the session. A collision
+  ;; must never let this batch take over another session's claims or locks.
+  (loop []
+    (let [id (str agent "-" (random-uuid))]
+      (if (session/create! id agent) id (recur)))))
+
+(defn- begin-attempt! [{:keys [items index by agent] :as batch}]
+  (let [owner (or by (new-owner! agent))]
     (-> batch
         (assoc :by owner)
         (update-in [:history (items index)] (fnil conj [])
@@ -448,7 +456,7 @@
             (if status
               (let [final (save! (assoc b :status status))]
                 {:text (describe-run final) :data (dissoc final :history)})
-              (let [current (save! (begin-attempt b))]
+              (let [current (save! (begin-attempt! b))]
                 (u/warn! (describe-run current) (:by current))
                 (recur (step! ctx current))))))
         (catch Exception e

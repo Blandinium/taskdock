@@ -8,6 +8,8 @@
             [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.item :as item]
+            [taskdock.session :as session]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]
             [taskdock.worker :as worker]))
@@ -175,11 +177,21 @@
     (doseq [agent ["codex" "claude" "opencode"]]
       (tu/with-isolated-config
         (let [root (setup!)
+              claim cmd/claim
               workers (atom [])]
-          (with-redefs [worker/run
+          (with-redefs [cmd/claim
+                        (fn [{:keys [by] :as ctx}]
+                          ;; The first claim could otherwise infer the agent from the id.
+                          (is (= agent (:agent (session/read-session by))))
+                          (claim ctx))
+                        worker/run
                         (fn [{:keys [id by] :as batch} prompt]
                           (is (= agent (:agent batch)))
                           (is (str/starts-with? by (str agent "-")))
+                          (let [r (run-cli "session" "list" "--root" root "--json")
+                                rows (json/parse-string (:out r) true)
+                                row (first (filter #(= by (:id %)) rows))]
+                            (is (= [agent "live"] [(:agent row) (:state row)])))
                           (swap! workers conj by)
                           (is (str/includes? prompt "Granted:** commit ("))
                           (is (str/includes? (:out (run-cli "lock" "list" "--root" root)) by))
@@ -206,6 +218,10 @@
                 (is (= ["done" "failed" "done"] (mapv :outcome attempts)))
                 (is (= [0 0 1] (mapv :retry attempts)))
                 (is (= @workers (distinct (map :by attempts))))
+                (doseq [by @workers]
+                  (let [owner (session/read-session by)]
+                    (is (= [agent :ended] [(:agent owner) (:state owner)]))
+                    (is (= [root] (mapv :root (:workspaces owner))))))
                 (is (every? #(<= (:started %) (:ended %)) attempts)))
               (is (= 1 (:exit (command root "resume" id))))
               (is (= 2 (count @workers))))))))))
@@ -980,6 +996,10 @@
                   [failed resumed] (:attempts detail)]
               (is (= "ses_example01" (:session failed)))
               (is (= "ses_example02" (:session resumed)))
+              (is (= by (:by failed) (:by resumed)))
+              (let [[first-claim retry-claim] (map #(item/field (item/parse %) "Claimed") @calls)]
+                (is (some? first-claim))
+                (is (= first-claim retry-claim)))
               (is (= (git "rev-parse" "HEAD") (:sha resumed)))
               (is (= "clean HEAD; worker: tests passed" (:verification resumed)))
               (is (str/includes? text "BLOCKED: tests failed"))
