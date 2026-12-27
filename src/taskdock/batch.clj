@@ -25,21 +25,48 @@
   (let [env (merge {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"} env)
         r (apply p/sh {:dir repo :extra-env env} "git" (concat options [command] args))]
     (check! (zero? (:exit r)) (str "git " command " failed in " repo))
-    (str/trim (:out r))))
+    (:out r)))
 
 (defn- git [repo & args]
-  (apply run-git repo nil nil args))
+  (str/trim (apply run-git repo nil nil args)))
+
+(defn- nul-split
+  "The entries of Git's -z output."
+  [out]
+  (remove str/blank? (str/split out #"\u0000")))
+
+(defn- changes
+  "Uncommitted changes as [status path] pairs, with Git's two status letters. A rename is a
+  deletion plus an addition, so every path that is touched has its own entry."
+  [repo]
+  (for [entry (nul-split (run-git repo nil nil "status" "--porcelain" "-z" "--no-renames"
+                                  "--untracked-files=all" "--ignore-submodules=none"))]
+    ;; An untracked nested repository ends in a slash. Committed, it does not.
+    [(subs entry 0 2) (str/replace (subs entry 3) #"/$" "")]))
 
 (defn- descends?
   "Whether sha is ancestor itself or builds on it."
   [repo ancestor sha]
   (zero? (:exit (p/sh {:dir repo} "git" "merge-base" "--is-ancestor" ancestor sha))))
 
-(defn- head [{:keys [repo branch]}]
+(defn- branch-head
+  "HEAD of the expected branch, whatever the state of the working tree."
+  [{:keys [repo branch]}]
   (check! (= branch (git repo "branch" "--show-current")) (str "expected checked-out branch " branch))
-  (check! (str/blank? (git repo "status" "--porcelain" "--untracked-files=normal" "--ignore-submodules=none"))
-          "working tree has changes, inspect before continuing")
   (git repo "rev-parse" "HEAD"))
+
+(def ^:private dirty "working tree has changes, inspect before continuing")
+
+(defn- head [{:keys [repo] :as batch}]
+  (let [sha (branch-head batch)]
+    (check! (empty? (changes repo)) dirty)
+    sha))
+
+(defn- interrupted?
+  "Whether a worker started on the current item without leaving a verified result. Only then
+  can uncommitted changes be its unfinished work."
+  [{:keys [attempted ready]}]
+  (boolean (and attempted (not ready))))
 
 (defn- remote [{:keys [repo branch push]}]
   (when push
@@ -230,7 +257,27 @@
   ["tests failed" "build failed" "service unavailable" "missing dependency"
    "access denied" "needs a decision" "unrelated change" "cannot verify"])
 
-(defn- prompt [{:keys [workspace branch by head]} it current-head]
+(defn- recovery-prompt
+  "Tell a replacement worker what was in the checkout before it started."
+  [id found]
+  (let [limit 200
+        more (- (count found) limit)]
+    (str "An earlier worker on this item stopped. The checkout has uncommitted changes, listed below. "
+         "They may be its unfinished work, but Git cannot show who made them. "
+         "Before you edit anything, inspect every change (git status, git diff, git diff --cached and "
+         "the untracked files) and check it against " id ". "
+         "If any change is unrelated, or you cannot tell, leave all of them as they are, commit nothing "
+         "and reply BLOCKED unrelated change. Otherwise continue from them and finish the item. "
+         "Never stash, reset, clean or delete them. Stage files by name after you review them, never "
+         "with git add -A, git add . or git commit -a. The runner checks that your commits include "
+         "every listed path. Do not commit a file just to pass that check: if one does not belong in "
+         "a commit, reply BLOCKED unrelated change.\n"
+         "Changes (Git status letters, then the path):\n"
+         ;; pr-str keeps an odd file name on one line, inside its quotes.
+         (str/join (for [[status path] (take limit found)] (str status " " (pr-str path) "\n")))
+         (when (pos? more) (str "and " more " more, see git status --untracked-files=all\n")))))
+
+(defn- prompt [{:keys [workspace branch by head]} it current-head found]
   (str "Handle only " (:id it) " as " by ". Read " (fs/path workspace "AGENTS.md")
        " and RULES.md if present, plus the repository instructions.\n"
        "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
@@ -245,6 +292,7 @@
          (str "Review every commit and diff in " head ".." current-head " against this item. "
               "Reply BLOCKED if any change is unrelated or you cannot verify it. "
               "Complete only missing work. If already complete, test and report READY at the existing HEAD.\n"))
+       (when (seq found) (recovery-prompt (:id it) found))
        (item/render (:doc it))))
 
 (defn- item-digest [{:keys [doc]}]
@@ -306,7 +354,21 @@
               (keyword outcome)
               :malformed))))
 
-(defn- worker-result [batch prompt before]
+(defn- check-recovered!
+  "Every path that was dirty before the worker must be in its commits. A clean tree alone could
+  also mean that the worker threw a change away."
+  [repo before sha found]
+  (when (seq found)
+    (let [committed (set (nul-split (run-git repo nil nil "diff" "--name-only" "-z" "--no-renames"
+                                             "--ignore-submodules=none" before sha)))
+          missing (remove committed (map second found))]
+      (when (seq missing)
+        ;; The message goes into the run history, so name the paths only on stderr.
+        (u/warn! (str "not in the worker's commits: " (str/join ", " (map pr-str (take 5 missing)))
+                      (when (> (count missing) 5) (str " and " (- (count missing) 5) " more"))))
+        (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
+
+(defn- worker-result [batch prompt before found]
   (let [answer (try (worker/run batch prompt)
                     (catch Exception e
                       (stop-worker! (str "worker process failed: "
@@ -324,6 +386,7 @@
     (try
       (check! (= sha (head batch)) "reported SHA differs from HEAD")
       (check! (descends? (:repo batch) before sha) "worker rewrote earlier commits")
+      (check-recovered! (:repo batch) before sha found)
       (catch Exception e
         (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
                       "Inspect the branch, commits and working tree")))
@@ -335,8 +398,23 @@
                           :not-run "; worker: tests not run"
                           nil))}))
 
-(defn- work! [{:keys [repo upstream] :as batch} it]
-  (let [before (head batch)]
+(defn- found-changes!
+  "The uncommitted changes to hand to the next worker. Refuse them unless the user asked to
+  recover them and a worker was interrupted on this item."
+  [{:keys [id repo] :as batch} it recover?]
+  (let [found (vec (changes repo))]
+    (when (seq found)
+      (check! (interrupted? batch)
+              (str dirty (when recover?
+                           (str ". No worker was interrupted on " (:id it) ", so there is nothing to recover"))))
+      (check! recover?
+              (str dirty ". If all of them belong to " (:id it) ", run taskdock agent resume " id
+                   " --recover-worktree")))
+    found))
+
+(defn- work! [{:keys [repo upstream] :as batch} it recover?]
+  (let [before (branch-head batch)
+        found (found-changes! batch it recover?)]
     ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
     ;; continues from those commits. Before the first attempt nobody may have added any.
     (check! (or (= before (:head batch))
@@ -350,7 +428,7 @@
           batch (save! (-> batch (dissoc :ready) (assoc :attempted true :upstream current)))
           checkpoint (volatile! batch)
           record! #(vreset! checkpoint (save! (update-attempt batch {:session %})))
-          result (worker-result (assoc batch :on-session record!) (prompt batch it before) before)]
+          result (worker-result (assoc batch :on-session record!) (prompt batch it before found) before found)]
       ;; On retry we can distinguish an interrupted push from an unfinished worker.
       (save! (-> @checkpoint
                  (update-attempt (select-keys result [:sha :verification]))
@@ -388,7 +466,7 @@
     (u/warn! (str id " is already " (name state) ", skipped"))
     (advance! batch sha current :skipped)))
 
-(defn- finish-item! [{:keys [ws] :as ctx} {:keys [index items by] :as batch}]
+(defn- finish-item! [{:keys [ws opts] :as ctx} {:keys [index items by] :as batch}]
   (let [id (items index)
         c (assoc ctx :by by :args [id])
         it (files/get-item! ws id)
@@ -399,7 +477,7 @@
         verified (if (or finished? (= (get-in batch [:ready :item-digest]) (item-digest claimed)))
                    (save! (update-attempt batch {:sha (get-in batch [:ready :sha])
                                                  :verification "reused verified result"}))
-                   (work! batch claimed))
+                   (work! batch claimed (:recover-worktree opts)))
         {:keys [sha summary]} (:ready verified)]
     ;; Someone can close the item by hand after a failed push. Its commit still has to
     ;; reach the remote before the checkpoint says that it did.
@@ -431,6 +509,17 @@
         skipped)
       (finish-item! ctx batch))))
 
+(defn- next-step
+  "The command that continues a failed run. Plain resume refuses a dirty checkout, so say
+  what to do with the changes first."
+  [{:keys [id items index repo] :as batch}]
+  (let [resume (str "run taskdock agent resume " id)]
+    ;; This runs while another failure is reported, so a Git error must not replace it.
+    (if (and (interrupted? batch) (try (seq (changes repo)) (catch Exception _ nil)))
+      (str "The checkout has uncommitted changes. Move out what does not belong to " (get items index)
+           ", then " resume " --recover-worktree")
+      (str "Then " resume))))
+
 (defn- execute! [ctx id]
   ;; An OS lock also releases on a crash. Re-read inside it so concurrent resumes
   ;; cannot replay a stale checkpoint with the same claim owner.
@@ -447,7 +536,8 @@
       (check-gates! (:ws ctx) (:push batch))
       (fsx/delete! (path id ".stop"))
       (try
-        (loop [b (save! (-> batch
+        (loop [ctx ctx
+               b (save! (-> batch
                             (update-attempt {:outcome :interrupted})
                             (dissoc :failure)
                             (assoc :status :running :pid (u/pid))))]
@@ -458,7 +548,8 @@
                 {:text (describe-run final) :data (dissoc final :history)})
               (let [current (save! (begin-attempt! b))]
                 (u/warn! (describe-run current) (:by current))
-                (recur (step! ctx current))))))
+                ;; Recovery is for the interrupted item only, never for the ones after it.
+                (recur (update ctx :opts dissoc :recover-worktree) (step! ctx current))))))
         (catch Exception e
           (let [saved (load-run ctx)
                 reason (or (::failure (ex-data e))
@@ -467,7 +558,7 @@
                 failed (-> saved (assoc :status :failed)
                            (update-attempt {:outcome :failed :ended (u/epoch-ms) :failure reason}))]
             (if-let [reason (::failure (ex-data e))]
-              (let [failure (str reason ", then run taskdock agent resume " id)]
+              (let [failure (str reason ". " (next-step saved))]
                 (save! (assoc failed :failure failure))
                 (u/fail! u/exit-error (str (get (:items failed) (:index failed)) ": " failure)))
               (do
@@ -490,6 +581,7 @@
     (execute! ctx id)))
 
 (defn resume
-  "Restart at the saved item, retaining its claim and any verified result."
+  "Restart at the saved item, retaining its claim and any verified result. With
+  :recover-worktree, a new worker may start on the uncommitted changes of an interrupted one."
   [ctx]
   (execute! ctx (:id (load-run ctx))))

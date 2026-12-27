@@ -2078,8 +2078,12 @@ taskdock agent report RUN [--json]
 Continue a stopped batch from its saved progress.
 
 ```text
-taskdock agent resume RUN
+taskdock agent resume RUN [--recover-worktree]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--recover-worktree` | let a new worker inspect and finish the uncommitted changes of the interrupted item; later items still need a clean checkout |
 
 #### `agent stop`
 
@@ -3114,8 +3118,8 @@ cannot distinguish completed and skipped items (`unknown`) or count earlier retr
 Stop takes effect between items, including after any
 current lock wait and worker finish. Resume uses the saved agent, checkout, selection and grants
 on the same machine and workspace. A failed worker leaves the item claimed and its locks
-held for inspection. Check that the worker has exited and resolve any dirty tree or head
-mismatch before resuming. If the worker already committed, the retry continues from those
+held for inspection. Check that the worker has exited and resolve any head mismatch before
+resuming. Plain resume refuses a checkout with uncommitted changes; see below to recover them. If the worker already committed, the retry continues from those
 commits, so remove any you do not want first. After a verified result, the runner can retry a
 failed push without repeating the worker, even if you closed the item by hand. If the item
 was reclaimed or its instructions or answers changed, the worker reviews the existing commits
@@ -3124,6 +3128,36 @@ If you close or drop an item before the runner has a verified result, resume ski
 continues with the next one. With `--grant commit,push`, first push its commits or remove them:
 the runner does not push work it has not verified.
 Progress goes to stderr, with the final result on stdout.
+
+#### Recover uncommitted work
+
+A worker that is interrupted, for example by a timeout, can leave uncommitted changes. To let a
+new worker finish them:
+
+1. Check that the old worker has exited. Taskdock cannot tell if it outlived a killed runner.
+2. Look at `git status` and `git diff`. Move changes that do not belong to the item out of the
+   checkout yourself.
+3. Resume with the flag:
+
+   ```sh
+   taskdock agent resume RUN --recover-worktree
+   ```
+
+The new worker gets the list of staged, unstaged and untracked changes. It must check each one
+against the item before it goes on. If a change is unrelated or unclear, it leaves everything in
+place and the run stops. Move that change out and use the same command again.
+
+- The flag works only for an item on which a worker started and left no verified result. A plain
+  resume that failed in between does not matter.
+- It covers one worker on that item. Later items need a clean checkout, and the run does not
+  save the flag.
+- All other checks stay: claim, locks, grants, branch, commits and remote. The new worker must
+  end with a clean checkout, and its commits must include every path that was listed. Otherwise
+  nothing is pushed. If a listed path is missing from the commits, stderr names it. Check what
+  happened to it before you resume, because the next worker sees only what is left.
+- Ignored files are not listed. Git cannot show who made a change, so the review is the
+  worker's judgment, on trust.
+- Taskdock itself never stashes, discards, stages or commits the changes.
 
 ## Safety
 

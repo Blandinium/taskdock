@@ -1019,3 +1019,181 @@
             (is (str/includes? (:err r) "working tree has changes") r)
             (is (= 0 (:index (latest root))))
             (is (fs/exists? (fs/path root "open" "T2.md")))))))))
+
+(defn- write! [file text]
+  (let [path (fs/path config/*cwd* file)]
+    (fs/create-dirs (fs/parent path))
+    (spit (str path) text)))
+
+(defn- content [file] (slurp (str (fs/path config/*cwd* file))))
+
+(defn- bare-origin! []
+  (let [remote (tu/temp-dir)]
+    (git "init" "--bare" "-q" remote)
+    (git "remote" "add" "origin" remote)
+    remote))
+
+(defn- interrupt!
+  "Start a run whose first worker edits the checkout and is then killed with the runner:
+  the checkpoint still says running, and nothing was committed. Returns the run id."
+  [root grants edit!]
+  (let [path #(str (fs/path (config/state-dir) "runs" (str % ".edn")))
+        snapshot (atom nil)]
+    (with-redefs [worker/run (fn [{:keys [id]} _]
+                               (edit!)
+                               (reset! snapshot (slurp (path id)))
+                               (u/fail! 1 "killed"))]
+      (is (= 1 (:exit (start root "codex" "--grant" grants)))))
+    (let [id (:id (latest root))]
+      (spit (path id) @snapshot)
+      id)))
+
+(defn- tracked-files! []
+  (write! "staged.txt" "old")
+  (write! "unstaged.txt" "old")
+  (git "add" "staged.txt" "unstaged.txt")
+  (git "commit" "-qm" "files"))
+
+(defn- partial-work! []
+  (write! "staged.txt" "new")
+  (git "add" "staged.txt")
+  (write! "unstaged.txt" "new")
+  (write! "assets/my scene.bin" "\u0000\u0001binary"))
+
+(def ^:private partial-paths ["staged.txt" "unstaged.txt" "assets/my scene.bin"])
+
+(deftest recover-interrupted-work
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (tracked-files!)
+            remote (bare-origin!)
+            base (git "rev-parse" "HEAD")
+            ref "refs/heads/feature"
+            id (interrupt! root "commit,push" partial-work!)
+            before (git "status" "--porcelain")
+            prompts (atom [])]
+        (with-redefs [worker/run (fn [{:keys [items index]} prompt]
+                                   (swap! prompts conj [(items index) prompt])
+                                   (when (zero? index)
+                                     (apply git "add" partial-paths)
+                                     (git "commit" "-qm" "finished"))
+                                   (ready))]
+          ;; Plain resume keeps refusing, also a second time, and says how to go on.
+          (dotimes [_ 2]
+            (let [r (command root "resume" id)]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "working tree has changes"))
+              (is (str/includes? (:err r) (str "agent resume " id " --recover-worktree")))))
+          (is (empty? @prompts))
+          (is (= before (git "status" "--porcelain")))
+          (let [r (command root "resume" id "--recover-worktree")]
+            (is (zero? (:exit r)) r)))
+        (is (= ["T1" "T2"] (map first @prompts)))
+        (let [[[_ recovery] [_ later]] @prompts]
+          (doseq [line ["M  \"staged.txt\"" " M \"unstaged.txt\"" "?? \"assets/my scene.bin\""]]
+            (is (str/includes? recovery (str "\n" line "\n"))))
+          (is (str/includes? recovery "check it against T1"))
+          (is (not (str/includes? later "uncommitted changes"))))
+        (is (= ["interrupted" "failed" "failed" "done" "done"]
+               (mapv :outcome (:attempts (report root id)))))
+        (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" ref)))
+        (is (= (set partial-paths)
+               (set (str/split-lines (git "diff" "--name-only" base "HEAD")))))))))
+
+(deftest recovery-keeps-unrelated-work
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (tracked-files!)
+            _ (bare-origin!)
+            id (interrupt! root "commit,push" #(do (partial-work!) (write! "notes.txt" "mine")))
+            recover #(command root "resume" id "--recover-worktree")
+            before (git "status" "--porcelain")
+            unpushed? #(empty? (git "ls-remote" "origin"))]
+        (with-redefs [worker/run (fn [_ prompt]
+                                   (is (str/includes? prompt "?? \"notes.txt\""))
+                                   "BLOCKED unrelated change")]
+          (let [r (recover)]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "BLOCKED: unrelated change"))
+            (is (str/includes? (:err r) "Move out what does not belong to T1"))
+            (is (str/includes? (:err r) (str id " --recover-worktree")))))
+        (is (= before (git "status" "--porcelain")))
+        (is (= "mine" (content "notes.txt")))
+        ;; A worker that commits its part but leaves a change behind is not done.
+        (with-redefs [worker/run (fn [_ _]
+                                   (apply git "add" partial-paths)
+                                   (git "commit" "-qm" "finished")
+                                   (ready))]
+          (is (str/includes? (:err (recover)) "verification failed: working tree has changes")))
+        (is (= "mine" (content "notes.txt")))
+        ;; Neither is one that gets a clean tree by throwing a change away.
+        (with-redefs [worker/run (fn [_ _]
+                                   (fs/delete (fs/path config/*cwd* "notes.txt"))
+                                   (ready))]
+          (let [r (recover)]
+            (is (str/includes? (:err r) "the commits leave out changes"))
+            (is (str/includes? (:err r) "\"notes.txt\""))
+            (is (not (str/includes? (str (report root id)) "notes.txt")))))
+        (is (unpushed?))
+        (is (zero? (:index (latest root))))))))
+
+(deftest recovery-keeps-other-checks
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (tracked-files!)
+            _ (bare-origin!)
+            base (git "rev-parse" "HEAD")
+            id (interrupt! root "commit,push" partial-work!)
+            before (git "status" "--porcelain")
+            refused (fn [message]
+                      (let [r (command root "resume" id "--recover-worktree")]
+                        (is (= 1 (:exit r)))
+                        (is (str/includes? (:err r) message) r)))]
+        (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
+          (git "checkout" "-qb" "other")
+          (refused "expected checked-out branch feature")
+          (git "checkout" "-q" "feature")
+          ;; Another history on the branch, with the changes still in place.
+          (let [orphan (git "commit-tree" "-m" "unrelated" "HEAD^{tree}")]
+            (git "update-ref" "refs/heads/feature" orphan)
+            (refused "local HEAD changed since checkpoint")
+            (git "push" "-q" "origin" (str orphan ":refs/heads/feature"))
+            (git "update-ref" "refs/heads/feature" base)
+            (refused "remote branch changed since checkpoint")))
+        (is (= before (git "status" "--porcelain")))))))
+
+(deftest recovery-is-for-the-interrupted-item-only
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (tracked-files!)
+            id (interrupt! root "commit" partial-work!)
+            workers (atom [])
+            refused #(let [r (command root "resume" id "--recover-worktree")]
+                       (is (= 1 (:exit r)))
+                       (is (str/includes? (:err r) "No worker was interrupted on T2") r))]
+        ;; Changes that appear between the items are nobody's interrupted work.
+        (with-redefs [cmd/session-end (let [end cmd/session-end]
+                                        (fn [ctx] (write! "late.txt" "mine") (end ctx)))
+                      worker/run (fn [{:keys [items index]} _]
+                                   (swap! workers conj (items index))
+                                   (apply git "add" partial-paths)
+                                   (git "commit" "-qm" "finished")
+                                   (ready))]
+          (let [r (command root "resume" id "--recover-worktree")]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "working tree has changes"))))
+        (is (= [["T1"] 1] [@workers (:index (latest root))]))
+        (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
+          (refused)
+          (refused))
+        (is (= "mine" (content "late.txt")))
+        (fs/delete (fs/path config/*cwd* "late.txt"))
+        (with-redefs [worker/run (fn [{:keys [items index]} _]
+                                   (swap! workers conj (items index))
+                                   (ready))]
+          (is (zero? (:exit (command root "resume" id)))))
+        (is (= ["T1" "T2"] @workers))))))
