@@ -60,7 +60,7 @@
      (concat (cond
                (nil? root) nil
                ;; The workspace is the checkout: leaving out all of it would hide the code too.
-               (= "" root) (concat (map files/state-names files/states) ["ids" "cache"])
+               (= "" root) (concat (map files/state-names files/states) ["ids" "cache" "writes.log"])
                :else [root])
              (when (and (seq locks) (not covered?)) [locks])
              [".taskdock.edn"]))))

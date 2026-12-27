@@ -1320,7 +1320,10 @@
   (when (fs/which "git")
     (tu/with-isolated-config
       (let [root (inside-ws! "" :tracked)]
-        (with-redefs [worker/run commit-work!]
+        (with-redefs [worker/run (fn [batch prompt]
+                                   ;; Another session can write to a ticket during the run.
+                                   (write! "writes.log" "{}\n")
+                                   (commit-work! batch prompt))]
           (let [r (start root "codex" "--grant" "commit")]
             (is (zero? (:exit r)) r)))
         (is (both-done? root))))))

@@ -3097,9 +3097,9 @@ remote branch must match the local head at the start. The runner never force-pus
 Any uncommitted change stops the run, and stderr names the files. Changes to taskdock's own
 files do not count: the workspace folder and its locks folder, when they are inside the
 checkout, and `.taskdock.edn`. If the workspace is the checkout itself, only its state folders,
-`ids`, `cache` and the locks folder do not count. The runner never commits these files and tells
-the worker to leave them out. Keep a workspace inside a code checkout out of Git, with
-`.gitignore` or `.git/info/exclude`, unless you want its history.
+`ids`, `cache`, `writes.log` and the locks folder do not count. The runner never commits
+these files and tells the worker to leave them out. Keep a workspace inside a code checkout out
+of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 
 ```sh
 taskdock agent runs
