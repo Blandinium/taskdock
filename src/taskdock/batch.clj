@@ -35,12 +35,44 @@
   [out]
   (remove str/blank? (str/split out #"\u0000")))
 
+(defn- path-in
+  "The path of file relative to dir, with / as Git wants it on every platform: an empty string
+  for dir itself, nil for a file outside it."
+  [dir file]
+  ;; Git resolves symlinks in the checkout path, the workspace path may still have them.
+  (let [dir (fs/canonicalize dir)
+        file (fs/canonicalize file)]
+    (cond
+      (= dir file) ""
+      (fs/starts-with? file dir) (str/join "/" (fs/components (fs/relativize dir file))))))
+
+(defn- own-paths
+  "The paths in the checkout that belong to taskdock, relative to its top. The runner moves items
+  and takes locks there itself, so changes to them say nothing about the worker's code."
+  [{:keys [repo workspace]}]
+  ;; Read the locks folder from the config: saved runs hold only the workspace path.
+  (let [{:keys [locks-dir]} (config/load-workspace workspace {} nil)
+        root (path-in repo workspace)
+        locks (path-in repo locks-dir)
+        ;; Usually the locks folder is in the workspace folder, so it is left out with it.
+        covered? (and (seq root) (path-in workspace locks-dir))]
+    (distinct
+     (concat (cond
+               (nil? root) nil
+               ;; The workspace is the checkout: leaving out all of it would hide the code too.
+               (= "" root) (concat (map files/state-names files/states) ["ids" "cache"])
+               :else [root])
+             (when (and (seq locks) (not covered?)) [locks])
+             [".taskdock.edn"]))))
+
 (defn- changes
   "Uncommitted changes as [status path] pairs, with Git's two status letters. A rename is a
-  deletion plus an addition, so every path that is touched has its own entry."
-  [repo]
-  (for [entry (nul-split (run-git repo nil nil "status" "--porcelain" "-z" "--no-renames"
-                                  "--untracked-files=all" "--ignore-submodules=none"))]
+  deletion plus an addition, so every path that is touched has its own entry. Leaves out
+  taskdock's own files."
+  [{:keys [repo] :as batch}]
+  (for [entry (nul-split (apply run-git repo nil nil "status" "--porcelain" "-z" "--no-renames"
+                                "--untracked-files=all" "--ignore-submodules=none" "--" "."
+                                (map #(str ":(top,exclude,literal)" %) (own-paths batch))))]
     ;; An untracked nested repository ends in a slash. Committed, it does not.
     [(subs entry 0 2) (str/replace (subs entry 3) #"/$" "")]))
 
@@ -57,9 +89,21 @@
 
 (def ^:private dirty "working tree has changes, inspect before continuing")
 
-(defn- head [{:keys [repo] :as batch}]
-  (let [sha (branch-head batch)]
-    (check! (empty? (changes repo)) dirty)
+(defn- warn-paths!
+  "Name at most five paths on stderr. Error messages go into the run history, so they must not
+  hold the paths themselves."
+  [label paths]
+  (let [more (- (count paths) 5)]
+    ;; pr-str keeps an odd file name on one line.
+    (u/warn! (str label ": " (str/join ", " (map pr-str (take 5 paths)))
+                  (when (pos? more) (str " and " more " more"))))))
+
+(defn- head [batch]
+  (let [sha (branch-head batch)
+        found (changes batch)]
+    (when (seq found)
+      (warn-paths! "uncommitted changes" (map second found))
+      (u/fail! u/exit-error dirty))
     sha))
 
 (defn- interrupted?
@@ -277,13 +321,18 @@
          (str/join (for [[status path] (take limit found)] (str status " " (pr-str path) "\n")))
          (when (pos? more) (str "and " more " more, see git status --untracked-files=all\n")))))
 
-(defn- prompt [{:keys [workspace branch by head]} it current-head found]
+(defn- prompt [{:keys [workspace branch by head] :as batch} it current-head found]
   (str "Handle only " (:id it) " as " by ". Read " (fs/path workspace "AGENTS.md")
        " and RULES.md if present, plus the repository instructions.\n"
        "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
        "The runner owns the claim, locks, grants, push and completion. Do not change Taskdock state or push. "
        "Only local scoped commits are authorized for you. No other remote writes. "
        "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
+       ;; The clean-tree check does not see these files, so a stray `git add -A` would commit and
+       ;; push the item's state without any warning.
+       "Stage the files you commit by name, never with git add -A, git add . or git commit -a. "
+       "Leave Taskdock's own files out of your commits, even if git status lists them: "
+       (str/join ", " (map pr-str (own-paths batch))) ". "
        "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
        "Use [tests=not-run] instead if you skipped the tests. If any test failed reply BLOCKED tests failed. "
        "If blocked reply BLOCKED <reason>. Choose one exact reason: "
@@ -363,9 +412,7 @@
                                              "--ignore-submodules=none" before sha)))
           missing (remove committed (map second found))]
       (when (seq missing)
-        ;; The message goes into the run history, so name the paths only on stderr.
-        (u/warn! (str "not in the worker's commits: " (str/join ", " (map pr-str (take 5 missing)))
-                      (when (> (count missing) 5) (str " and " (- (count missing) 5) " more"))))
+        (warn-paths! "not in the worker's commits" missing)
         (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
 
 (defn- worker-result [batch prompt before found]
@@ -401,9 +448,11 @@
 (defn- found-changes!
   "The uncommitted changes to hand to the next worker. Refuse them unless the user asked to
   recover them and a worker was interrupted on this item."
-  [{:keys [id repo] :as batch} it recover?]
-  (let [found (vec (changes repo))]
+  [{:keys [id] :as batch} it recover?]
+  (let [found (vec (changes batch))]
     (when (seq found)
+      (when-not (and recover? (interrupted? batch))
+        (warn-paths! "uncommitted changes" (map second found)))
       (check! (interrupted? batch)
               (str dirty (when recover?
                            (str ". No worker was interrupted on " (:id it) ", so there is nothing to recover"))))
@@ -512,10 +561,10 @@
 (defn- next-step
   "The command that continues a failed run. Plain resume refuses a dirty checkout, so say
   what to do with the changes first."
-  [{:keys [id items index repo] :as batch}]
+  [{:keys [id items index] :as batch}]
   (let [resume (str "run taskdock agent resume " id)]
     ;; This runs while another failure is reported, so a Git error must not replace it.
-    (if (and (interrupted? batch) (try (seq (changes repo)) (catch Exception _ nil)))
+    (if (and (interrupted? batch) (try (seq (changes batch)) (catch Exception _ nil)))
       (str "The checkout has uncommitted changes. Move out what does not belong to " (get items index)
            ", then " resume " --recover-worktree")
       (str "Then " resume))))

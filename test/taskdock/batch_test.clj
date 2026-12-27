@@ -17,13 +17,16 @@
 (defn- git [& args]
   (str/trim (:out (apply p/shell {:dir config/*cwd* :out :string} "git" args))))
 
-(defn- setup! []
+(defn- git-init! []
   (git "init" "-q")
   (git "config" "user.name" "alice")
   (git "config" "user.email" "alice@example.com")
   (git "config" "commit.gpgsign" "false")
   (git "checkout" "-q" "-b" "feature")
-  (git "commit" "--allow-empty" "-qm" "initial")
+  (git "commit" "--allow-empty" "-qm" "initial"))
+
+(defn- setup! []
+  (git-init!)
   (let [root (tu/make-ws {:config {:resources {:static ["repo"]}}})]
     (add! root "first" "--resources" "repo" "--field" "Batch=test")
     (add! root "second" "--resources" "repo" "--field" "Batch=test" "--waits-on" "T1")
@@ -1197,3 +1200,156 @@
                                    (ready))]
           (is (zero? (:exit (command root "resume" id)))))
         (is (= ["T1" "T2"] @workers))))))
+
+;; ------------------------------------------------- a workspace inside the checkout
+
+(defn- inside-ws!
+  "A workspace at dir in the checkout (\"\" for the checkout itself) with two items. how says what
+  Git knows of it: :tracked, :untracked or :ignored. Returns its root."
+  [dir how]
+  (git-init!)
+  (let [root (str (if (= "" dir) config/*cwd* (fs/path config/*cwd* dir)))
+        prompt (str (fs/path (tu/temp-dir) "prompt.txt"))
+        cfile (str (fs/path root "config.edn"))
+        ok! #(is (zero? (:exit %)) %)]
+    (ok! (run-cli "init" root "--prefix" "T" "--force"))
+    (spit cfile (pr-str (assoc (read-string (slurp cfile)) :resources {:static ["repo"]})))
+    ;; tu/add! would put its prompt file in the checkout.
+    (spit prompt "Do it")
+    (doseq [title ["first" "second"]]
+      (ok! (run-cli "add" "--root" root "--title" title "--prompt-file" prompt "--resources" "repo")))
+    (write! "src/code.txt" "old")
+    (git "add" "src")
+    (case how
+      :tracked (git "add" "-A")
+      :untracked nil
+      :ignored (spit (str (fs/path config/*cwd* ".git" "info" "exclude")) (str "/" dir "/\n")))
+    (git "commit" "-qm" "files")
+    root))
+
+(defn- commit-work!
+  "A worker that edits one code file and commits it by name."
+  [{:keys [items index]} _]
+  (let [file (str "src/" (items index) ".txt")]
+    (write! file "work")
+    (git "add" file)
+    (git "commit" "-qm" (items index))
+    (ready)))
+
+(defn- both-done? [root]
+  (= #{"T1.md" "T2.md"} (set (map (comp str fs/file-name) (fs/glob (fs/path root "done") "**.md")))))
+
+(deftest workspace-inside-the-checkout
+  (when (fs/which "git")
+    (doseq [how [:tracked :untracked :ignored]]
+      (tu/with-isolated-config
+        (let [root (inside-ws! "todo" how)
+              prompts (atom [])]
+          ;; A pointer to the workspace is taskdock's own file too.
+          (write! ".taskdock.edn" "{:root \"todo\"}")
+          (with-redefs [worker/run (fn [batch prompt] (swap! prompts conj prompt) (commit-work! batch prompt))]
+            (let [r (start root "codex" "--grant" "commit")]
+              (is (zero? (:exit r)) [how r])))
+          (is (both-done? root) how)
+          (is (= 2 (count @prompts)))
+          (doseq [p @prompts]
+            (is (str/includes? p "\"todo\", \".taskdock.edn\""))
+            (is (str/includes? p "by name, never with git add -A"))))))))
+
+(deftest pushed-commits-leave-out-the-workspace
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (inside-ws! "todo" :tracked)
+            remote (bare-origin!)
+            base (git "rev-parse" "HEAD")]
+        (with-redefs [worker/run commit-work!]
+          (let [r (start root "codex" "--grant" "commit,push")]
+            (is (zero? (:exit r)) r)))
+        (is (both-done? root))
+        (is (= #{"src/T1.txt" "src/T2.txt"}
+               (set (str/split-lines (git "--git-dir" remote "diff" "--name-only" base "feature")))))
+        (is (str/includes? (git "status" "--porcelain") "todo/") "the runner did not commit the moves")))))
+
+(deftest resume-after-own-moves-stopped-the-run
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (inside-ws! "todo" :tracked)]
+        ;; Without its list of own files the runner stops on its own claim, as older versions did.
+        (with-redefs [batch/own-paths (constantly [])
+                      worker/run (fn [& _] (is false "no worker may start"))]
+          (is (str/includes? (:err (start root "codex" "--grant" "commit")) "working tree has changes")))
+        (is (fs/exists? (fs/path root "in-progress" "T1.md")))
+        (with-redefs [worker/run commit-work!]
+          (let [r (command root "resume" (:id (latest root)))]
+            (is (zero? (:exit r)) r)))
+        (is (both-done? root))))))
+
+(deftest code-changes-still-stop-the-run
+  (when (fs/which "git")
+    (doseq [[dir how] [["todo" :tracked] ["todo" :untracked] ["" :tracked]]
+            file ["src/code.txt" "src/new file.txt"]]
+      (tu/with-isolated-config
+        (let [root (inside-ws! dir how)
+              clean! #(if (= file "src/code.txt") (git "checkout" "--" file) (fs/delete (fs/path config/*cwd* file)))
+              stopped (fn [r]
+                        (is (= 1 (:exit r)))
+                        (is (str/includes? (:err r) "working tree has changes") r)
+                        (is (str/includes? (:err r) (str "uncommitted changes: " (pr-str file) "\n")) r))]
+          (write! file "changed")
+          (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
+            (stopped (start root "codex" "--grant" "commit")))
+          (is (nil? (latest root)))
+          (clean!)
+          (with-redefs [worker/run (fn [_ _] (write! file "changed") (ready))]
+            (stopped (start root "codex" "--grant" "commit")))
+          (is (= 0 (:index (latest root))))
+          (let [text (:out (command root "report" (:id (latest root))))]
+            (is (str/includes? text "working tree has changes"))
+            (is (not (str/includes? text file)))))))))
+
+(deftest many-changes-are-counted
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (inside-ws! "todo" :untracked)]
+        (doseq [n (range 1 8)] (write! (str "new" n) "x"))
+        (let [err (:err (start root "codex" "--grant" "commit"))]
+          (is (str/includes? err "\"new5\" and 2 more"))
+          (is (not (str/includes? err "new6"))))))))
+
+(deftest workspace-is-the-checkout
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (inside-ws! "" :tracked)]
+        (with-redefs [worker/run commit-work!]
+          (let [r (start root "codex" "--grant" "commit")]
+            (is (zero? (:exit r)) r)))
+        (is (both-done? root))))))
+
+(deftest locks-folder-inside-the-checkout
+  (when (fs/which "git")
+    (doseq [[locks own] [["../locks" ["todo" "locks" ".taskdock.edn"]]
+                         ;; The checkout as locks folder must not hide the code.
+                         [".." ["todo" ".taskdock.edn"]]]]
+      (tu/with-isolated-config
+        (let [root (inside-ws! "todo" :ignored)
+              cfile (str (fs/path root "config.edn"))]
+          (spit cfile (pr-str (assoc (read-string (slurp cfile)) :locks-dir locks)))
+          (is (= own (#'batch/own-paths {:repo config/*cwd* :workspace root})))
+          (when (= locks "../locks")
+            (with-redefs [worker/run commit-work!]
+              (let [r (start root "codex" "--grant" "commit")]
+                (is (zero? (:exit r)) r)))))))))
+
+(deftest checkout-behind-a-symlink
+  (when (and (fs/which "git") (not (tu/windows?)))
+    (tu/with-isolated-config
+      (let [link (str (fs/path (tu/temp-dir) "link"))]
+        (fs/create-sym-link link config/*cwd*)
+        ;; Git reports the real path of the checkout; the workspace path keeps the link.
+        (binding [config/*cwd* link]
+          (let [root (inside-ws! "todo" :tracked)]
+            (is (str/starts-with? root link))
+            (with-redefs [worker/run commit-work!]
+              (let [r (start root "codex" "--grant" "commit")]
+                (is (zero? (:exit r)) r)))
+            (is (both-done? root))))))))
