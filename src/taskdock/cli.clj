@@ -436,10 +436,10 @@
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
       :usage "agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]"
-      :desc "preview a sequential batch for codex, claude or opencode without claiming, launching or pushing" :run batch/draft :spec batch-spec}
+      :desc "preview a sequential batch for codex, claude, copilot or opencode without claiming, launching or pushing" :run batch/draft :spec batch-spec}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
       :usage "agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]"
-      :desc "run one fresh Codex, Claude Code or OpenCode session per item on the current branch" :run batch/start :spec batch-spec}
+      :desc "run one fresh Codex, Claude Code, GitHub Copilot CLI or OpenCode session per item on the current branch" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"

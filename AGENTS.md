@@ -49,7 +49,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `lock` | locks, all or nothing, waiting (with the fair queue) |
 | `repos` | repo resources: the snapshot of untracked files when a repo lock is taken, the reminder about changes when it is freed |
 | `batch` | `agent run`: sequential runs, one worker per item; claims, grants, pushes, checkpoints for `agent resume` and `agent report` |
-| `worker` | the noninteractive Codex, Claude Code and OpenCode CLIs that `batch` starts; returns the final answer |
+| `worker` | the noninteractive Codex, Claude Code, GitHub Copilot and OpenCode CLIs that `batch` starts; returns the final answer |
 | `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
 | `session` | session files in the user state folder, keep-place queue times |
 | `workspaces` | the registry, ids that pick their workspace, cross-workspace lookups |

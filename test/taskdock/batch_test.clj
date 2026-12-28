@@ -1,10 +1,10 @@
 (ns taskdock.batch-test
-  "End-to-end batch commands with local repositories and fake Codex, Claude Code and OpenCode workers."
+  "End-to-end batch commands with local repositories and fake Codex, Claude Code, Copilot and OpenCode workers."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -140,6 +140,24 @@
             (is (= [1 1] [@calls (:index (latest root))]))
             (is (fs/exists? (fs/path root "open" "T2.md")))))))))
 
+(deftest copilot-preview
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            draft #(apply command root "run" "draft" "copilot" "--branch" "feature"
+                          "--grant" "commit" "--items" "T1-T2" %&)
+            result (draft "--json")]
+        (is (zero? (:exit result)) result)
+        (is (= {:agent "copilot" :items ["T1" "T2"]}
+               (select-keys (json/parse-string (:out result) true) [:agent :items])))
+        (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
+          (doseq [r [(draft "--reasoning" "high")
+                     (start root "copilot" "--grant" "commit" "--reasoning" "high")]]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "--reasoning is not supported for copilot"))))
+        (is (nil? (latest root)))
+        (is (fs/exists? (fs/path root "open" "T1.md")))))))
+
 (deftest opencode-preview
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -177,7 +195,7 @@
 
 (deftest pause-resume
   (when (fs/which "git")
-    (doseq [agent ["codex" "claude" "opencode"]]
+    (doseq [agent ["codex" "claude" "copilot" "opencode"]]
       (tu/with-isolated-config
         (let [root (setup!)
               claim cmd/claim
@@ -582,7 +600,7 @@
 
 (deftest retry-push
   (when (fs/which "git")
-    (doseq [agent ["codex" "claude" "opencode"]]
+    (doseq [agent ["codex" "claude" "copilot" "opencode"]]
       (tu/with-isolated-config
         (let [root (setup!)
               remote (failing-origin!)
@@ -675,6 +693,134 @@
                                     :on-session #(reset! session %)} message)))
         (is (= thread @session))))))
 
+(defn- lines [& events]
+  (str/join "\n" (map json/generate-string events)))
+
+(defn- copilot-message [text]
+  {:type "assistant.message" :data {:content text :toolRequests []}})
+
+(def ^:private copilot-success {:type "result" :exitCode 0})
+
+(defn- copilot-output [& events]
+  (str "(slurp *in*) (println " (pr-str (apply lines events)) ")"))
+
+(defn- fake-copilot [script]
+  (let [process p/process]
+    (fn [opts & args]
+      (if (= "git" (first args))
+        (apply process opts args)
+        (do
+          (is (= ["copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
+                  "--deny-tool=shell(git push)" "--trust-folder"] args))
+          (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
+          (process opts "bb" "-e"
+                   (str "(binding [*out* *err*] (println \"private error\")) " (script (:in opts)))))))))
+
+(deftest copilot-batch
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom [])
+            sessions {"T1" (str (random-uuid)) "T2" (str (random-uuid))}
+            answer (ready)
+            script (fn [prompt]
+                     (swap! calls conj (second (re-find #"^Handle only (T\d+) as copilot-" prompt)))
+                     (copilot-output
+                      {:type "session.start" :data {:sessionId (sessions (peek @calls))}}
+                      {:type "assistant.message" :data {:content "I'll check that file first."
+                                                        :toolRequests [{:name "view"}]}}
+                      {:type "tool.execution_complete" :data {:result {:content "BLOCKED tests failed"}}}
+                      {:type "assistant.turn_start"}
+                      (copilot-message answer)
+                      {:type "assistant.turn_end"}
+                      copilot-success))]
+        (with-redefs [p/process (fake-copilot script)]
+          (let [r (start root "copilot" "--grant" "commit")]
+            (is (zero? (:exit r)) r)
+            (is (= ["T1" "T2"] @calls))
+            (is (= (mapv sessions @calls) (mapv :session (:attempts (report root (:id (latest root)))))))))))))
+
+(deftest copilot-session-on-retry
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            first-id (str (random-uuid))
+            retry-id (str (random-uuid))
+            failed (str (copilot-output {:type "session.start" :data {:sessionId first-id}})
+                        " (System/exit 7)")
+            resumed (copilot-output {:type "session.start" :agentId "child" :data {:sessionId (str (random-uuid))}}
+                                    {:type "session.start" :data {:sessionId "private invalid ID"}}
+                                    (copilot-message (ready))
+                                    (assoc copilot-success :sessionId retry-id))]
+        (with-redefs [p/process (fake-copilot (constantly failed))]
+          (is (= 1 (:exit (command root "run" "copilot" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
+        (let [id (:id (latest root))]
+          (is (str/includes? (:out (command root "report" id)) first-id))
+          (with-redefs [p/process (fake-copilot (constantly resumed))]
+            (is (zero? (:exit (command root "resume" id)))))
+          (let [attempts (:attempts (report root id))]
+            (is (= ["failed" "done"] (mapv :outcome attempts)))
+            (is (= [first-id retry-id] (mapv :session attempts)))
+            (is (apply = (map :by attempts)))))))))
+
+(deftest copilot-command
+  (tu/with-isolated-config
+    (let [batch {:agent "copilot" :repo config/*cwd*
+                 :on-session (fn [_] (is false "no session ID in these events"))}
+          prompt "A private prompt.\nSecond line."
+          echo (pr-str '(do (println (cheshire.core/generate-string
+                                      {:type "assistant.message" :data {:content (slurp *in*)}}))
+                            (println (cheshire.core/generate-string {:type "result" :exitCode 0}))))
+          good (copilot-message "READY 123 private")
+          success (copilot-output good copilot-success)]
+      (with-redefs [p/process (fake-copilot (constantly echo))]
+        (is (= prompt (worker/run batch prompt))))
+      (let [blocked "BLOCKED tests failed"
+            out (copilot-output good (copilot-message blocked) copilot-success)]
+        (with-redefs [p/process (fake-copilot (constantly out))]
+          (is (= blocked (worker/run batch prompt)))))
+      (let [chunk (fn [i text] (update (copilot-message text) :data assoc
+                                       :apiCallId "call-1" :chunkIndex i :chunkCount 2))
+            error {:type "session.error" :data {:errorType "hook" :message "private"}}
+            tool #(assoc-in % [:data :toolRequests] [{:name "view"}])]
+        (testing "an error that Copilot recovered from does not fail the run"
+          (doseq [out [(copilot-output error good copilot-success)
+                       (copilot-output good error copilot-success)]]
+            (with-redefs [p/process (fake-copilot (constantly out))]
+              (is (= "READY 123 private" (worker/run batch prompt))))))
+        (testing "chunks of one response are joined, separate responses are not"
+          (doseq [out [(copilot-output (chunk 0 "READY 123 ") (chunk 1 "private") copilot-success)
+                       (copilot-output (chunk 0 "READY 123 private") (chunk 1 "") copilot-success)
+                       (copilot-output (copilot-message "Working.") (chunk 0 "READY 123 ")
+                                       (chunk 1 "private") copilot-success)]]
+            (with-redefs [p/process (fake-copilot (constantly out))]
+              (is (= "READY 123 private" (worker/run batch prompt))))))
+        (testing "a tool call in any chunk means the response is not an answer"
+          (doseq [out [(copilot-output (tool (chunk 0 "READY 123 ")) (chunk 1 "private") copilot-success)
+                       (copilot-output (chunk 0 "READY 123 ") (tool (chunk 1 "private")) copilot-success)]]
+            (with-redefs [p/process (fake-copilot (constantly out))]
+              (is (thrown-with-msg? Exception #"missing final answer" (worker/run batch prompt)))))))
+      (doseq [[script expected]
+              [[(str success " (System/exit 7)") "with exit 7"]
+               [(copilot-output good {:type "result" :exitCode 1}) "unsuccessful result"]
+               [(copilot-output copilot-success good copilot-success) "unexpected output after result"]
+               [(copilot-output good {:type "session.error"} {:type "result" :exitCode 1}) "session error"]
+               [(copilot-output good {:type "session.error"}) "session error"]
+               [(str (copilot-output {:type "session.error"}) " (System/exit 7)") "with exit 7: session error"]
+               [(copilot-output good) "missing final answer"]
+               [(copilot-output good (copilot-message " ") copilot-success) "missing final answer"]
+               [(copilot-output good {:type "assistant.turn_start"} copilot-success) "missing final answer"]
+               [(copilot-output (assoc good :agentId "child") copilot-success) "missing final answer"]
+               [(copilot-output (assoc-in good [:data :toolRequests] [{:name "view"}]) copilot-success)
+                "missing final answer"]
+               [(str success " (println \"private output\")") "invalid JSON"]
+               [(str success " (.write System/out 255) (.flush System/out)") "unreadable output"]]]
+        (with-redefs [p/process (fake-copilot (constantly script))]
+          (let [e (try (worker/run batch prompt) nil (catch Exception e e))]
+            (is (str/includes? (ex-message e) expected))
+            (is (= (ex-message e) (::worker/failure (ex-data e))))
+            (is (not (str/includes? (str e (ex-data e)) "private")))))))))
+
 (defn- step [id text reason]
   (str/join "\n" (map json/generate-string
                       [{:type "step_start" :part {:messageID id}}
@@ -762,9 +908,6 @@
 
 (defn- result-event [text & [fields]]
   (merge {:type "result" :subtype "success" :is_error false :result text} fields))
-
-(defn- lines [& events]
-  (str/join "\n" (map json/generate-string events)))
 
 (def ^:private claude-init {:type "system" :subtype "init" :permissionMode "auto"})
 

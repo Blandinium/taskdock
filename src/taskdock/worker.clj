@@ -7,7 +7,9 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [taskdock.fsx :as fsx]
-            [taskdock.util :as u]))
+            [taskdock.util :as u])
+  (:import [java.io InputStreamReader]
+           [java.nio.charset StandardCharsets]))
 
 (def ^:private reasoning-levels
   ;; Claude only warns about an unknown level and runs at its default, so check here.
@@ -24,7 +26,9 @@
         (u/fail! u/exit-error (str "bad --reasoning for " agent ": use " (str/join ", " levels)))))
     "opencode" (when (some? reasoning)
                  (u/fail! u/exit-error "--reasoning is only supported for codex and claude"))
-    (u/fail! u/exit-error "agent run supports codex, claude and opencode")))
+    "copilot" (when (some? reasoning)
+                (u/fail! u/exit-error "--reasoning is not supported for copilot"))
+    (u/fail! u/exit-error "agent run supports codex, claude, copilot and opencode")))
 
 (defn- failure! [message]
   ;; Only runner-generated messages may cross the process boundary into run state.
@@ -52,7 +56,7 @@
   "Fold step over the JSON events on stdout, to the end. session-id finds the native session
   ID in an event; id-pattern says what a valid one looks like. When step sets :stop?, kill
   the worker and read no further."
-  [proc {:keys [on-session]} session-id id-pattern step]
+  [proc step {:keys [on-session]} session-id id-pattern]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
   (let [saving (volatile! nil)
@@ -65,7 +69,8 @@
                                (p/destroy-tree proc)
                                (throw e)))))
         result (try
-                 (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
+                 ;; A replacement character could hide malformed UTF-8 in a valid answer.
+                 (with-open [reader (InputStreamReader. (:out proc) (.newDecoder StandardCharsets/UTF_8))]
                    (reduce (fn [state event]
                              (let [state (step state event)
                                    id (session-id event)]
@@ -142,14 +147,67 @@
                      (when failure (str ": " failure)))))
     (str/trim (:answer result))))
 
+(defn- copilot-message
+  "Add an assistant message to the state. Copilot can split one model response into chunks,
+  so join the chunks of one API call. A response that calls a tool in any chunk is not an answer."
+  [{:keys [message] :as state} {:keys [apiCallId chunkIndex content toolRequests]}]
+  (let [chunk? (and message (integer? chunkIndex) (pos? chunkIndex) (= apiCallId (:call message)))
+        text (when (and (string? content) (empty? toolRequests)) content)]
+    (assoc state :message
+           {:call apiCallId
+            ;; nil marks a response that cannot be the answer. Later chunks do not revive it.
+            :text (if chunk?
+                    (when (and text (:text message)) (str (:text message) text))
+                    text)})))
+
+(defn- copilot-event [state {:keys [type data agentId exitCode]}]
+  ;; Even silent text includes commentary before tool calls. Keep only the main
+  ;; agent's last response and wait for the CLI's result before accepting it.
+  (cond
+    (:failure state) state
+    (contains? state :answer) {:failure "unexpected output after result"}
+    agentId state
+    :else
+    (case type
+      "assistant.turn_start" (dissoc state :message)
+      "assistant.message" (copilot-message state data)
+      ;; Copilot can recover, for example from a failed hook or model call. Its result says
+      ;; whether the run failed; the error only explains a failure.
+      "session.error" (assoc state :error? true)
+      "result" (if (= 0 exitCode)
+                 {:answer (get-in state [:message :text])}
+                 {:failure (if (:error? state) "session error" "unsuccessful result")})
+      state)))
+
+(defn- copilot-session-id [{:keys [type agentId data sessionId]}]
+  ;; Only the main session belongs in the report. The CLI repeats its ID on
+  ;; the final result, where it is a top-level field.
+  (when-not agentId
+    (case type
+      "session.start" (:sessionId data)
+      "result" sessionId
+      nil)))
+
+(defn- copilot [{:keys [repo] :as batch} prompt]
+  ;; Piped stdin selects prompt mode and keeps the item off argv. The runner owns the push.
+  ;; A deny rule wins over --allow-all, but it only matches the command: it is no sandbox.
+  (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
+                        "copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
+                        "--deny-tool=shell(git push)" "--trust-folder")
+        result (events proc copilot-event batch copilot-session-id uuid-pattern)]
+    (final-answer! "copilot" proc
+                   ;; Without a result event, an earlier error is the best explanation.
+                   (cond-> result
+                     (and (:error? result) (not (:failure result))) (assoc :failure "session error")))))
+
 (defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
   ;; both it and permission diagnostics on stderr may contain private data.
   (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                         "opencode" "run" "--standalone" "--format" "json")]
     (final-answer! "opencode" proc
-                   (events proc batch #(or (:sessionID %) (get-in % [:part :sessionID]))
-                           #"ses_[A-Za-z0-9]{8,64}" opencode-event))))
+                   (events proc opencode-event batch #(or (:sessionID %) (get-in % [:part :sessionID]))
+                           #"ses_[A-Za-z0-9]{8,64}"))))
 
 (defn- claude-event [state {:keys [type subtype is_error api_error_status result permissionMode]}]
   (cond
@@ -184,7 +242,7 @@
                     (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
                              "--permission-mode" "auto" "--permission-prompts" "none"]
                             (when reasoning ["--effort" reasoning])))]
-    (final-answer! "claude" proc (events proc batch :session_id uuid-pattern claude-event))))
+    (final-answer! "claude" proc (events proc claude-event batch :session_id uuid-pattern))))
 
 (defn run
   "Start one worker in the saved checkout with the supplied item prompt."
@@ -192,4 +250,5 @@
   (case agent
     "codex" (codex batch prompt)
     "claude" (claude batch prompt)
+    "copilot" (copilot batch prompt)
     "opencode" (opencode batch prompt)))
