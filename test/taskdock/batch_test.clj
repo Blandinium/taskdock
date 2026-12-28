@@ -720,11 +720,12 @@
     (tu/with-isolated-config
       (let [root (setup!)
             calls (atom [])
+            sessions {"T1" (str (random-uuid)) "T2" (str (random-uuid))}
             answer (ready)
             script (fn [prompt]
                      (swap! calls conj (second (re-find #"^Handle only (T\d+) as copilot-" prompt)))
                      (copilot-output
-                      {:type "session.start" :data {:sessionId (str (random-uuid))}}
+                      {:type "session.start" :data {:sessionId (sessions (peek @calls))}}
                       {:type "assistant.message" :data {:content "I'll check that file first."
                                                         :toolRequests [{:name "view"}]}}
                       {:type "tool.execution_complete" :data {:result {:content "BLOCKED tests failed"}}}
@@ -736,12 +737,35 @@
           (let [r (start root "copilot" "--grant" "commit")]
             (is (zero? (:exit r)) r)
             (is (= ["T1" "T2"] @calls))
-            (is (= [nil nil] (mapv :session (:attempts (report root (:id (latest root)))))))))))))
+            (is (= (mapv sessions @calls) (mapv :session (:attempts (report root (:id (latest root)))))))))))))
+
+(deftest copilot-session-on-retry
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            first-id (str (random-uuid))
+            retry-id (str (random-uuid))
+            failed (str (copilot-output {:type "session.start" :data {:sessionId first-id}})
+                        " (System/exit 7)")
+            resumed (copilot-output {:type "session.start" :agentId "child" :data {:sessionId (str (random-uuid))}}
+                                    {:type "session.start" :data {:sessionId "private invalid ID"}}
+                                    (copilot-message (ready))
+                                    (assoc copilot-success :sessionId retry-id))]
+        (with-redefs [p/process (fake-copilot (constantly failed))]
+          (is (= 1 (:exit (command root "run" "copilot" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
+        (let [id (:id (latest root))]
+          (is (str/includes? (:out (command root "report" id)) first-id))
+          (with-redefs [p/process (fake-copilot (constantly resumed))]
+            (is (zero? (:exit (command root "resume" id)))))
+          (let [attempts (:attempts (report root id))]
+            (is (= ["failed" "done"] (mapv :outcome attempts)))
+            (is (= [first-id retry-id] (mapv :session attempts)))
+            (is (apply = (map :by attempts)))))))))
 
 (deftest copilot-command
   (tu/with-isolated-config
     (let [batch {:agent "copilot" :repo config/*cwd*
-                 :on-session (fn [_] (is false "Copilot sessions are not recorded"))}
+                 :on-session (fn [_] (is false "no session ID in these events"))}
           prompt "A private prompt.\nSecond line."
           echo (pr-str '(do (println (cheshire.core/generate-string
                                       {:type "assistant.message" :data {:content (slurp *in*)}}))

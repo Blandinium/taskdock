@@ -3116,10 +3116,9 @@ taskdock agent resume RUN
 
 Use the run ID printed at startup. `agent report` reads only the local checkpoint. It lists
 items in run order, with a row for each attempt. Retry 0 is the first attempt. `BY` is the
-Taskdock owner, retained on retry. `SESSION` is the Codex thread ID, or the Claude or
-OpenCode session ID, when the worker supplied one. Taskdock leaves `SESSION` empty for
-Copilot. Attempts include lock waits and
-completion; a retry that reuses a verified result launches no worker. Times are UTC in text
+Taskdock owner, retained on retry. `SESSION` is the Codex thread ID or the Claude, Copilot
+or OpenCode session ID when the worker supplied one. Attempts include lock waits and
+completion. A retry that reuses a verified result launches no worker. Times are UTC in text
 and Unix milliseconds in JSON (`attempts`). An interrupted attempt has no known end time.
 
 The SHA is the verified HEAD, which may be unchanged. Verification shows the runner's

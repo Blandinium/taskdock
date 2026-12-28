@@ -56,7 +56,7 @@
   "Fold step over the JSON events on stdout, to the end. session-id finds the native session
   ID in an event; id-pattern says what a valid one looks like. When step sets :stop?, kill
   the worker and read no further."
-  [proc step & [{:keys [on-session]} session-id id-pattern]]
+  [proc step {:keys [on-session]} session-id id-pattern]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
   (let [saving (volatile! nil)
@@ -73,7 +73,7 @@
                  (with-open [reader (InputStreamReader. (:out proc) (.newDecoder StandardCharsets/UTF_8))]
                    (reduce (fn [state event]
                              (let [state (step state event)
-                                   id (when session-id (session-id event))]
+                                   id (session-id event)]
                                ;; Kill first: until then the worker can run commands.
                                (when (:stop? state) (p/destroy-tree proc))
                                (when (and on-session (not @saving)
@@ -165,11 +165,20 @@
                  {:failure "unsuccessful result"})
       state)))
 
-(defn- copilot [{:keys [repo]} prompt]
+(defn- copilot-session-id [{:keys [type agentId data sessionId]}]
+  ;; Only the main session belongs in the report. The CLI repeats its ID on
+  ;; the final result, where it is a top-level field.
+  (when-not agentId
+    (case type
+      "session.start" (:sessionId data)
+      "result" sessionId
+      nil)))
+
+(defn- copilot [{:keys [repo] :as batch} prompt]
   ;; Piped stdin selects prompt mode and keeps the item off argv.
   (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                         "copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all" "--trust-folder")]
-    (final-answer! "copilot" proc (events proc copilot-event))))
+    (final-answer! "copilot" proc (events proc copilot-event batch copilot-session-id uuid-pattern))))
 
 (defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
