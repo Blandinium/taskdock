@@ -56,7 +56,7 @@
   "Fold step over the JSON events on stdout, to the end. session-id finds the native session
   ID in an event; id-pattern says what a valid one looks like. When step sets :stop?, kill
   the worker and read no further."
-  [proc {:keys [on-session]} session-id id-pattern step]
+  [proc step & [{:keys [on-session]} session-id id-pattern]]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
   (let [saving (volatile! nil)
@@ -69,10 +69,11 @@
                                (p/destroy-tree proc)
                                (throw e)))))
         result (try
-                 (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
+                 ;; A replacement character could hide malformed UTF-8 in a valid answer.
+                 (with-open [reader (InputStreamReader. (:out proc) (.newDecoder StandardCharsets/UTF_8))]
                    (reduce (fn [state event]
                              (let [state (step state event)
-                                   id (session-id event)]
+                                   id (when session-id (session-id event))]
                                ;; Kill first: until then the worker can run commands.
                                (when (:stop? state) (p/destroy-tree proc))
                                (when (and on-session (not @saving)
@@ -146,17 +147,29 @@
                      (when failure (str ": " failure)))))
     (str/trim (:answer result))))
 
+(defn- copilot-event [state {:keys [type data agentId exitCode]}]
+  ;; Even silent text includes commentary before tool calls. Keep only the main
+  ;; agent's last message and wait for the CLI's result before accepting it.
+  (cond
+    (:failure state) state
+    (contains? state :answer) {:failure "unexpected output after result"}
+    agentId state
+    :else
+    (case type
+      "assistant.turn_start" nil
+      "assistant.message" (when (and (empty? (:toolRequests data)) (string? (:content data)))
+                            {:message (:content data)})
+      "session.error" {:failure "session error"}
+      "result" (if (= 0 exitCode)
+                 {:answer (:message state)}
+                 {:failure "unsuccessful result"})
+      state)))
+
 (defn- copilot [{:keys [repo]} prompt]
-  ;; Piped stdin selects prompt mode. Silent mode returns plain text with no session ID.
+  ;; Piped stdin selects prompt mode and keeps the item off argv.
   (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
-                        "copilot" "-s" "--no-ask-user" "--allow-all" "--trust-folder")
-        ;; Drain before waiting and reject malformed UTF-8 even after a valid READY line.
-        result (try
-                 {:answer (slurp (InputStreamReader. (:out proc) (.newDecoder StandardCharsets/UTF_8)))}
-                 (catch Exception _
-                   (when (p/alive? proc) (p/destroy-tree proc))
-                   {:failure "unreadable output"}))]
-    (final-answer! "copilot" proc result)))
+                        "copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all" "--trust-folder")]
+    (final-answer! "copilot" proc (events proc copilot-event))))
 
 (defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
@@ -164,8 +177,8 @@
   (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                         "opencode" "run" "--standalone" "--format" "json")]
     (final-answer! "opencode" proc
-                   (events proc batch #(or (:sessionID %) (get-in % [:part :sessionID]))
-                           #"ses_[A-Za-z0-9]{8,64}" opencode-event))))
+                   (events proc opencode-event batch #(or (:sessionID %) (get-in % [:part :sessionID]))
+                           #"ses_[A-Za-z0-9]{8,64}"))))
 
 (defn- claude-event [state {:keys [type subtype is_error api_error_status result permissionMode]}]
   (cond
@@ -200,7 +213,7 @@
                     (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
                              "--permission-mode" "auto" "--permission-prompts" "none"]
                             (when reasoning ["--effort" reasoning])))]
-    (final-answer! "claude" proc (events proc batch :session_id uuid-pattern claude-event))))
+    (final-answer! "claude" proc (events proc claude-event batch :session_id uuid-pattern))))
 
 (defn run
   "Start one worker in the saved checkout with the supplied item prompt."

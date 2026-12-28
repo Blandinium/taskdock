@@ -693,13 +693,24 @@
                                     :on-session #(reset! session %)} message)))
         (is (= thread @session))))))
 
+(defn- lines [& events]
+  (str/join "\n" (map json/generate-string events)))
+
+(defn- copilot-message [text]
+  {:type "assistant.message" :data {:content text :toolRequests []}})
+
+(def ^:private copilot-success {:type "result" :exitCode 0})
+
+(defn- copilot-output [& events]
+  (str "(slurp *in*) (println " (pr-str (apply lines events)) ")"))
+
 (defn- fake-copilot [script]
   (let [process p/process]
     (fn [opts & args]
       (if (= "git" (first args))
         (apply process opts args)
         (do
-          (is (= ["copilot" "-s" "--no-ask-user" "--allow-all" "--trust-folder"] args))
+          (is (= ["copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all" "--trust-folder"] args))
           (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
           (process opts "bb" "-e"
                    (str "(binding [*out* *err*] (println \"private error\")) " (script (:in opts)))))))))
@@ -712,7 +723,15 @@
             answer (ready)
             script (fn [prompt]
                      (swap! calls conj (second (re-find #"^Handle only (T\d+) as copilot-" prompt)))
-                     (str "(slurp *in*) (println " (pr-str answer) ")"))]
+                     (copilot-output
+                      {:type "session.start" :data {:sessionId (str (random-uuid))}}
+                      {:type "assistant.message" :data {:content "I'll check that file first."
+                                                        :toolRequests [{:name "view"}]}}
+                      {:type "tool.execution_complete" :data {:result {:content "BLOCKED tests failed"}}}
+                      {:type "assistant.turn_start"}
+                      (copilot-message answer)
+                      {:type "assistant.turn_end"}
+                      copilot-success))]
         (with-redefs [p/process (fake-copilot script)]
           (let [r (start root "copilot" "--grant" "commit")]
             (is (zero? (:exit r)) r)
@@ -722,14 +741,32 @@
 (deftest copilot-command
   (tu/with-isolated-config
     (let [batch {:agent "copilot" :repo config/*cwd*
-                 :on-session (fn [_] (is false "silent output has no session ID"))}
-          prompt "A private prompt.\nSecond line."]
-      (with-redefs [p/process (fake-copilot (constantly "(println (slurp *in*))"))]
+                 :on-session (fn [_] (is false "Copilot sessions are not recorded"))}
+          prompt "A private prompt.\nSecond line."
+          echo (pr-str '(do (println (cheshire.core/generate-string
+                                      {:type "assistant.message" :data {:content (slurp *in*)}}))
+                            (println (cheshire.core/generate-string {:type "result" :exitCode 0}))))
+          good (copilot-message "READY 123 private")
+          success (copilot-output good copilot-success)]
+      (with-redefs [p/process (fake-copilot (constantly echo))]
         (is (= prompt (worker/run batch prompt))))
+      (let [blocked "BLOCKED tests failed"
+            out (copilot-output good (copilot-message blocked) copilot-success)]
+        (with-redefs [p/process (fake-copilot (constantly out))]
+          (is (= blocked (worker/run batch prompt)))))
       (doseq [[script expected]
-              [["(println (slurp *in*)) (System/exit 7)" "with exit 7"]
-               ["(println \"  \")" "missing final answer"]
-               ["(println \"private output\") (.write System/out 255) (.flush System/out)" "unreadable output"]]]
+              [[(str success " (System/exit 7)") "with exit 7"]
+               [(copilot-output good {:type "result" :exitCode 1}) "unsuccessful result"]
+               [(copilot-output copilot-success good copilot-success) "unexpected output after result"]
+               [(copilot-output good {:type "session.error"} copilot-success) "session error"]
+               [(copilot-output good) "missing final answer"]
+               [(copilot-output good (copilot-message " ") copilot-success) "missing final answer"]
+               [(copilot-output good {:type "assistant.turn_start"} copilot-success) "missing final answer"]
+               [(copilot-output (assoc good :agentId "child") copilot-success) "missing final answer"]
+               [(copilot-output (assoc-in good [:data :toolRequests] [{:name "view"}]) copilot-success)
+                "missing final answer"]
+               [(str success " (println \"private output\")") "invalid JSON"]
+               [(str success " (.write System/out 255) (.flush System/out)") "unreadable output"]]]
         (with-redefs [p/process (fake-copilot (constantly script))]
           (let [e (try (worker/run batch prompt) nil (catch Exception e e))]
             (is (str/includes? (ex-message e) expected))
@@ -823,9 +860,6 @@
 
 (defn- result-event [text & [fields]]
   (merge {:type "result" :subtype "success" :is_error false :result text} fields))
-
-(defn- lines [& events]
-  (str/join "\n" (map json/generate-string events)))
 
 (def ^:private claude-init {:type "system" :subtype "init" :permissionMode "auto"})
 
