@@ -14,21 +14,21 @@
 (def ^:private reasoning-levels
   ;; Claude only warns about an unknown level and runs at its default, so check here.
   {"codex" ["low" "medium" "high" "xhigh"]
-   "claude" ["low" "medium" "high" "xhigh" "max"]})
+   "claude" ["low" "medium" "high" "xhigh" "max"]
+   "antigravity" ["low" "medium" "high" "xhigh" "max"]})
 
 (defn validate!
   "Check both new plans and saved settings before the runner claims an item."
   [{:keys [agent reasoning]}]
   (case agent
-    ("codex" "claude")
+    ("codex" "claude" "antigravity")
     (let [levels (reasoning-levels agent)]
       (when (and (some? reasoning) (not (some #{reasoning} levels)))
         (u/fail! u/exit-error (str "bad --reasoning for " agent ": use " (str/join ", " levels)))))
-    "opencode" (when (some? reasoning)
-                 (u/fail! u/exit-error "--reasoning is only supported for codex and claude"))
-    "copilot" (when (some? reasoning)
-                (u/fail! u/exit-error "--reasoning is not supported for copilot"))
-    (u/fail! u/exit-error "agent run supports codex, claude, copilot and opencode")))
+    ("opencode" "copilot")
+    (when (some? reasoning)
+      (u/fail! u/exit-error (str "--reasoning is not supported for " agent)))
+    (u/fail! u/exit-error "agent run supports codex, claude, copilot, opencode and antigravity")))
 
 (defn- failure! [message]
   ;; Only runner-generated messages may cross the process boundary into run state.
@@ -244,6 +244,62 @@
                             (when reasoning ["--effort" reasoning])))]
     (final-answer! "claude" proc (events proc claude-event batch :session_id uuid-pattern))))
 
+(def ^:private antigravity-statuses
+  ;; Only report documented Antigravity terminal statuses. The error field can contain provider data.
+  #{"ERROR" "CANCELED" "INTERRUPTED" "INVALID" "WAITING" "RUNNING"})
+
+(defn- antigravity-step
+  "Track the latest agent_response step by index. Commentary before a tool call is cleared
+  once another step runs; checkpoint steps after the final response keep it."
+  [{:keys [response] :as state} {:keys [step_index step_type text_delta] step-state :state}]
+  (case step_type
+    "agent_response"
+    (if (integer? step_index)
+      (let [same? (and response (= step_index (:index response)))
+            text (if (string? text_delta) text_delta "")]
+        (assoc state :response
+               {:index step_index
+                :text (if same? (str (:text response) text) text)
+                :done? (= "DONE" step-state)}))
+      (dissoc state :response))
+    "checkpoint" state
+    (dissoc state :response)))
+
+(defn- antigravity-event [state {:keys [event step_update result]}]
+  ;; result.response concatenates every agent_response step in the turn, including commentary
+  ;; before tool calls. Keep only the last completed agent_response after any tool step and
+  ;; wait for a SUCCESS result before accepting it.
+  (cond
+    (:failure state) state
+    (contains? state :answer) {:failure "unexpected output after result"}
+    :else
+    (case event
+      "step_update" (antigravity-step state step_update)
+      "result" (if (= "SUCCESS" (:status result))
+                 {:answer (when (get-in state [:response :done?])
+                            (get-in state [:response :text]))}
+                 {:failure (if-let [s (antigravity-statuses (:status result))]
+                             (str "status " s)
+                             "unsuccessful result")})
+      state)))
+
+(defn- antigravity-session-id [{:keys [event conversation_id step_update result]}]
+  (case event
+    "init" conversation_id
+    "step_update" (:conversation_id step_update)
+    "result" (:conversation_id result)
+    nil))
+
+(defn- antigravity [{:keys [repo reasoning] :as batch} prompt]
+  ;; Stream-JSON input keeps the prompt off argv; closing stdin ends the session after one turn.
+  (let [input (str (json/generate-string {:event "user" :message {:content prompt}}) "\n")
+        proc (apply p/process {:dir repo :in input :err :discard :shutdown p/destroy-tree}
+                    (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
+                             "--mode" "auto" "--disable-slash-commands"]
+                            (when reasoning ["--effort" reasoning])))]
+    (final-answer! "antigravity" proc
+                   (events proc antigravity-event batch antigravity-session-id uuid-pattern))))
+
 (defn run
   "Start one worker in the saved checkout with the supplied item prompt."
   [{:keys [agent] :as batch} prompt]
@@ -251,4 +307,5 @@
     "codex" (codex batch prompt)
     "claude" (claude batch prompt)
     "copilot" (copilot batch prompt)
-    "opencode" (opencode batch prompt)))
+    "opencode" (opencode batch prompt)
+    "antigravity" (antigravity batch prompt)))
