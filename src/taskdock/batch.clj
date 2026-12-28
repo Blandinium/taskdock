@@ -333,6 +333,7 @@
        "Stage the files you commit by name, never with git add -A, git add . or git commit -a. "
        "Leave Taskdock's own files out of your commits, even if git status lists them: "
        (str/join ", " (map pr-str (own-paths batch))) ". "
+       "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
        "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
        "Use [tests=not-run] instead if you skipped the tests. If any test failed reply BLOCKED tests failed. "
        "If blocked reply BLOCKED <reason>. Choose one exact reason: "

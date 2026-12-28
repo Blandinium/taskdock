@@ -3076,8 +3076,10 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   `CLAUDE.md` without a trust dialog, so only run it in a checkout you trust. Your Claude
   `attribution` setting decides whether commits name Claude; taskdock does not override it.
 - **GitHub Copilot CLI** runs `copilot -s --output-format json --no-ask-user --allow-all --trust-folder`.
+  Taskdock also passes `--deny-tool='shell(git push)'`, which wins over `--allow-all`. This
+  guards against mistakes and is not a sandbox: other commands can still write to remotes.
   Taskdock sends the prompt on stdin and reads the final assistant message from the JSON
-  events after Copilot reports success. Copilot can use
+  events after Copilot reports success. Copilot can use other
   tools, paths and URLs without asking. It trusts the checkout's hooks, MCP servers and
   plugin settings for that session. Review them first and use an isolated environment.
   See [GitHub's programmatic reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference).

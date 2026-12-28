@@ -147,22 +147,36 @@
                      (when failure (str ": " failure)))))
     (str/trim (:answer result))))
 
+(defn- copilot-message
+  "Add an assistant message to the state. Copilot can split one model response into chunks,
+  so join the chunks of one API call. A response that calls a tool in any chunk is not an answer."
+  [{:keys [message] :as state} {:keys [apiCallId chunkIndex content toolRequests]}]
+  (let [chunk? (and message (integer? chunkIndex) (pos? chunkIndex) (= apiCallId (:call message)))
+        text (when (and (string? content) (empty? toolRequests)) content)]
+    (assoc state :message
+           {:call apiCallId
+            ;; nil marks a response that cannot be the answer. Later chunks do not revive it.
+            :text (if chunk?
+                    (when (and text (:text message)) (str (:text message) text))
+                    text)})))
+
 (defn- copilot-event [state {:keys [type data agentId exitCode]}]
   ;; Even silent text includes commentary before tool calls. Keep only the main
-  ;; agent's last message and wait for the CLI's result before accepting it.
+  ;; agent's last response and wait for the CLI's result before accepting it.
   (cond
     (:failure state) state
     (contains? state :answer) {:failure "unexpected output after result"}
     agentId state
     :else
     (case type
-      "assistant.turn_start" nil
-      "assistant.message" (when (and (empty? (:toolRequests data)) (string? (:content data)))
-                            {:message (:content data)})
-      "session.error" {:failure "session error"}
+      "assistant.turn_start" (dissoc state :message)
+      "assistant.message" (copilot-message state data)
+      ;; Copilot can recover, for example from a failed hook or model call. Its result says
+      ;; whether the run failed; the error only explains a failure.
+      "session.error" (assoc state :error? true)
       "result" (if (= 0 exitCode)
-                 {:answer (:message state)}
-                 {:failure "unsuccessful result"})
+                 {:answer (get-in state [:message :text])}
+                 {:failure (if (:error? state) "session error" "unsuccessful result")})
       state)))
 
 (defn- copilot-session-id [{:keys [type agentId data sessionId]}]
@@ -175,10 +189,16 @@
       nil)))
 
 (defn- copilot [{:keys [repo] :as batch} prompt]
-  ;; Piped stdin selects prompt mode and keeps the item off argv.
+  ;; Piped stdin selects prompt mode and keeps the item off argv. The runner owns the push.
+  ;; A deny rule wins over --allow-all, but it only matches the command: it is no sandbox.
   (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
-                        "copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all" "--trust-folder")]
-    (final-answer! "copilot" proc (events proc copilot-event batch copilot-session-id uuid-pattern))))
+                        "copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
+                        "--deny-tool=shell(git push)" "--trust-folder")
+        result (events proc copilot-event batch copilot-session-id uuid-pattern)]
+    (final-answer! "copilot" proc
+                   ;; Without a result event, an earlier error is the best explanation.
+                   (cond-> result
+                     (and (:error? result) (not (:failure result))) (assoc :failure "session error")))))
 
 (defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and

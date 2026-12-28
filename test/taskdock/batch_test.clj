@@ -4,7 +4,7 @@
             [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -710,7 +710,8 @@
       (if (= "git" (first args))
         (apply process opts args)
         (do
-          (is (= ["copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all" "--trust-folder"] args))
+          (is (= ["copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
+                  "--deny-tool=shell(git push)" "--trust-folder"] args))
           (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
           (process opts "bb" "-e"
                    (str "(binding [*out* *err*] (println \"private error\")) " (script (:in opts)))))))))
@@ -778,11 +779,34 @@
             out (copilot-output good (copilot-message blocked) copilot-success)]
         (with-redefs [p/process (fake-copilot (constantly out))]
           (is (= blocked (worker/run batch prompt)))))
+      (let [chunk (fn [i text] (update (copilot-message text) :data assoc
+                                       :apiCallId "call-1" :chunkIndex i :chunkCount 2))
+            error {:type "session.error" :data {:errorType "hook" :message "private"}}
+            tool #(assoc-in % [:data :toolRequests] [{:name "view"}])]
+        (testing "an error that Copilot recovered from does not fail the run"
+          (doseq [out [(copilot-output error good copilot-success)
+                       (copilot-output good error copilot-success)]]
+            (with-redefs [p/process (fake-copilot (constantly out))]
+              (is (= "READY 123 private" (worker/run batch prompt))))))
+        (testing "chunks of one response are joined, separate responses are not"
+          (doseq [out [(copilot-output (chunk 0 "READY 123 ") (chunk 1 "private") copilot-success)
+                       (copilot-output (chunk 0 "READY 123 private") (chunk 1 "") copilot-success)
+                       (copilot-output (copilot-message "Working.") (chunk 0 "READY 123 ")
+                                       (chunk 1 "private") copilot-success)]]
+            (with-redefs [p/process (fake-copilot (constantly out))]
+              (is (= "READY 123 private" (worker/run batch prompt))))))
+        (testing "a tool call in any chunk means the response is not an answer"
+          (doseq [out [(copilot-output (tool (chunk 0 "READY 123 ")) (chunk 1 "private") copilot-success)
+                       (copilot-output (chunk 0 "READY 123 ") (tool (chunk 1 "private")) copilot-success)]]
+            (with-redefs [p/process (fake-copilot (constantly out))]
+              (is (thrown-with-msg? Exception #"missing final answer" (worker/run batch prompt)))))))
       (doseq [[script expected]
               [[(str success " (System/exit 7)") "with exit 7"]
                [(copilot-output good {:type "result" :exitCode 1}) "unsuccessful result"]
                [(copilot-output copilot-success good copilot-success) "unexpected output after result"]
-               [(copilot-output good {:type "session.error"} copilot-success) "session error"]
+               [(copilot-output good {:type "session.error"} {:type "result" :exitCode 1}) "session error"]
+               [(copilot-output good {:type "session.error"}) "session error"]
+               [(str (copilot-output {:type "session.error"}) " (System/exit 7)") "with exit 7: session error"]
                [(copilot-output good) "missing final answer"]
                [(copilot-output good (copilot-message " ") copilot-success) "missing final answer"]
                [(copilot-output good {:type "assistant.turn_start"} copilot-success) "missing final answer"]
