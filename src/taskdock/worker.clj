@@ -14,21 +14,21 @@
 (def ^:private reasoning-levels
   ;; Claude only warns about an unknown level and runs at its default, so check here.
   {"codex" ["low" "medium" "high" "xhigh"]
-   "claude" ["low" "medium" "high" "xhigh" "max"]})
+   "claude" ["low" "medium" "high" "xhigh" "max"]
+   "antigravity" ["low" "medium" "high" "xhigh" "max"]})
 
 (defn validate!
   "Check both new plans and saved settings before the runner claims an item."
   [{:keys [agent reasoning]}]
   (case agent
-    ("codex" "claude")
+    ("codex" "claude" "antigravity")
     (let [levels (reasoning-levels agent)]
       (when (and (some? reasoning) (not (some #{reasoning} levels)))
         (u/fail! u/exit-error (str "bad --reasoning for " agent ": use " (str/join ", " levels)))))
-    "opencode" (when (some? reasoning)
-                 (u/fail! u/exit-error "--reasoning is only supported for codex and claude"))
-    "copilot" (when (some? reasoning)
-                (u/fail! u/exit-error "--reasoning is not supported for copilot"))
-    (u/fail! u/exit-error "agent run supports codex, claude, copilot and opencode")))
+    ("opencode" "copilot")
+    (when (some? reasoning)
+      (u/fail! u/exit-error (str "--reasoning is not supported for " agent)))
+    (u/fail! u/exit-error "agent run supports codex, claude, copilot, opencode and antigravity")))
 
 (defn- failure! [message]
   ;; Only runner-generated messages may cross the process boundary into run state.
@@ -244,6 +244,89 @@
                             (when reasoning ["--effort" reasoning])))]
     (final-answer! "claude" proc (events proc claude-event batch :session_id uuid-pattern))))
 
+(def ^:private antigravity-statuses
+  ;; Only report documented Antigravity terminal statuses. The error field can contain provider data.
+  #{"ERROR" "CANCELED" "INTERRUPTED" "INVALID" "WAITING" "RUNNING"})
+
+(defn- antigravity-step
+  "Track the latest agent_response step by index. Commentary before a tool call is cleared
+  once another step runs; checkpoint steps after the final response keep it."
+  [{:keys [response] :as state} {:keys [step_index step_type text_delta] step-state :state}]
+  (case step_type
+    "agent_response"
+    (if (integer? step_index)
+      (let [same? (and response (= step_index (:index response)))
+            text (if (string? text_delta) text_delta "")]
+        (assoc state :response
+               {:index step_index
+                :text (if same? (str (:text response) text) text)
+                :done? (= "DONE" step-state)}))
+      (dissoc state :response))
+    "checkpoint" state
+    (dissoc state :response)))
+
+(defn- antigravity-event [state {:keys [event step_update result]}]
+  ;; result.response concatenates every agent_response step in the turn, including commentary
+  ;; before tool calls. Keep only the last completed agent_response after any tool step and
+  ;; wait for a SUCCESS result before accepting it.
+  (cond
+    (:failure state) state
+    (contains? state :answer) {:failure "unexpected output after result"}
+    :else
+    (case event
+      "step_update" (antigravity-step state step_update)
+      "result" (if (= "SUCCESS" (:status result))
+                 {:answer (when (get-in state [:response :done?])
+                            (get-in state [:response :text]))}
+                 {:failure (if-let [s (antigravity-statuses (:status result))]
+                             (str "status " s)
+                             "unsuccessful result")})
+      state)))
+
+(defn- antigravity-session-id [{:keys [event conversation_id step_update result]}]
+  (case event
+    "init" conversation_id
+    "step_update" (:conversation_id step_update)
+    "result" (:conversation_id result)
+    nil))
+
+(def ^:private antigravity-auto-warning "warning: --mode auto is not available")
+
+(defn- antigravity-stderr!
+  "Drain agy's stderr on another thread and return a future that reports whether auto mode
+  fell back to default mode. Stop the process tree as soon as that warning appears."
+  [proc]
+  (future
+    (let [unavailable? (volatile! false)]
+      (try
+        ;; Decode with replacement: malformed UTF-8 on stderr must not fail the run, and no
+        ;; stderr text is kept, printed or logged.
+        (with-open [reader (io/reader (:err proc) :encoding "UTF-8")]
+          (when (some #(str/starts-with? % antigravity-auto-warning) (line-seq reader))
+            (vreset! unavailable? true)
+            (p/destroy-tree proc)))
+        (catch Exception _ nil))
+      @unavailable?)))
+
+(defn- antigravity [{:keys [repo reasoning] :as batch} prompt]
+  ;; Stream-JSON input keeps the prompt off argv; closing stdin ends the session after one turn.
+  ;; Read stderr alongside stdout: agy's init event reports the same permission_mode
+  ;; ("request-review") with and without auto mode, so init cannot tell when agy fell back to
+  ;; default mode; only the stderr warning can.
+  (let [input (str (json/generate-string {:event "user" :message {:content prompt}}) "\n")
+        proc (apply p/process {:dir repo :in input :shutdown p/destroy-tree}
+                    (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
+                             "--mode" "auto" "--disable-slash-commands"]
+                            (when reasoning ["--effort" reasoning])))
+        auto-unavailable (antigravity-stderr! proc)
+        result (events proc antigravity-event batch antigravity-session-id uuid-pattern)]
+    ;; Wait for stderr to finish before accepting any answer: the warning can arrive or be read
+    ;; after stdout's SUCCESS result, and it must win over effects of stopping the process.
+    (if @auto-unavailable
+      (do @proc
+          (failure! "antigravity run failed: auto mode is unavailable"))
+      (final-answer! "antigravity" proc result))))
+
 (defn run
   "Start one worker in the saved checkout with the supplied item prompt."
   [{:keys [agent] :as batch} prompt]
@@ -251,4 +334,5 @@
     "codex" (codex batch prompt)
     "claude" (claude batch prompt)
     "copilot" (copilot batch prompt)
-    "opencode" (opencode batch prompt)))
+    "opencode" (opencode batch prompt)
+    "antigravity" (antigravity batch prompt)))

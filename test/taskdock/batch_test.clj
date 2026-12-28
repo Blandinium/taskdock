@@ -1,5 +1,5 @@
 (ns taskdock.batch-test
-  "End-to-end batch commands with local repositories and fake Codex, Claude Code, Copilot and OpenCode workers."
+  "End-to-end batch commands with local repositories and fake Codex, Claude Code, Copilot, OpenCode and Antigravity workers."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
@@ -193,9 +193,27 @@
         (is (nil? (latest root)))
         (is (fs/exists? (fs/path root "open" "T1.md")))))))
 
+(deftest antigravity-preview
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            draft #(command root "run" "draft" "antigravity" "--branch" "feature" "--grant" "commit"
+                            "--items" "T1-T2" "--json" "--reasoning" %)
+            result (draft "max")]
+        (is (zero? (:exit result)) result)
+        (is (= {:agent "antigravity" :items ["T1" "T2"] :reasoning "max"}
+               (select-keys (json/parse-string (:out result) true) [:agent :items :reasoning])))
+        (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
+          (doseq [r [(draft "extreme")
+                     (start root "antigravity" "--grant" "commit" "--reasoning" "extreme")]]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "bad --reasoning"))))
+        (is (nil? (latest root)))
+        (is (fs/exists? (fs/path root "open" "T1.md")))))))
+
 (deftest pause-resume
   (when (fs/which "git")
-    (doseq [agent ["codex" "claude" "copilot" "opencode"]]
+    (doseq [agent ["codex" "claude" "copilot" "opencode" "antigravity"]]
       (tu/with-isolated-config
         (let [root (setup!)
               claim cmd/claim
@@ -600,7 +618,7 @@
 
 (deftest retry-push
   (when (fs/which "git")
-    (doseq [agent ["codex" "claude" "copilot" "opencode"]]
+    (doseq [agent ["codex" "claude" "copilot" "opencode" "antigravity"]]
       (tu/with-isolated-config
         (let [root (setup!)
               remote (failing-origin!)
@@ -820,6 +838,249 @@
             (is (str/includes? (ex-message e) expected))
             (is (= (ex-message e) (::worker/failure (ex-data e))))
             (is (not (str/includes? (str e (ex-data e)) "private")))))))))
+
+(defn- antigravity-response
+  ([index text] (antigravity-response index "DONE" text))
+  ([index state text]
+   {:event "step_update"
+    :step_update (cond-> {:step_index index :state state :step_type "agent_response"}
+                   (some? text) (assoc :text_delta text))}))
+
+(defn- antigravity-success [& [fields]]
+  {:event "result" :result (merge {:status "SUCCESS" :response ""} fields)})
+
+(defn- antigravity-output [& events]
+  (str "(slurp *in*) (println " (pr-str (apply lines events)) ")"))
+
+(defn- fake-antigravity
+  ([script] (fake-antigravity [] script))
+  ([flags script]
+   (let [process p/process]
+     (fn [opts & args]
+       (if (= "git" (first args))
+         (apply process opts args)
+         (do
+           (is (= (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
+                           "--mode" "auto" "--disable-slash-commands"] flags)
+                  args))
+           (is (= [config/*cwd* nil] [(:dir opts) (:err opts)]))
+           (let [payload (json/parse-string (:in opts) true)]
+             (is (= "user" (:event payload)))
+             (is (string? (get-in payload [:message :content])))
+             (process opts "bb" "-e"
+                      (str "(binding [*out* *err*] (println \"private error\")) "
+                           (script (get-in payload [:message :content])))))))))))
+
+(deftest antigravity-batch
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom [])
+            sessions {"T1" (str (random-uuid)) "T2" (str (random-uuid))}
+            answer (ready)
+            half (subs answer 0 10)
+            rest-answer (subs answer 10)
+            script (fn [prompt]
+                     (swap! calls conj (second (re-find #"^Handle only (T\d+) as antigravity-" prompt)))
+                     (let [cid (sessions (peek @calls))]
+                       (antigravity-output
+                        {:event "init" :conversation_id cid :init {:permission_mode "request-review"}}
+                        {:event "step_update" :step_update {:conversation_id cid :step_index 0
+                                                            :state "DONE" :step_type "user_input"}}
+                        (antigravity-response 1 "I'll check that file first.\n")
+                        {:event "step_update"
+                         :step_update {:conversation_id cid :step_index 2 :state "DONE" :step_type "tool"
+                                       :tool_name "run_command"
+                                       :tool_info {:output "BLOCKED tests failed"}}}
+                        (antigravity-response 3 "ACTIVE" half)
+                        (antigravity-response 3 "DONE" (str rest-answer "\n"))
+                        {:event "step_update" :step_update {:conversation_id cid :step_index 4
+                                                            :state "DONE" :step_type "checkpoint"}}
+                        (antigravity-success {:conversation_id cid
+                                              :response (str "I'll check that file first.\n" answer "\n")}))))]
+        (with-redefs [p/process (fake-antigravity script)]
+          (let [r (start root "antigravity" "--grant" "commit")]
+            (is (zero? (:exit r)) r)
+            (is (= ["T1" "T2"] @calls))
+            (is (= (mapv sessions @calls) (mapv :session (:attempts (report root (:id (latest root)))))))))))))
+
+(deftest antigravity-session-on-retry
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            first-id (str (random-uuid))
+            retry-id (str (random-uuid))
+            failed (str (antigravity-output {:event "init" :conversation_id first-id})
+                        " (System/exit 7)")
+            resumed (antigravity-output {:event "init" :conversation_id "private invalid ID"}
+                                        (antigravity-response 1 (ready))
+                                        (antigravity-success {:conversation_id retry-id}))]
+        (with-redefs [p/process (fake-antigravity (constantly failed))]
+          (is (= 1 (:exit (command root "run" "antigravity" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
+        (let [id (:id (latest root))]
+          (is (str/includes? (:out (command root "report" id)) first-id))
+          (with-redefs [p/process (fake-antigravity (constantly resumed))]
+            (is (zero? (:exit (command root "resume" id)))))
+          (let [attempts (:attempts (report root id))]
+            (is (= ["failed" "done"] (mapv :outcome attempts)))
+            (is (= [first-id retry-id] (mapv :session attempts)))
+            (is (apply = (map :by attempts)))))))))
+
+(deftest antigravity-command
+  (tu/with-isolated-config
+    (let [batch {:agent "antigravity" :repo config/*cwd*
+                 :on-session (fn [_] (is false "no session ID in these events"))}
+          prompt "A private prompt.\nSecond line."
+          echo (pr-str '(let [msg (cheshire.core/parse-string (slurp *in*) true)
+                              text (get-in msg [:message :content])]
+                          (println (cheshire.core/generate-string
+                                    {:event "step_update"
+                                     :step_update {:step_index 1 :state "DONE" :step_type "agent_response"
+                                                   :text_delta text}}))
+                          (println (cheshire.core/generate-string
+                                    {:event "result" :result {:status "SUCCESS" :response text}}))))
+          good (antigravity-response 1 "READY 123 private")
+          success (antigravity-output good (antigravity-success {:response "READY 123 private"}))]
+      (with-redefs [p/process (fake-antigravity (constantly echo))]
+        (is (= prompt (worker/run batch prompt))))
+      (with-redefs [p/process (fake-antigravity ["--effort" "max"] (constantly echo))]
+        (is (= prompt (worker/run (assoc batch :reasoning "max") prompt))))
+      (testing "chunks of one response are joined, separate responses replace earlier ones"
+        (doseq [out [(antigravity-output (antigravity-response 1 "ACTIVE" "READY 123 ")
+                                         (antigravity-response 1 "DONE" "private\n")
+                                         (antigravity-success))
+                     (antigravity-output (antigravity-response 1 "ACTIVE" "READY 123 private")
+                                         (antigravity-response 1 "DONE" nil)
+                                         {:event "step_update" :step_update {:step_index 2 :state "DONE"
+                                                                             :step_type "checkpoint"}}
+                                         (antigravity-success))
+                     (antigravity-output (antigravity-response 1 "Working.")
+                                         (antigravity-response 2 "ACTIVE" "READY 123 ")
+                                         (antigravity-response 2 "DONE" "private")
+                                         (antigravity-success))]]
+          (with-redefs [p/process (fake-antigravity (constantly out))]
+            (is (= "READY 123 private" (worker/run batch prompt))))))
+      (doseq [[script expected]
+              [[(str success " (System/exit 7)") "with exit 7"]
+               [(antigravity-output good {:event "result" :result {:status "ERROR" :error "private provider message"}})
+                "status ERROR"]
+               [(antigravity-output good {:event "result" :result {:status "CANCELED"}}) "status CANCELED"]
+               [(antigravity-output good {:event "result" :result {:status "WAITING"}}) "status WAITING"]
+               [(antigravity-output good {:event "result" :result {:status "private_status"}}) "unsuccessful result"]
+               [(antigravity-output {:event "result" :result {:status "ERROR" :error "private"}}
+                                    good (antigravity-success)) "status ERROR"]
+               [(antigravity-output good (antigravity-success) good) "unexpected output after result"]
+               [(antigravity-output good) "missing final answer"]
+               [(antigravity-output (antigravity-response 1 " \n") (antigravity-success)) "missing final answer"]
+               [(antigravity-output (antigravity-response 1 "ACTIVE" "READY 123 private") (antigravity-success))
+                "missing final answer"]
+               [(antigravity-output good (antigravity-response 2 "ACTIVE" "partial") (antigravity-success))
+                "missing final answer"]
+               [(antigravity-output good
+                                    {:event "step_update" :step_update {:step_index 2 :state "DONE" :step_type "tool"}}
+                                    (antigravity-success {:response "READY 123 private"}))
+                "missing final answer"]
+               [(antigravity-output {:event "step_update"
+                                     :step_update {:state "DONE" :step_type "agent_response" :text_delta "READY 123"}}
+                                    (antigravity-success))
+                "missing final answer"]
+               [(str success " (println \"private output\")") "invalid JSON"]
+               [(str success " (.write System/out 255) (.flush System/out)") "unreadable output"]]]
+        (with-redefs [p/process (fake-antigravity (constantly script))]
+          (let [e (try (worker/run batch prompt) nil (catch Exception e e))]
+            (is (str/includes? (ex-message e) expected) (ex-message e))
+            (is (= (ex-message e) (::worker/failure (ex-data e))))
+            (is (not (str/includes? (str e (ex-data e)) "private")))))))))
+
+(deftest antigravity-needs-auto-mode
+  (tu/with-isolated-config
+    (let [expected "antigravity run failed: auto mode is unavailable"
+          warning (str "warning: --mode auto is not available: user namespaces are disabled "
+                       "(private reason); continuing in the default mode.")
+          good (antigravity-response 1 "READY 123 verified")
+          success (antigravity-output good (antigravity-success {:response "READY 123 verified"}))
+          run-bounded (fn [batch script]
+                        (let [started (atom nil)
+                              fake (fake-antigravity (constantly script))]
+                          (with-redefs [p/process (fn [opts & args]
+                                                    (let [proc (apply fake opts args)]
+                                                      (reset! started proc)
+                                                      proc))]
+                            (let [fut (future
+                                        (try [:ok (worker/run batch "test")]
+                                             (catch Exception e [:err e])))]
+                              (try
+                                (let [res (deref fut 15000 ::timeout)]
+                                  (is (not= ::timeout res) "worker did not finish promptly")
+                                  [res @started])
+                                (finally
+                                  (when (and @started (p/alive? @started))
+                                    (p/destroy-tree @started)
+                                    (deref fut 5000 nil))))))))]
+      (testing "warning on stderr fails even after a valid SUCCESS response and exit 0"
+        (doseq [script [(str "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                             success)
+                        ;; Stdout finishes first; stderr warning arrives after and must still win.
+                        (str success " (flush) (.close System/out) (Thread/sleep 50) "
+                             "(binding [*out* *err*] (println " (pr-str warning) ") (flush))")
+                        ;; Malformed UTF-8 before the warning must not hide it.
+                        (str "(.write System/err (byte-array [(byte -1) (byte -2) (byte 10)])) "
+                             "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                             success)]]
+          (let [id (str (random-uuid))
+                saved (atom nil)
+                with-init (str "(println " (pr-str (lines {:event "init" :conversation_id id
+                                                           :init {:permission_mode "request-review"}})) ") "
+                               "(flush) " script)
+                [[kind val] _] (run-bounded {:agent "antigravity" :repo config/*cwd*
+                                             :on-session #(reset! saved %)} with-init)]
+            (is (= :err kind) (pr-str val))
+            (when (= :err kind)
+              (is (= expected (ex-message val)))
+              (is (= expected (::worker/failure (ex-data val))))
+              (is (not (str/includes? (str (ex-message val) (ex-data val)) "private")))
+              (is (not (str/includes? (str (ex-message val) (ex-data val)) "namespaces"))))
+            (is (= id @saved)))))
+      (testing "warning stops a running worker promptly and still saves its session ID"
+        (let [id (str (random-uuid))
+              saved (atom nil)
+              script (str "(println " (pr-str (lines {:event "init" :conversation_id id
+                                                      :init {:permission_mode "request-review"}})) ") "
+                          "(flush) "
+                          "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                          "(Thread/sleep 60000)")
+              [[kind val] proc] (run-bounded {:agent "antigravity" :repo config/*cwd*
+                                              :on-session #(reset! saved %)} script)]
+          (is (= :err kind) (pr-str val))
+          (when (= :err kind)
+            (is (= expected (ex-message val)))
+            (is (= expected (::worker/failure (ex-data val))))
+            (is (not (str/includes? (str (ex-message val) (ex-data val)) "private"))))
+          (is (= id @saved))
+          (is (and proc (not (p/alive? proc))))))
+      (testing "large stderr output without the warning is drained and succeeds"
+        (let [script (str "(let [chunk (str (apply str (repeat 1023 \"x\")) \"\\n\")] "
+                          "  (binding [*out* *err*] (dotimes [_ 1024] (print chunk)) (flush))) "
+                          success)
+              [[kind val] _] (run-bounded {:agent "antigravity" :repo config/*cwd*} script)]
+          (is (= [:ok "READY 123 verified"] [kind val]))))
+      (testing "malformed UTF-8, mid-line warning text on stderr, and warning text on stdout succeed"
+        (doseq [script [(str "(.write System/err (byte-array [(byte -1) (byte -2) (byte 10)])) "
+                             "(.flush System/err) " success)
+                        (str "(binding [*out* *err*] "
+                             "(println " (pr-str (str "note: " warning)) ") "
+                             "(println " (pr-str (str " " warning)) ") "
+                             "(flush)) " success)
+                        (antigravity-output
+                         {:event "step_update"
+                          :step_update {:step_index 0 :state "DONE" :step_type "tool"
+                                        :tool_name "run_command"
+                                        :tool_info {:output warning}}}
+                         (antigravity-response 1 warning)
+                         (antigravity-response 2 "READY 123 verified")
+                         (antigravity-success {:response (str warning "\nREADY 123 verified")}))]]
+          (let [[[kind val] _] (run-bounded {:agent "antigravity" :repo config/*cwd*} script)]
+            (is (= [:ok "READY 123 verified"] [kind val]))))))))
 
 (defn- step [id text reason]
   (str/join "\n" (map json/generate-string

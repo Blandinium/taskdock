@@ -2025,7 +2025,7 @@ taskdock agent docs AGENT
 
 #### `agent run draft`
 
-Preview a sequential batch for codex, claude, copilot or opencode without claiming, launching or pushing.
+Preview a sequential batch for codex, claude, copilot, opencode or antigravity without claiming, launching or pushing.
 
 ```text
 taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
@@ -2037,12 +2037,12 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant
 | `--grant` | required: commit or commit,push (push to origin after verification) |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
-| `--reasoning` | Codex and Claude: reasoning effort (low, medium, high or xhigh; Claude also takes max) |
+| `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent run`
 
-Run one fresh Codex, Claude Code, GitHub Copilot CLI or OpenCode session per item on the current branch.
+Run one fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI session per item on the current branch.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
@@ -2054,7 +2054,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES
 | `--grant` | required: commit or commit,push (push to origin after verification) |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
-| `--reasoning` | Codex and Claude: reasoning effort (low, medium, high or xhigh; Claude also takes max) |
+| `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent runs`
@@ -3036,8 +3036,8 @@ taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant com
 taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
 ```
 
-The agent is `codex`, `claude`, `copilot` or `opencode`. Only Codex and Claude take
-`--reasoning`. This example keeps the commits local:
+The agent is `codex`, `claude`, `copilot`, `opencode` or `antigravity`. Codex, Claude and
+Antigravity take `--reasoning`. This example keeps the commits local:
 
 ```sh
 taskdock agent run draft opencode --where Batch=search --branch feat/search --grant commit
@@ -3089,6 +3089,21 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   permission prompts in a noninteractive run. Check that your
   [permissions](https://opencode.ai/docs/permissions/) allow the worker to read workspace
   instructions, edit the checkout, run checks, stage files and commit without asking.
+- **Antigravity CLI** runs `agy --input-format stream-json --output-format stream-json --mode auto --disable-slash-commands`.
+  `--reasoning` passes `--effort` and takes `low`, `medium`, `high`, `xhigh` or `max` (the
+  levels available depend on your configured model). Taskdock sends the item as a JSON `user`
+  message on stdin and reads the final completed `agent_response` after `agy` reports
+  `SUCCESS`. It never passes `--dangerously-skip-permissions`. In `auto` mode, `agy` runs
+  commands in the terminal sandbox, auto-approves workspace edits and outside-workspace reads,
+  and evaluates commands outside the sandbox; actions that still need approval are soft-denied
+  without hanging. `auto` mode requires the terminal sandbox and is not available for business
+  or enterprise accounts, where `agy` falls back to `default` mode. Taskdock detects that
+  fallback on stderr, stops the worker and fails the run instead of letting it continue in
+  `default` mode. `agy` loads your
+  `~/.gemini/antigravity-cli/settings.json` (including `toolPermission` and `permissions`
+  rules) as well as project hooks, MCP servers and plugins, so check that your settings allow
+  the worker to edit, run checks and commit without asking, and only run it in a checkout you
+  trust. See [Antigravity's headless mode reference](https://antigravity.google/docs/cli/headless).
 
 Review the items and permissions first. Taskdock asks the worker to run checks, commit only
 the requested changes and leave pushes and item state to the runner. The runner opens no
@@ -3118,9 +3133,10 @@ taskdock agent resume RUN
 
 Use the run ID printed at startup. `agent report` reads only the local checkpoint. It lists
 items in run order, with a row for each attempt. Retry 0 is the first attempt. `BY` is the
-Taskdock owner, retained on retry. `SESSION` is the Codex thread ID or the Claude, Copilot
-or OpenCode session ID when the worker supplied one. Attempts include lock waits and
-completion. A retry that reuses a verified result launches no worker. Times are UTC in text
+Taskdock owner, retained on retry. `SESSION` is the Codex thread ID, the Antigravity
+conversation ID or the Claude, Copilot or OpenCode session ID when the worker supplied one.
+Attempts include lock waits and completion. A retry that reuses a verified result launches no
+worker. Times are UTC in text
 and Unix milliseconds in JSON (`attempts`). An interrupted attempt has no known end time.
 
 The SHA is the verified HEAD, which may be unchanged. Verification shows the runner's
