@@ -1,5 +1,5 @@
 (ns taskdock.batch-test
-  "End-to-end batch commands with local repositories and fake Codex, Claude Code and OpenCode workers."
+  "End-to-end batch commands with local repositories and fake Codex, Claude Code, Copilot and OpenCode workers."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
@@ -140,6 +140,24 @@
             (is (= [1 1] [@calls (:index (latest root))]))
             (is (fs/exists? (fs/path root "open" "T2.md")))))))))
 
+(deftest copilot-preview
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            draft #(apply command root "run" "draft" "copilot" "--branch" "feature"
+                          "--grant" "commit" "--items" "T1-T2" %&)
+            result (draft "--json")]
+        (is (zero? (:exit result)) result)
+        (is (= {:agent "copilot" :items ["T1" "T2"]}
+               (select-keys (json/parse-string (:out result) true) [:agent :items])))
+        (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
+          (doseq [r [(draft "--reasoning" "high")
+                     (start root "copilot" "--grant" "commit" "--reasoning" "high")]]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "--reasoning is not supported for copilot"))))
+        (is (nil? (latest root)))
+        (is (fs/exists? (fs/path root "open" "T1.md")))))))
+
 (deftest opencode-preview
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -177,7 +195,7 @@
 
 (deftest pause-resume
   (when (fs/which "git")
-    (doseq [agent ["codex" "claude" "opencode"]]
+    (doseq [agent ["codex" "claude" "copilot" "opencode"]]
       (tu/with-isolated-config
         (let [root (setup!)
               claim cmd/claim
@@ -582,7 +600,7 @@
 
 (deftest retry-push
   (when (fs/which "git")
-    (doseq [agent ["codex" "claude" "opencode"]]
+    (doseq [agent ["codex" "claude" "copilot" "opencode"]]
       (tu/with-isolated-config
         (let [root (setup!)
               remote (failing-origin!)
@@ -674,6 +692,49 @@
         (is (= message (worker/run {:agent "codex" :repo config/*cwd* :reasoning "high"
                                     :on-session #(reset! session %)} message)))
         (is (= thread @session))))))
+
+(defn- fake-copilot [script]
+  (let [process p/process]
+    (fn [opts & args]
+      (if (= "git" (first args))
+        (apply process opts args)
+        (do
+          (is (= ["copilot" "-s" "--no-ask-user" "--allow-all" "--trust-folder"] args))
+          (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
+          (process opts "bb" "-e"
+                   (str "(binding [*out* *err*] (println \"private error\")) " (script (:in opts)))))))))
+
+(deftest copilot-batch
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom [])
+            answer (ready)
+            script (fn [prompt]
+                     (swap! calls conj (second (re-find #"^Handle only (T\d+) as copilot-" prompt)))
+                     (str "(slurp *in*) (println " (pr-str answer) ")"))]
+        (with-redefs [p/process (fake-copilot script)]
+          (let [r (start root "copilot" "--grant" "commit")]
+            (is (zero? (:exit r)) r)
+            (is (= ["T1" "T2"] @calls))
+            (is (= [nil nil] (mapv :session (:attempts (report root (:id (latest root)))))))))))))
+
+(deftest copilot-command
+  (tu/with-isolated-config
+    (let [batch {:agent "copilot" :repo config/*cwd*
+                 :on-session (fn [_] (is false "silent output has no session ID"))}
+          prompt "A private prompt.\nSecond line."]
+      (with-redefs [p/process (fake-copilot (constantly "(println (slurp *in*))"))]
+        (is (= prompt (worker/run batch prompt))))
+      (doseq [[script expected]
+              [["(println (slurp *in*)) (System/exit 7)" "with exit 7"]
+               ["(println \"  \")" "missing final answer"]
+               ["(println \"private output\") (.write System/out 255) (.flush System/out)" "unreadable output"]]]
+        (with-redefs [p/process (fake-copilot (constantly script))]
+          (let [e (try (worker/run batch prompt) nil (catch Exception e e))]
+            (is (str/includes? (ex-message e) expected))
+            (is (= (ex-message e) (::worker/failure (ex-data e))))
+            (is (not (str/includes? (str e (ex-data e)) "private")))))))))
 
 (defn- step [id text reason]
   (str/join "\n" (map json/generate-string

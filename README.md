@@ -2025,7 +2025,7 @@ taskdock agent docs AGENT
 
 #### `agent run draft`
 
-Preview a sequential batch for codex, claude or opencode without claiming, launching or pushing.
+Preview a sequential batch for codex, claude, copilot or opencode without claiming, launching or pushing.
 
 ```text
 taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
@@ -2042,7 +2042,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant
 
 #### `agent run`
 
-Run one fresh Codex, Claude Code or OpenCode session per item on the current branch.
+Run one fresh Codex, Claude Code, GitHub Copilot CLI or OpenCode session per item on the current branch.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
@@ -3036,8 +3036,8 @@ taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant com
 taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
 ```
 
-The agent is `codex`, `claude` or `opencode`. Codex and Claude take `--reasoning`; for
-OpenCode, omit it. This example keeps the commits local:
+The agent is `codex`, `claude`, `copilot` or `opencode`. Only Codex and Claude take
+`--reasoning`. This example keeps the commits local:
 
 ```sh
 taskdock agent run draft opencode --where Batch=search --branch feat/search --grant commit
@@ -3075,6 +3075,11 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   checks and commit. The run loads your user and project settings, hooks, MCP servers and
   `CLAUDE.md` without a trust dialog, so only run it in a checkout you trust. Your Claude
   `attribution` setting decides whether commits name Claude; taskdock does not override it.
+- **GitHub Copilot CLI** runs `copilot -s --no-ask-user --allow-all --trust-folder`.
+  Taskdock sends the prompt on stdin and reads the response from stdout. Copilot can use
+  tools, paths and URLs without asking. It trusts the checkout's hooks, MCP servers and
+  plugin settings for that session. Review them first and use an isolated environment.
+  See [GitHub's programmatic reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference).
 - **OpenCode**: use OpenCode v2 with `opencode run --standalone --format json`. The private
   server needs access to your provider credentials. Taskdock sends the item on stdin and
   reads the final answer from the JSON events. It never passes `--auto`. OpenCode rejects
@@ -3111,7 +3116,8 @@ taskdock agent resume RUN
 Use the run ID printed at startup. `agent report` reads only the local checkpoint. It lists
 items in run order, with a row for each attempt. Retry 0 is the first attempt. `BY` is the
 Taskdock owner, retained on retry. `SESSION` is the Codex thread ID, or the Claude or
-OpenCode session ID, when the worker supplied one. Attempts include lock waits and
+OpenCode session ID, when the worker supplied one. Copilot's silent output supplies no
+session ID, so its `SESSION` stays empty. Attempts include lock waits and
 completion; a retry that reuses a verified result launches no worker. Times are UTC in text
 and Unix milliseconds in JSON (`attempts`). An interrupted attempt has no known end time.
 

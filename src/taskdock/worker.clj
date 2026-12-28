@@ -7,7 +7,9 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [taskdock.fsx :as fsx]
-            [taskdock.util :as u]))
+            [taskdock.util :as u])
+  (:import [java.io InputStreamReader]
+           [java.nio.charset StandardCharsets]))
 
 (def ^:private reasoning-levels
   ;; Claude only warns about an unknown level and runs at its default, so check here.
@@ -24,7 +26,9 @@
         (u/fail! u/exit-error (str "bad --reasoning for " agent ": use " (str/join ", " levels)))))
     "opencode" (when (some? reasoning)
                  (u/fail! u/exit-error "--reasoning is only supported for codex and claude"))
-    (u/fail! u/exit-error "agent run supports codex, claude and opencode")))
+    "copilot" (when (some? reasoning)
+                (u/fail! u/exit-error "--reasoning is not supported for copilot"))
+    (u/fail! u/exit-error "agent run supports codex, claude, copilot and opencode")))
 
 (defn- failure! [message]
   ;; Only runner-generated messages may cross the process boundary into run state.
@@ -142,6 +146,18 @@
                      (when failure (str ": " failure)))))
     (str/trim (:answer result))))
 
+(defn- copilot [{:keys [repo]} prompt]
+  ;; Piped stdin selects prompt mode. Silent mode returns plain text with no session ID.
+  (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
+                        "copilot" "-s" "--no-ask-user" "--allow-all" "--trust-folder")
+        ;; Drain before waiting and reject malformed UTF-8 even after a valid READY line.
+        result (try
+                 {:answer (slurp (InputStreamReader. (:out proc) (.newDecoder StandardCharsets/UTF_8)))}
+                 (catch Exception _
+                   (when (p/alive? proc) (p/destroy-tree proc))
+                   {:failure "unreadable output"}))]
+    (final-answer! "copilot" proc result)))
+
 (defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
   ;; both it and permission diagnostics on stderr may contain private data.
@@ -192,4 +208,5 @@
   (case agent
     "codex" (codex batch prompt)
     "claude" (claude batch prompt)
+    "copilot" (copilot batch prompt)
     "opencode" (opencode batch prompt)))
