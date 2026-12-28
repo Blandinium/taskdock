@@ -3097,7 +3097,9 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   commands in the terminal sandbox, auto-approves workspace edits and outside-workspace reads,
   and evaluates commands outside the sandbox; actions that still need approval are soft-denied
   without hanging. `auto` mode requires the terminal sandbox and is not available for business
-  or enterprise accounts, where `agy` falls back to `default` mode. `agy` loads your
+  or enterprise accounts, where `agy` falls back to `default` mode. Taskdock detects that
+  fallback on stderr, stops the worker and fails the run instead of letting it continue in
+  `default` mode. `agy` loads your
   `~/.gemini/antigravity-cli/settings.json` (including `toolPermission` and `permissions`
   rules) as well as project hooks, MCP servers and plugins, so check that your settings allow
   the worker to edit, run checks and commit without asking, and only run it in a checkout you

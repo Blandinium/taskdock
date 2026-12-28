@@ -290,15 +290,42 @@
     "result" (:conversation_id result)
     nil))
 
+(def ^:private antigravity-auto-warning "warning: --mode auto is not available")
+
+(defn- antigravity-stderr!
+  "Drain agy's stderr on another thread and return a future that reports whether auto mode
+  fell back to default mode. Stop the process tree as soon as that warning appears."
+  [proc]
+  (future
+    (let [unavailable? (volatile! false)]
+      (try
+        ;; Decode with replacement: malformed UTF-8 on stderr must not fail the run, and no
+        ;; stderr text is kept, printed or logged.
+        (with-open [reader (io/reader (:err proc) :encoding "UTF-8")]
+          (when (some #(str/starts-with? % antigravity-auto-warning) (line-seq reader))
+            (vreset! unavailable? true)
+            (p/destroy-tree proc)))
+        (catch Exception _ nil))
+      @unavailable?)))
+
 (defn- antigravity [{:keys [repo reasoning] :as batch} prompt]
   ;; Stream-JSON input keeps the prompt off argv; closing stdin ends the session after one turn.
+  ;; Read stderr alongside stdout: agy's init event reports the same permission_mode
+  ;; ("request-review") with and without auto mode, so init cannot tell when agy fell back to
+  ;; default mode; only the stderr warning can.
   (let [input (str (json/generate-string {:event "user" :message {:content prompt}}) "\n")
-        proc (apply p/process {:dir repo :in input :err :discard :shutdown p/destroy-tree}
+        proc (apply p/process {:dir repo :in input :shutdown p/destroy-tree}
                     (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
                              "--mode" "auto" "--disable-slash-commands"]
-                            (when reasoning ["--effort" reasoning])))]
-    (final-answer! "antigravity" proc
-                   (events proc antigravity-event batch antigravity-session-id uuid-pattern))))
+                            (when reasoning ["--effort" reasoning])))
+        auto-unavailable (antigravity-stderr! proc)
+        result (events proc antigravity-event batch antigravity-session-id uuid-pattern)]
+    ;; Wait for stderr to finish before accepting any answer: the warning can arrive or be read
+    ;; after stdout's SUCCESS result, and it must win over effects of stopping the process.
+    (if @auto-unavailable
+      (do @proc
+          (failure! "antigravity run failed: auto mode is unavailable"))
+      (final-answer! "antigravity" proc result))))
 
 (defn run
   "Start one worker in the saved checkout with the supplied item prompt."

@@ -863,7 +863,7 @@
            (is (= (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
                            "--mode" "auto" "--disable-slash-commands"] flags)
                   args))
-           (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
+           (is (= [config/*cwd* nil] [(:dir opts) (:err opts)]))
            (let [payload (json/parse-string (:in opts) true)]
              (is (= "user" (:event payload)))
              (is (string? (get-in payload [:message :content])))
@@ -991,6 +991,96 @@
             (is (str/includes? (ex-message e) expected) (ex-message e))
             (is (= (ex-message e) (::worker/failure (ex-data e))))
             (is (not (str/includes? (str e (ex-data e)) "private")))))))))
+
+(deftest antigravity-needs-auto-mode
+  (tu/with-isolated-config
+    (let [expected "antigravity run failed: auto mode is unavailable"
+          warning (str "warning: --mode auto is not available: user namespaces are disabled "
+                       "(private reason); continuing in the default mode.")
+          good (antigravity-response 1 "READY 123 verified")
+          success (antigravity-output good (antigravity-success {:response "READY 123 verified"}))
+          run-bounded (fn [batch script]
+                        (let [started (atom nil)
+                              fake (fake-antigravity (constantly script))]
+                          (with-redefs [p/process (fn [opts & args]
+                                                    (let [proc (apply fake opts args)]
+                                                      (reset! started proc)
+                                                      proc))]
+                            (let [fut (future
+                                        (try [:ok (worker/run batch "test")]
+                                             (catch Exception e [:err e])))]
+                              (try
+                                (let [res (deref fut 15000 ::timeout)]
+                                  (is (not= ::timeout res) "worker did not finish promptly")
+                                  [res @started])
+                                (finally
+                                  (when (and @started (p/alive? @started))
+                                    (p/destroy-tree @started)
+                                    (deref fut 5000 nil))))))))]
+      (testing "warning on stderr fails even after a valid SUCCESS response and exit 0"
+        (doseq [script [(str "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                             success)
+                        ;; Stdout finishes first; stderr warning arrives after and must still win.
+                        (str success " (flush) (.close System/out) (Thread/sleep 50) "
+                             "(binding [*out* *err*] (println " (pr-str warning) ") (flush))")
+                        ;; Malformed UTF-8 before the warning must not hide it.
+                        (str "(.write System/err (byte-array [(byte -1) (byte -2) (byte 10)])) "
+                             "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                             success)]]
+          (let [id (str (random-uuid))
+                saved (atom nil)
+                with-init (str "(println " (pr-str (lines {:event "init" :conversation_id id
+                                                           :init {:permission_mode "request-review"}})) ") "
+                               "(flush) " script)
+                [[kind val] _] (run-bounded {:agent "antigravity" :repo config/*cwd*
+                                             :on-session #(reset! saved %)} with-init)]
+            (is (= :err kind) (pr-str val))
+            (when (= :err kind)
+              (is (= expected (ex-message val)))
+              (is (= expected (::worker/failure (ex-data val))))
+              (is (not (str/includes? (str (ex-message val) (ex-data val)) "private")))
+              (is (not (str/includes? (str (ex-message val) (ex-data val)) "namespaces"))))
+            (is (= id @saved)))))
+      (testing "warning stops a running worker promptly and still saves its session ID"
+        (let [id (str (random-uuid))
+              saved (atom nil)
+              script (str "(println " (pr-str (lines {:event "init" :conversation_id id
+                                                      :init {:permission_mode "request-review"}})) ") "
+                          "(flush) "
+                          "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                          "(Thread/sleep 60000)")
+              [[kind val] proc] (run-bounded {:agent "antigravity" :repo config/*cwd*
+                                              :on-session #(reset! saved %)} script)]
+          (is (= :err kind) (pr-str val))
+          (when (= :err kind)
+            (is (= expected (ex-message val)))
+            (is (= expected (::worker/failure (ex-data val))))
+            (is (not (str/includes? (str (ex-message val) (ex-data val)) "private"))))
+          (is (= id @saved))
+          (is (and proc (not (p/alive? proc))))))
+      (testing "large stderr output without the warning is drained and succeeds"
+        (let [script (str "(let [chunk (str (apply str (repeat 1023 \"x\")) \"\\n\")] "
+                          "  (binding [*out* *err*] (dotimes [_ 1024] (print chunk)) (flush))) "
+                          success)
+              [[kind val] _] (run-bounded {:agent "antigravity" :repo config/*cwd*} script)]
+          (is (= [:ok "READY 123 verified"] [kind val]))))
+      (testing "malformed UTF-8, mid-line warning text on stderr, and warning text on stdout succeed"
+        (doseq [script [(str "(.write System/err (byte-array [(byte -1) (byte -2) (byte 10)])) "
+                             "(.flush System/err) " success)
+                        (str "(binding [*out* *err*] "
+                             "(println " (pr-str (str "note: " warning)) ") "
+                             "(println " (pr-str (str " " warning)) ") "
+                             "(flush)) " success)
+                        (antigravity-output
+                         {:event "step_update"
+                          :step_update {:step_index 0 :state "DONE" :step_type "tool"
+                                        :tool_name "run_command"
+                                        :tool_info {:output warning}}}
+                         (antigravity-response 1 warning)
+                         (antigravity-response 2 "READY 123 verified")
+                         (antigravity-success {:response (str warning "\nREADY 123 verified")}))]]
+          (let [[[kind val] _] (run-bounded {:agent "antigravity" :repo config/*cwd*} script)]
+            (is (= [:ok "READY 123 verified"] [kind val]))))))))
 
 (defn- step [id text reason]
   (str/join "\n" (map json/generate-string
