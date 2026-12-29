@@ -21,7 +21,9 @@
             [taskdock.util :as u]))
 
 ;; Fields a person writes and the tool reads.
-(def builtin-fields ["Added" "Related" "Produced MRs" "Waits on" "Not before" "Resources" "Needs from the user" "Done when"])
+(def builtin-fields
+  ["Added" "Related" "Produced MRs" "Waits on" "Not before" "Resources"
+   "Checkout" "Branch" "Base" "Needs from the user" "Done when"])
 ;; Fields the tool writes itself as an item moves through its states.
 (def managed-fields ["Claimed" "Blocked by" "Result" "Phase" "Granted" "Moved to" "Moved from"])
 

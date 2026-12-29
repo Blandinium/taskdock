@@ -516,7 +516,7 @@ approval gates or prohibitions in `AGENTS.md`.
 An item is one piece of work for one agent session: a Markdown file with a title, a few fields
 and a prompt. The prompt must stand on its own, since the session that runs it shares neither
 your context nor the memory of the session that wrote it. The fields are `Added`, `Related`,
-`Waits on`, an optional `Not before`, `Resources`, `Needs from the user` and `Done when`.
+`Waits on`, an optional `Not before`, `Resources`, optional `Checkout`, `Branch` and `Base`, `Needs from the user` and `Done when`.
 Taskdock adds lines such as `Claimed`, `Phase` and `Result` as the item moves.
 `taskdock answer` adds your answers to an
 agent's questions at the end, as a dated `**Answers:**` block, so the next session that takes the
@@ -850,12 +850,15 @@ Global flags work with every command, before, inside or after it:
 New open item with a fresh id.
 
 ```text
-taskdock add --title T [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
+taskdock add --title T [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--checkout R] [--branch B] [--base REF] [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]...
 ```
 
 | Flag | What it does |
 |---|---|
+| `--base` | base Git ref for --branch-per-item runs |
 | `--blocks` | make these items wait on the new one, comma list or ranges; repeatable |
+| `--branch` | Git branch name for --branch-per-item runs |
+| `--checkout` | repo resource name for the execution checkout, or none |
 | `--done` | a check that tells the item is finished; repeatable |
 | `--field` | extra field NAME=VALUE; repeatable |
 | `--include` | append blocks/&lt;name>.md to the prompt, comma list; repeatable |
@@ -1112,7 +1115,7 @@ taskdock link ID [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--relat
 
 #### `set`
 
-Set not-before to a local date or timestamp, or set an extra field. For priority use high, normal (default) or low.
+Set not-before, checkout, branch, base or an extra field. For priority use high, normal (default) or low.
 
 ```text
 taskdock set ID NAME VALUE
@@ -1120,7 +1123,7 @@ taskdock set ID NAME VALUE
 
 #### `unset`
 
-Remove not-before or an extra field.
+Remove not-before, checkout, branch, base or an extra field.
 
 ```text
 taskdock unset ID NAME
@@ -2166,7 +2169,7 @@ from the config.
 | `:git-host` | `{:adapter :none}` | the git host for merge-request states; see below. |
 | `:cache` | `{:max-age "2m"}` | how long `refs`, `tickets`, `mrs` and `status` reuse a server's answer. With `-q` they use it at any age. |
 | `:gates` | `{}` | changes to the approval gates; see below. |
-| `:done-at` | `:mr-open` | when code work counts as done, as `AGENTS.md` tells the agents: `:mr-open`, `:mr-merged` or `:manual` (the item's "Done when" line decides). |
+| `:done-at` | `:commit` | when code work counts as done, as `AGENTS.md` tells the agents: `:commit`, `:push`, `:mr-open`, `:mr-merged` or `:manual` (the item's "Done when" line decides). |
 | `:fairness` | `:fifo` | `:fifo`: lock waiters are served first come, first served. `:none`: whoever finds the lock free first takes it. |
 | `:notify-cmd` | `nil` | a command `ask` and `await-approval` run, with the message as the last argument: `["notify-send" "taskdock"]`. |
 | `:agents` | see below | per-agent settings for `AGENTS.md` and `agent spawn`. |

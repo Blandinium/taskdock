@@ -5,10 +5,13 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.admin :as admin]
             [taskdock.cli :as cli]
+            [taskdock.commands :as cmd]
+            [taskdock.config :as config]
             [taskdock.item :as item]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (deftest every-command-has-help
   (doseq [c cli/commands]
@@ -749,7 +752,7 @@
             (is (zero? (:exit ref)) "a diff is not an error")
             (is (str/includes? (:out ref) "--- AGENTS.md (current)"))
             (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
-            (is (str/includes? (:out ref) "-Code work is done when its merge request is open"))
+            (is (str/includes? (:out ref) "-Code work is done when its commit is verified locally."))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
             (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
@@ -886,3 +889,297 @@
           (let [r (run-cli "list" t)]
             (is (= 1 (:exit r)) t)
             (is (str/includes? (:err r) "repeated flag: --q") (:err r))))))))
+
+(deftest done-at-policies-and-refresh
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          cfile (str (fs/path root "config.edn"))
+          agents-path (str (fs/path root "AGENTS.md"))]
+      (is (= :commit (:done-at (read-string (slurp cfile)))) "init writes :commit default")
+      (is (str/includes? (slurp agents-path) "Code work is done when its commit is verified locally."))
+      (doseq [[policy snippet] [[:push "Code work is done when its commit is pushed."]
+                                [:mr-open "Code work is done when its merge request is open"]
+                                [:mr-merged "Code work is done when its merge request is merged."]
+                                [:manual "The item's \"Done when\" line says when the work is done."]
+                                [:commit "Code work is done when its commit is verified locally."]]]
+        (spit cfile (pr-str (assoc (read-string (slurp cfile)) :done-at policy)))
+        (let [draft (run-cli "refresh" "draft" "--root" root)
+              applied (run-cli "refresh" "--root" root)]
+          (is (zero? (:exit draft)) (str policy " " (:err draft)))
+          (is (str/includes? (:out draft) (str "+" snippet)) (str policy))
+          (is (zero? (:exit applied)) (str policy " " (:err applied)))
+          (is (str/includes? (slurp agents-path) snippet) (str policy))
+          (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))) (str policy)))))))
+
+(deftest checkout-branch-base-fields
+  (tu/with-isolated-config
+    (let [repos-dir (tu/temp-dir)
+          _ (fs/create-dirs (fs/path repos-dir "Backend" ".git"))
+          _ (fs/create-dirs (fs/path repos-dir "Frontend" ".git"))
+          root (tu/make-ws {:config {:resources {:static ["staging-1"] :git-repos-under [repos-dir]}}})
+          run #(apply run-cli "--root" root %&)
+          show-json #(json/parse-string (:out (run "show" % "--json")) true)]
+      (testing "invalid checkout, branch, base or --field clashes fail before taking an id"
+        (doseq [args [["--checkout" "staging-1"]
+                      ["--checkout" "unknown-repo"]
+                      ["--checkout" "backend" "--checkout" "frontend"]
+                      ["--branch" "feat/a" "--branch" "feat/b"]
+                      ["--branch" "line1\nline2"]
+                      ["--base" "origin/main" "--base" "main"]
+                      ["--base" "line1\nline2"]
+                      ["--field" "Checkout=backend"]
+                      ["--field" "Branch=feat/x"]
+                      ["--field" "Base=origin/main"]]]
+          (let [r (with-in-str "Do work" (apply run "add" "--title" "bad" "--prompt-file" "-" args))]
+            (is (= 1 (:exit r)) (str args " " (:out r))))))
+
+      (let [id (add! root "Build feature" "--resources" "staging-1"
+                     "--checkout" "Backend" "--branch" "feat/Login" "--base" "origin/Main")
+            no-repo-id (add! root "Write RFC" "--checkout" "NONE")]
+        (is (= "T1" id) "failed adds did not consume ids")
+        (let [shown (:out (run "show" id))
+              data (show-json id)]
+          (is (str/includes? shown "- **Checkout:** backend"))
+          (is (str/includes? shown "- **Branch:** feat/Login"))
+          (is (str/includes? shown "- **Base:** origin/Main"))
+          (is (= {:checkout "backend" :branch "feat/Login" :base "origin/Main" :fields {}}
+                 (select-keys data [:checkout :branch :base :fields]))))
+        (is (= "none" (:checkout (show-json no-repo-id))))
+
+        (testing "set and unset on open item"
+          (is (zero? (:exit (run "set" id "Checkout" "Frontend"))))
+          (is (zero? (:exit (run "set" id "branch" "feat/updated"))))
+          (is (zero? (:exit (run "set" id "BASE" "upstream/main"))))
+          (is (= {:checkout "frontend" :branch "feat/updated" :base "upstream/main"}
+                 (select-keys (show-json id) [:checkout :branch :base])))
+          (is (= 1 (:exit (run "set" id "checkout" "staging-1"))))
+          (is (= 1 (:exit (run "set" id "branch" "   "))))
+          (is (= 1 (:exit (run "set" id "base" "a\nb"))))
+          (is (zero? (:exit (run "unset" id "branch"))))
+          (is (zero? (:exit (run "unset" id "base"))))
+          (is (zero? (:exit (run "unset" id "checkout"))))
+          (is (= {:checkout nil :branch nil :base nil}
+                 (select-keys (show-json id) [:checkout :branch :base])))
+          (is (zero? (:exit (run "set" id "checkout" "backend")))))
+
+        (testing "refuse changing or unsetting Checkout while in-progress"
+          (is (zero? (:exit (run "claim" id "--by" "agent-1"))))
+          (let [r-set (run "set" id "Checkout" "frontend")
+                r-unset (run "unset" id "checkout")]
+            (is (= 3 (:exit r-set)) (:err r-set))
+            (is (str/includes? (:err r-set) "cannot change Checkout while claimed"))
+            (is (= 3 (:exit r-unset)) (:err r-unset))
+            (is (str/includes? (:err r-unset) "cannot change Checkout while claimed"))
+            (is (= "backend" (:checkout (show-json id))) "Checkout stays untouched"))
+          (is (zero? (:exit (run "release" id "--by" "agent-1")))))
+
+        (testing "doctor validates Checkout on live items and allows none"
+          (is (zero? (:exit (run "doctor"))))
+          (let [p (str (fs/path root "open" (str id ".md")))]
+            (spit p (str/replace (slurp p) "- **Checkout:** backend" "- **Checkout:** ghost"))
+            (let [r (run "doctor")]
+              (is (= 4 (:exit r)))
+              (is (str/includes? (:out r) (str id ": unknown checkout ghost"))))
+            (spit p (str/replace (slurp p) "- **Checkout:** ghost" "- **Checkout:** backend"))))))))
+
+(deftest start-item-checkout-effective-locks
+  (tu/with-isolated-config
+    (let [repos-dir (tu/temp-dir)
+          _ (fs/create-dirs (fs/path repos-dir "backend" ".git"))
+          root (tu/make-ws {:config {:resources {:static ["staging-1"] :git-repos-under [repos-dir]}}})
+          run #(apply run-cli "--root" root %&)
+          id (add! root "Ship fix" "--checkout" "backend" "--resources" "staging-1")
+          no-repo-id (add! root "Docs only" "--checkout" "none" "--resources" "staging-1")
+          pure-no-repo (add! root "Research" "--checkout" "none")]
+      (testing "start refuses all-or-nothing when Checkout repo is held"
+        (is (zero? (:exit (run "lock" "take" "backend" "--by" "other-1"))))
+        (is (zero? (:exit (run "claim" id "--by" "agent-1"))))
+        (let [r (run "start" id "--by" "agent-1")]
+          (is (= 2 (:exit r)) (:err r))
+          (is (str/includes? (:err r) "backend"))
+          (let [locks (json/parse-string (:out (run "lock" "list" "--json")) true)]
+            (is (= ["backend"] (mapv :name locks)) "staging-1 was not locked when backend was held")))
+        (is (zero? (:exit (run "lock" "release" "backend" "--by" "other-1")))))
+
+      (testing "start locks both Checkout repo and Resources, done releases both"
+        (let [r (run "start" id "--by" "agent-1" "--json")]
+          (is (zero? (:exit r)) (:err r))
+          (is (= ["backend" "staging-1"] (sort (:locked (json/parse-string (:out r) true))))))
+        (let [r (run "done" id "--by" "agent-1" "--result" "fixed" "--json")]
+          (is (zero? (:exit r)) (:err r))
+          (is (= ["backend" "staging-1"] (sort (:released (json/parse-string (:out r) true)))))))
+
+      (testing "Checkout: none is never treated as a resource lock"
+        (let [r (run "claim" no-repo-id "--start" "--by" "agent-2" "--json")]
+          (is (zero? (:exit r)) (:err r))
+          (is (= ["staging-1"] (:locked (json/parse-string (:out r) true)))))
+        (is (zero? (:exit (run "done" no-repo-id "--by" "agent-2" "--result" "done"))))
+        (let [r (run "claim" pure-no-repo "--start" "--by" "agent-2" "--json")]
+          (is (zero? (:exit r)) (:err r))
+          (is (= [] (:locked (json/parse-string (:out r) true)))))
+        (is (zero? (:exit (run "done" pure-no-repo "--by" "agent-2" "--result" "done")))))
+
+      (testing "start fails cleanly if hand-edited Checkout is invalid"
+        (let [bad-id (add! root "Hand edited")]
+          (let [p (str (fs/path root "open" (str bad-id ".md")))]
+            (spit p (str/replace (slurp p) "- **Resources:** none" "- **Resources:** none\n- **Checkout:** staging-1")))
+          (let [r (run "claim" bad-id "--start" "--by" "agent-3")]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) "unknown checkout: staging-1"))
+            (is (= :open (:state (files/get-item! (config/load-workspace root) bad-id)))
+                "claim was given back cleanly on invalid checkout")))))))
+
+(deftest doctor-warns-duplicate-repo-aliases
+  (tu/with-isolated-config
+    (let [repos-dir (tu/temp-dir)
+          real-repo (fs/path repos-dir "backend")
+          alias-repo (fs/path repos-dir "backend-alias")
+          _ (fs/create-dirs (fs/path real-repo ".git"))
+          _ (fs/create-sym-link alias-repo real-repo)
+          root (tu/make-ws {:config {:resources {:git-repos-under [repos-dir]}}})
+          r (run-cli "doctor" "--root" root)]
+      (is (zero? (:exit r)) "duplicate repo alias is a warning, not an error")
+      (is (str/includes? (:out r) "warn: repo resources backend, backend-alias point to the same directory"))
+      (is (str/includes? (:out r) (str (fs/canonicalize real-repo)))))))
+
+(deftest block-write-lock-check-callback
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          ws (config/load-workspace root)
+          id (add! root "Checkable block" "--resources" "staging-1")]
+      (is (zero? (:exit (run-cli "claim" "--root" root id "--start" "--by" "agent-1"))))
+      (testing "failing check aborts before move and keeps locks"
+        (let [seen (atom nil)]
+          (is (thrown-with-msg?
+               clojure.lang.ExceptionInfo #"digest mismatch"
+               (cmd/block {:ws ws :by "agent-1" :args [id] :opts {:reason "waiting on review"}}
+                          (fn [current]
+                            (reset! seen (:id current))
+                            (u/fail! u/exit-conflict "digest mismatch")))))
+          (is (= id @seen))
+          (is (= :in-progress (:state (files/get-item! ws id))))
+          (is (= ["staging-1"] (mapv :name (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))))))
+      (testing "passing check moves item to blocked and releases locks"
+        (let [seen (atom nil)
+              res (cmd/block {:ws ws :by "agent-1" :args [id] :opts {:reason "waiting on review"}}
+                             (fn [current] (reset! seen (:state current))))]
+          (is (= :in-progress @seen))
+          (is (= "blocked" (get-in res [:data :state])))
+          (is (= ["staging-1"] (get-in res [:data :released])))
+          (is (= :blocked (:state (files/get-item! ws id)))))))))
+
+(deftest add-related-pure-and-check-callback
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab
+                                                :base-url "https://gitlab.example.com"
+                                                :project-aliases {"server" "group/server"}}}})
+          ws (config/load-workspace root)
+          id (add! root "Link test" "--related" "PROJ-1")
+          it (files/get-item! ws id)]
+      (testing "pure add-related matches add-related! without touching disk"
+        (let [before (slurp (:path it))
+              pure (cmd/add-related (:doc it) ["PROJ-1" "PROJ-2"])]
+          (is (= ["PROJ-1"] (:skipped pure)))
+          (is (nil? (:unclassified pure)))
+          (is (= "PROJ-1, PROJ-2" (item/field (:doc pure) "Related")))
+          (is (= before (slurp (:path it))) "pure transform does not write disk")
+          (let [applied (cmd/add-related! ws id ["PROJ-1" "PROJ-2"])]
+            (is (= (item/render (:doc pure)) (item/render (:doc applied))))
+            (is (= ["PROJ-1"] (:skipped applied))))))
+
+      (testing "pure add-related preserves unclassified MR handling on MR open"
+        (let [id2 (add! root "Legacy MR mention" "--related" "server!10")
+              it2 (files/get-item! ws id2)
+              pure (cmd/add-related (:doc it2) ["server!20"]
+                                    {:ws ws :produced ["server!20"] :opened? true})]
+          (is (= ["server!10"] (vec (:unclassified pure))))
+          (is (= "server!10, server!20" (item/field (:doc pure) "Related")))
+          (is (nil? (item/produced-mrs (:doc pure))) "Produced MRs omitted when unclassified MRs exist")
+          (let [applied (cmd/add-related! ws id2 ["server!20"]
+                                          {:produced ["server!20"] :opened? true})]
+            (is (= ["server!10"] (vec (:unclassified applied))))
+            (is (= (item/render (:doc pure)) (item/render (:doc applied)))))))
+
+      (testing "add-related! :check runs under write lock alongside :claim"
+        (is (zero? (:exit (run-cli "claim" "--root" root id "--by" "agent-1"))))
+        (let [claimed (files/get-item! ws id)
+              before (slurp (:path claimed))]
+          (is (thrown-with-msg?
+               clojure.lang.ExceptionInfo #"stale digest"
+               (cmd/add-related! ws id ["PROJ-3"]
+                                 {:claim claimed
+                                  :check (fn [_] (u/fail! u/exit-conflict "stale digest"))})))
+          (is (= before (slurp (:path claimed))) "failed check leaves file untouched")
+          (let [checked (atom nil)
+                updated (cmd/add-related! ws id ["PROJ-3"]
+                                          {:claim claimed
+                                           :check (fn [cur] (reset! checked (:id cur)))})]
+            (is (= id @checked))
+            (is (= "PROJ-1, PROJ-2, PROJ-3" (item/field (:doc updated) "Related")))))))))
+
+(deftest writes-audit-log-reader
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          ws (config/load-workspace root)
+          log-path (writes/audit-path ws)]
+      (testing "missing writes.log is offset 0 and never created by reads"
+        (is (= 0 (writes/audit-offset ws)))
+        (is (= [] (writes/read-audit-since ws)))
+        (is (= [] (writes/read-audit-since ws 0)))
+        (is (not (fs/exists? log-path)))
+        (let [ex (try (writes/read-audit-since ws 5) nil (catch clojure.lang.ExceptionInfo e e))]
+          (is (= u/exit-manual (u/exit-code ex)))
+          (is (str/includes? (ex-message ex) "is missing"))))
+
+      (testing "offset reading and incremental appends with UTF-8"
+        (writes/append-audit! ws {:by "a1" :item "T1" :gate "ticket-create" :change {:op "create" :ref "PROJ-1" :title "ünïcödé"}})
+        (let [off1 (writes/audit-offset ws)]
+          (is (pos? off1))
+          (is (= [{:by "a1" :item "T1" :gate "ticket-create" :change {:op "create" :ref "PROJ-1" :title "ünïcödé"}}]
+                 (writes/read-audit-since ws 0)))
+          (is (= [] (writes/read-audit-since ws off1)))
+          (writes/append-audit! ws {:by "a2" :item "T2" :gate "open-mr" :ref "server!9"})
+          (is (= [{:by "a2" :item "T2" :gate "open-mr" :ref "server!9"}]
+                 (writes/read-audit-since ws off1)))
+          (is (= 2 (count (writes/read-audit-since ws 0))))))
+
+      (testing "concurrent appends and reads across threads produce no lock errors or torn lines"
+        (let [base-off (writes/audit-offset ws)
+              writers (mapv (fn [t]
+                              (future
+                                (dotimes [i 15]
+                                  (writes/append-audit! ws {:worker t :seq i :pad (apply str (repeat 80 "x"))}))))
+                            (range 4))
+              readers (mapv (fn [_]
+                              (future
+                                (dotimes [_ 20]
+                                  (let [off (writes/audit-offset ws)
+                                        entries (writes/read-audit-since ws base-off)]
+                                    (assert (<= base-off off))
+                                    (assert (every? map? entries))))))
+                            (range 4))]
+          (doseq [f (concat writers readers)] @f)
+          (is (= 60 (count (writes/read-audit-since ws base-off))))))
+
+      (testing "truncation below saved offset fails with exit 4"
+        (let [saved (writes/audit-offset ws)]
+          (spit (str log-path) "{\"ok\":true}\n")
+          (let [ex (try (writes/read-audit-since ws saved) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (= u/exit-manual (u/exit-code ex)))
+            (is (str/includes? (ex-message ex) "truncated below saved offset")))))
+
+      (testing "malformed JSON and non-object lines fail with exit 4"
+        (doseq [bad ["{broken\n"
+                     "{\"ok\":true}\n{\"cut\":"
+                     "{\"ok\":true}\n\n{\"after\":true}\n"
+                     "[1,2,3]\n"
+                     "42\n"]]
+          (spit (str log-path) bad)
+          (let [ex (try (writes/read-audit-since ws 0) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (= u/exit-manual (u/exit-code ex)) (pr-str bad))
+            (is (re-find #"malformed JSON|expected JSON object" (ex-message ex)) (pr-str bad)))))
+
+      (testing "invalid offset fails with exit 1"
+        (doseq [bad [-1 "0" nil]]
+          (let [ex (try (writes/read-audit-since ws bad) nil (catch clojure.lang.ExceptionInfo e e))]
+            (is (= u/exit-error (u/exit-code ex)) (pr-str bad))))))))

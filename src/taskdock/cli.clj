@@ -231,7 +231,7 @@
   (vec
    (concat
     [;; items: lifecycle
-     {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
+     {:cmd ["add"] :group "Items: lifecycle" :usage "add --title T [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--checkout R] [--branch B] [--base REF] [--waits-on IDS] [--not-before D] [--blocks IDS] [--needs T]... [--done T]... [--field NAME=VALUE]... [--prompt-file F] [--include BLOCK]..."
       :desc "new open item with a fresh id" :run cmd/add
       :spec (merge {:title (s "title, one line") :ticket (many "ticket refs for Related, comma list, checked on the server unless -q; repeatable")
                     :mr (many "merge request refs for Related, comma list, checked on the server unless -q; repeatable")
@@ -239,6 +239,9 @@
                     :related-item (many "ids of items of this or a registered workspace, for Related, comma list; repeatable")
                     :related (many "any text for Related, one entry per flag, no double quote; repeatable")
                     :resources (many "resource names, comma list; repeatable")
+                    :checkout (s "repo resource name for the execution checkout, or none")
+                    :branch (s "Git branch name for --branch-per-item runs")
+                    :base (s "base Git ref for --branch-per-item runs")
                     :waits-on (many "ids that must be done or dropped first, comma list or ranges; repeatable")
                     :not-before (s "earliest time for automatic claims, local YYYY-MM-DD or YYYY-MM-DD HH:MM")
                     :blocks (many "make these items wait on the new one, comma list or ranges; repeatable")
@@ -313,9 +316,10 @@
              :related-item (many "ids of items of this or a registered workspace, comma list; repeatable")
              :related (many "any text, one entry per flag, no double quote; repeatable")}}
      {:cmd ["set"] :max-args 3 :group "Items: content" :usage "set ID NAME VALUE"
-      :desc "set not-before to a local date or timestamp, or set an extra field. For priority use high, normal (default) or low"
+      :desc "set not-before, checkout, branch, base or an extra field. For priority use high, normal (default) or low"
       :run cmd/set-field :id-arg true :spec {}}
-     {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME" :desc "remove not-before or an extra field"
+     {:cmd ["unset"] :max-args 2 :group "Items: content" :usage "unset ID NAME"
+      :desc "remove not-before, checkout, branch, base or an extra field"
       :run cmd/unset-field :id-arg true :spec {}}
    ;; views
      {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"

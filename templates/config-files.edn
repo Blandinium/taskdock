@@ -66,8 +66,8 @@
  ;; Approval gates. Leave empty for the defaults; see AGENTS.md for the lists.
  :gates {}
 
- ;; When code work counts as done: :mr-open | :mr-merged | :manual
- :done-at :mr-open
+ ;; When code work counts as done: :commit | :push | :mr-open | :mr-merged | :manual
+ :done-at :commit
 
  ;; Fair queue for lock waiters: :fifo | :none
  :fairness :fifo

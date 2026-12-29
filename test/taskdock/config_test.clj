@@ -12,6 +12,13 @@
   (is (re-find #"id-prefix" (first (:errors (config/check {:id-prefix "T1"})))))
   (is (re-find #"resources :static" (first (:errors (config/check {:resources {:static "x"}})))))
   (is (re-find #"clashes with a built-in" (first (:errors (config/check {:fields [{:name "Waits on"}]})))))
+  (doseq [n ["Checkout" "checkout" "Branch" "Base"]]
+    (is (re-find #"clashes with a built-in" (first (:errors (config/check {:fields [{:name n}]})))) n))
+  (is (= :commit (:done-at config/defaults)))
+  (doseq [policy [:commit :push :mr-open :mr-merged :manual]]
+    (is (empty? (:errors (config/check {:done-at policy}))) (pr-str policy)))
+  (doseq [bad [:invalid "commit" nil]]
+    (is (re-find #"done-at" (first (:errors (config/check {:done-at bad})))) (pr-str bad)))
   (is (re-find #"fairness" (first (:errors (config/check {:fairness :random}))))))
 
 (deftest gitlab-project-namespace
@@ -54,4 +61,15 @@
       (is (= ["staging-1" "server" "device-a" "shared-x"]
              (config/check-resources! ws ["staging-1" "SERVER" "Device-A" "shared-x"])))
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown resource: notes"
-                            (config/check-resources! ws ["notes"]))))))
+                            (config/check-resources! ws ["notes"])))
+      (is (= "none" (config/check-checkout! ws "none")))
+      (is (= "none" (config/check-checkout! ws "NONE")))
+      (is (= "server" (config/check-checkout! ws "Server")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown checkout: staging-1"
+                            (config/check-checkout! ws "staging-1")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown checkout: notes"
+                            (config/check-checkout! ws "notes")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Checkout cannot be empty"
+                            (config/check-checkout! ws "   ")))
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Checkout is one line"
+                            (config/check-checkout! ws "server\nother"))))))

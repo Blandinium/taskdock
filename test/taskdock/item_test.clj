@@ -54,7 +54,30 @@
 (deftest reserved-names
   (is (item/reserved-field? "waits on"))
   (is (item/reserved-field? "Phase"))
+  (is (item/reserved-field? "Checkout"))
+  (is (item/reserved-field? "checkout"))
+  (is (item/reserved-field? "Branch"))
+  (is (item/reserved-field? "Base"))
   (is (not (item/reserved-field? "Product"))))
+
+(deftest checkout-branch-base-round-trip
+  (let [t (item/new-item-text {:id "T1" :title "With checkout"
+                               :fields [["Added" "2026-12-29"]
+                                        ["Resources" "staging-1"]
+                                        ["Checkout" "backend"]
+                                        ["Branch" "feat/login"]
+                                        ["Base" "origin/main"]
+                                        ["Product" "web"]]
+                               :prompt "work"})]
+    (doseq [[label text] [["LF" t] ["CRLF" (str/replace t "\n" "\r\n")]]]
+      (testing label
+        (let [d (item/parse text)]
+          (is (= text (item/render d)) "byte-exact round trip")
+          (is (= "backend" (item/field d "Checkout")))
+          (is (= "feat/login" (item/field d "Branch")))
+          (is (= "origin/main" (item/field d "Base")))
+          (is (= [["Product" "web"]] (item/extra-fields d))
+              "Checkout, Branch and Base are built-in, not extra fields"))))))
 
 (deftest append-block
   (let [t (item/new-item-text {:id "T1" :title "X" :fields [["Added" "2026-12-07"]] :prompt "a"})

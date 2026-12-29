@@ -61,6 +61,8 @@
            :approve-by (or (some-> (get-in cfg [:user :by]) u/shell-quote) "<your id>")
            :agents (agents/agents-table cfg)
            :done-at (case (:done-at cfg)
+                      :commit "Code work is done when its commit is verified locally."
+                      :push "Code work is done when its commit is pushed."
                       :mr-open "Code work is done when its merge request is open, not when it merges. Review remarks are new work."
                       :mr-merged "Code work is done when its merge request is merged."
                       :manual "The item's \"Done when\" line says when the work is done.")
@@ -210,6 +212,7 @@
         ;; Waits may name items of other registered workspaces.
         lookup (wss/lookup ws items ucfg)
         spec (config/resource-spec ws)
+        repo-dirs (config/repo-dirs ws)
         defs (cmd/field-defs ws)
         def-names (set (map (comp str/lower-case :name) defs))
         markers (set (files/marker-ids ws))
@@ -241,6 +244,24 @@
                                {:level :error :msg (str (:id it) ": unknown resource " %)})
                             (:resources it)))
              (filter #(deps/live-states (:state %)) items))
+     ;; invalid checkout
+     (keep (fn [it]
+             (when-let [co (:checkout it)]
+               (when-not (or (= "none" co) (contains? repo-dirs co))
+                 {:level :error :msg (str (:id it) ": unknown checkout " co)})))
+           (filter #(deps/live-states (:state %)) items))
+     ;; duplicate repo aliases: two names pointing to the same canonical directory can bypass locks
+     (->> repo-dirs
+          (keep (fn [[n p]]
+                  (try [n (str (fs/canonicalize p))]
+                       (catch Exception _ nil))))
+          (group-by second)
+          (filter #(> (count (val %)) 1))
+          (sort-by key)
+          (map (fn [[canon entries]]
+                 {:level :warn
+                  :msg (str "repo resources " (str/join ", " (sort (map first entries)))
+                            " point to the same directory " canon)})))
      ;; waits: bad tokens, unknown ids, other workspaces, moved items
      (mapcat (fn [it]
                (concat

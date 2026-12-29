@@ -130,6 +130,17 @@
     (u/fail! u/exit-error "Not before must be a local date or timestamp (YYYY-MM-DD or YYYY-MM-DD HH:MM)"))
   v)
 
+(defn- check-one-line-field!
+  "Validate a non-empty, single-line built-in field value (Branch, Base)."
+  [field-name v]
+  (let [s (str v)]
+    (when (re-find #"[\r\n]" s)
+      (u/fail! u/exit-error (str field-name " is one line")))
+    (let [trimmed (str/trim s)]
+      (when (str/blank? trimmed)
+        (u/fail! u/exit-error (str field-name " cannot be empty")))
+      trimmed)))
+
 (defn check-field-value!
   "Exit 1 unless n may be set to v: not a built-in field, a name that fits the field line
   syntax, a one-line value, and one of the defined :values if there are any. Priority has
@@ -138,6 +149,9 @@
   (when (item/reserved-field? n)
     (let [command (case (item/field-key n)
                     "not before" "add --not-before D"
+                    "checkout" "add --checkout R or set ID checkout R"
+                    "branch" "add --branch B or set ID branch B"
+                    "base" "add --base REF or set ID base REF"
                     "resources" "resource ID --add R or --remove R"
                     "needs from the user" "edit ID --needs T"
                     "done when" "edit ID --done T"
@@ -278,6 +292,12 @@
         title (read-title! ctx)
         not-before (when (contains? opts :not-before)
                      (check-not-before! (str/trim (opt! ctx :not-before))))
+        checkout (when (contains? opts :checkout)
+                   (config/check-checkout! ws (opt! ctx :checkout)))
+        branch (when (contains? opts :branch)
+                 (check-one-line-field! "Branch" (opt! ctx :branch)))
+        base (when (contains? opts :base)
+               (check-one-line-field! "Base" (opt! ctx :base)))
         items (files/load-all ws)
         lk (lookup ctx ws items)
         known (comp some? lk)
@@ -324,8 +344,11 @@
                                (when produced [["Produced MRs" (item/render-produced nil produced)]])
                                [["Waits on" (ids/render-list waits)]]
                                (when not-before [["Not before" not-before]])
-                               [["Resources" (render-resources resources)]
-                                ["Needs from the user" needs]
+                               [["Resources" (render-resources resources)]]
+                               (when checkout [["Checkout" checkout]])
+                               (when branch [["Branch" branch]])
+                               (when base [["Base" base]])
+                               [["Needs from the user" needs]
                                 ["Done when" done]]
                                extra)})
         it (files/create-item! ws id text)]
@@ -434,9 +457,10 @@
                           :check (when claim
                                    (fn [current]
                                      (check-claim! claim current)
-                                     ;; A resource edit can win the race before start queues
-                                     ;; or takes its locks. Never report success with the old set.
-                                     (when (not= (:resources claim) (:resources current))
+                                     ;; A resource or checkout edit can win the race before start
+                                     ;; queues or takes its locks. Never report success with the old set.
+                                     (when (or (not= (:resources claim) (:resources current))
+                                               (not= (:checkout claim) (:checkout current)))
                                        (u/fail! u/exit-conflict (str id " resources changed. Run taskdock start " id " again")))))
                           :update #(item/set-field % "Phase" (files/phase-value phase note) {:after "Claimed"})})))
 
@@ -524,8 +548,17 @@
   [ws by]
   (set (map :name (filter #(= (:holder %) by) (lock/list-locks (:locks-dir ws))))))
 
+(defn effective-locks!
+  "Effective resource locks for an item under in-place execution: its declared Resources
+  plus its Checkout repo resource (when set and not \"none\"). Validates both Resources
+  and Checkout against the workspace config."
+  [ws it]
+  (let [resources (config/check-resources! ws (:resources it))
+        checkout (some->> (:checkout it) (config/check-checkout! ws))]
+    (vec (distinct (concat resources (when (and checkout (not= "none" checkout)) [checkout]))))))
+
 (defn start-item!
-  "Lock every resource of in-progress item it for by, all or nothing. Returns the
+  "Lock every effective resource of in-progress item it for by, all or nothing. Returns the
   take result plus :item (the item after its phase change); with nothing to take, {:ok true}.
   - No resources, or by holds them all already (back from await-approval): phase working.
   - Holding some but not all: with --wait that would hold some while waiting for others, the
@@ -533,7 +566,7 @@
   - While waiting: phase waiting-locks, the note names what it waits for."
   [ws it by {:keys [wait timeout-ms why]}]
   (let [id (:id it)
-        names (config/check-resources! ws (:resources it))
+        names (effective-locks! ws it)
         held (mine ws by)
         missing (vec (remove held names))]
     (when (and wait (seq missing) (some held names))
@@ -880,17 +913,19 @@
 
 (defn block
   "Move an item to blocked/ with `Blocked by: date: reason`. The claim is removed: whoever
-  unblocks it later may be another session."
-  [ctx]
-  (let [text (one-line-source! ctx :reason)]
-    (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block" :text text
-                  :update (fn [r]
-                            #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
-                                 (item/remove-field "Phase")
-                                 (item/remove-field "Claimed")
-                                 ;; Grants were given to the session that held the item; whoever
-                                 ;; unblocks it asks again.
-                                 (item/remove-field "Granted")))})))
+  unblocks it later may be another session. A batch can check the verified item under the
+  write lock immediately before the move."
+  ([ctx] (block ctx nil))
+  ([ctx check]
+   (let [text (one-line-source! ctx :reason)]
+     (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block" :text text :check check
+                   :update (fn [r]
+                             #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
+                                  (item/remove-field "Phase")
+                                  (item/remove-field "Claimed")
+                                  ;; Grants were given to the session that held the item; whoever
+                                  ;; unblocks it asks again.
+                                  (item/remove-field "Granted")))}))))
 
 (defn unblock
   "Move a blocked item back to open/. `Blocked by:` stays as history, marked
@@ -1037,38 +1072,58 @@
                        (remove known-issues (tickets/refs tickets text)))]
     (seq (remove (set entries) (concat (githost/refs git-host text) possible-prs)))))
 
+(defn add-related
+  "Pure document transform behind `add-related!`: append already checked entries to doc's
+  Related field (and optionally Produced MRs), skipping entries already present. Returns
+  {:doc doc' :skipped [...] :unclassified seq-or-nil}. When :opened? is true and doc has no
+  Produced MRs field yet, any earlier MR refs found in doc are returned under :unclassified
+  and Produced MRs is omitted so legacy completion summaries keep counting them."
+  ([doc entries] (add-related doc entries nil))
+  ([doc entries {:keys [ws produced opened? known-issues] :or {known-issues #{}}}]
+   (let [cur (item/field doc "Related")
+         present (set (item/related-entries cur))
+         new (vec (distinct (remove present entries)))
+         outputs (item/produced-mrs doc)
+         unclassified (when (and opened? (nil? outputs))
+                        (unclassified-mrs ws doc entries known-issues))
+         cur (when-not (u/no-value? cur) (str/trim cur))
+         add (not-empty (item/render-related new))
+         v (cond (nil? add) cur
+                 (str/blank? cur) add
+                 :else (str cur ", " add))
+         doc' (cond-> (item/set-field doc "Related" (or v "-") {:after "Added"})
+                (and produced (not unclassified))
+                (item/set-field "Produced MRs" (item/render-produced outputs produced)
+                                {:after "Related"}))]
+     {:doc doc'
+      :skipped (vec (filter present entries))
+      :unclassified unclassified})))
+
 (defn add-related!
   "Append already checked entries to an item's Related field in one atomic rewrite. The current
   value is kept as it is. An entry equal to a whole entry already in it is skipped
   (item/related-entries splits the value). Returns the rewritten item, with :skipped, the
   entries that were already there. On MR creation, return any :unclassified refs that
   prevented starting a produced list. Explicit links always record the requested outputs.
-  With :claim, only link to the original in-progress claim."
-  [ws id entries & [{:keys [produced opened? known-issues claim] :or {known-issues #{}}}]]
+  With :claim, only link to the original in-progress claim. With :check, run (check current)
+  under the item write lock (alongside :claim if given) before rewriting."
+  [ws id entries & [{:keys [produced opened? known-issues claim check] :or {known-issues #{}}}]]
   (let [result (volatile! nil)
+        combined-check (when (or claim check)
+                         (fn [current]
+                           (when claim (check-claim! claim current))
+                           (when check (check current))))
         it (files/rewrite!
             ws id
-            {:check (when claim (partial check-claim! claim))
+            {:check combined-check
              :states (when claim #{:in-progress})
              :verb "link"
              :update (fn [doc]
-                       (let [cur (item/field doc "Related")
-                             present (set (item/related-entries cur))
-                             new (vec (distinct (remove present entries)))
-                             outputs (item/produced-mrs doc)
-                             unclassified (when (and opened? (nil? outputs))
-                                            (unclassified-mrs ws doc entries known-issues))
-                             _ (vreset! result {:skipped (vec (filter present entries))
-                                                :unclassified unclassified})
-                             cur (when-not (u/no-value? cur) (str/trim cur))
-                             add (not-empty (item/render-related new))
-                             v (cond (nil? add) cur
-                                     (str/blank? cur) add
-                                     :else (str cur ", " add))]
-                         (cond-> (item/set-field doc "Related" (or v "-") {:after "Added"})
-                           (and produced (not unclassified))
-                           (item/set-field "Produced MRs" (item/render-produced outputs produced)
-                                           {:after "Related"}))))})]
+                       (let [{:keys [doc skipped unclassified]}
+                             (add-related doc entries {:ws ws :produced produced :opened? opened?
+                                                       :known-issues known-issues})]
+                         (vreset! result {:skipped skipped :unclassified unclassified})
+                         doc))})]
     (merge it @result)))
 
 (defn link
@@ -1122,31 +1177,70 @@
             it (files/rewrite! ws id {:states #{:open} :verb "edit" :update replace-content})]
         {:text (:path it) :data {:id id :path (:path it)}}))))
 
+(def ^:private settable-builtin-fields
+  {"not before" "Not before"
+   "checkout" "Checkout"
+   "branch" "Branch"
+   "base" "Base"})
+
+(defn- builtin-field-after
+  "Where to insert a newly set optional built-in field in doc."
+  [doc n]
+  (case n
+    "Checkout" {:after "Resources"}
+    "Branch" {:after (if (item/field doc "Checkout") "Checkout" "Resources")}
+    "Base" {:after (cond
+                     (item/field doc "Branch") "Branch"
+                     (item/field doc "Checkout") "Checkout"
+                     :else "Resources")}
+    nil))
+
 (defn set-field
-  "Set an extra field or the optional Not before date."
+  "Set an extra field or an optional built-in field (Not before, Checkout, Branch, Base).
+  Refuses changing Checkout on an in-progress item so active lock invariants hold."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
-        n (str/trim (arg! ctx 1 "NAME"))
-        v (str/trim (arg! ctx 2 "VALUE"))
-        n (if (= "not before" (item/field-key n))
-            (do (check-not-before! v) "Not before")
-            (do (check-field-value! ws n v) (canonical-field-name ws n)))
-        it (files/rewrite! ws id {:update #(item/set-field % n v)})]
+        raw-n (str/trim (arg! ctx 1 "NAME"))
+        raw-v (arg! ctx 2 "VALUE")
+        k (item/field-key raw-n)
+        [n v] (case k
+                "not before" ["Not before" (check-not-before! (str/trim raw-v))]
+                "checkout" ["Checkout" (config/check-checkout! ws raw-v)]
+                "branch" ["Branch" (check-one-line-field! "Branch" raw-v)]
+                "base" ["Base" (check-one-line-field! "Base" raw-v)]
+                (do (check-field-value! ws raw-n raw-v)
+                    [(canonical-field-name ws raw-n) (str/trim raw-v)]))
+        it (files/rewrite! ws id
+                           {:check (when (= "Checkout" n)
+                                     (fn [current]
+                                       (when (= :in-progress (:state current))
+                                         (u/fail! u/exit-conflict
+                                                  (str id " is in-progress: cannot change Checkout while claimed")))))
+                            :update (fn [doc]
+                                      (item/set-field doc n v (builtin-field-after doc n)))})]
     {:text (:path it) :data {:id id :field n :value v :path (:path it)}}))
 
 (defn unset-field
-  "Remove an extra field or the optional Not before date."
+  "Remove an extra field or an optional built-in field (Not before, Checkout, Branch, Base).
+  Refuses removing Checkout on an in-progress item so active lock invariants hold."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
-        n (str/trim (arg! ctx 1 "NAME"))
-        n (if (= "not before" (item/field-key n)) "Not before" n)]
-    (when (and (item/reserved-field? n) (not= n "Not before"))
+        raw-n (str/trim (arg! ctx 1 "NAME"))
+        k (item/field-key raw-n)
+        n (or (settable-builtin-fields k) raw-n)]
+    (when (and (item/reserved-field? n) (not (contains? settable-builtin-fields k)))
       (u/fail! u/exit-error (str "\"" n "\" is a built-in field")))
     (when (:required (field-def ws n))
       (u/fail! u/exit-error (str "field " n " is required")))
-    (let [it (files/rewrite! ws id {:update #(item/remove-field % n)})]
+    (let [it (files/rewrite! ws id
+                             {:check (when (= "Checkout" n)
+                                       (fn [current]
+                                         (when (= :in-progress (:state current))
+                                           (u/fail! u/exit-conflict
+                                                    (str id " is in-progress: cannot change Checkout while claimed")))))
+                              :update #(item/remove-field % n)})]
       {:text (:path it) :data {:id id :field n :path (:path it)}})))
 
 ;; ------------------------------------------------------------- views

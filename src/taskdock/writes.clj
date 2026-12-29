@@ -14,7 +14,7 @@
   (:import [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
-           [java.nio.file StandardOpenOption]
+           [java.nio.file NoSuchFileException StandardOpenOption]
            [java.security MessageDigest]))
 
 (defn text-input!
@@ -66,10 +66,15 @@
 
 (def ^:private audit-lock (Object.))
 
+(defn audit-path
+  "Path to the workspace write log."
+  [ws]
+  (fs/path (:root ws) "writes.log"))
+
 (defn append-audit!
   "Append one JSON entry to the workspace write log."
   [ws entry]
-  (let [path (fs/path (:root ws) "writes.log")
+  (let [path (audit-path ws)
         bytes (.getBytes (str (json/generate-string entry) "\n") StandardCharsets/UTF_8)
         buffer (ByteBuffer/wrap bytes)]
     ;; The OS lock serializes CLI processes even when writing a long line takes multiple writes.
@@ -82,6 +87,93 @@
         (.position channel (.size channel))
         (while (.hasRemaining buffer)
           (.write channel buffer))))))
+
+(defn audit-offset
+  "Current byte size of the workspace write log under the audit lock, or 0 when the
+  file does not exist yet."
+  [ws]
+  (let [path (audit-path ws)]
+    (locking audit-lock
+      (if-not (fs/exists? path)
+        0
+        (try
+          (with-open [channel (FileChannel/open path (into-array StandardOpenOption
+                                                                 [StandardOpenOption/READ]))
+                      ;; Shared OS lock waits for any concurrent append-audit! exclusive lock
+                      ;; in another process; audit-lock serializes threads in this JVM.
+                      _lock (.lock channel 0 Long/MAX_VALUE true)]
+            (.size channel))
+          (catch NoSuchFileException _ 0))))))
+
+(defn- parse-audit-lines!
+  "Parse newline-delimited JSON objects from text; fail with exit 4 on malformed or
+  non-object lines."
+  [path text]
+  (let [raw (str/split text #"\r?\n" -1)
+        lines (if (and (seq raw) (= "" (peek raw))) (pop raw) raw)]
+    (mapv (fn [idx line]
+            (let [entry (try (json/parse-string line true)
+                             (catch Exception e
+                               (u/fail! u/exit-manual
+                                        (str path ": malformed JSON at line " (inc idx)
+                                             ": " (ex-message e)))))]
+              (when-not (map? entry)
+                (u/fail! u/exit-manual
+                         (str path ": expected JSON object at line " (inc idx))))
+              entry))
+          (range) lines)))
+
+(defn read-audit-since
+  "Read and parse JSON entries appended to writes.log starting at byte offset (default 0),
+  sharing the JVM and OS lock with `append-audit!`. A missing file counts as offset 0
+  (returning [] for offset 0, failing with exit 4 for a positive offset). Fails with
+  exit 4 if the file was truncated below offset or contains malformed JSON lines."
+  ([ws] (read-audit-since ws 0))
+  ([ws offset]
+   (when-not (and (integer? offset) (not (neg? offset)))
+     (u/fail! u/exit-error (str "bad writes.log offset: " (pr-str offset))))
+   (let [path (audit-path ws)
+         offset (long offset)
+         text (locking audit-lock
+                (if-not (fs/exists? path)
+                  (if (zero? offset)
+                    ""
+                    (u/fail! u/exit-manual
+                             (str path " is missing (saved offset was " offset ")")))
+                  (try
+                    (with-open [channel (FileChannel/open path (into-array StandardOpenOption
+                                                                           [StandardOpenOption/READ]))
+                                _lock (.lock channel 0 Long/MAX_VALUE true)]
+                      (let [size (.size channel)]
+                        (cond
+                          (< size offset)
+                          (u/fail! u/exit-manual
+                                   (str path " was truncated below saved offset " offset
+                                        " (current size " size ")"))
+
+                          (= size offset)
+                          ""
+
+                          :else
+                          (let [len (- size offset)
+                                _ (when (> len Integer/MAX_VALUE)
+                                    (u/fail! u/exit-manual (str path " delta exceeds readable size")))
+                                buf (ByteBuffer/allocate (int len))]
+                            (.position channel offset)
+                            (while (.hasRemaining buf)
+                              (let [n (.read channel buf)]
+                                (when (neg? n)
+                                  (u/fail! u/exit-manual
+                                           (str path " ended unexpectedly while reading from offset " offset)))))
+                            (String. (.array buf) StandardCharsets/UTF_8)))))
+                    (catch NoSuchFileException _
+                      (if (zero? offset)
+                        ""
+                        (u/fail! u/exit-manual
+                                 (str path " is missing (saved offset was " offset ")")))))))]
+     (if (empty? text)
+       []
+       (parse-audit-lines! path text)))))
 
 (defn require-gates!
   "Refuse the write if any required gate lacks a grant or approval."

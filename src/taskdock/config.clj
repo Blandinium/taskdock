@@ -103,7 +103,7 @@
    :tickets {:adapter :none}
    :git-host {:adapter :none}
    :gates {}
-   :done-at :mr-open
+   :done-at :commit
    :fairness :fifo
    :cache {:max-age "2m"}
    :notify-cmd nil
@@ -187,7 +187,7 @@
    [[:git-host :project-namespace] #(or (nil? %) (and (string? %) (re-matches #"[\w.-]+(?:/[\w.-]+)*" %)))
     "a GitLab namespace such as group or group/subgroup"]
    [[:gates] map? "a map"]
-   [[:done-at] #{:mr-open :mr-merged :manual} ":mr-open, :mr-merged or :manual"]
+   [[:done-at] #{:commit :push :mr-open :mr-merged :manual} ":commit, :push, :mr-open, :mr-merged or :manual"]
    [[:fairness] #{:fifo :none} ":fifo or :none"]
    [[:cache] map? "a map"]
    [[:notify-cmd] #(or (nil? %) (str-vec? %)) "nil or a vector of strings"]
@@ -386,6 +386,28 @@
                                  (when (seq (:patterns spec))
                                    (str " (and names matching " (str/join " " (map str (:patterns spec))) ")")))))
     names))
+
+(defn check-checkout!
+  "Validate a Checkout value: must be \"none\" or a configured repo resource name in
+  `repo-dirs` (case-insensitive). Returns the normalized lower-case value, or fails with
+  exit 1."
+  [ws value]
+  (let [s (str value)]
+    (when (re-find #"[\r\n]" s)
+      (u/fail! u/exit-error "Checkout is one line"))
+    (let [v (str/lower-case (str/trim s))]
+      (when (str/blank? v)
+        (u/fail! u/exit-error "Checkout cannot be empty"))
+      (if (= "none" v)
+        "none"
+        (let [repos (repo-dirs ws)]
+          (if (contains? repos v)
+            v
+            (u/fail! u/exit-error
+                     (str "unknown checkout: " v ". Use none"
+                          (if (seq repos)
+                            (str " or a configured repo resource: " (str/join ", " (sort (keys repos))))
+                            " (no git repos configured in :git-repos-under)")))))))))
 
 ;; ------------------------------------------------------------- one filesystem
 
