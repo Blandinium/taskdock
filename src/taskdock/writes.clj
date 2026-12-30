@@ -41,13 +41,15 @@
     it))
 
 (defn item-grants
-  "The gates explicitly recorded on this item, excluding words in approval notes."
+  "The gates explicitly recorded on this item, excluding words in approval notes and `none`."
   [it]
   ;; Each entry starts with gate names, followed by its dated note. Words in the note
-  ;; are approval context, so they do not count as additional gates.
+  ;; are approval context, so they do not count as additional gates. `none` records that
+  ;; nothing was granted.
   (let [entry #"\G\s*(?:;\s*)?([\w:, -]+) \(\d{4}-\d{2}-\d{2}(?:: .*?)?\)(?=;|$)"]
-    (into #{} (mapcat (comp gates/parse-gates second))
-          (re-seq entry (or (item/field (:doc it) "Granted") "")))))
+    (disj (into #{} (mapcat (comp gates/parse-gates second))
+                (re-seq entry (or (item/field (:doc it) "Granted") "")))
+          :none)))
 
 (defn gate-checks
   "Check the required gates, using item grants only when the item covers the target."

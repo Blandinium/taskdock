@@ -2031,13 +2031,13 @@ taskdock agent docs AGENT
 Preview a sequential batch for codex, claude, copilot, opencode or antigravity without claiming, launching or pushing.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--branch` | required current Git branch in the checkout |
-| `--grant` | required: commit or commit,push (push to origin after verification) |
+| `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
@@ -2048,13 +2048,13 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) --branch NAME --grant
 Run one fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI session per item on the current branch.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant GATES [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENT (--items IDS | --where N=V) --branch NAME --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--branch` | required current Git branch in the checkout |
-| `--grant` | required: commit or commit,push (push to origin after verification) |
+| `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--no-mr` | never open a merge request (already the default) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |

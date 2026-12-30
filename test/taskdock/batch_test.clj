@@ -14,7 +14,8 @@
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]
-            [taskdock.worker :as worker]))
+            [taskdock.worker :as worker]
+            [taskdock.writes :as writes]))
 
 (defn- git [& args]
   (str/trim (:out (apply p/shell {:dir config/*cwd* :out :string} "git" args))))
@@ -72,7 +73,8 @@
         (is (= 1 (:exit (draft "--grant" "commit" "--items" "T2,T1"))))
         (is (= 1 (:exit (draft "--grant" "commit" "--items" "T1,T3"))))
         (is (= 1 (:exit (draft "--grant" "push" "--items" "T1"))))
-        (is (= 1 (:exit (draft "--grant" "commit,deploy" "--items" "T1"))))
+        (is (= 1 (:exit (draft "--grant" "commit,merge" "--items" "T1"))))
+        (is (= 0 (:exit (draft "--grant" "commit,deploy" "--items" "T1"))))
         (is (= 1 (:exit (start root "codex" "--grant" "commit" "-q"))))
         (is (nil? (latest root)))))))
 
@@ -301,7 +303,10 @@
       (let [root (setup!)
             snapshot (atom nil)
             path #(str (fs/path (config/state-dir) "runs" (str % ".edn")))]
-        (with-redefs [worker/run (fn [{:keys [id]} _]
+        (with-redefs [worker/run (fn [{:keys [id on-start]} _]
+                                   (when on-start
+                                     (on-start {:pid (u/pid) :start "1970-01-01T00:00:00Z"
+                                                :host (u/hostname) :pid-ns (u/pid-namespace)}))
                                    (reset! snapshot (slurp (path id)))
                                    "BLOCKED tests failed")]
           (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
@@ -660,7 +665,8 @@
               sessions (atom 0)]
           (with-redefs [worker/run (fn [batch prompt]
                                      (is (= agent (:agent batch)))
-                                     (is (str/includes? prompt "Granted:** commit, push ("))
+                                     (is (str/includes? prompt "Granted:** commit ("))
+                                     (is (not (str/includes? prompt "Granted:** commit, push")))
                                      (swap! sessions inc)
                                      (git "commit" "-qm" "change" "--allow-empty")
                                      (ready))]
@@ -1134,7 +1140,7 @@
           (is (= ["opencode" "run" "--standalone" "--format" "json"] args))
           (is (= config/*cwd* (:dir opts)))
           (let [[out exit] (reply (:in opts))]
-            (process (assoc opts :extra-env {"EVENTS" out}) "bb" "-e"
+            (process (update opts :env #(merge (or % (into {} (System/getenv))) {"EVENTS" out})) "bb" "-e"
                      "(slurp *in*) (println (System/getenv \"EVENTS\"))
                       (when (= \"1\" (first *command-line-args*))
                         (throw (ex-info \"failed\" {:babashka/exit 1})))" (str exit))))))))
@@ -1192,7 +1198,7 @@
                       "--permission-mode" "auto" "--permission-prompts" "none"] flags)
              args))
       (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
-      (process (assoc opts :extra-env {"EVENTS" (or out "")}) "bb" "-e"
+      (process (update opts :env #(merge (or % (into {} (System/getenv))) {"EVENTS" (or out "")})) "bb" "-e"
                (pr-str '(let [in (slurp *in*)
                               out (System/getenv "EVENTS")]
                           (println (if (seq out)
@@ -1486,7 +1492,10 @@
   [root grants edit!]
   (let [path #(str (fs/path (config/state-dir) "runs" (str % ".edn")))
         snapshot (atom nil)]
-    (with-redefs [worker/run (fn [{:keys [id]} _]
+    (with-redefs [worker/run (fn [{:keys [id on-start]} _]
+                               (when on-start
+                                 (on-start {:pid (u/pid) :start "1970-01-01T00:00:00Z"
+                                            :host (u/hostname) :pid-ns (u/pid-namespace)}))
                                (edit!)
                                (reset! snapshot (slurp (path id)))
                                (u/fail! 1 "killed"))]
@@ -2701,3 +2710,576 @@
               (let [r (command root "resume" id "--retry-item" "T1")]
                 (is (zero? (:exit r)) r)
                 (is (= "done" (:status (latest root))))))))))))
+
+;; ------------------------------------------------- Phase 3: Uniform --grant, worker env/liveness & side-effect recovery
+
+(deftest uniform-grant-and-gate-classification
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (git-init!)
+      (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                       :gates {:approval [:commit :push :open-mr :deploy :ticket-create
+                                                          :ticket-note :ticket-update :mr-comment
+                                                          :merge :add-item :move-item :force-push
+                                                          :break-lock :bypass-checks :secrets
+                                                          {:id :custom-sync :desc "custom sync"}]
+                                               :grantable [:commit :push :open-mr :deploy :ticket-create
+                                                           :ticket-note :ticket-update :mr-comment
+                                                           :merge :add-item :move-item :force-push
+                                                           :break-lock :bypass-checks :secrets
+                                                           :custom-sync]
+                                               :forbidden []}}})
+            _ (add! root "first" "--resources" "repo")
+            _ (add! root "second" "--resources" "repo")
+            _ (add! root "third" "--resources" "repo")
+            ws (config/load-workspace root {} nil)
+            draft #(apply command root "run" "draft" "codex" "--branch" "feature" "--items" "T1-T2" %&)
+            run-cmd #(apply command root "run" "codex" "--branch" "feature" "--items" "T1-T2" %&)]
+
+        (testing "per-item overrides, ranges, default+override, and repeated bare union"
+          (let [r (draft "--grant" "T1=commit" "--grant" "T2=commit,deploy")
+                j (json/parse-string (:out (draft "--grant" "T1=commit" "--grant" "T2=commit,deploy" "--json")) true)]
+            (is (zero? (:exit r)) r)
+            (is (str/includes? (:out r) "T1  shared-branch  repo  commit  feature"))
+            (is (str/includes? (:out r) "T2  shared-branch  repo  commit,deploy  feature"))
+            (is (= ["commit"] (get-in j [:items :T1 :grants])))
+            (is (= ["commit" "deploy"] (get-in j [:items :T2 :grants]))))
+          ;; Run-wide default combined with per-item override + identical repeat allowed.
+          (let [r (draft "--grant" "commit" "--grant" "T2=commit,custom-sync" "--grant" "T2=commit,custom-sync" "--json")
+                j (json/parse-string (:out r) true)]
+            (is (zero? (:exit r)) r)
+            (is (= ["commit"] (get-in j [:items :T1 :grants])))
+            (is (= ["commit" "custom-sync"] (get-in j [:items :T2 :grants]))))
+          ;; Range override and repeated bare union.
+          (let [r1 (draft "--grant" "T1-T2=commit,deploy" "--json")
+                r2 (draft "--grant" "commit" "--grant" "deploy" "--json")]
+            (is (zero? (:exit r1)) r1)
+            (is (zero? (:exit r2)) r2)
+            (is (= (get-in (json/parse-string (:out r1) true) [:items :T1 :grants])
+                   (get-in (json/parse-string (:out r2) true) [:items :T1 :grants])
+                   ["commit" "deploy"]))))
+
+        (testing "error cases: missing grant, unknown item ID, conflicting overrides, none mixed with gates"
+          (doseq [[args expected]
+                  [[[] "missing required --grant"]
+                   [["--grant" "T1=commit"] "no --grant specified for T2"]
+                   [["--grant" "commit" "--grant" "T3=commit"] "not in batch"]
+                   [["--grant" "T1=commit" "--grant" "T1=commit,deploy" "--grant" "T2=commit"] "conflicting --grant"]
+                   [["--grant" "commit,none"] "none cannot be combined"]
+                   [["--grant" "none" "--grant" "commit"] "cannot combine --grant none"]
+                   [["--grant" "commit" "--grant" "none"] "cannot combine --grant none"]
+                   [["--grant" "T1=commit,none" "--grant" "T2=commit"] "none cannot be combined"]]]
+            (let [r (apply draft args)]
+              (is (= 1 (:exit r)) (pr-str [args r]))
+              (is (str/includes? (:err r) expected) (pr-str [args r])))))
+
+        (testing "unconditionally refused gates are rejected even when workspace overrides :forbidden and :grantable"
+          (doseq [g ["merge" "add-item" "move-item" "approve-mr" "force-push" "break-lock" "bypass-checks" "secrets"]]
+            (let [r-draft (draft "--grant" (str "commit," g))
+                  r-start (run-cmd "--grant" (str "commit," g))]
+              (is (= 1 (:exit r-draft)) (pr-str [g r-draft]))
+              (is (= 1 (:exit r-start)) (pr-str [g r-start]))
+              (is (str/includes? (:err r-draft) g) (pr-str [g r-draft])))))
+
+        (testing "mixed push policy on the same shared branch is refused in draft and start"
+          (doseq [r [(draft "--grant" "T1=commit" "--grant" "T2=commit,push")
+                     (run-cmd "--grant" "T1=commit" "--grant" "T2=commit,push")]]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "mixed push grants on shared branch") r)))
+
+        (testing "mode compatibility: repo requires commit, open-mr requires own-branch+push and refuses --no-mr, no-repo refuses repo gates"
+          (is (thrown-with-msg? Exception #"require commit"
+                                (batch/check-item-grants! ws {:id "T1" :mode :shared-branch :grants #{:deploy}} false)))
+          (is (thrown-with-msg? Exception #"requires --branch-per-item"
+                                (batch/check-item-grants! ws {:id "T1" :mode :shared-branch :grants #{:commit :push :open-mr}} false)))
+          (is (thrown-with-msg? Exception #"requires push"
+                                (batch/check-item-grants! ws {:id "T1" :mode :own-branch :grants #{:commit :open-mr}} false)))
+          (is (thrown-with-msg? Exception #"cannot combine --no-mr with open-mr"
+                                (batch/check-item-grants! ws {:id "T1" :mode :own-branch :grants #{:commit :push :open-mr}} true)))
+          (is (nil? (batch/check-item-grants! ws {:id "T1" :mode :own-branch :grants #{:commit :push :open-mr}} false)))
+          (doseq [g [:commit :push :open-mr]]
+            (is (thrown-with-msg? Exception #"repo-only gate"
+                                  (batch/check-item-grants! ws {:id "T1" :mode :no-repo :grants #{g}} false)) g))
+          (is (nil? (batch/check-item-grants! ws {:id "T1" :mode :no-repo :grants #{}} false)))
+          (is (nil? (batch/check-item-grants! ws {:id "T1" :mode :no-repo :grants #{:deploy :ticket-note}} false))))
+
+        (testing "worker-grants, class-2 and class-3 classification"
+          (is (= #{:commit} (batch/worker-grants #{:commit :push :open-mr})))
+          (is (= #{} (batch/class-2-worker-grants #{:commit :push :deploy})))
+          (is (= #{:ticket-create :mr-comment}
+                 (batch/class-2-worker-grants #{:commit :push :ticket-create :mr-comment :deploy})))
+          (is (= #{:deploy :custom-sync}
+                 (batch/class-3-worker-grants #{:commit :push :open-mr :ticket-note :deploy :custom-sync}))))
+
+        (testing "live gate recheck on resume rejects revoked gates"
+          (with-redefs [worker/run (fn [_ _] "BLOCKED needs a decision")]
+            (is (= 1 (:exit (run-cmd "--grant" "T1=commit,deploy" "--grant" "T2=commit")))))
+          (let [id (:id (latest root))
+                cfile (str (fs/path root "config.edn"))]
+            (spit cfile (pr-str (assoc-in (config/read-edn-file cfile) [:gates :grantable] [:commit])))
+            (let [r (command root "resume" id "--retry-item" "T1")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "not grantable: deploy") r))))))))
+
+(deftest worker-only-granted-and-dynamic-prompt
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (git-init!)
+      (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                       :gates {:grantable [:commit :push :deploy :ticket-create :ticket-note]}}})
+            _ (add! root "first" "--resources" "repo")
+            _ (add! root "second" "--resources" "repo")
+            remote (bare-origin!)
+            ws (config/load-workspace root {} nil)
+            seen (atom {})]
+        (testing "writes/item-grants returns empty set for Granted: none (...)"
+          (let [doc (-> (item/parse "### T1 - x\n- **Granted:** none (2026-12-30: agent run --grant none)\n"))]
+            (is (= #{} (writes/item-grants {:doc doc})))))
+
+        (testing "push never appears in Granted: on disk, and per-item worker grants are isolated and reflected in prompts"
+          (with-redefs [worker/run (fn [{:keys [item]} prompt]
+                                     (let [it (files/get-item! ws item)
+                                           raw-granted (item/field (:doc it) "Granted")]
+                                       (swap! seen assoc item {:granted raw-granted
+                                                               :parsed (writes/item-grants it)
+                                                               :prompt prompt}))
+                                     (git "commit" "--allow-empty" "-qm" item)
+                                     (ready))]
+            (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1,T2"
+                             "--grant" "T1=commit,push" "--grant" "T2=commit,push,deploy,ticket-create")]
+              (is (zero? (:exit r)) r)))
+          (is (= #{:commit} (get-in @seen ["T1" :parsed])))
+          (is (not (str/includes? (get-in @seen ["T1" :granted]) "push")))
+          (is (= #{:commit :deploy :ticket-create} (get-in @seen ["T2" :parsed])))
+          (is (not (str/includes? (get-in @seen ["T2" :granted]) "push")))
+          ;; Prompts reflect only each item's own worker-authorized gates and runner boundaries.
+          (let [p1 (get-in @seen ["T1" :prompt])
+                p2 (get-in @seen ["T2" :prompt])]
+            (is (str/includes? p1 "Only local scoped commits are authorized for you"))
+            (is (not (str/includes? p1 "deploy")))
+            (is (not (str/includes? p1 "--item T1")))
+            (is (str/includes? p1 "Do not include taskdock item IDs in commit messages or MR text"))
+            (is (str/includes? p1 "claim, grant, done, block, release"))
+            (is (str/includes? p2 "Authorized worker gates for this item: local commit, deploy, ticket-create"))
+            (is (str/includes? p2 "always pass --item T2"))
+            (is (str/includes? p2 "Authorized external gates: deploy")))
+          ;; Push still succeeded via runner.
+          (is (= (git "rev-parse" "HEAD")
+                 (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))
+
+(deftest sanitized-worker-env-and-spawn-tracking
+  (testing "worker/build-env strips inherited Taskdock vars, sets one workspace var, and gates TASKDOCK_BY on Class 2"
+    (let [parent {"PATH" "/usr/bin"
+                  "HOME" "/home/alice"
+                  "TASKDOCK_BY" "alice-parent"
+                  "TASKDOCK_ROOT" "/wrong/root"
+                  "TASKDOCK_WORKSPACE" "wrong-ws"}]
+      ;; Unregistered workspace + commit,push,deploy -> TASKDOCK_ROOT only, NO TASKDOCK_BY.
+      (let [env (worker/build-env parent {:workspace "/real/ws" :workspace-name nil
+                                          :by "codex-1" :grants #{:commit :push :deploy :open-mr}})]
+        (is (= "/usr/bin" (get env "PATH")))
+        (is (= "/real/ws" (get env "TASKDOCK_ROOT")))
+        (is (not (contains? env "TASKDOCK_WORKSPACE")))
+        (is (not (contains? env "TASKDOCK_BY"))))
+      ;; Registered workspace + Class 2 grant -> TASKDOCK_WORKSPACE only + TASKDOCK_BY.
+      (doseq [g [:mr-comment :ticket-create :ticket-note :ticket-update]]
+        (let [env (worker/build-env parent {:workspace "/real/ws" :workspace-name "myws"
+                                            :by "codex-1" :grants #{:commit g}})]
+          (is (= "myws" (get env "TASKDOCK_WORKSPACE")) g)
+          (is (not (contains? env "TASKDOCK_ROOT")) g)
+          (is (= "codex-1" (get env "TASKDOCK_BY")) g)))
+      ;; Case-insensitive stripping on Windows.
+      (with-redefs [u/windows? (constantly true)]
+        (let [win-parent {"Path" "C:\\bin" "taskdock_by" "alice" "Taskdock_Root" "C:\\wrong" "TASKDOCK_WORKSPACE" "other"}
+              env (worker/build-env win-parent {:workspace "C:\\ws" :workspace-name nil
+                                                :by "codex-1" :grants #{:commit}})]
+          (is (= "C:\\ws" (get env "TASKDOCK_ROOT")))
+          (is (= #{"Path" "TASKDOCK_ROOT"} (set (keys env))))))))
+
+  (when (fs/which "git")
+    (testing "end-to-end: worker spawn passes sanitized :env and persists then clears :worker-proc"
+      (tu/with-isolated-config
+        (git-init!)
+        (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                         :gates {:grantable [:commit :ticket-note]}}})
+              _ (add! root "first" "--resources" "repo")
+              _ (add! root "second" "--resources" "repo")
+              captured (atom [])
+              ckpt-during (atom {})
+              process p/process
+              answer (ready)]
+          ;; Register workspace for T1 check? First run unregistered, then test registered below.
+          (with-redefs [p/process
+                        (fn [opts & args]
+                          (if (= "git" (first args))
+                            (apply process opts args)
+                            (let [item-id (second (re-find #"^Handle only (T\d+) as " (:in opts)))
+                                  proc (process opts "bb" "-e"
+                                                (str "(Thread/sleep 80) "
+                                                     (copilot-output (copilot-message answer) copilot-success)))]
+                              (swap! captured conj {:item item-id :env (:env opts)})
+                              ;; Wait briefly so :on-start writes :worker-proc to checkpoint.
+                              (future
+                                (Thread/sleep 30)
+                                (when-let [run (latest root)]
+                                  (let [ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str (:id run) ".edn")))]
+                                    (swap! ckpt-during assoc item-id (get-in ckpt [:items item-id :execution])))))
+                              proc)))]
+            (let [r (command root "run" "copilot" "--branch" "feature" "--items" "T1,T2"
+                             "--grant" "T1=commit" "--grant" "T2=commit,ticket-note")]
+              (is (zero? (:exit r)) r)))
+          (let [by-item (into {} (map (juxt :item :env) @captured))
+                e1 (get by-item "T1")
+                e2 (get by-item "T2")
+                ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str (:id (latest root)) ".edn")))]
+            ;; Unregistered workspace -> TASKDOCK_ROOT set, TASKDOCK_WORKSPACE unset.
+            (is (= root (get e1 "TASKDOCK_ROOT")))
+            (is (not (contains? e1 "TASKDOCK_WORKSPACE")))
+            (is (not (contains? e1 "TASKDOCK_BY")))
+            ;; T2 has Class 2 ticket-note -> TASKDOCK_BY set to T2's runner session!
+            (is (= root (get e2 "TASKDOCK_ROOT")))
+            (is (= (get-in ckpt [:items "T2" :execution :by]) (get e2 "TASKDOCK_BY")))
+            ;; While running, :worker-proc was persisted; after exit, cleared and :worker-exited? true.
+            (doseq [item-id ["T1" "T2"]]
+              (is (integer? (get-in @ckpt-during [item-id :worker-proc :pid])) item-id)
+              (is (= (u/hostname) (get-in @ckpt-during [item-id :worker-proc :host])) item-id)
+              (is (= (u/pid-namespace) (get-in @ckpt-during [item-id :worker-proc :pid-ns])) item-id)
+              (is (nil? (get-in ckpt [:items item-id :execution :worker-proc])) item-id)
+              (is (true? (get-in ckpt [:items item-id :execution :worker-exited?])) item-id)))))
+
+      (testing "registered workspace sets TASKDOCK_WORKSPACE instead of TASKDOCK_ROOT"
+        (tu/with-isolated-config
+          (git-init!)
+          (let [root (tu/make-ws {:name "myreg" :config {:resources {:static ["repo"]}}})
+                _ (add! root "first" "--resources" "repo")
+                captured (atom nil)
+                process p/process
+                answer (ready)]
+            (with-redefs [p/process
+                          (fn [opts & args]
+                            (if (= "git" (first args))
+                              (apply process opts args)
+                              (do
+                                (reset! captured (:env opts))
+                                (process opts "bb" "-e"
+                                         (copilot-output (copilot-message answer) copilot-success)))))]
+              (let [r (command root "run" "copilot" "--branch" "feature" "--items" "T1" "--grant" "commit")]
+                (is (zero? (:exit r)) r)))
+            (is (= "myreg" (get @captured "TASKDOCK_WORKSPACE")))
+            (is (not (contains? @captured "TASKDOCK_ROOT")))
+            (is (not (contains? @captured "TASKDOCK_BY")))))))))
+
+(deftest worker-liveness-gate
+  (when (fs/which "git")
+    (testing "live worker refuses resume, --retry-item, --recover-worktree, and --skip-item with exit 1 printing PID"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              ckpt-path #(fs/path (config/state-dir) "runs" (str % ".edn"))
+              ;; Spawn a real sleeping child process in an empty dir (avoiding repo bb.edn).
+              sleeper (p/process {:dir (tu/temp-dir) :out :discard :err :discard :shutdown p/destroy-tree}
+                                 "bb" "-e" "(Thread/sleep 30000)")
+              _ (is (p/alive? sleeper))
+              live-pid (.pid ^Process (:proc sleeper))
+              live-start (u/process-start live-pid)]
+          (try
+            (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
+              (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+            (let [id (:id (latest root))
+                  p (ckpt-path id)
+                  saved (config/read-edn-file p)]
+              ;; Simulate runner killed while worker process is still alive.
+              (spit (str p) (pr-str (-> saved
+                                        (assoc :status :running :pid 999999999)
+                                        (assoc-in [:items "T1" :execution :stage] :worker-started)
+                                        (assoc-in [:items "T1" :execution :worker-exited?] false)
+                                        (assoc-in [:items "T1" :execution :worker-proc]
+                                                  {:pid live-pid :start live-start
+                                                   :host (u/hostname) :pid-ns (u/pid-namespace)}))))
+              (with-redefs [worker/run (fn [& _] (is false "must not start worker while old worker is alive"))]
+                (doseq [args [["resume" id]
+                              ["resume" id "--retry-item" "T1"]
+                              ["resume" id "--recover-worktree" "T1"]
+                              ["resume" id "--skip-item" "T1"]]]
+                  (let [r (apply command root args)]
+                    (is (= u/exit-error (:exit r)) (pr-str [args r]))
+                    (is (str/includes? (:err r) (str live-pid)) (pr-str [args r]))
+                    (is (seq (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))
+                        "locks must remain held while worker is alive")))))
+            ;; Stop the surviving worker; now resume sees it is dead and finishes cleanly!
+            (p/destroy-tree sleeper)
+            @sleeper
+            (with-redefs [worker/run (fn [_ _] (ready))]
+              (let [r (command root "resume" (:id (latest root)))]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))))
+            (finally
+              (when (p/alive? sleeper) (p/destroy-tree sleeper)))))))
+
+    (testing "uncertain liveness (nil :worker-proc, different :host, or different :pid-ns) refuses with exit 4 until --retry-item ID"
+      (doseq [[label worker-proc]
+              [[:missing-proc nil]
+               [:different-host {:pid 12345 :start "2026-01-01T00:00:00Z"
+                                 :host "other-host.example.com" :pid-ns (u/pid-namespace)}]
+               [:different-pid-ns {:pid 12345 :start "2026-01-01T00:00:00Z"
+                                   :host (u/hostname) :pid-ns "pid:[9999999999]"}]]]
+        (tu/with-isolated-config
+          (let [root (setup!)
+                ckpt-path #(fs/path (config/state-dir) "runs" (str % ".edn"))]
+            (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
+              (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+            (let [id (:id (latest root))
+                  p (ckpt-path id)
+                  saved (config/read-edn-file p)]
+              (spit (str p) (pr-str (-> saved
+                                        (assoc :status :running :pid 999999999)
+                                        (assoc-in [:items "T1" :execution :stage] :worker-started)
+                                        (assoc-in [:items "T1" :execution :worker-exited?] false)
+                                        (assoc-in [:items "T1" :execution :worker-proc] worker-proc))))
+              (with-redefs [worker/run (fn [& _] (is false "no worker before --retry-item"))]
+                (doseq [args [["resume" id]
+                              ["resume" id "--recover-worktree" "T1"]
+                              ["resume" id "--skip-item" "T1"]]]
+                  (let [r (apply command root args)]
+                    (is (= u/exit-manual (:exit r)) (pr-str [label args r]))
+                    (is (str/includes? (:err r) "--retry-item T1") (pr-str [label args r]))
+                    (is (seq (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))
+                        "locks must not be released on uncertain liveness"))))
+              (with-redefs [worker/run (fn [_ _] (ready))]
+                (let [r (command root "resume" id "--retry-item" "T1")]
+                  (is (zero? (:exit r)) (pr-str [label r]))
+                  (is (= "done" (:status (latest root))) label))))))))))
+
+(deftest post-worker-ticket-create-writes-log-verification
+  (when (fs/which "git")
+    (testing "confirmed and partial ticket-create entries advance work-digest and complete cleanly"
+      (tu/with-isolated-config
+        (git-init!)
+        (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                         :gates {:grantable [:commit :ticket-create]}}})
+              _ (add! root "first" "--resources" "repo")
+              ws (config/load-workspace root {} nil)]
+          (with-redefs [worker/run (fn [{:keys [by item]} _]
+                                     (let [it (files/get-item! ws item)]
+                                       ;; First confirmed create + second partial create (links failed after create).
+                                       (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref "PROJ-10"
+                                                                 :gate :ticket-create :basis :grant
+                                                                 :change {:op :create :title "secret title 1"}})
+                                       (cmd/add-related! ws item ["PROJ-10"] {:claim it})
+                                       (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref "PROJ-11"
+                                                                 :gate :ticket-create :basis :grant
+                                                                 :change {:op :create :title "secret title 2" :partial true}})
+                                       (cmd/add-related! ws item ["PROJ-11"] {:claim (files/get-item! ws item)}))
+                                     (ready))]
+            (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit,ticket-create")]
+              (is (zero? (:exit r)) r)
+              (let [done-it (files/get-item! ws "T1")]
+                (is (= :done (:state done-it)))
+                (is (= "PROJ-10, PROJ-11" (item/field (:doc done-it) "Related")))))))))
+
+    (testing "unconfirmed create, unconfirmed-links, missing link, unrelated edit, or corrupted writes.log fails with exit 4"
+      (doseq [[label grants worker-action expected]
+              [[:unconfirmed "commit,ticket-create"
+                (fn [ws by item]
+                  (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref nil
+                                            :gate :ticket-create :basis :grant
+                                            :change {:op :create :unconfirmed true}}))
+                "unconfirmed ticket create"]
+               [:unconfirmed-links "commit,ticket-create"
+                (fn [ws by item]
+                  (let [it (files/get-item! ws item)]
+                    (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref "PROJ-20"
+                                              :gate :ticket-create :basis :grant
+                                              :change {:op :create :unconfirmed-links [{:kind "relates" :ref "PROJ-1"}]}})
+                    (cmd/add-related! ws item ["PROJ-20"] {:claim it})))
+                "unconfirmed ticket create"]
+               [:missing-related-link "commit,ticket-create"
+                (fn [ws by item]
+                  (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref "PROJ-21"
+                                            :gate :ticket-create :basis :grant
+                                            :change {:op :create :title "t"}}))
+                "missing from Related:"]
+               [:unrelated-edit-with-create "commit,ticket-create"
+                (fn [ws by item]
+                  (let [it (files/get-item! ws item)]
+                    (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref "PROJ-22"
+                                              :gate :ticket-create :basis :grant
+                                              :change {:op :create :title "t"}})
+                    (cmd/add-related! ws item ["PROJ-22"] {:claim it})
+                    (spit (:path it) (str (slurp (:path it)) "\nSneaky body edit\n"))))
+                "beyond confirmed ticket-create links"]
+               [:edit-without-grant "commit"
+                (fn [ws _by item]
+                  (let [it (files/get-item! ws item)]
+                    (spit (:path it) (str (slurp (:path it)) "\nUnauthorized edit\n"))))
+                "without ticket-create grant"]
+               [:malformed-writes-log "commit,ticket-create"
+                (fn [ws _by _item]
+                  (spit (str (writes/audit-path ws)) "{not-json\n"))
+                "malformed JSON"]
+               [:truncated-writes-log "commit,ticket-create"
+                (fn [ws _by _item]
+                  (spit (str (writes/audit-path ws)) ""))
+                "truncated below saved offset"]]]
+        (tu/with-isolated-config
+          (git-init!)
+          (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                           :gates {:grantable [:commit :ticket-create]}}})
+                _ (add! root "first" "--resources" "repo")
+                ws (config/load-workspace root {} nil)]
+            ;; Seed writes.log for truncation test so pre-worker offset > 0.
+            (when (= :truncated-writes-log label)
+              (writes/append-audit! ws {:time (u/utc-str) :by "earlier" :item "T0" :gate :ticket-note
+                                        :change {:op :note}}))
+            (with-redefs [worker/run (fn [{:keys [by item]} _]
+                                       (worker-action ws by item)
+                                       (ready))]
+              (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" grants)]
+                (is (= u/exit-manual (:exit r)) (pr-str [label r]))
+                (is (str/includes? (:err r) expected) (pr-str [label r]))
+                (is (= :in-progress (:state (files/get-item! ws "T1"))) label)))))))))
+
+(deftest side-effect-retry-gating-class-2-and-class-3
+  (when (fs/which "git")
+    (testing "Class 2 (ticket-create) with flushed writes.log: plain resume refuses with metadata only, --retry-item passes metadata to prompt"
+      (tu/with-isolated-config
+        (git-init!)
+        (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                         :gates {:grantable [:commit :ticket-create :ticket-note]}}})
+              _ (add! root "first" "--resources" "repo")
+              ws (config/load-workspace root {} nil)
+              prompts (atom [])]
+          (with-redefs [worker/run (fn [{:keys [by item]} _]
+                                     (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref "PROJ-77"
+                                                               :gate :ticket-create :basis :grant
+                                                               :approval "SECRET_APPROVAL_TOKEN"
+                                                               :change {:op :create :title "SECRET_TICKET_TITLE"}})
+                                     (writes/append-audit! ws {:time (u/utc-str) :by by :item item :ref "PROJ-78"
+                                                               :gate :ticket-note :basis :grant
+                                                               :change {:op :note :first-line "SECRET_NOTE_BODY"
+                                                                        :unconfirmed true}})
+                                     "BLOCKED service unavailable")]
+            (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1"
+                                     "--grant" "commit,ticket-create,ticket-note")))))
+          (let [id (:id (latest root))]
+            ;; Plain resume refuses (exit 4) with structured metadata only, NEVER leaking secrets!
+            (with-redefs [worker/run (fn [& _] (is false "must not auto-retry Class 2"))]
+              (let [r (command root "resume" id)]
+                (is (= u/exit-manual (:exit r)) r)
+                (is (str/includes? (:err r) "- gate=ticket-create op=create ref=PROJ-77 status=confirmed"))
+                (is (str/includes? (:err r) "- gate=ticket-note op=note ref=PROJ-78 status=unconfirmed"))
+                (is (str/includes? (:err r) "--retry-item T1"))
+                (is (not (str/includes? (:err r) "SECRET_")))))
+            ;; --retry-item T1 succeeds and passes ONLY structured metadata into replacement worker prompt.
+            (with-redefs [worker/run (fn [_ prompt] (swap! prompts conj prompt) (ready))]
+              (let [r (command root "resume" id "--retry-item" "T1")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))
+                (is (= 1 (count @prompts)))
+                (let [p (first @prompts)]
+                  (is (str/includes? p "- gate=ticket-create op=create ref=PROJ-77 status=confirmed"))
+                  (is (str/includes? p "- gate=ticket-note op=note ref=PROJ-78 status=unconfirmed"))
+                  (is (str/includes? p "Reconcile live state on the server"))
+                  (is (not (str/includes? p "SECRET_"))))))))))
+
+    (testing "Class 2 with 0 flushed writes.log entries AND dirty worktree requires BOTH --retry-item and --recover-worktree"
+      (tu/with-isolated-config
+        (git-init!)
+        (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                         :gates {:grantable [:commit :ticket-create]}}})
+              _ (add! root "first" "--resources" "repo")
+              prompts (atom [])]
+          (with-redefs [worker/run (fn [_ _]
+                                     (write! "dirty.txt" "partial")
+                                     "BLOCKED service unavailable")]
+            (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1"
+                                     "--grant" "commit,ticket-create")))))
+          (let [id (:id (latest root))]
+            (with-redefs [worker/run (fn [& _] (is false "no worker until both flags given"))]
+              ;; Plain resume -> exit 4, warns 0 entries + crashed before flushing + both flags.
+              (let [r (command root "resume" id)]
+                (is (= u/exit-manual (:exit r)) r)
+                (is (str/includes? (:err r) "no audit entry was recorded in writes.log"))
+                (is (str/includes? (:err r) "ticket-create"))
+                (is (str/includes? (:err r) "before flushing writes.log"))
+                (is (str/includes? (:err r) "--retry-item T1 --recover-worktree T1")))
+              ;; Only --recover-worktree -> still exit 4 (needs --retry-item).
+              (let [r (command root "resume" id "--recover-worktree" "T1")]
+                (is (= u/exit-manual (:exit r)) r)
+                (is (str/includes? (:err r) "--retry-item T1")))
+              ;; Only --retry-item -> exit 1 (still needs --recover-worktree).
+              (let [r (command root "resume" id "--retry-item" "T1")]
+                (is (= u/exit-error (:exit r)) r)
+                (is (str/includes? (:err r) "--recover-worktree T1"))))
+            ;; Both --retry-item and --recover-worktree -> runs replacement worker with BOTH prompts!
+            (with-redefs [worker/run (fn [_ prompt]
+                                       (swap! prompts conj prompt)
+                                       (git "add" "dirty.txt")
+                                       (git "commit" "-qm" "finish dirty work")
+                                       (ready))]
+              (let [r (command root "resume" id "--retry-item" "T1" "--recover-worktree" "T1")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))
+                (let [p (first @prompts)]
+                  (is (str/includes? p "No audit entries were recorded in writes.log"))
+                  (is (str/includes? p "?? \"dirty.txt\"")))))))))
+
+    (testing "Class 3 (deploy and custom workspace gate): plain resume refuses (exit 4), --retry-item warns replacement worker"
+      (tu/with-isolated-config
+        (git-init!)
+        (let [root (tu/make-ws {:config {:resources {:static ["repo"]}
+                                         :gates {:approval [:commit :deploy {:id :custom-sync :desc "sync"}]
+                                                 :grantable [:commit :deploy :custom-sync]}}})
+              _ (add! root "first" "--resources" "repo")
+              prompts (atom [])]
+          (with-redefs [worker/run (fn [_ _] "BLOCKED service unavailable")]
+            (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1"
+                                     "--grant" "commit,deploy,custom-sync")))))
+          (let [id (:id (latest root))]
+            (with-redefs [worker/run (fn [& _] (is false "must not auto-retry Class 3"))]
+              (let [r (command root "resume" id)]
+                (is (= u/exit-manual (:exit r)) r)
+                (is (str/includes? (:err r) "custom-sync, deploy"))
+                (is (str/includes? (:err r) "--retry-item T1"))))
+            (with-redefs [worker/run (fn [_ prompt] (swap! prompts conj prompt) (ready))]
+              (let [r (command root "resume" id "--retry-item" "T1")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))
+                (is (str/includes? (first @prompts) "external grants (custom-sync, deploy)"))
+                (is (str/includes? (first @prompts) "Verify current external state before repeating"))))))))
+
+    (testing "Class 3 failure before :worker-started auto-retries cleanly (Class 1)"
+      (tu/with-isolated-config
+        (git-init!)
+        (let [root (tu/make-ws {:config {:resources {:static ["repo"]}}})
+              _ (add! root "first" "--resources" "repo")
+              calls (atom 0)]
+          (with-redefs [worker/run (fn [_ _] (swap! calls inc) (ready))]
+            ;; Inject dirty file BEFORE first worker starts so it fails in work! before :worker-started.
+            (write! "pre.txt" "x")
+            (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit,deploy"))))
+            ;; Fail after start? No, start failed before checkpointing; test failure during acquire/pre-worker!
+            (fs/delete (fs/path config/*cwd* "pre.txt")))
+          ;; Run with failing remote before :worker-started.
+          (let [remote (bare-origin!)]
+            (git "commit" "--allow-empty" "-qm" "ahead")
+            (git "push" "-q" "origin" "feature")
+            (with-redefs [worker/run (fn [_ _] (swap! calls inc) (ready))]
+              (is (zero? (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit,deploy")))))
+            ;; Verify pure derivation: :stage :acquired with :deploy auto-retries as :runnable!
+            (let [d (batch/derive-item-status
+                     {:run-id "r1"
+                      :item-facts {:id "T1" :mode :shared-branch :repo "/tmp/r" :branch "feature"
+                                   :grants #{:commit :deploy}
+                                   :execution {:stage :acquired :by "codex-1" :ready nil}
+                                   :publication {:stage :pending}
+                                   :completion {:stage :pending}}
+                      :items {"T1" {:id "T1" :completion {:stage :pending}}}
+                      :shared-branches {"/tmp/r" {:repo "/tmp/r" :branch "feature" :order ["T1"] :head "aaa"}}
+                      :live-item {:id "T1" :state :in-progress :claimed-by "codex-1"}
+                      :live-items {"T1" {:id "T1" :state :in-progress :claimed-by "codex-1"}}
+                      :unmet-waits []
+                      :git-state {:branch "feature" :head "aaa" :dirty? false :descends-cursor? true}
+                      :resume-opts {:recover-worktree #{} :retry-item #{} :skip-item #{}}})]
+              (is (= :runnable (:status d)))
+              (is (false? (:side-effect-retry? d))))
+            (is (some? remote))))))))

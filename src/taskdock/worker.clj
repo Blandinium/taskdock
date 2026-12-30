@@ -90,13 +90,67 @@
       result
       (catch Exception _ {:failure "could not save the session"}))))
 
+(def ^:private stripped-env-vars
+  "Parent environment variables stripped from every worker so a user's session or another
+  workspace pointer never leaks into the child process."
+  #{"TASKDOCK_BY" "TASKDOCK_ROOT" "TASKDOCK_WORKSPACE"})
+
+(def taskdock-write-gates
+  "Worker-exercisable Taskdock-mediated write gates that require TASKDOCK_BY in the worker env."
+  #{:mr-comment :ticket-create :ticket-note :ticket-update})
+
+(defn build-env
+  "Build an explicit child process :env map from base-env (defaulting to System/getenv).
+  Strips any inherited TASKDOCK_BY, TASKDOCK_ROOT and TASKDOCK_WORKSPACE (matching
+  case-insensitively on Windows), then sets:
+  1. Exactly one workspace pointer: TASKDOCK_WORKSPACE when :workspace-name is present,
+     else TASKDOCK_ROOT when :workspace is present.
+  2. TASKDOCK_BY only when :by is present and :grants includes at least one gate in
+     taskdock-write-gates."
+  ([batch] (build-env (System/getenv) batch))
+  ([base-env {:keys [workspace workspace-name by grants]}]
+   (let [win? (u/windows?)
+         strip? (if win?
+                  #(contains? stripped-env-vars (str/upper-case (str %)))
+                  #(contains? stripped-env-vars (str %)))
+         cleaned (into {} (remove (comp strip? key)) base-env)
+         expose-by? (and (seq by) (boolean (some taskdock-write-gates grants)))]
+     (cond-> cleaned
+       (seq workspace-name) (assoc "TASKDOCK_WORKSPACE" (str workspace-name))
+       (and (not (seq workspace-name)) (seq workspace)) (assoc "TASKDOCK_ROOT" (str workspace))
+       expose-by? (assoc "TASKDOCK_BY" (str by))))))
+
+(defn- record-start!
+  "Report the spawned child's process identity via :on-start before reading stdout/events.
+  Tolerates mock process maps whose :proc is nil or not a real Process."
+  [proc {:keys [on-start]}]
+  (when on-start
+    (when-let [pid (try (some-> ^Process (:proc proc) .pid)
+                        (catch Exception _ nil))]
+      (on-start {:pid pid
+                 :start (u/process-start pid)
+                 :host (u/hostname)
+                 :pid-ns (u/pid-namespace)}))))
+
+(defn- spawn!
+  "Start the worker CLI with a sanitized :env and record its process identity via :on-start
+  before reading stdout/events."
+  [opts batch args]
+  (let [proc (apply p/process (assoc opts :env (build-env batch)) args)]
+    (try
+      (record-start! proc batch)
+      (catch Exception _
+        (p/destroy-tree proc)
+        (failure! "could not record worker process")))
+    proc))
+
 (defn- codex [{:keys [repo reasoning] :as batch} prompt]
   (let [out (fs/create-temp-file)]
     (try
       (let [args (concat ["codex" "exec" "--approve-for-me"]
                          (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                          ["-o" (str out) "--json" "-"])
-            proc (apply p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} args)
+            proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} batch args)
             _ (try (codex-session! proc batch)
                    ;; Without a reader or a checkpoint the run cannot continue. Do not
                    ;; leave Codex running behind it.
@@ -191,9 +245,10 @@
 (defn- copilot [{:keys [repo] :as batch} prompt]
   ;; Piped stdin selects prompt mode and keeps the item off argv. The runner owns the push.
   ;; A deny rule wins over --allow-all, but it only matches the command: it is no sandbox.
-  (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
-                        "copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
-                        "--deny-tool=shell(git push)" "--trust-folder")
+  (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
+                     batch
+                     ["copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
+                      "--deny-tool=shell(git push)" "--trust-folder"])
         result (events proc copilot-event batch copilot-session-id uuid-pattern)]
     (final-answer! "copilot" proc
                    ;; Without a result event, an earlier error is the best explanation.
@@ -203,8 +258,9 @@
 (defn- opencode [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
   ;; both it and permission diagnostics on stderr may contain private data.
-  (let [proc (p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
-                        "opencode" "run" "--standalone" "--format" "json")]
+  (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
+                     batch
+                     ["opencode" "run" "--standalone" "--format" "json"])]
     (final-answer! "opencode" proc
                    (events proc opencode-event batch #(or (:sessionID %) (get-in % [:part :sessionID]))
                            #"ses_[A-Za-z0-9]{8,64}"))))
@@ -238,10 +294,11 @@
 (defn- claude [{:keys [repo reasoning] :as batch} prompt]
   ;; Without a permission host, `none` denies what auto mode does not allow, so the run
   ;; cannot hang on a question. stream-json needs --verbose. The prompt goes on stdin.
-  (let [proc (apply p/process {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
-                    (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
-                             "--permission-mode" "auto" "--permission-prompts" "none"]
-                            (when reasoning ["--effort" reasoning])))]
+  (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
+                     batch
+                     (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
+                              "--permission-mode" "auto" "--permission-prompts" "none"]
+                             (when reasoning ["--effort" reasoning])))]
     (final-answer! "claude" proc (events proc claude-event batch :session_id uuid-pattern))))
 
 (def ^:private antigravity-statuses
@@ -314,10 +371,11 @@
   ;; ("request-review") with and without auto mode, so init cannot tell when agy fell back to
   ;; default mode; only the stderr warning can.
   (let [input (str (json/generate-string {:event "user" :message {:content prompt}}) "\n")
-        proc (apply p/process {:dir repo :in input :shutdown p/destroy-tree}
-                    (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
-                             "--mode" "auto" "--disable-slash-commands"]
-                            (when reasoning ["--effort" reasoning])))
+        proc (spawn! {:dir repo :in input :shutdown p/destroy-tree}
+                     batch
+                     (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
+                              "--mode" "auto" "--disable-slash-commands"]
+                             (when reasoning ["--effort" reasoning])))
         auto-unavailable (antigravity-stderr! proc)
         result (events proc antigravity-event batch antigravity-session-id uuid-pattern)]
     ;; Wait for stderr to finish before accepting any answer: the warning can arrive or be read

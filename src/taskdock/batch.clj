@@ -489,10 +489,131 @@
       :else
       :manual-reconciliation)))
 
+;; ------------------------------------------------------------- gate classification & audit metadata
+
+(def runner-owned-gates
+  "Gates exercised exclusively by the batch runner, never written to Granted: on the item."
+  #{:push :open-mr})
+
+(def repo-only-gates
+  "Gates that apply only to repository items (:shared-branch or :own-branch) and are refused
+  on :no-repo items."
+  #{:commit :push :open-mr})
+
+(def class-2-gates
+  "Worker-exercisable Taskdock-mediated remote write gates (Section 7 Class 2)."
+  #{:mr-comment :ticket-create :ticket-note :ticket-update})
+
+(def unconditionally-refused-gates
+  "Gates refused unconditionally in agent run regardless of workspace :gates overrides."
+  #{:merge :add-item :move-item :approve-mr :force-push :break-lock :bypass-checks :secrets})
+
+(defn worker-grants
+  "The subset of an item's resolved grants that the worker itself may exercise.
+  Runner-owned gates (:push, :open-mr) are never written to Granted: on the item."
+  [grants]
+  (set/difference (set grants) runner-owned-gates))
+
+(defn class-2-worker-grants
+  "Taskdock-mediated remote write gates exercisable by the worker for this item."
+  [grants]
+  (set/intersection (worker-grants grants) class-2-gates))
+
+(defn class-3-worker-grants
+  "Unobservable external worker gates (everything beyond :commit and Class 2, including
+  all custom workspace gates)."
+  [grants]
+  (set/difference (worker-grants grants) (conj class-2-gates :commit)))
+
+(defn- audit-entry-status
+  "Classify one writes.log entry's status from structured flags only."
+  [entry]
+  (let [ch (:change entry)]
+    (cond
+      (or (:unconfirmed ch) (seq (:unconfirmed-links ch))) "unconfirmed"
+      (:partial ch) "partial"
+      :else "confirmed")))
+
+(defn audit-entry-metadata
+  "Extract strictly non-sensitive structured metadata from one writes.log entry.
+  Never includes free-form text, titles, notes, approvals or credentials."
+  [entry]
+  {:gate (or (:gate entry) "unknown")
+   :op (or (get-in entry [:change :op]) "unknown")
+   :ref (let [r (:ref entry)]
+          (if (and (string? r) (not (str/blank? r))) r "none"))
+   :status (audit-entry-status entry)})
+
+(defn format-audit-summary-lines
+  "Format structured Class 2 audit metadata entries (raw or already projected) as safe
+  one-line summaries."
+  [entries]
+  (mapv (fn [entry]
+          (let [{:keys [gate op ref status]} (if (contains? entry :status)
+                                               entry
+                                               (audit-entry-metadata entry))]
+            (str "- gate=" gate " op=" op " ref=" ref " status=" status)))
+        entries))
+
+(defn classify-worker-liveness
+  "Classify worker process liveness when :execution :stage is :worker-started and
+  :worker-exited? is false. Accepts optional env {:host :pid-ns :alive-fn} for pure tests.
+  Returns nil when the gate does not apply, else {:state :live :pid pid},
+  {:state :uncertain :reason string}, or {:state :dead}."
+  ([execution] (classify-worker-liveness execution nil))
+  ([execution env]
+   (when (and (= :worker-started (:stage execution))
+              (false? (:worker-exited? execution)))
+     (let [proc (:worker-proc execution)
+           cur-host (if (contains? env :host) (:host env) (u/hostname))
+           cur-pid-ns (if (contains? env :pid-ns) (:pid-ns env) (u/pid-namespace))
+           check-alive (or (:alive-fn env)
+                           (fn [pid start]
+                             (if (some? start)
+                               (u/process-alive? pid start)
+                               (u/pid-alive? pid))))]
+       (cond
+         (or (nil? proc) (nil? (:pid proc)))
+         {:state :uncertain :reason "worker process identity was not recorded"}
+
+         (not= cur-host (:host proc))
+         {:state :uncertain :reason (str "worker ran on another host (" (:host proc) ")")}
+
+         (not= cur-pid-ns (:pid-ns proc))
+         {:state :uncertain :reason "worker ran in another PID namespace"}
+
+         (check-alive (:pid proc) (:start proc))
+         {:state :live :pid (:pid proc)}
+
+         :else
+         {:state :dead})))))
+
+(defn- side-effect-failure-message
+  "Build the stderr/error message when plain resume refuses auto-retry of an interrupted
+  item with Class 2 and/or Class 3 worker grants."
+  [run-id id c2 c3 audit-entries dirty?]
+  (let [c2-str (str/join ", " (sort (map name c2)))
+        c3-str (str/join ", " (sort (map name c3)))
+        c2-part (when (seq c2)
+                  (if (seq audit-entries)
+                    (str "previous worker ran with remote-write grants (" c2-str ") and recorded writes in writes.log:\n"
+                         (str/join "\n" (format-audit-summary-lines audit-entries))
+                         "\nInspect the server before retrying.")
+                    (str "no audit entry was recorded in writes.log, but the previous worker ran with remote-write grants ("
+                         c2-str ") and may have crashed before flushing writes.log. Check the server before retrying.")))
+        c3-part (when (seq c3)
+                  (str "previous worker started with unobservable external grants (" c3-str
+                       "); verify external state before retrying."))
+        cmd (str "run taskdock agent resume " run-id " --retry-item " id
+                 (when dirty? (str " --recover-worktree " id)))]
+    (str (str/join "\n" (keep identity [c2-part c3-part]))
+         (when dirty? (str "\n" dirty "."))
+         "\nConfirm and " cmd)))
+
 (defn derive-item-status
   "Purely derive one item's scheduling status and recovery obligations from persistent
   checkpoint facts, shared-branch cursors, live item state, live unmet waits, git state,
-  and resume options.
+  audit state, and resume options.
 
   Returns {:status (:runnable | :running | :waiting | :failed | :finished)
            :reason keyword-or-nil
@@ -501,13 +622,16 @@
            :exit exit-code-or-nil
            :detail string-or-nil
            :warning string-or-nil
-           :recover? boolean}."
+           :recover? boolean
+           :side-effect-retry? boolean
+           :audit-entries [...]}"
   [{:keys [run-id item-facts items shared-branches live-item live-items unmet-waits now
-           git-state live-work-digest resume-opts active?]}]
+           git-state live-work-digest resume-opts active? liveness-env audit-state]}]
   (if active?
     {:status :running :reason nil :action nil :obligations [] :exit nil}
     (let [id (:id item-facts)
           mode (:mode item-facts)
+          grants (:grants item-facts)
           execution (:execution item-facts)
           completion (:completion item-facts)
           comp-stage (:stage completion)
@@ -521,8 +645,34 @@
           skip? (contains? (:skip-item resume-opts) id)
           cursor (when (= :shared-branch mode) (get shared-branches (:repo item-facts)))
           cursor-head-id (when cursor (shared-branch-head-id items cursor live-items))
-          behind-branch? (and (= :shared-branch mode) (some? cursor) (not= id cursor-head-id))]
+          behind-branch? (and (= :shared-branch mode) (some? cursor) (not= id cursor-head-id))
+          liveness (when (and (not (run-finished-stages comp-stage))
+                              (not= :completing comp-stage))
+                     (classify-worker-liveness execution liveness-env))
+          live-worker-fail (when (= :live (:state liveness))
+                             (fail-result :live-worker u/exit-error
+                                          {:type :live-worker
+                                           :pid (:pid liveness)
+                                           :message (str "worker process " (:pid liveness) " for " id
+                                                         " is still running; wait for it to finish or stop it before resuming")}))
+          uncertain-liveness-fail (when (and (= :uncertain (:state liveness))
+                                             (not retry?)
+                                             (not (and (= :blocked live-state) (not skip?))))
+                                    (fail-result :uncertain-liveness u/exit-manual
+                                                 {:type :uncertain-liveness
+                                                  :message (str "cannot verify whether previous worker for " id
+                                                                " exited (" (:reason liveness)
+                                                                "); confirm it has stopped, then run taskdock agent resume "
+                                                                run-id " --retry-item " id)}))]
       (cond
+        ;; Live worker refuses all replacement, recovery, and --skip-item / lock release (exit 1).
+        live-worker-fail
+        live-worker-fail
+
+        ;; Uncertain liveness refuses automatic replacement or lock release (exit 4) until --retry-item ID.
+        uncertain-liveness-fail
+        uncertain-liveness-fail
+
         ;; Missing item file in the workspace.
         (nil? live-item)
         (cond
@@ -617,74 +767,91 @@
 
         ;; Live item is :open or :in-progress.
         :else
-        (cond
-          ;; State drift: previously completed, skipped or runner-blocked item was reopened.
-          (shared-branch-finished-stages comp-stage)
+        (let [is-interrupted? (interrupted? item-facts)
+              c2 (class-2-worker-grants grants)
+              c3 (class-3-worker-grants grants)
+              has-side-effects? (and is-interrupted? (boolean (or (seq c2) (seq c3))))
+              audit-error (:error audit-state)
+              audit-entries (vec (:entries audit-state))
+              dirty? (boolean (:dirty? git-state))]
           (cond
+            ;; State drift: previously completed, skipped or runner-blocked item was reopened.
+            (shared-branch-finished-stages comp-stage)
+            (cond
+              skip?
+              {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
+
+              retry?
+              {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
+
+              :else
+              (fail-result :state-drift u/exit-manual
+                           {:type :state-drift
+                            :message (str id " was " (name comp-stage) " in this run but is now "
+                                          (name live-state) ". Restore its state, or pass --skip-item "
+                                          id " or --retry-item " id)}))
+
+            ;; Explicit skip before execution checks (head/clean check runs in execute-skip-item!).
             skip?
             {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
 
-            retry?
-            {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
+            ;; Claimed by another session.
+            (and (= :in-progress live-state) (not= (:by execution) (:claimed-by live-item)))
+            (fail-result :claimed-by-other u/exit-error
+                         {:type :claimed-by-other
+                          :message (str id " claimed elsewhere")})
 
-            :else
-            (fail-result :state-drift u/exit-manual
-                         {:type :state-drift
-                          :message (str id " was " (name comp-stage) " in this run but is now "
-                                        (name live-state) ". Restore its state, or pass --skip-item "
-                                        id " or --retry-item " id)}))
+            ;; Stale :ready digest mismatch: item changed after verification.
+            (and ready-ok? (not= (:work-digest ready) live-digest))
+            (if retry?
+              {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
+              (fail-result :stale-ready u/exit-manual
+                           {:type :stale-ready
+                            :message (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
+                                          run-id " --retry-item " id " (or --skip-item " id ")")}))
 
-          ;; Explicit skip before execution checks (head/clean check runs in execute-skip-item!).
-          skip?
-          {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
+            ;; Shared-branch cursor head gating.
+            behind-branch?
+            {:status :waiting :reason :waiting-branch :action nil :obligations [] :exit nil}
 
-          ;; Claimed by another session.
-          (and (= :in-progress live-state) (not= (:by execution) (:claimed-by live-item)))
-          (fail-result :claimed-by-other u/exit-error
-                       {:type :claimed-by-other
-                        :message (str id " claimed elsewhere")})
+            ;; Live dependency waits or future Not before.
+            (seq unmet-waits)
+            {:status :waiting :reason :waiting-on-dep :action nil :obligations [] :exit nil
+             :detail (str id " waits on " (str/join ", " (map :id unmet-waits)))}
 
-          ;; Stale :ready digest mismatch: item changed after verification.
-          (and ready-ok? (not= (:work-digest ready) live-digest))
-          (if retry?
-            {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
-            (fail-result :stale-ready u/exit-manual
-                         {:type :stale-ready
-                          :message (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
-                                        run-id " --retry-item " id " (or --skip-item " id ")")}))
+            (deps/deferred? live-item (or now (u/now)))
+            {:status :waiting :reason :waiting-external :action nil :obligations [] :exit nil
+             :detail (str id " is not ready: not before " (:not-before live-item))}
 
-          ;; Shared-branch cursor head gating.
-          behind-branch?
-          {:status :waiting :reason :waiting-branch :action nil :obligations [] :exit nil}
+            ;; Open questions under Needs from the user.
+            (:needs live-item)
+            (fail-result :needs-from-user u/exit-error
+                         {:type :needs-from-user
+                          :message (needs-message live-item)})
 
-          ;; Live dependency waits or future Not before.
-          (seq unmet-waits)
-          {:status :waiting :reason :waiting-on-dep :action nil :obligations [] :exit nil
-           :detail (str id " waits on " (str/join ", " (map :id unmet-waits)))}
+            ;; Git branch error.
+            (:error git-state)
+            (fail-result :git-state u/exit-error
+                         {:type :git-state
+                          :message (:error git-state)})
 
-          (deps/deferred? live-item (or now (u/now)))
-          {:status :waiting :reason :waiting-external :action nil :obligations [] :exit nil
-           :detail (str id " is not ready: not before " (:not-before live-item))}
+            ;; Unreadable writes.log on an interrupted Class 2 item.
+            (and has-side-effects? audit-error)
+            (fail-result :audit-log-error u/exit-manual
+                         {:type :audit-log-error
+                          :message (str "cannot inspect writes.log for " id ": " audit-error)})
 
-          ;; Open questions under Needs from the user.
-          (:needs live-item)
-          (fail-result :needs-from-user u/exit-error
-                       {:type :needs-from-user
-                        :message (needs-message live-item)})
+            ;; Class 2/3 side-effect retry gate: requires explicit --retry-item ID (and
+            ;; --recover-worktree ID too when dirty).
+            (and has-side-effects? (not retry?))
+            (fail-result :uncertain-side-effects u/exit-manual
+                         (cond-> {:type :uncertain-side-effects
+                                  :message (side-effect-failure-message run-id id c2 c3 audit-entries dirty?)}
+                           dirty? (assoc :dirty-paths (:dirty-paths git-state))))
 
-          ;; Git branch / dirty tree / HEAD obligations.
-          (:error git-state)
-          (fail-result :git-state u/exit-error
-                       {:type :git-state
-                        :message (:error git-state)})
-
-          (:dirty? git-state)
-          (let [is-interrupted? (interrupted? item-facts)]
-            (cond
-              (and is-interrupted? recover?)
-              {:status :runnable :reason nil :action :run-item :recover? true :obligations [] :exit nil}
-
-              is-interrupted?
+            ;; Dirty working tree check (still required even when --retry-item was passed).
+            (and dirty? (not (and is-interrupted? recover?)))
+            (if is-interrupted?
               (fail-result :dirty-worktree u/exit-error
                            {:type :dirty-worktree
                             :recoverable? true
@@ -692,8 +859,6 @@
                             :message (str dirty ". If all of them belong to " id
                                           ", run taskdock agent resume " run-id
                                           " --recover-worktree " id)})
-
-              :else
               (fail-result :dirty-worktree u/exit-error
                            {:type :dirty-worktree
                             :recoverable? false
@@ -701,22 +866,30 @@
                             :message (str dirty
                                           (when recover?
                                             (str ". No worker was interrupted on " id
-                                                 ", so there is nothing to recover")))})))
+                                                 ", so there is nothing to recover")))}))
 
-          (and (some? (:descends-cursor? git-state)) (not (:descends-cursor? git-state)))
-          (fail-result :git-state u/exit-error
-                       {:type :git-state
-                        :message "local HEAD changed since checkpoint"})
+            ;; HEAD ancestry / cursor consistency checks.
+            (and (some? (:descends-cursor? git-state)) (not (:descends-cursor? git-state)))
+            (fail-result :git-state u/exit-error
+                         {:type :git-state
+                          :message "local HEAD changed since checkpoint"})
 
-          (and (some? (:head git-state)) cursor
-               (not (has-prior-attempt? item-facts))
-               (not= (:head git-state) (:head cursor)))
-          (fail-result :git-state u/exit-error
-                       {:type :git-state
-                        :message "local HEAD changed since checkpoint"})
+            (and (some? (:head git-state)) cursor
+                 (not (has-prior-attempt? item-facts))
+                 (not= (:head git-state) (:head cursor)))
+            (fail-result :git-state u/exit-error
+                         {:type :git-state
+                          :message "local HEAD changed since checkpoint"})
 
-          :else
-          {:status :runnable :reason nil :action :run-item :recover? false :obligations [] :exit nil})))))
+            :else
+            {:status :runnable
+             :reason nil
+             :action :run-item
+             :recover? (boolean (and dirty? is-interrupted? recover?))
+             :side-effect-retry? has-side-effects?
+             :audit-entries (when has-side-effects? audit-entries)
+             :obligations []
+             :exit nil}))))))
 
 (defn derive-terminal-status
   "Derive the terminal run status and exit code once no active workers and no runnable items
@@ -773,12 +946,103 @@
                 (conj earlier id))) #{} selected)
     selected))
 
-(defn- check-gates! [ws grant-set]
-  (let [{:keys [approval forbidden grantable]} (gates/effective (get-in ws [:config :gates]))]
-    (doseq [g grant-set]
-      (check! (and ((set grantable) g) (some #(= g (:id %)) approval)
-                   (not-any? #(= g (:id %)) forbidden))
+(defn- parse-grant-value!
+  "Parse one GATES value (comma/space list or `none`) into {:none? bool :gates #{...}}."
+  [raw]
+  (let [gs (gates/parse-gates raw)]
+    (check! (seq gs) "empty --grant value; give gate names or none")
+    (let [none? (= [:none] gs)]
+      (check! (or none? (not (some #{:none} gs))) "none cannot be combined with other gates")
+      {:none? none? :gates (if none? #{} (set gs))})))
+
+(defn resolve-grants!
+  "Parse repeatable --grant SPEC flags (bare GATES run-wide default and IDS=GATES per-item
+  overrides) and return a map of {item-id #{gate-keywords...}} covering every id in order."
+  [ws order raw-specs]
+  (check! (seq raw-specs) "missing required --grant")
+  (let [order-set (set order)
+        {:keys [has-default? default-gates per-item]}
+        (reduce (fn [{:keys [has-default? default-none? default-gates per-item] :as acc} spec]
+                  (if (str/includes? (str spec) "=")
+                    (let [[raw-ids raw-gates] (str/split (str spec) #"=" 2)
+                          _ (check! (not (str/blank? raw-ids)) (str "bad --grant override: " spec))
+                          ids (cmd/id-list ws (u/split-lists raw-ids))
+                          _ (check! (seq ids) (str "bad --grant override: " spec))
+                          unknown (sort (remove order-set ids))
+                          _ (check! (empty? unknown)
+                                    (str "--grant names item not in batch: " (str/join ", " unknown)))
+                          {:keys [gates]} (parse-grant-value! raw-gates)
+                          updated-per-item
+                          (reduce (fn [m id]
+                                    (when (and (contains? m id) (not= (get m id) gates))
+                                      (u/fail! u/exit-error (str "conflicting --grant overrides for " id)))
+                                    (assoc m id gates))
+                                  per-item ids)]
+                      (assoc acc :per-item updated-per-item))
+                    (let [{:keys [none? gates]} (parse-grant-value! spec)]
+                      (when has-default?
+                        (when (or (and default-none? (not none?))
+                                  (and (not default-none?) none?))
+                          (u/fail! u/exit-error "cannot combine --grant none with other gates")))
+                      (assoc acc
+                             :has-default? true
+                             :default-none? (if has-default? (and default-none? none?) none?)
+                             :default-gates (set/union default-gates gates)))))
+                {:has-default? false :default-none? false :default-gates #{} :per-item {}}
+                raw-specs)]
+    (into {}
+          (map (fn [id]
+                 (cond
+                   (contains? per-item id) [id (get per-item id)]
+                   has-default? [id default-gates]
+                   :else (u/fail! u/exit-error (str "no --grant specified for " id)))))
+          order)))
+
+(defn check-gates!
+  "Verify every gate in grant-set is allowed in agent run and permitted by live workspace
+  :gates (:approval, :grantable, and never :forbidden)."
+  [ws grant-set]
+  (let [{:keys [approval forbidden grantable]} (gates/effective (get-in ws [:config :gates]))
+        approval-ids (set (map :id approval))
+        forbidden-ids (set (map :id forbidden))
+        grantable-ids (set grantable)]
+    (doseq [g (sort grant-set)]
+      (check! (not (unconditionally-refused-gates g))
+              (str "not allowed in agent run: " (name g)))
+      (check! (not (forbidden-ids g))
+              (str "forbidden gate: " (name g)))
+      (check! (and (grantable-ids g) (approval-ids g))
               (str "not grantable: " (name g))))))
+
+(defn check-item-grants!
+  "Verify an item's resolved grant set against live workspace gates and execution mode
+  compatibility (no silent gate dropping)."
+  [ws {:keys [id mode grants]} no-mr?]
+  (check-gates! ws grants)
+  (if (= :no-repo mode)
+    (when-let [bad (seq (sort (set/intersection grants repo-only-gates)))]
+      (u/fail! u/exit-error
+               (str id ": repo-only gate(s) not allowed in no-repo mode: "
+                    (str/join ", " (map name bad)))))
+    (do
+      (check! (contains? grants :commit) (str id ": repo items require commit in --grant"))
+      (when (contains? grants :open-mr)
+        (check! (= :own-branch mode) (str id ": open-mr requires --branch-per-item"))
+        (check! (contains? grants :push) (str id ": open-mr requires push in --grant"))
+        (check! (not no-mr?) "cannot combine --no-mr with open-mr in --grant")))))
+
+(defn check-shared-branch-push-policy!
+  "Ensure every item sharing a :shared-branch cursor agrees on whether :push is granted.
+  Returns a map of {checkout-id push?}."
+  [items shared-branches]
+  (into {}
+        (map (fn [[checkout-id {:keys [branch order]}]]
+               (let [push-flags (set (map #(contains? (:grants (get items %)) :push) order))]
+                 (check! (<= (count push-flags) 1)
+                         (str "mixed push grants on shared branch " branch
+                              ": all items on a shared branch must either grant push or omit it"))
+                 [checkout-id (boolean (first push-flags))])))
+        shared-branches))
 
 (defn- matching-repo-name
   "The configured repo resource name in config/repo-dirs whose canonical path equals
@@ -805,6 +1069,7 @@
    :execution {:stage :pending
                :by nil
                :worker-proc nil
+               :worker-exited? nil
                :writes-log-offset nil
                :base-sha nil
                :before-sha nil
@@ -818,40 +1083,44 @@
 (defn- plan [{:keys [opts] :as ctx}]
   (let [ws (cmd/ws! ctx)
         agent (cmd/arg! ctx 0 "AGENT")
-        raw-grants (set (u/split-lists (:grant opts)))
         effort (:reasoning opts)
+        no-mr? (boolean (:no-mr opts))
         raw-repo (git (str (or config/*cwd* (fs/cwd))) "rev-parse" "--show-toplevel")
         repo (str (fs/canonicalize raw-repo))
-        branch (cmd/opt! ctx :branch)
-        push? (contains? raw-grants "push")
-        grant-set (if push? #{:commit :push} #{:commit})]
+        branch (cmd/opt! ctx :branch)]
     (worker/validate! {:agent agent :reasoning effort})
-    (check! (or (= raw-grants #{"commit"}) (= raw-grants #{"commit" "push"}))
-            "use --grant commit or --grant commit,push")
-    (check-gates! ws grant-set)
     (check! (= branch (git repo "branch" "--show-current")) (str "expected checked-out branch " branch))
     (let [order (select-items ctx)
+          resolved-grants (resolve-grants! ws order (:grant opts))
           checkout-name (matching-repo-name ws repo)
           items (into {}
                       (map (fn [id]
-                             (let [it (files/get-item! ws id)]
-                               [id (initial-item-facts ws it {:repo repo
-                                                              :branch branch
-                                                              :grants grant-set
-                                                              :checkout-name checkout-name})])))
+                             (let [it (files/get-item! ws id)
+                                   facts (initial-item-facts ws it {:repo repo
+                                                                    :branch branch
+                                                                    :grants (get resolved-grants id)
+                                                                    :checkout-name checkout-name})]
+                               (check-item-grants! ws facts no-mr?)
+                               [id facts])))
                       order)
-          shared-branches {repo {:repo repo
-                                 :branch branch
-                                 :push? push?
-                                 :order order
-                                 :head nil
-                                 :upstream nil}}]
+          raw-branches {repo {:repo repo
+                              :branch branch
+                              :push? false
+                              :order order
+                              :head nil
+                              :upstream nil}}
+          push-by-branch (check-shared-branch-push-policy! items raw-branches)
+          shared-branches (into {}
+                                (map (fn [[k cursor]]
+                                       [k (assoc cursor :push? (get push-by-branch k false))]))
+                                raw-branches)]
       {:workspace (str (:root ws))
        :agent agent
        :reasoning effort
        :strategy :shared-branch
        :parallel 1
        :mr false
+       :no-mr no-mr?
        :order order
        :items items
        :shared-branches shared-branches})))
@@ -1189,29 +1458,100 @@
          (str/join (for [[status path] (take limit found)] (str status " " (pr-str path) "\n")))
          (when (pos? more) (str "and " more " more, see git status --untracked-files=all\n")))))
 
-(defn- prompt [{:keys [workspace]} {:keys [repo branch]} {:keys [by]} cursor-head it current-head found]
-  (str "Handle only " (:id it) " as " by ". Read " (fs/path workspace "AGENTS.md")
-       " and RULES.md if present, plus the repository instructions.\n"
-       "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
-       "The runner owns the claim, locks, grants, push and completion. Do not change Taskdock state or push. "
-       "Only local scoped commits are authorized for you. No other remote writes. "
-       "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
-       ;; The clean-tree check does not see these files, so a stray `git add -A` would commit and
-       ;; push the item's state without any warning.
-       "Stage the files you commit by name, never with git add -A, git add . or git commit -a. "
-       "Leave Taskdock's own files out of your commits, even if git status lists them: "
-       (str/join ", " (map pr-str (own-paths {:repo repo :workspace workspace}))) ". "
-       "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
-       "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
-       "Use [tests=not-run] instead if you skipped the tests. If any test failed reply BLOCKED tests failed. "
-       "If blocked reply BLOCKED <reason>. Choose one exact reason: "
-       (str/join ", " blockers) ". Never include credentials.\n"
-       (when (and cursor-head (not= cursor-head current-head))
-         (str "Review every commit and diff in " cursor-head ".." current-head " against this item. "
-              "Reply BLOCKED if any change is unrelated or you cannot verify it. "
-              "Complete only missing work. If already complete, test and report READY at the existing HEAD.\n"))
-       (when (seq found) (recovery-prompt (:id it) found))
-       (item/render (:doc it))))
+(defn- side-effect-retry-prompt
+  "Build the non-sensitive Class 2 audit summary and/or Class 3 external-gate warning for a
+  replacement worker started via --retry-item ID."
+  [{:keys [grants]} {:keys [side-effect-retry? audit-entries]}]
+  (when side-effect-retry?
+    (let [c2 (class-2-worker-grants grants)
+          c3 (class-3-worker-grants grants)
+          c2-str (str/join ", " (sort (map name c2)))
+          c3-str (str/join ", " (sort (map name c3)))
+          c2-text (when (seq c2)
+                    (if (seq audit-entries)
+                      (str "An earlier worker on this item stopped after running with remote-write grants ("
+                           c2-str "). Audited writes recorded in writes.log (metadata only):\n"
+                           (str/join "\n" (format-audit-summary-lines audit-entries))
+                           "\nReconcile live state on the server before taking any further remote write actions "
+                           "so you do not duplicate writes.\n")
+                      (str "An earlier worker on this item stopped after running with remote-write grants ("
+                           c2-str "). No audit entries were recorded in writes.log, but the worker may have "
+                           "crashed before flushing the log. Check live state on the server before repeating "
+                           "any remote write actions.\n")))
+          c3-text (when (seq c3)
+                    (str "An earlier worker on this item stopped after starting with external grants ("
+                         c3-str "). Verify current external state before repeating any non-idempotent action.\n"))]
+      (str c2-text c3-text))))
+
+(defn- worker-grants-prompt
+  "Describe only this item's worker-authorized gates and enforce runner-owned boundaries."
+  [{:keys [id mode grants]}]
+  (let [wgrants (worker-grants grants)
+        c2 (class-2-worker-grants grants)
+        c3 (class-3-worker-grants grants)
+        extra (disj wgrants :commit)
+        c2-str (str/join ", " (sort (map name c2)))
+        c3-str (str/join ", " (sort (map name c3)))]
+    (if (= :no-repo mode)
+      (str (if (seq wgrants)
+             (str "Authorized worker gates for this item: "
+                  (str/join ", " (sort (map name wgrants))) ". ")
+             "No write gates are authorized for you on this item. ")
+           (when (seq c2)
+             (str "For Taskdock-mediated writes (" c2-str "), always pass --item " id ". "))
+           (when (seq c3)
+             (str "Authorized external gates: " c3-str ". "))
+           "The runner owns Taskdock item lifecycle (claim, grant, done, block, release). "
+           "Do not change Taskdock item state. ")
+      (str "The runner owns the claim, locks, grants, push, open-mr and Taskdock item lifecycle "
+           "(claim, grant, done, block, release). Do not push, open or edit MRs, or change Taskdock item state. "
+           (if (seq extra)
+             (str "Authorized worker gates for this item: local commit, "
+                  (str/join ", " (sort (map name extra))) ". ")
+             "Only local scoped commits are authorized for you. No other remote writes. ")
+           (when (seq c2)
+             (str "For Taskdock-mediated writes (" c2-str "), always pass --item " id ". "))
+           (when (seq c3)
+             (str "Authorized external gates: " c3-str ". "))))))
+
+(defn- prompt
+  [{:keys [workspace]} {:keys [mode repo branch] :as item-facts} {:keys [by]}
+   cursor-head it current-head found retry-ctx]
+  (let [id (:id it)]
+    (str "Handle only " id " as " by ". Read " (fs/path workspace "AGENTS.md")
+         " and RULES.md if present"
+         (when (not= :no-repo mode) ", plus the repository instructions")
+         ".\n"
+         (if (= :no-repo mode)
+           (str "The user chose unattended repo-free execution. No questions. "
+                (worker-grants-prompt item-facts)
+                "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
+                "On success reply on one line READY [tests=passed] <summary and verification> "
+                "(or READY <summary>, or [tests=not-run] if you skipped tests). "
+                "If any test failed reply BLOCKED tests failed. "
+                "If blocked reply BLOCKED <reason>. Choose one exact reason: "
+                (str/join ", " blockers) ". Never include credentials.\n")
+           (str "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
+                (worker-grants-prompt item-facts)
+                "Do not include taskdock item IDs in commit messages or MR text. "
+                "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
+                ;; The clean-tree check does not see these files, so a stray `git add -A` would commit and
+                ;; push the item's state without any warning.
+                "Stage the files you commit by name, never with git add -A, git add . or git commit -a. "
+                "Leave Taskdock's own files out of your commits, even if git status lists them: "
+                (str/join ", " (map pr-str (own-paths {:repo repo :workspace workspace}))) ". "
+                "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
+                "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
+                "Use [tests=not-run] instead if you skipped the tests. If any test failed reply BLOCKED tests failed. "
+                "If blocked reply BLOCKED <reason>. Choose one exact reason: "
+                (str/join ", " blockers) ". Never include credentials.\n"))
+         (when (and cursor-head (not= cursor-head current-head))
+           (str "Review every commit and diff in " cursor-head ".." current-head " against this item. "
+                "Reply BLOCKED if any change is unrelated or you cannot verify it. "
+                "Complete only missing work. If already complete, test and report READY at the existing HEAD.\n"))
+         (side-effect-retry-prompt item-facts retry-ctx)
+         (when (seq found) (recovery-prompt id found))
+         (item/render (:doc it)))))
 
 (defn- check-result! [ready it]
   (check! (= (:work-digest ready) (work-digest it))
@@ -1224,7 +1564,7 @@
                    (lock/item-locks (:locks-dir ws) (:name ws) id))]
     (check! (and (= :in-progress (:state it)) (= by (:claimed-by it))) (str "lost claim on " id))
     (check! (every? held (or (seq locks) (cmd/effective-locks! ws it))) (str "lost resource lock for " id))
-    (check! (= grants (writes/item-grants it)) (str "unexpected grants on " id))
+    (check! (= (worker-grants grants) (writes/item-grants it)) (str "unexpected grants on " id))
     it))
 
 (defn- release-item-session!
@@ -1237,7 +1577,7 @@
 
 (defn- acquire! [{:keys [ws] :as ctx} run item-facts owner]
   (let [id (:id item-facts)
-        grants (:grants item-facts)
+        wgrants (worker-grants (:grants item-facts))
         it (files/get-item! ws id)
         ;; Check before waiting for locks, including on an already claimed retry.
         _ (check-ready! it)
@@ -1257,7 +1597,7 @@
                  :in-progress (do (check! (= owner (:claimed-by it)) (str id " claimed elsewhere"))
                                   (cmd/start c))
                  (u/fail! u/exit-conflict (str id " is " (name (:state it)))))
-        grants-str (str/join "," (sort (map name grants)))]
+        grants-str (if (seq wgrants) (str/join "," (sort (map name wgrants))) "none")]
     (when (:exit result) (u/fail! (:exit result) (:text result)))
     (when (u/no-value? (:granted (files/get-item! ws id)))
       (cmd/grant (assoc c :args [id grants-str] :opts {:note (str "agent run --grant " grants-str)})))
@@ -1265,6 +1605,84 @@
       ;; The item may have changed during a long wait.
       (check-ready! claimed)
       claimed)))
+
+(defn- ticket-create-entry? [by id entry]
+  (and (= by (:by entry))
+       (= id (:item entry))
+       (= "ticket-create" (:gate entry))
+       (= "create" (get-in entry [:change :op]))))
+
+(defn verify-post-worker-item!
+  "Verify that any change to the item file during worker/run is accounted for exclusively by
+  confirmed worker-authorized `ticket create` entries in writes.log since log-offset.
+  Returns the accepted work-digest for :execution :ready, or fails with exit 4."
+  [ws {:keys [id grants execution]} pre-it log-offset]
+  (let [by (:by execution)
+        wgrants (worker-grants grants)
+        current (files/get-item! ws id)
+        pre-digest (work-digest pre-it)
+        cur-digest (work-digest current)
+        entries (try
+                  (writes/read-audit-since ws (or log-offset 0))
+                  (catch clojure.lang.ExceptionInfo e
+                    (u/fail! u/exit-manual (ex-message e)
+                             {::safe-reason "writes.log verification failed"})))
+        creates (filterv #(ticket-create-entry? by id %) entries)
+        unconfirmed (filterv #(or (get-in % [:change :unconfirmed])
+                                  (seq (get-in % [:change :unconfirmed-links])))
+                             creates)
+        confirmed-refs (vec (keep (fn [e]
+                                    (let [r (:ref e)]
+                                      (when (and (string? r) (not (str/blank? r)))
+                                        r)))
+                                  creates))]
+    (when (seq unconfirmed)
+      (u/fail! u/exit-manual
+               (str id ": unconfirmed ticket create or link recorded in writes.log; "
+                    "inspect the tracker and item before resuming")
+               {::safe-reason "unconfirmed ticket create in writes.log"}))
+    (if (= cur-digest pre-digest)
+      (do
+        ;; Confirm zero confirmed ticket-create entries are unexpectedly missing from Related:.
+        (when (seq confirmed-refs)
+          (let [expected-doc (reduce (fn [doc ref] (:doc (cmd/add-related doc [ref])))
+                                     (:doc current) confirmed-refs)]
+            (when (not= cur-digest (work-digest {:doc expected-doc}))
+              (u/fail! u/exit-manual
+                       (str id ": confirmed ticket create in writes.log ("
+                            (str/join ", " confirmed-refs)
+                            ") is missing from Related:; inspect before resuming")
+                       {::safe-reason "ticket create missing from Related:"}))))
+        cur-digest)
+      (do
+        (when-not (contains? wgrants :ticket-create)
+          (u/fail! u/exit-manual
+                   (str id " changed during worker run without ticket-create grant; "
+                        "inspect the item before resuming")
+                   {::safe-reason "item changed during worker run"}))
+        (when (empty? confirmed-refs)
+          (u/fail! u/exit-manual
+                   (str id " changed during worker run without a confirmed ticket-create entry in writes.log; "
+                        "inspect the item before resuming")
+                   {::safe-reason "item changed without confirmed ticket-create"}))
+        (let [expected-doc (reduce (fn [doc ref] (:doc (cmd/add-related doc [ref])))
+                                   (:doc pre-it) confirmed-refs)]
+          (if (= (work-digest {:doc expected-doc}) cur-digest)
+            cur-digest
+            (u/fail! u/exit-manual
+                     (str id " changed during worker run beyond confirmed ticket-create links ("
+                          (str/join ", " confirmed-refs)
+                          "); inspect the item before resuming")
+                     {::safe-reason "item changed beyond ticket-create links"})))))))
+
+(defn- registered-workspace-name
+  "Return the registered workspace name if ws's canonical root is in user-config's registry,
+  else nil."
+  [ctx ws]
+  (let [root (str (fs/normalize (fs/absolutize (:root ws))))]
+    (some (fn [[n p]]
+            (when (= root (str (fs/normalize (fs/absolutize p)))) n))
+          (config/registry (:user-config ctx)))))
 
 (defn- stop-worker! [reason recovery]
   (u/fail! u/exit-error reason {::failure (str reason ". " recovery)}))
@@ -1281,12 +1699,15 @@
         (warn-paths! "not in the worker's commits" missing)
         (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
 
-(defn- worker-result [worker-ctx target prompt before found]
-  (let [answer (try (worker/run worker-ctx prompt)
-                    (catch Exception e
-                      (stop-worker! (str "worker process failed: "
-                                         (or (::worker/failure (ex-data e)) "worker crashed or could not start"))
-                                    "Check the worker CLI and its access")))
+(defn- worker-result [worker-ctx target prompt before found on-exit!]
+  (let [answer (try
+                 (worker/run worker-ctx prompt)
+                 (catch Exception e
+                   (stop-worker! (str "worker process failed: "
+                                      (or (::worker/failure (ex-data e)) "worker crashed or could not start"))
+                                 "Check the worker CLI and its access"))
+                 (finally
+                   (on-exit!)))
         [_ sha summary] (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer ""))
         tests (test-outcome summary)]
     (when-let [[_ reason] (re-matches #"BLOCKED (.+)" (or answer ""))]
@@ -1337,10 +1758,10 @@
   (locking save-lock
     (save! (apply swap! run-atom f args))))
 
-(defn- work! [run-atom save-lock id it recover?]
+(defn- work! [{:keys [ws] :as ctx} run-atom save-lock id it recover? retry-ctx]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [repo branch]} item-facts
+        {:keys [repo branch grants]} item-facts
         cursor (get-in run [:shared-branches repo])
         target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
         before (branch-head target)
@@ -1357,33 +1778,51 @@
                            (get-in item-facts [:execution :ready :sha]))
           _ (check! (or (= (:upstream cursor) current) (= current before prior-pushed))
                     "remote branch changed since checkpoint")
+          log-offset (writes/audit-offset ws)
           updated (swap-save! run-atom save-lock
                               (fn [r]
                                 (-> r
                                     (assoc-in [:items id :execution :stage] :worker-started)
+                                    (assoc-in [:items id :execution :worker-exited?] false)
+                                    (assoc-in [:items id :execution :worker-proc] nil)
+                                    (assoc-in [:items id :execution :writes-log-offset] log-offset)
                                     (assoc-in [:items id :execution :before-sha] before)
                                     (assoc-in [:items id :execution :ready] nil)
                                     (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})
                                     (assoc-in [:shared-branches repo :upstream] current))))
           updated-item (get-in updated [:items id])
-          record! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
+          record-session! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
+          record-start! #(swap-save! run-atom save-lock
+                                     assoc-in [:items id :execution :worker-proc] %)
+          record-exit! #(swap-save! run-atom save-lock
+                                    (fn [r]
+                                      (-> r
+                                          (assoc-in [:items id :execution :worker-proc] nil)
+                                          (assoc-in [:items id :execution :worker-exited?] true))))
           worker-ctx {:id (:id updated)
                       :agent (:agent updated)
                       :reasoning (:reasoning updated)
+                      :workspace (:workspace updated)
+                      :workspace-name (registered-workspace-name ctx ws)
+                      :grants grants
                       :repo repo
                       :branch branch
                       :by (get-in updated-item [:execution :by])
                       :item id
-                      :on-session record!}
-          p (prompt updated updated-item (:execution updated-item) (:head cursor) it before found)
-          result (worker-result worker-ctx target p before found)]
+                      :on-start record-start!
+                      :on-session record-session!}
+          p (prompt updated updated-item (:execution updated-item) (:head cursor) it before found retry-ctx)
+          result (worker-result worker-ctx target p before found record-exit!)
+          verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
+      (check-owner! ws updated-item)
       ;; On retry we can distinguish an interrupted push from an unfinished worker.
       (swap-save! run-atom save-lock
                   (fn [r]
                     (-> r
                         (update-item-attempt id (select-keys result [:sha :verification]))
                         (assoc-in [:items id :execution :stage] :verified)
-                        (assoc-in [:items id :execution :ready] (assoc result :work-digest (work-digest it)))))))))
+                        (assoc-in [:items id :execution :ready]
+                                  (assoc result :work-digest verified-digest))))))))
 
 (defn- publish! [run-atom save-lock id]
   (let [run @run-atom
@@ -1651,7 +2090,7 @@
 
 (defn- execute-run-item!
   "Acquire claim/locks, run worker (or reuse verified result), publish, and complete one item."
-  [{:keys [ws] :as ctx} run-atom save-lock id recover?]
+  [{:keys [ws] :as ctx} run-atom save-lock id recover? retry-ctx]
   (let [run @run-atom
         item-facts (get-in run [:items id])
         {:keys [repo branch execution]} item-facts
@@ -1681,7 +2120,7 @@
             (swap-save! run-atom save-lock update-item-attempt id
                         {:sha (get-in after-acq [:execution :ready :sha])
                          :verification "reused verified result"})
-            (work! run-atom save-lock id claimed recover?))
+            (work! ctx run-atom save-lock id claimed recover? retry-ctx))
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])
         {:keys [sha]} ready
@@ -1734,17 +2173,32 @@
     {:recover-worktree recover :retry-item retry :skip-item skip}))
 
 (defn- next-step
-  "The command that continues a failed run. Plain resume refuses a dirty checkout, so say
-  what to do with the changes first."
+  "The command that continues a failed run. Plain resume refuses a dirty checkout or
+  interrupted Class 2/3 grants, so say what to do first."
   [run id]
   (let [item-facts (get-in run [:items id])
-        resume-cmd (str "run taskdock agent resume " (:id run))]
-    ;; This runs while another failure is reported, so a Git error must not replace it.
-    (if (and (interrupted? item-facts)
-             (try (seq (changes {:repo (:repo item-facts) :workspace (:workspace run)}))
-                  (catch Exception _ nil)))
+        resume-cmd (str "run taskdock agent resume " (:id run))
+        has-side-effects? (and (interrupted? item-facts)
+                               (boolean (or (seq (class-2-worker-grants (:grants item-facts)))
+                                            (seq (class-3-worker-grants (:grants item-facts))))))
+        ;; This runs while another failure is reported, so a Git error must not replace it.
+        dirty? (and (interrupted? item-facts)
+                    (boolean (try (seq (changes {:repo (:repo item-facts) :workspace (:workspace run)}))
+                                  (catch Exception _ nil))))]
+    (cond
+      (and dirty? has-side-effects?)
+      (str "The checkout has uncommitted changes and the worker ran with external grants. "
+           "Inspect changes and external state, then " resume-cmd
+           " --retry-item " id " --recover-worktree " id)
+
+      dirty?
       (str "The checkout has uncommitted changes. Move out what does not belong to " id
            ", then " resume-cmd " --recover-worktree " id)
+
+      has-side-effects?
+      (str "Inspect external state, then " resume-cmd " --retry-item " id)
+
+      :else
       (str "Then " resume-cmd))))
 
 (defn- safe-failure-reason
@@ -1752,14 +2206,19 @@
   [e item-facts]
   (let [msg (or (ex-message e) "")]
     (or (::failure (ex-data e))
+        (::safe-reason (ex-data e))
         (when (str/starts-with? msg "git push failed in ") "git push failed")
         (when (str/starts-with? msg dirty) dirty)
         (if (get-in item-facts [:execution :ready]) "completion failed" "item setup failed"))))
 
 (defn- safe-obligation-reason
   "A checkpoint-safe reason for a derived failure obligation."
-  [{:keys [type message]}]
+  [{:keys [type pid message]}]
   (case type
+    :live-worker (str "worker process " pid " still running")
+    :uncertain-liveness "uncertain worker liveness"
+    :uncertain-side-effects "uncertain external side effects"
+    :audit-log-error "audit log unreadable"
     :dirty-worktree dirty
     :state-drift "state drift"
     :stale-ready "item changed since verification"
@@ -1768,8 +2227,25 @@
     :manual-reconciliation "manual reconciliation required"
     (or message "item failed")))
 
+(defn- probe-audit-state
+  "Read structured Class 2 audit metadata from writes.log since the item's recorded
+  :writes-log-offset for entries matching this item's :by and :id."
+  [ws {:keys [id grants execution] :as item-facts}]
+  (when (and (interrupted? item-facts)
+             (seq (class-2-worker-grants grants)))
+    (let [offset (:writes-log-offset execution)
+          by (:by execution)]
+      (if (nil? offset)
+        {:entries []}
+        (try
+          (let [entries (writes/read-audit-since ws offset)
+                matching (filter #(and (= by (:by %)) (= id (:item %))) entries)]
+            {:entries (mapv audit-entry-metadata matching)})
+          (catch Exception e
+            {:error (or (ex-message e) "could not read writes.log")}))))))
+
 (defn- derive-all
-  "Derive scheduling status for every item in the run from live workspace and git state."
+  "Derive scheduling status for every item in the run from live workspace, audit log, and git state."
   [ctx ws run resume-opts]
   (let [all-live (files/load-all ws)
         lookup (cmd/lookup ctx ws all-live)
@@ -1794,6 +2270,7 @@
                     live-item (local id)
                     unmet (when live-item (deps/unmet-waits live-item lookup))
                     git-state (git-for item-facts live-item)
+                    audit-state (probe-audit-state ws item-facts)
                     d (derive-item-status {:run-id (:id run)
                                            :item-facts item-facts
                                            :items (:items run)
@@ -1803,6 +2280,7 @@
                                            :unmet-waits unmet
                                            :now now
                                            :git-state git-state
+                                           :audit-state audit-state
                                            :resume-opts resume-opts})]
                 (assoc acc id (assoc d :live-item live-item))))
             {} (:order run))))
@@ -1837,7 +2315,8 @@
           _ (check! (not (get-in ctx [:opts :q])) "agent execution requires network access")
           _ (worker/validate! loaded)
           _ (doseq [it (vals (:items loaded))]
-              (check-gates! ws (:grants it)))
+              (check-item-grants! ws it (:no-mr loaded)))
+          _ (check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
           initial-resume-opts (parse-resume-opts! ws loaded (:opts ctx))
           _ (fsx/delete! (path id ".stop"))
           save-lock (Object.)
@@ -1866,7 +2345,7 @@
                                                     (not (shared-branch-paused? (:items run) cursor derived))))))
                                        (:order run))))]
           (if next-id
-            (let [{:keys [action recover? live-item]} (get derived next-id)
+            (let [{:keys [action recover? side-effect-retry? audit-entries live-item]} (get derived next-id)
                   ;; Consume one-shot flags for this item so they never leak to later items.
                   next-opts (case action
                               :retry-item (update resume-opts :retry-item disj next-id)
@@ -1882,7 +2361,9 @@
                           :reconcile-blocked-finished (execute-reconcile-blocked-finished! ctx run-atom save-lock next-id live-item)
                           :finish-verified-closed (execute-finish-verified-closed! ctx run-atom save-lock next-id live-item)
                           :finish-completing (execute-finish-completing! ctx run-atom save-lock next-id live-item)
-                          :run-item (execute-run-item! ctx run-atom save-lock next-id recover?))
+                          :run-item (execute-run-item! ctx run-atom save-lock next-id recover?
+                                                       {:side-effect-retry? side-effect-retry?
+                                                        :audit-entries audit-entries}))
                         nil
                         (catch Exception e
                           (let [saved @run-atom
