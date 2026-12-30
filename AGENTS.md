@@ -49,7 +49,14 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `store.files` | the item store: states, atomic moves, new ids, rewrites |
 | `lock` | locks, all or nothing, waiting (with the fair queue) |
 | `repos` | repo resources: the snapshot of untracked files when a repo lock is taken, the reminder about changes when it is freed |
-| `batch` | `agent run draft` and `agent run`, dependency scheduling, parallel workers, checkouts and worktrees, publication, completion and checkpoints for runs, reports, stop and resume |
+| `batch` | CLI entrypoints for `agent run draft`, `agent run`, `agent runs`, `agent report`, `agent stop`, `agent resume` |
+| `batch.policy` | checkpoint schema, `:done-at` policy, gate classification, worker liveness, pure status and recovery derivation (pure) |
+| `batch.git` | Git, checkout, worktree, branch, remote-URL normalization, push, and repo state probing |
+| `batch.store` | checkpoint persistence, scratch dirs, run history, `agent runs`, `agent report`, `agent stop` |
+| `batch.plan` | item selection, grants, checkouts, effective locks, branch-per-item naming, MR config validation, `agent run draft` |
+| `batch.exec` | worker prompts, worker launch and post-worker verification, Git push, crash-safe MR publication, item completion |
+| `batch.reconcile` | resume flags, `writes.log` audit probing, skip/external/manual-closure/MR/`:completing` crash reconciliation |
+| `batch.scheduler` | lock-decoupled `--parallel N` DAG scheduler, FIFO waiting, failure isolation, terminal run finalization |
 | `worker` | the noninteractive Codex, Claude Code, GitHub Copilot, OpenCode and Antigravity CLIs that `batch` starts; returns the final answer |
 | `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
 | `session` | session files in the user state folder, keep-place queue times |

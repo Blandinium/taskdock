@@ -35,8 +35,15 @@
   (let [s (str/lower-case (str/trim (str s)))]
     (some (fn [[k v]] (when (= v s) k)) state-names)))
 
-(defn state-dir [ws state] (fs/path (:root ws) (state-names state)))
-(defn ids-dir [ws] (fs/path (:root ws) "ids"))
+(defn state-dir
+  "Path to the workspace directory for item state (e.g. open, in-progress, done)."
+  [ws state]
+  (fs/path (:root ws) (state-names state)))
+
+(defn ids-dir
+  "Path to the workspace ids/ folder holding permanent ID markers and item write locks."
+  [ws]
+  (fs/path (:root ws) "ids"))
 
 ;; The id a file name gives: `T26.md` -> `T26`.
 (defn- file-id [p] (str/replace (str (fs/file-name p)) #"\.md$" ""))

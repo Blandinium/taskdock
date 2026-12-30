@@ -37,6 +37,11 @@
    {:id :bypass-checks :desc "skip hooks, CI, formatters or tests (`--no-verify`, skip flags) to get past a failure"}
    {:id :secrets :desc "print, copy, commit or send credentials"}])
 
+(def taskdock-write-gates
+  "Taskdock-mediated remote write gates exercisable by a worker via CLI commands that audit
+  their writes in writes.log."
+  #{:mr-comment :ticket-create :ticket-note :ticket-update})
+
 (defn- normalize
   "A config gate list: keywords keep a built-in gate, maps add one. nil = the defaults."
   [entries defaults]

@@ -7,6 +7,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [taskdock.fsx :as fsx]
+            [taskdock.gates :as gates]
             [taskdock.util :as u])
   (:import [java.io InputStreamReader]
            [java.nio.charset StandardCharsets]
@@ -31,7 +32,9 @@
       (u/fail! u/exit-error (str "--reasoning is not supported for " agent)))
     (u/fail! u/exit-error "agent run supports codex, claude, copilot, opencode and antigravity")))
 
-(defn- failure! [message]
+(defn- failure!
+  "Fail with a runner-generated message safe to record in checkpoint history."
+  [message]
   ;; Only runner-generated messages may cross the process boundary into run state.
   (u/fail! u/exit-error message {::failure message}))
 
@@ -98,7 +101,7 @@
 
 (def taskdock-write-gates
   "Worker-exercisable Taskdock-mediated write gates that require TASKDOCK_BY in the worker env."
-  #{:mr-comment :ticket-create :ticket-note :ticket-update})
+  gates/taskdock-write-gates)
 
 (defn build-env
   "Build an explicit child process :env map from base-env (defaulting to System/getenv).
@@ -160,7 +163,9 @@
         (failure! "could not record worker process")))
     proc))
 
-(defn- codex [{:keys [repo reasoning no-repo?] :as batch} prompt]
+(defn- codex
+  "Run one noninteractive Codex CLI worker and return its trimmed final answer."
+  [{:keys [repo reasoning no-repo?] :as batch} prompt]
   (let [out (fs/create-temp-file)]
     (try
       (let [args (concat ["codex" "exec" "--approve-for-me"]
@@ -186,7 +191,9 @@
     "provider.no-route" "provider.quota" "provider.rate-limit" "provider.timeout"
     "provider.transport" "provider.unknown" "provider.unsupported-operation"})
 
-(defn- opencode-event [step {:keys [type part error]}]
+(defn- opencode-event
+  "Reduce one OpenCode JSON event into the running answer/failure state."
+  [step {:keys [type part error]}]
   ;; A tool step can quote READY in its text or output. Only a final assistant
   ;; step that stopped normally can confirm the result.
   ;; Drain stdout after an error so the CLI can exit with its own status.
@@ -231,7 +238,9 @@
                     (when (and text (:text message)) (str (:text message) text))
                     text)})))
 
-(defn- copilot-event [state {:keys [type data agentId exitCode]}]
+(defn- copilot-event
+  "Reduce one Copilot JSON event into the running answer/failure state."
+  [state {:keys [type data agentId exitCode]}]
   ;; Even silent text includes commentary before tool calls. Keep only the main
   ;; agent's last response and wait for the CLI's result before accepting it.
   (cond
@@ -250,7 +259,9 @@
                  {:failure (if (:error? state) "session error" "unsuccessful result")})
       state)))
 
-(defn- copilot-session-id [{:keys [type agentId data sessionId]}]
+(defn- copilot-session-id
+  "Extract the main Copilot session ID from a session.start or result event."
+  [{:keys [type agentId data sessionId]}]
   ;; Only the main session belongs in the report. The CLI repeats its ID on
   ;; the final result, where it is a top-level field.
   (when-not agentId
@@ -259,7 +270,9 @@
       "result" sessionId
       nil)))
 
-(defn- copilot [{:keys [repo] :as batch} prompt]
+(defn- copilot
+  "Run one noninteractive GitHub Copilot CLI worker and return its trimmed final answer."
+  [{:keys [repo] :as batch} prompt]
   ;; Piped stdin selects prompt mode and keeps the item off argv. The runner owns the push.
   ;; A deny rule wins over --allow-all, but it only matches the command: it is no sandbox.
   (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
@@ -272,7 +285,9 @@
                    (cond-> result
                      (and (:error? result) (not (:failure result))) (assoc :failure "session error")))))
 
-(defn- opencode [{:keys [repo] :as batch} prompt]
+(defn- opencode
+  "Run one noninteractive OpenCode CLI worker and return its trimmed final answer."
+  [{:keys [repo] :as batch} prompt]
   ;; Keep the prompt off argv. Stream the events: tool output can be large and
   ;; both it and permission diagnostics on stderr may contain private data.
   (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
@@ -282,7 +297,9 @@
                    (events proc opencode-event batch #(or (:sessionID %) (get-in % [:part :sessionID]))
                            #"ses_[A-Za-z0-9]{8,64}"))))
 
-(defn- claude-event [state {:keys [type subtype is_error api_error_status result permissionMode]}]
+(defn- claude-event
+  "Reduce one Claude Code stream-json event, enforcing auto permission mode."
+  [state {:keys [type subtype is_error api_error_status result permissionMode]}]
   (cond
     ;; When auto mode is unavailable, Claude goes on in manual mode, which honors broad
     ;; permission rules that auto mode ignores. The first init can still say auto, with the
@@ -308,7 +325,9 @@
 
     :else state))
 
-(defn- claude [{:keys [repo reasoning] :as batch} prompt]
+(defn- claude
+  "Run one noninteractive Claude Code CLI worker and return its trimmed final answer."
+  [{:keys [repo reasoning] :as batch} prompt]
   ;; Without a permission host, `none` denies what auto mode does not allow, so the run
   ;; cannot hang on a question. stream-json needs --verbose. The prompt goes on stdin.
   (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
@@ -339,7 +358,9 @@
     "checkpoint" state
     (dissoc state :response)))
 
-(defn- antigravity-event [state {:keys [event step_update result]}]
+(defn- antigravity-event
+  "Reduce one Antigravity stream-json event into the running answer/failure state."
+  [state {:keys [event step_update result]}]
   ;; result.response concatenates every agent_response step in the turn, including commentary
   ;; before tool calls. Keep only the last completed agent_response after any tool step and
   ;; wait for a SUCCESS result before accepting it.
@@ -357,7 +378,9 @@
                              "unsuccessful result")})
       state)))
 
-(defn- antigravity-session-id [{:keys [event conversation_id step_update result]}]
+(defn- antigravity-session-id
+  "Extract the Antigravity conversation ID from an init, step_update or result event."
+  [{:keys [event conversation_id step_update result]}]
   (case event
     "init" conversation_id
     "step_update" (:conversation_id step_update)
@@ -382,7 +405,9 @@
         (catch Exception _ nil))
       @unavailable?)))
 
-(defn- antigravity [{:keys [repo reasoning] :as batch} prompt]
+(defn- antigravity
+  "Run one noninteractive Antigravity CLI worker and return its trimmed final answer."
+  [{:keys [repo reasoning] :as batch} prompt]
   ;; Stream-JSON input keeps the prompt off argv; closing stdin ends the session after one turn.
   ;; Read stderr alongside stdout: agy's init event reports the same permission_mode
   ;; ("request-review") with and without auto mode, so init cannot tell when agy fell back to

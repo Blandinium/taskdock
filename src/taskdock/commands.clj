@@ -110,7 +110,10 @@
                     [(str/trim n) (str/trim v)]))
                 (:where opts))})
 
-(defn versions-cfg [ws] (get-in ws [:config :versions]))
+(defn versions-cfg
+  "Return the workspace's :versions configuration map."
+  [ws]
+  (get-in ws [:config :versions]))
 
 (defn- locks-dir [ws] (:locks-dir ws))
 
@@ -118,7 +121,10 @@
 ;; Extra fields are a workspace's own item fields (team, area, ...). The config may define them
 ;; under :fields with allowed :values, a :default, or :required; undefined ones are allowed too.
 
-(defn field-defs [ws] (get-in ws [:config :fields]))
+(defn field-defs
+  "Return the workspace's configured custom item field definitions."
+  [ws]
+  (get-in ws [:config :fields]))
 
 (defn field-def
   "The config definition of field n (case-insensitive), or nil."
@@ -168,8 +174,10 @@
     (when-not (some #(= (str/lower-case %) (str/lower-case (str/trim v))) allowed)
       (u/fail! u/exit-error (str n " must be one of: " (str/join ", " allowed))))))
 
-;; The name as the config spells it, so `--field team=x` writes `Team:` when the config says Team.
-(defn canonical-field-name [ws n] (or (:name (field-def ws n)) (str/trim n)))
+(defn canonical-field-name
+  "Return the field name as spelled in the workspace config, or trimmed n when undefined."
+  [ws n]
+  (or (:name (field-def ws n)) (str/trim n)))
 
 ;; ------------------------------------------------------------- add
 

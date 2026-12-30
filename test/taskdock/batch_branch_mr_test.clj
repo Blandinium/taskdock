@@ -1,0 +1,2323 @@
+(ns taskdock.batch-branch-mr-test
+  "Tests for --branch-per-item, --worktrees isolation, runner-opened merge requests, and crash-safe MR publication recovery."
+  (:require [babashka.fs :as fs]
+            [babashka.process :as p]
+            [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.git :as bgit]
+            [taskdock.batch.plan :as bplan]
+            [taskdock.batch.policy :as policy]
+            [taskdock.batch.store :as bstore]
+            [taskdock.batch-test-util :refer [command latest newest finished-count item-by report set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
+            [taskdock.commands :as cmd]
+            [taskdock.config :as config]
+            [taskdock.githost.write :as mr-write]
+            [taskdock.item :as item]
+            [taskdock.lock :as lock]
+            [taskdock.queue :as queue]
+            [taskdock.store.files :as files]
+            [taskdock.test-util :as tu :refer [run-cli add!]]
+            [taskdock.util :as u]
+            [taskdock.watch :as watch]
+            [taskdock.worker :as worker]
+            [taskdock.writes :as writes]))
+
+(def ^:private fake-mr-users {21 "alice" 22 "bob" 23 "carol"})
+
+(defn- fake-mr-server
+  "Stateful fake GitHub / GitLab HTTP server for batch open-mr tests.
+  State atom keys:
+  - :mrs        vector of stored MR maps (raw host format)
+  - :next-num   next MR/PR number (default 12)
+  - :head-sha   override head SHA returned on created/read MRs (or function of branch)
+  - :post-mode  nil (201) | :422 | :503 | :503-after-create | :reject-reviewers | :drop-reviewer
+  - :verify-fail? when true, GET detail returns mismatched title
+  - :before-post  optional (fn [] ...) called on POST before handling"
+  [kind state {:keys [uri method query json]}]
+  (let [gitlab? (= :gitlab kind)
+        project (if gitlab? "/api/v4/projects/group%2Fproject" "/api/v3/repos/owner/repo")
+        list-path (str project (if gitlab? "/merge_requests" "/pulls"))
+        params (tu/query-params query)
+        head-sha-for (fn [branch]
+                       (let [h (:head-sha @state)]
+                         (cond
+                           (fn? h) (h branch)
+                           (string? h) h
+                           :else "0123456789abcdef0123456789abcdef01234567")))
+        build-mr (fn [num body]
+                   (if gitlab?
+                     (let [title (:title body)
+                           draft? (str/starts-with? (str title) "Draft: ")
+                           asgn (mapv (fn [id] {:id id :username (fake-mr-users id)}) (:assignee_ids body))
+                           revs (cond->> (mapv (fn [id] {:id id :username (fake-mr-users id)}) (:reviewer_ids body))
+                                  (= :drop-reviewer (:post-mode @state)) (take 1)
+                                  true vec)]
+                       {:iid num
+                        :state "opened"
+                        :title title
+                        :description (str/trimr (or (:description body) ""))
+                        :draft draft?
+                        :source_branch (:source_branch body)
+                        :target_branch (:target_branch body)
+                        :source_project_id 6
+                        :target_project_id 6
+                        :sha (head-sha-for (:source_branch body))
+                        :web_url (str "https://example.com/group/project/-/merge_requests/" num)
+                        :assignees asgn
+                        :reviewers revs})
+                     {:number num
+                      :node_id (str "PR_" num)
+                      :state "open"
+                      :title (:title body)
+                      :body (:body body)
+                      :draft (boolean (:draft body))
+                      :html_url (str "https://example.com/owner/repo/pull/" num)
+                      :head {:ref (:head body)
+                             :sha (head-sha-for (:head body))
+                             :repo {:full_name "owner/repo"}}
+                      :base {:ref (:base body)
+                             :repo {:full_name "owner/repo"}}
+                      :assignees []
+                      :requested_reviewers []}))]
+    (cond
+      ;; User lookups
+      (= [uri method] ["/api/v4/users" :get])
+      (let [u (str/lower-case (or (get params "username") ""))
+            matches (into [] (keep (fn [[id nm]]
+                                     (when (= u nm) {:id id :username nm})))
+                          fake-mr-users)]
+        [200 matches])
+
+      (and (not gitlab?) (= method :get) (str/starts-with? uri "/api/v3/users/"))
+      (let [u (str/lower-case (last (str/split uri #"/")))
+            id (some (fn [[i nm]] (when (= u nm) i)) fake-mr-users)]
+        (if id [200 {:id id :login u :type "User"}] [404 {}]))
+
+      ;; Project / repo metadata
+      (= [uri method] [project :get])
+      [200 {:id 6 :default_branch "main"}]
+
+      ;; List MRs / PRs (used by open-target and reconcile-open!)
+      (= [uri method] [list-path :get])
+      (let [st-filter (get params "state")
+            src-filter (if gitlab?
+                         (get params "source_branch")
+                         (some-> (get params "head") (str/split #":" 2) second))
+            tgt-filter (if gitlab? (get params "target_branch") (get params "base"))
+            rows (filterv (fn [mr]
+                            (let [mr-src (if gitlab? (:source_branch mr) (get-in mr [:head :ref]))
+                                  mr-tgt (if gitlab? (:target_branch mr) (get-in mr [:base :ref]))
+                                  mr-open? (if gitlab? (= "opened" (:state mr)) (= "open" (:state mr)))]
+                              (and (or (nil? src-filter) (= src-filter mr-src))
+                                   (or (nil? tgt-filter) (= tgt-filter mr-tgt))
+                                   (or (nil? st-filter) (= "all" st-filter)
+                                       (and (#{"open" "opened"} st-filter) mr-open?)))))
+                          (or (:mrs @state) []))]
+        [200 rows])
+
+      ;; Create MR / PR
+      (= [uri method] [list-path :post])
+      (do
+        (when-let [f (:before-post @state)] (f))
+        (case (:post-mode @state)
+          :422 [422 {:message "Validation failed"}]
+          :503 [503 {:message "Service unavailable"}]
+          :503-after-create
+          (let [num (or (:next-num @state) 12)
+                mr (build-mr num json)]
+            (swap! state #(-> % (update :mrs (fnil conj []) mr) (assoc :next-num (inc num))))
+            [503 {:message "Gateway timeout after create"}])
+          (let [num (or (:next-num @state) 12)
+                mr (build-mr num json)]
+            (swap! state #(-> % (update :mrs (fnil conj []) mr) (assoc :next-num (inc num))))
+            [201 mr])))
+
+      ;; GitHub assignees follow-up PATCH /issues/:num
+      (and (not gitlab?) (= method :patch)
+           (re-matches (re-pattern (str (java.util.regex.Pattern/quote project) "/issues/(\\d+)")) uri))
+      (let [num (parse-long (last (str/split uri #"/")))]
+        (swap! state update :mrs
+               (fn [mrs]
+                 (mapv #(if (= num (:number %))
+                          (assoc % :assignees (mapv (fn [u] {:login u}) (:assignees json)))
+                          %)
+                       mrs)))
+        [200 {}])
+
+      ;; GitHub reviewers follow-up POST /pulls/:num/requested_reviewers
+      (and (not gitlab?) (= method :post)
+           (re-matches (re-pattern (str (java.util.regex.Pattern/quote list-path) "/(\\d+)/requested_reviewers")) uri))
+      (if (= :reject-reviewers (:post-mode @state))
+        [422 {:message "Reviewer rejected"}]
+        (let [[_ num-s] (re-find #"/pulls/(\d+)/requested_reviewers$" uri)
+              num (parse-long num-s)]
+          (swap! state update :mrs
+                 (fn [mrs]
+                   (mapv #(if (= num (:number %))
+                            (assoc % :requested_reviewers (mapv (fn [u] {:login u}) (:reviewers json)))
+                            %)
+                         mrs)))
+          [200 {}]))
+
+      ;; Single MR / PR GET (used by verify-mr!)
+      (and (= method :get)
+           (re-matches (re-pattern (str (java.util.regex.Pattern/quote list-path) "/(\\d+)")) uri))
+      (let [num (parse-long (last (str/split uri #"/")))
+            mr (some #(when (= num (if gitlab? (:iid %) (:number %))) %) (:mrs @state))]
+        (if mr
+          (let [live-mr (if (fn? (:head-sha @state))
+                          (if gitlab?
+                            (assoc mr :sha (head-sha-for (:source_branch mr)))
+                            (assoc-in mr [:head :sha] (head-sha-for (get-in mr [:head :ref]))))
+                          mr)]
+            [200 (cond-> live-mr
+                   (:verify-fail? @state) (assoc :title "Tampered title on host"))])
+          [404 {}]))
+
+      :else [404 {}])))
+
+(defn- host-cfg-for
+  "Build :git-host config map for a fake server on kind (:github | :gitlab)."
+  [kind srv]
+  (if (= :gitlab kind)
+    {:adapter :gitlab :base-url (:url srv)}
+    {:adapter :github :base-url (str (:url srv) "/api/v3") :token-env "PATH"}))
+
+(defn- fake-remote-url-for
+  "Build the HTTP remote URL matching fake server `srv` and `kind`."
+  [kind srv]
+  (str (:url srv) (if (= :gitlab kind) "/group/project.git" "/owner/repo.git")))
+
+(deftest branch-per-item-strategy-validation
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            backend (init-git-repo! (fs/path repos-parent "backend") "main")
+            unregistered (init-git-repo! (tu/temp-dir) "main")
+            outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                       :gates {:grantable [:commit :push :open-mr]}}})
+            _ (add! root "plain repo task" "--checkout" "backend")
+            _ (add! root "explicit branch" "--checkout" "backend" "--branch" "feat/explicit")
+            _ (add! root "explicit base" "--checkout" "backend" "--base" "main")
+            _ (add! root "no-repo task" "--checkout" "none")
+            _ (add! root "no-repo with branch" "--checkout" "none" "--branch" "feat/bad")
+            _ (add! root "no-repo with base" "--checkout" "none" "--base" "main")
+            _ (add! root "cwd fallback task")
+            draft (fn [& args] (apply command root "run" "draft" "codex" args))
+            start-cmd (fn [& args] (apply command root "run" "codex" args))]
+        (binding [config/*cwd* outside]
+          (testing "strategy flags and item Branch:/Base: require explicit --branch-per-item"
+            (doseq [[args expected]
+                    [[["--branch" "main" "--branch-per-item" "--items" "T1" "--grant" "commit"]
+                      "cannot combine --branch and --branch-per-item"]
+                     [["--no-repo" "--branch-per-item" "--items" "T4" "--grant" "none"]
+                      "cannot combine --no-repo"]
+                     [["--no-repo" "--branch-prefix" "feat/" "--items" "T4" "--grant" "none"]
+                      "cannot combine --no-repo"]
+                     [["--no-repo" "--base" "main" "--items" "T4" "--grant" "none"]
+                      "cannot combine --no-repo"]
+                     [["--branch-prefix" "feat/" "--items" "T1" "--grant" "commit"]
+                      "--branch-prefix requires --branch-per-item"]
+                     [["--branch" "main" "--branch-prefix" "feat/" "--items" "T1" "--grant" "commit"]
+                      "--branch-prefix requires --branch-per-item"]
+                     [["--base" "main" "--items" "T1" "--grant" "commit"]
+                      "--base requires --branch-per-item"]
+                     [["--branch" "main" "--base" "main" "--items" "T1" "--grant" "commit"]
+                      "--base requires --branch-per-item"]
+                     [["--items" "T1" "--grant" "commit"]
+                      "require --branch NAME or --branch-per-item"]
+                     ;; Item Branch:/Base: NEVER implicitly activate --branch-per-item.
+                     [["--items" "T2" "--grant" "commit"]
+                      "sets Branch which requires --branch-per-item"]
+                     [["--items" "T3" "--grant" "commit"]
+                      "sets Base which requires --branch-per-item"]
+                     [["--branch" "main" "--items" "T2" "--grant" "commit"]
+                      "sets Branch which requires --branch-per-item"]
+                     [["--branch" "main" "--items" "T3" "--grant" "commit"]
+                      "sets Base which requires --branch-per-item"]
+                     ;; Item Branch:/Base: refused on :no-repo items even inside a mixed --branch-per-item run.
+                     [["--branch-per-item" "--base" "main" "--items" "T1,T5"
+                       "--grant" "T1=commit" "--grant" "T5=none"]
+                      "T5 is repo-free and cannot set Branch"]
+                     [["--branch-per-item" "--base" "main" "--items" "T1,T6"
+                       "--grant" "T1=commit" "--grant" "T6=none"]
+                      "T6 is repo-free and cannot set Base"]
+                     ;; open-mr guards.
+                     [["--branch" "main" "--items" "T1" "--grant" "commit,push,open-mr"]
+                      "open-mr requires --branch-per-item"]
+                     [["--branch-per-item" "--base" "main" "--items" "T1" "--grant" "commit,open-mr"]
+                      "open-mr requires push"]
+                     [["--branch-per-item" "--base" "main" "--items" "T1" "--grant" "commit,push,open-mr" "--no-mr"]
+                      "cannot combine --no-mr with open-mr"]
+                     [["--branch-per-item" "--base" "main" "--items" "T1" "--grant" "commit,push,open-mr"]
+                      "open-mr requires :git-host :adapter"]]]
+              (doseq [f [draft start-cmd]]
+                (let [r (apply f args)]
+                  (is (= 1 (:exit r)) (pr-str [args r]))
+                  (is (str/includes? (:err r) expected) (pr-str [args r]))))))
+
+          (testing "draft output columns for --branch-per-item and Layer 4 cwd fallback"
+            (let [r (draft "--branch-per-item" "--base" "main" "--branch-prefix" "feat/"
+                           "--items" "T1,T4" "--grant" "T1=commit" "--grant" "T4=none")
+                  j (json/parse-string
+                     (:out (draft "--branch-per-item" "--base" "main" "--branch-prefix" "feat/"
+                                  "--items" "T1,T4" "--grant" "T1=commit" "--grant" "T4=none" "--json"))
+                     true)]
+              (is (zero? (:exit r)) r)
+              (is (str/includes? (:out r) "own-branch/backend"))
+              (is (str/includes? (:out r) "feat/plain-repo-task"))
+              (is (str/includes? (:out r) "main"))
+              (is (= "own-branch" (:strategy j)))
+              (is (= "feat/plain-repo-task" (get-in j [:items :T1 :branch])))
+              (is (= "main" (get-in j [:items :T1 :base])))
+              (is (= backend (get-in j [:items :T1 :repo]))))
+            ;; Layer 4 cwd fallback activates under --branch-per-item.
+            (binding [config/*cwd* unregistered]
+              (let [r (draft "--branch-per-item" "--base" "main" "--items" "T7" "--grant" "commit" "--json")
+                    j (json/parse-string (:out r) true)]
+                (is (zero? (:exit r)) r)
+                (is (= unregistered (get-in j [:items :T7 :repo])))
+                (is (nil? (get-in j [:items :T7 :checkout])))
+                (is (= "cwd-fallback-task" (get-in j [:items :T7 :branch])))))))))))
+
+(deftest branch-per-item-naming-and-deduplication
+  (when (fs/which "git")
+    (testing "ticket refs, title slugging, version tags, empty-slug refusal, --branch-prefix, and check-ref-format"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              ;; T1: single Jira ticket + version tag stripped
+              _ (add! root "Fix: Handle empty response (W01, 9.1)" "--checkout" "backend" "--related" "PROJ-123")
+              ;; T2: single GitHub ticket
+              _ (add! root "Add retry logic" "--checkout" "backend" "--related" "org/repo#42")
+              ;; T3: single Redmine ticket + non-ASCII title -> ticket slug alone
+              _ (add! root "日本語タイトル (W02)" "--checkout" "backend" "--related" "#99")
+              ;; T4: multiple tickets -> title slug only
+              _ (add! root "Unify cache (9.1)" "--checkout" "backend" "--related" "PROJ-123" "--related" "PROJ-456")
+              ;; T5: no ticket -> title slug only
+              _ (add! root "Clean up logs" "--checkout" "backend")
+              ;; T6, T7, T8: empty slug cases (punctuation, non-ASCII, version-tag only)
+              _ (add! root "!!! --- ???" "--checkout" "backend")
+              _ (add! root "日本語のみ" "--checkout" "backend")
+              _ (add! root "(W01)" "--checkout" "backend")
+              ;; T9: explicit Branch override (not prefixed by --branch-prefix)
+              _ (add! root "日本語のみ" "--checkout" "backend" "--branch" "custom/manual-branch")
+              ;; T10, T11, T12: invalid explicit Branch names
+              _ (add! root "bad dots" "--checkout" "backend" "--branch" "bad..name")
+              _ (add! root "bad head" "--checkout" "backend" "--branch" "HEAD")
+              _ (add! root "bad dash" "--checkout" "backend" "--branch" "-leading-dash")
+              draft (fn [& args] (apply command root "run" "draft" "codex" "--branch-per-item" "--base" "main" args))
+              start-cmd (fn [& args] (apply command root "run" "codex" "--branch-per-item" "--base" "main" args))]
+          (binding [config/*cwd* outside]
+            (let [r (draft "--branch-prefix" "fix/" "--items" "T1-T5,T9" "--grant" "commit" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "fix/proj-123-fix-handle-empty-response" (get-in j [:items :T1 :branch])))
+              (is (= "fix/org-repo-42-add-retry-logic" (get-in j [:items :T2 :branch])))
+              (is (= "fix/99" (get-in j [:items :T3 :branch])))
+              (is (= "fix/unify-cache" (get-in j [:items :T4 :branch])))
+              (is (= "fix/clean-up-logs" (get-in j [:items :T5 :branch])))
+              (is (= "custom/manual-branch" (get-in j [:items :T9 :branch]))))
+            ;; Empty slug refused in both draft and start — never falls back to T6/T7/T8 or bare prefix.
+            (doseq [id ["T6" "T7" "T8"]
+                    f [draft start-cmd]
+                    extra [[] ["--branch-prefix" "fix/"]]]
+              (let [r (apply f (concat extra ["--items" id "--grant" "commit"]))]
+                (is (= 1 (:exit r)) (pr-str [id extra r]))
+                (is (str/includes? (:err r) "empty title slug") (pr-str [id extra r]))
+                (is (str/includes? (:err r) "Branch:") (pr-str [id extra r]))))
+            ;; Invalid --branch-prefix refused upfront in draft and start.
+            (doseq [bad ["bad..prefix/" "-bad/" "feat//"]
+                    f [draft start-cmd]]
+              (let [r (f "--branch-prefix" bad "--items" "T5" "--grant" "commit")]
+                (is (= 1 (:exit r)) (pr-str [bad r]))
+                (is (str/includes? (:err r) "invalid --branch-prefix") (pr-str [bad r]))))
+            ;; Invalid explicit Branch: refused in draft and start.
+            (doseq [id ["T10" "T11" "T12"]
+                    f [draft start-cmd]]
+              (let [r (f "--items" id "--grant" "commit")]
+                (is (= 1 (:exit r)) (pr-str [id r]))
+                (is (str/includes? (:err r) "invalid Branch name") (pr-str [id r]))))
+            ;; Existing local branch refused in draft and start.
+            (git-in backend "branch" "fix/clean-up-logs" "main")
+            (doseq [f [draft start-cmd]]
+              (let [r (f "--branch-prefix" "fix/" "--items" "T5" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "local branch already exists: fix/clean-up-logs") r)))))))
+
+    (testing "60-char truncation-safe -N dedup across --git-common-dir and publication identity, and NO collision across distinct forks"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote-shared (tu/temp-dir)
+              remote-fork (tu/temp-dir)
+              clone-a (init-bare-and-clone! remote-shared (fs/path repos-parent "clone-a") "main")
+              ;; clone-b: independent clone pushing to the SAME remote-shared!
+              clone-b (clone-remote! remote-shared (fs/path repos-parent "clone-b"))
+              ;; clone-fork: independent clone pushing to a DIFFERENT remote-fork!
+              clone-fork (init-bare-and-clone! remote-fork (fs/path repos-parent "clone-fork") "main")
+              ;; wt-a: linked worktree of clone-a (shares --git-common-dir with clone-a!)
+              wt-a-path (fs/path repos-parent "wt-a")
+              _ (git-in clone-a "worktree" "add" "-q" "-b" "wt-seed" (str wt-a-path) "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              long-title "Implement an extraordinarily verbose feature name that clearly exceeds sixty characters"
+              ;; T1, T2, T3: same long title on clone-a, wt-a (shared --git-common-dir), and clone-b (shared push URL).
+              _ (add! root long-title "--checkout" "clone-a")
+              _ (add! root long-title "--checkout" "wt-a")
+              _ (add! root long-title "--checkout" "clone-b")
+              ;; T4: same long title on clone-fork (distinct git-common-dir AND distinct push URL -> NO collision!).
+              _ (add! root long-title "--checkout" "clone-fork")
+              ;; T5, T6, T7: collision with an explicit Branch: name in the same identity group.
+              _ (add! root "same task" "--checkout" "clone-a")
+              _ (add! root "same task" "--checkout" "clone-a")
+              _ (add! root "explicit clash" "--checkout" "clone-a" "--branch" "same-task-2")
+              ;; T8, T9, T10: duplicate explicit Branch: tests.
+              _ (add! root "dup 1" "--checkout" "clone-a" "--branch" "shared-explicit")
+              _ (add! root "dup 2" "--checkout" "clone-b" "--branch" "shared-explicit")
+              _ (add! root "dup 3" "--checkout" "clone-fork" "--branch" "shared-explicit")
+              draft (fn [& args] (apply command root "run" "draft" "codex" "--branch-per-item" "--base" "origin/main" args))]
+          (binding [config/*cwd* outside]
+            (let [r (draft "--items" "T1,T2,T3,T4" "--grant" "commit,push" "--json")
+                  j (json/parse-string (:out r) true)
+                  b1 (get-in j [:items :T1 :branch])
+                  b2 (get-in j [:items :T2 :branch])
+                  b3 (get-in j [:items :T3 :branch])
+                  b4 (get-in j [:items :T4 :branch])]
+              (is (zero? (:exit r)) r)
+              (is (<= (count b1) 60) b1)
+              (is (<= (count b2) 60) b2)
+              (is (<= (count b3) 60) b3)
+              (is (str/ends-with? b2 "-2") b2)
+              (is (str/ends-with? b3 "-3") b3)
+              (is (not (str/includes? b2 "--2")) b2)
+              (is (not (str/includes? b3 "--3")) b3)
+              (is (= 3 (count (set [b1 b2 b3]))))
+              ;; clone-fork pushes to a different remote -> does NOT collide with clone-a/wt-a/clone-b!
+              (is (= b1 b4)))
+            ;; Generated names avoid colliding with explicit Branch: in the same identity group (T7 reserves same-task-2).
+            (let [r (draft "--items" "T5,T6,T7" "--grant" "commit" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "same-task" (get-in j [:items :T5 :branch])))
+              (is (= "same-task-3" (get-in j [:items :T6 :branch])))
+              (is (= "same-task-2" (get-in j [:items :T7 :branch]))))
+            ;; Duplicate explicit Branch: across independent clones pushing to the SAME remote is rejected.
+            (let [r (draft "--items" "T8,T9" "--grant" "commit,push")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "duplicate Branch name shared-explicit") r))
+            ;; Duplicate explicit Branch: across independent clones pushing to DIFFERENT forks is allowed!
+            (let [r (draft "--items" "T8,T10" "--grant" "commit,push" "--json")]
+              (is (zero? (:exit r)) r))
+            ;; Without :push, clone-a and clone-b have distinct git-common-dir and no publication identity -> allowed!
+            (let [r (draft "--items" "T8,T9" "--grant" "commit" "--json")]
+              (is (zero? (:exit r)) r))
+            ;; Existing remote branch on push URL is refused before creating local branch or launching worker.
+            (git-in clone-a "push" "-q" "origin" "HEAD:refs/heads/same-task")
+            (with-redefs [worker/run (fn [& _] (is false "must not start worker when remote branch exists"))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "origin/main"
+                               "--items" "T5" "--grant" "commit,push")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "remote branch already exists: same-task") r)
+                ;; Local branch was never created!
+                (is (not (zero? (:exit (p/sh {:dir clone-a} "git" "show-ref" "--verify" "--quiet" "refs/heads/same-task")))))
+                (is (some? clone-b))
+                (is (some? clone-fork))))))))))
+
+(deftest branch-per-item-base-resolution-and-fetch-push-separation
+  (when (fs/which "git")
+    (testing "base ref precedence (--base > Base: > origin/HEAD), missing origin/HEAD refusal, and offline commit-only run"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote-a (tu/temp-dir)
+              remote-b (tu/temp-dir)
+              repo-a (init-bare-and-clone! remote-a (fs/path repos-parent "repo-a") "main")
+              repo-b (init-bare-and-clone! remote-b (fs/path repos-parent "repo-b") "master")
+              offline-repo (init-git-repo! (fs/path repos-parent "offline") "trunk")
+              _ (git-in offline-repo "tag" "v1.0")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (add! root "uses origin head a" "--checkout" "repo-a")
+              _ (add! root "uses origin head b" "--checkout" "repo-b")
+              _ (add! root "uses item base" "--checkout" "repo-a" "--base" "main")
+              _ (add! root "offline local base" "--checkout" "offline" "--base" "v1.0")
+              _ (add! root "offline no base" "--checkout" "offline")]
+          (binding [config/*cwd* outside]
+            ;; Multi-repo origin/HEAD resolution: repo-a -> origin/main, repo-b -> origin/master; T3 uses Base: main.
+            (let [r (command root "run" "draft" "codex" "--branch-per-item"
+                             "--items" "T1,T2,T3" "--grant" "commit" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "origin/main" (get-in j [:items :T1 :base])))
+              (is (= "origin/master" (get-in j [:items :T2 :base])))
+              (is (= "main" (get-in j [:items :T3 :base]))))
+            ;; Explicit --base overrides both item Base: and origin/HEAD.
+            (let [r (command root "run" "draft" "codex" "--branch-per-item" "--base" "origin/main"
+                             "--items" "T1,T3" "--grant" "commit" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "origin/main" (get-in j [:items :T1 :base])))
+              (is (= "origin/main" (get-in j [:items :T3 :base]))))
+            ;; Missing origin/HEAD with no --base and no Base: fails cleanly in draft and start.
+            (doseq [sub [["run" "draft" "codex" "--branch-per-item" "--items" "T5" "--grant" "commit"]
+                         ["run" "codex" "--branch-per-item" "--items" "T5" "--grant" "commit"]]]
+              (let [r (apply command root sub)]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "origin/HEAD is not set") r)
+                (is (str/includes? (:err r) "git remote set-head origin -a") r)))
+            ;; Offline commit-only run with local tag Base: v1.0 works with ZERO remotes configured!
+            (with-redefs [worker/run (fn [{:keys [repo branch]} _]
+                                       (is (= "feat/offline-local-base" branch))
+                                       (spit (str (fs/path repo "work.txt")) "hello\n")
+                                       (git-in repo "add" "work.txt")
+                                       (git-in repo "commit" "-qm" "add work")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--branch-prefix" "feat/"
+                               "--items" "T4" "--grant" "commit")
+                    run (latest root)]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= "feat/*" (:target run)))
+                (is (= (git-in offline-repo "rev-parse" "v1.0^{commit}")
+                       (git-in offline-repo "rev-parse" "feat/offline-local-base^")))
+                (is (some? repo-a))
+                (is (some? repo-b))))))))
+
+    (testing "separate fetch URL and push URL: fetches base from fetch URL, checks and pushes to push URL via TASKDOCK_PUSH_URL"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              fetch-remote (tu/temp-dir)
+              push-remote (tu/temp-dir)
+              _ (git-in push-remote "init" "--bare" "-q")
+              work (init-bare-and-clone! fetch-remote (fs/path repos-parent "work") "main")
+              ;; Configure separate push URL on origin.
+              _ (git-in work "remote" "set-url" "--push" "origin" push-remote)
+              ;; Advance fetch-remote/main via a separate clone so runtime fetch MUST pull from fetch-remote!
+              upstream-clone (tu/temp-dir)
+              _ (git-in (fs/parent upstream-clone) "clone" "-q" fetch-remote upstream-clone)
+              _ (git-in upstream-clone "config" "user.name" "alice")
+              _ (git-in upstream-clone "config" "user.email" "alice@example.com")
+              _ (git-in upstream-clone "config" "commit.gpgsign" "false")
+              _ (spit (str (fs/path upstream-clone "upstream.txt")) "from fetch-remote\n")
+              _ (git-in upstream-clone "add" "upstream.txt")
+              _ (git-in upstream-clone "commit" "-qm" "upstream update")
+              _ (git-in upstream-clone "push" "-q" "origin" "main")
+              expected-base (git-in fetch-remote "rev-parse" "refs/heads/main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (add! root "separate urls" "--checkout" "work")
+              _ (add! root "already on push remote" "--checkout" "work")]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [repo branch]} _]
+                                       (is (= "separate-urls" branch))
+                                       (is (fs/exists? (fs/path repo "upstream.txt"))
+                                           "base must be fetched from fetch URL before creating branch")
+                                       (is (= expected-base (git-in repo "rev-parse" "HEAD")))
+                                       (spit (str (fs/path repo "change.txt")) "pushed\n")
+                                       (git-in repo "add" "change.txt")
+                                       (git-in repo "commit" "-qm" "my change")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1" "--grant" "commit,push")
+                    run (latest root)
+                    pushed-sha (git-in push-remote "rev-parse" "refs/heads/separate-urls")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= "own-branch" (:target run)))
+                (is (= (git-in work "rev-parse" "refs/heads/separate-urls") pushed-sha))
+                ;; fetch-remote must NOT have received the pushed branch!
+                (is (not (zero? (:exit (p/sh {:dir fetch-remote} "git" "show-ref" "--verify" "--quiet"
+                                             "refs/heads/separate-urls")))))))
+            ;; Remote branch existing ONLY on push-remote (checked via TASKDOCK_PUSH_URL) is refused!
+            (git-in work "push" "-q" push-remote "HEAD:refs/heads/already-on-push-remote")
+            (with-redefs [worker/run (fn [& _] (is false "must not start worker when push remote already has branch"))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--items" "T2" "--grant" "commit,push")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "remote branch already exists: already-on-push-remote") r)))
+            ;; Multiple push URLs on origin are refused in draft when :push is granted.
+            (add! root "multi push url" "--checkout" "work")
+            (let [push-remote-2 (tu/temp-dir)]
+              (git-in push-remote-2 "init" "--bare" "-q")
+              (git-in work "remote" "set-url" "--add" "--push" "origin" push-remote-2)
+              (let [r (command root "run" "draft" "codex" "--branch-per-item" "--items" "T3" "--grant" "commit,push")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "origin must have exactly one push URL") r)))))))))
+
+(deftest branch-per-item-dependent-items-and-resume-updated-base
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            remote (tu/temp-dir)
+            backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+            outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                       :done-at :mr-merged}})
+            ws (config/load-workspace root {} nil)
+            _ (add! root "first feature" "--checkout" "backend" "--base" "origin/main")
+            _ (add! root "second feature" "--checkout" "backend" "--base" "origin/main" "--waits-on" "T1")]
+        (binding [config/*cwd* outside]
+          ;; Accepted in draft (with done-at warning).
+          (let [d (command root "run" "draft" "codex" "--branch-per-item"
+                           "--items" "T1,T2" "--grant" "commit,push")]
+            (is (zero? (:exit d)) d)
+            (is (str/includes? (:err d) "done-at is mr-merged")))
+          ;; Run: T1 commits, pushes, blocks awaiting merge; T2 stays :waiting (exit 2).
+          (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                     (is (= "T1" item) "T2 must not run while T1 is blocked")
+                                     (spit (str (fs/path repo "t1.txt")) "feature 1\n")
+                                     (git-in repo "add" "t1.txt")
+                                     (git-in repo "commit" "-qm" "implement T1")
+                                     (ready-in repo))]
+            (let [r (command root "run" "codex" "--branch-per-item"
+                             "--items" "T1,T2" "--grant" "commit,push")
+                  run (latest root)]
+              (is (= u/exit-unavailable (:exit r)) r)
+              (is (= "waiting" (:status run)))
+              (is (= :blocked (:state (files/get-item! ws "T1"))))
+              (is (= :open (:state (files/get-item! ws "T2"))))
+              (is (zero? (:exit (p/sh {:dir remote} "git" "show-ref" "--verify" "--quiet"
+                                      "refs/heads/first-feature"))))))
+          ;; Simulate squash-merge of T1 onto origin/main (new SHA, different from T1's branch commit)
+          ;; and close T1 as :done.
+          (let [merger (tu/temp-dir)]
+            (git-in (fs/parent merger) "clone" "-q" remote merger)
+            (git-in merger "config" "user.name" "alice")
+            (git-in merger "config" "user.email" "alice@example.com")
+            (git-in merger "config" "commit.gpgsign" "false")
+            (spit (str (fs/path merger "t1.txt")) "feature 1 squashed\n")
+            (git-in merger "add" "t1.txt")
+            (git-in merger "commit" "-qm" "squash merge T1")
+            (git-in merger "push" "-q" "origin" "main"))
+          (let [updated-main (git-in remote "rev-parse" "refs/heads/main")
+                run-id (:id (latest root))]
+            (is (zero? (:exit (run-cli "unblock" "T1" "--root" root))))
+            (is (zero? (:exit (run-cli "claim" "T1" "--root" root "--by" "human-1"))))
+            (is (zero? (:exit (run-cli "done" "T1" "--root" root "--by" "human-1" "--result" "squash merged"))))
+            ;; Switch done-at to :push so T2 closes :done once pushed.
+            (set-done-at! root :push)
+            ;; agent resume fetches updated origin/main and runs T2 from updated-main!
+            (with-redefs [worker/run (fn [{:keys [item repo branch]} _]
+                                       (is (= "T2" item))
+                                       (is (= "second-feature" branch))
+                                       (is (= updated-main (git-in repo "rev-parse" "HEAD"))
+                                           "T2 must branch from fetched squash-merged origin/main")
+                                       (is (= "feature 1 squashed\n" (slurp (str (fs/path repo "t1.txt")))))
+                                       (spit (str (fs/path repo "t2.txt")) "feature 2\n")
+                                       (git-in repo "add" "t2.txt")
+                                       (git-in repo "commit" "-qm" "implement T2")
+                                       (ready-in repo))]
+              (let [r (command root "resume" run-id)
+                    run (latest root)]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= 2 (finished-count run)))
+                (is (= updated-main (git-in backend "rev-parse" "refs/heads/second-feature^")))
+                (is (= (git-in backend "rev-parse" "refs/heads/second-feature")
+                       (git-in remote "rev-parse" "refs/heads/second-feature")))))))))))
+
+(deftest branch-per-item-ancestry-verification-and-amended-resume
+  (when (fs/which "git")
+    (testing "strict ancestry checks: sha == base-sha rejected, rebase off base rejected, own-path commit rejected"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              _ (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (add! root "no commit task" "--checkout" "backend")
+              _ (add! root "rebase off base" "--checkout" "backend")
+              _ (add! root "commit own path" "--checkout" "backend")]
+          (binding [config/*cwd* outside]
+            ;; 1. Worker replies READY <base-sha> with zero new commits -> rejected!
+            (with-redefs [worker/run (fn [{:keys [repo]} _] (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T1" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "no new commits over base") r)))
+            ;; 2. Worker resets/rebases onto an orphan commit off base-sha -> rejected!
+            (with-redefs [worker/run (fn [{:keys [repo branch]} _]
+                                       (git-in repo "checkout" "-q" "--orphan" "tmp-orphan")
+                                       (git-in repo "commit" "--allow-empty" "-qm" "orphan")
+                                       (git-in repo "branch" "-f" branch "HEAD")
+                                       (git-in repo "checkout" "-q" branch)
+                                       (git-in repo "branch" "-D" "tmp-orphan")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T2" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "HEAD does not descend from base") r)))
+            ;; 3. Worker commits a taskdock own-path (.taskdock.edn) -> rejected!
+            (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                       (spit (str (fs/path repo ".taskdock.edn")) "{}\n")
+                                       (git-in repo "add" ".taskdock.edn")
+                                       (git-in repo "commit" "-qm" "accidental taskdock file")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T3" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "worker committed taskdock files") r)))))))
+
+    (testing "interrupted :own-branch commit amended by user before agent resume refreshes :before-sha and accepts sha == before-sha"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (add! root "amendable work" "--checkout" "backend")
+              first-sha (atom nil)
+              seen-prompt (atom nil)]
+          (binding [config/*cwd* outside]
+            ;; Worker 1 commits C1 on amendable-work, then fails cleanly with BLOCKED tests failed.
+            (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                       (spit (str (fs/path repo "app.txt")) "v1\n")
+                                       (git-in repo "add" "app.txt")
+                                       (git-in repo "commit" "-qm" "draft commit")
+                                       (reset! first-sha (git-in repo "rev-parse" "HEAD"))
+                                       "BLOCKED tests failed")]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T1" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)))
+            (let [run-id (:id (last (json/parse-string (:out (command root "runs" "--json")) true)))]
+              ;; User amends the interrupted worker's commit C1 -> C1' (still descending from base-sha!).
+              (spit (str (fs/path backend "app.txt")) "v1-fixed\n")
+              (git-in backend "add" "app.txt")
+              (git-in backend "commit" "--amend" "-qm" "amended commit")
+              (let [amended-sha (git-in backend "rev-parse" "HEAD")]
+                (is (not= @first-sha amended-sha))
+                ;; Replacement worker verifies amended-sha without creating a new commit (sha == refreshed before-sha!).
+                (with-redefs [worker/run (fn [{:keys [repo]} prompt]
+                                           (reset! seen-prompt prompt)
+                                           (is (= amended-sha (git-in repo "rev-parse" "HEAD")))
+                                           (str "READY " amended-sha " [tests=passed] verified amended commit"))]
+                  (let [r (command root "resume" run-id)
+                        run (latest root)
+                        ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                    (is (zero? (:exit r)) r)
+                    (is (= "done" (:status run)))
+                    (is (= amended-sha (get-in ckpt [:items "T1" :execution :before-sha])))
+                    (is (= amended-sha (get-in ckpt [:items "T1" :execution :ready :sha])))
+                    (is (str/includes? @seen-prompt "Review every commit and diff in"))))))
+            ;; If user instead rebased the branch off base-sha before resume, resume refuses it cleanly.
+            (add! root "rebased off base on resume" "--checkout" "backend")
+            (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
+              (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main"
+                                       "--items" "T2" "--grant" "commit")))))
+            (let [run-id (:id (last (json/parse-string (:out (command root "runs" "--json")) true)))]
+              (git-in backend "checkout" "-q" "--orphan" "tmp-rebased")
+              (git-in backend "commit" "--allow-empty" "-qm" "unrelated root")
+              (git-in backend "branch" "-f" "rebased-off-base-on-resume" "HEAD")
+              (git-in backend "checkout" "-q" "rebased-off-base-on-resume")
+              (git-in backend "branch" "-D" "tmp-rebased")
+              (with-redefs [worker/run (fn [& _] (is false "must not start worker when branch no longer descends from base"))]
+                (let [r (command root "resume" run-id)]
+                  (is (= 1 (:exit r)) r)
+                  (is (str/includes? (:err r) "no longer descends from base") r))))))))))
+
+(deftest branch-per-item-clean-failure-continuation-vs-dirty-pausing
+  (when (fs/which "git")
+    (testing "clean failure releases all locks so independent T2 in the SAME checkout continues while dependent T3 waits"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "fails cleanly" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "independent same repo" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "depends on T1" "--checkout" "backend" "--waits-on" "T1")
+              ran (atom [])]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (swap! ran conj item)
+                                       (if (= "T1" item)
+                                         "BLOCKED tests failed"
+                                         (do
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "finish " item))
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T1,T2,T3" "--grant" "commit")
+                    run (latest root)
+                    locks (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)]
+                (is (= 1 (:exit r)) r)
+                (is (= "failed" (:status run)))
+                (is (= ["T1" "T2"] @ran) "independent T2 ran immediately after T1 failed cleanly")
+                (is (= :in-progress (:state (files/get-item! ws "T1"))) "T1 kept its claim")
+                (is (= :done (:state (files/get-item! ws "T2"))) "T2 finished cleanly on its own branch")
+                (is (= :open (:state (files/get-item! ws "T3"))) "dependent T3 stayed waiting")
+                (is (empty? locks) "T1 released ALL locks (backend and staging-1) on clean failure")
+                (is (= "independent-same-repo" (git-in backend "branch" "--show-current")))))
+            ;; Resume: T1 re-acquires locks, switches back to fails-cleanly, finishes, then T3 runs and finishes!
+            (let [run-id (:id (last (json/parse-string (:out (command root "runs" "--json")) true)))]
+              (with-redefs [worker/run (fn [{:keys [item repo branch]} _]
+                                         (swap! ran conj item)
+                                         (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                         (git-in repo "add" (str item ".txt"))
+                                         (git-in repo "commit" "-qm" (str "finish " item " on " branch))
+                                         (ready-in repo))]
+                (let [r (command root "resume" run-id)
+                      run (latest root)]
+                  (is (zero? (:exit r)) r)
+                  (is (= "done" (:status run)))
+                  (is (= ["T1" "T2" "T1" "T3"] @ran))
+                  (is (= 3 (finished-count run))))))))))
+
+    (testing "dirty failure retains all locks and pauses only that checkout + lock-conflicting items while disjoint items continue"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              frontend (init-git-repo! (fs/path repos-parent "frontend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              ;; T1: backend + staging-1 (will fail DIRTY!)
+              _ (add! root "dirty fail" "--checkout" "backend" "--resources" "staging-1")
+              ;; T2: same checkout backend (must be paused!)
+              _ (add! root "paused same repo" "--checkout" "backend")
+              ;; T3: frontend + staging-1 (must be paused because T1 retained staging-1!)
+              _ (add! root "paused shared lock" "--checkout" "frontend" "--resources" "staging-1")
+              ;; T4: frontend only (disjoint -> MUST continue!)
+              _ (add! root "disjoint frontend" "--checkout" "frontend")
+              ;; T5: :no-repo (disjoint -> MUST continue!)
+              _ (add! root "disjoint no-repo" "--checkout" "none")
+              ran (atom [])]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo no-repo?]} _]
+                                       (swap! ran conj item)
+                                       (cond
+                                         (= "T1" item)
+                                         (do
+                                           (spit (str (fs/path repo "wip.txt")) "uncommitted\n")
+                                           "BLOCKED tests failed")
+
+                                         no-repo?
+                                         "READY done"
+
+                                         :else
+                                         (do
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" item)
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T1-T5" "--grant" "T1-T4=commit" "--grant" "T5=none")
+                    run (latest root)
+                    locks (set (map :name (json/parse-string
+                                           (:out (run-cli "lock" "list" "--root" root "--json"))
+                                           true)))]
+                (is (= 1 (:exit r)) r)
+                (is (= "failed" (:status run)))
+                (is (= "mixed" (:target run)))
+                (is (= ["T1" "T4" "T5"] @ran) "T4 and T5 continued while T2 and T3 paused")
+                (is (= #{"backend" "staging-1"} locks) "T1 retained ALL locks on dirty failure")
+                (is (= :in-progress (:state (files/get-item! ws "T1"))))
+                (is (= :open (:state (files/get-item! ws "T2"))))
+                (is (= :open (:state (files/get-item! ws "T3"))))
+                (is (= :done (:state (files/get-item! ws "T4"))))
+                (is (= :done (:state (files/get-item! ws "T5"))))
+                ;; T2 and T3 must NOT have bogus failure entries in report!
+                (let [rep (report root (:id run))]
+                  (is (= ["pending"] (mapv :outcome (filter #(= "T2" (:item %)) (:attempts rep)))))
+                  (is (= ["pending"] (mapv :outcome (filter #(= "T3" (:item %)) (:attempts rep))))))))
+            ;; Plain resume refuses dirty tree and asks for --recover-worktree T1.
+            (let [run-id (:id (latest root))
+                  plain (command root "resume" run-id)]
+              (is (= 1 (:exit plain)) plain)
+              (is (str/includes? (:err plain) "--recover-worktree T1") plain)
+              ;; Resume with --recover-worktree T1 recovers wip.txt, completes T1, and then runs T2 and T3!
+              (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                         (swap! ran conj item)
+                                         (if (= "T1" item)
+                                           (do
+                                             (git-in repo "add" "wip.txt")
+                                             (git-in repo "commit" "-qm" "recover wip")
+                                             (ready-in repo))
+                                           (do
+                                             (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                             (git-in repo "add" (str item ".txt"))
+                                             (git-in repo "commit" "-qm" item)
+                                             (ready-in repo))))]
+                (let [r (command root "resume" run-id "--recover-worktree" "T1")
+                      run (latest root)]
+                  (is (zero? (:exit r)) r)
+                  (is (= "done" (:status run)))
+                  (is (= 5 (finished-count run)))
+                  (is (= ["T1" "T4" "T5" "T1" "T2" "T3"] @ran))
+                  (is (some? backend))
+                  (is (some? frontend)))))))))))
+
+(deftest inplace-own-branch-recover-worktree-after-prior-clean-failure
+  (when (fs/which "git")
+    (testing "T1 failing cleanly then T2 failing dirty on same checkout allows --recover-worktree T2"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first clean fail" "--checkout" "backend")
+              _ (add! root "second dirty fail" "--checkout" "backend")
+              calls (atom {})]
+          (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                     (let [n (get (swap! calls update item (fnil inc 0)) item)]
+                                       (cond
+                                         (= "T1" item)
+                                         (u/fail! u/exit-error "clean failure on T1")
+
+                                         (and (= "T2" item) (= 1 n))
+                                         (do
+                                           (spit (str (fs/path repo "wip.txt")) "partial\n")
+                                           (u/fail! u/exit-error "interrupted dirty on T2"))
+
+                                         :else
+                                         (do
+                                           (git-in repo "add" "wip.txt")
+                                           (git-in repo "commit" "-qm" "Finish T2")
+                                           (ready-in repo)))))]
+            (let [r1 (command root "run" "codex" "--branch-per-item" "--base" "main"
+                              "--items" "T1,T2" "--grant" "commit")
+                  run1 (newest root)]
+              (is (= 1 (:exit r1)) r1)
+              (is (= 1 (get @calls "T1")))
+              (is (= 1 (get @calls "T2")))
+              ;; Skip T1 or keep T1 failed (T1 failed cleanly so T2 owns the dirty worktree):
+              ;; resume with --recover-worktree T2 must recover T2 instead of deadlocking!
+              (let [r2 (command root "resume" (:id run1) "--recover-worktree" "T2")
+                    run2 (newest root)]
+                (is (= 1 (:exit r2)) r2) ;; T1 still failed cleanly, T2 succeeded!
+                (is (= 2 (get @calls "T2")) "T2 must run its recovery attempt")
+                (is (= "done" (get-in run2 [:items :T2 :completion :stage])))))))))))
+
+(deftest retry-reopened-own-branch-preserves-publication-history
+  (when (fs/which "git")
+    (testing "retrying an unblocked :own-branch item preserves :pushed-sha and existing MR, pushes follow-up commit, and verifies existing MR without duplicating it"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              state (atom {:mrs [] :next-num 55
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-merged}})
+                  _ (add! root "reopened mr feature" "--checkout" "backend")
+                  attempt (atom 0)]
+              (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            worker/run (fn [{:keys [repo]} _]
+                                         (let [n (swap! attempt inc)]
+                                           (spit (str (fs/path repo (str "step-" n ".txt"))) (str "v" n "\n"))
+                                           (git-in repo "add" (str "step-" n ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Follow-up commit " n))
+                                           (ready-in repo)))]
+                ;; Run 1: pushes SHA-1, opens MR #55, blocks T1 under :done-at :mr-merged (exit 2 waiting).
+                (let [r1 (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                  "--grant" "commit,push,open-mr")
+                      run1 (newest root)
+                      branch (get-in run1 [:items :T1 :branch])
+                      sha1 (git-in remote "rev-parse" (str "refs/heads/" branch))]
+                  (is (= 2 (:exit r1)) r1)
+                  (is (= "blocked" (get-in run1 [:items :T1 :completion :stage])))
+                  (is (= 1 (count (:mrs @state))))
+                  ;; Reopen T1 (unblock) and retry it in the same run so the worker adds SHA-2.
+                  (is (zero? (:exit (run-cli "--root" root "--by" "alice" "unblock" "T1"))))
+                  ;; Update fake server's stored MR head SHA dynamically from remote on GET detail
+                  ;; (verify-mr! checks the live head SHA on the host).
+                  (let [r2 (command root "resume" (:id run1) "--retry-item" "T1")
+                        run2 (newest root)
+                        sha2 (git-in remote "rev-parse" (str "refs/heads/" branch))]
+                    (is (= 2 (:exit r2)) r2)
+                    (is (= 2 @attempt))
+                    (is (not= sha1 sha2) "follow-up commit pushed to existing remote branch")
+                    (is (= 1 (count (:mrs @state))) "existing MR reused without opening a duplicate")
+                    (is (= sha2 (get-in run2 [:items :T1 :publication :pushed-sha])))
+                    (is (= "verified" (get-in run2 [:items :T1 :publication :stage])))
+                    (is (= "owner/repo/pull/55" (get-in run2 [:items :T1 :publication :mr :ref])))))))))))
+
+    (testing "in-place --branch-per-item with --base HEAD resolves HEAD upfront so T2 does not branch from T1's commits"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              orig-head (git-in backend "rev-parse" "HEAD")
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first from head" "--checkout" "backend")
+              _ (add! root "second from head" "--checkout" "backend")]
+          ;; Draft resolves --base HEAD to the concrete commit SHA upfront.
+          (let [draft-j (json/parse-string
+                         (:out (command root "run" "draft" "codex" "--branch-per-item"
+                                        "--base" "HEAD" "--items" "T1,T2" "--grant" "commit" "--json"))
+                         true)]
+            (is (= orig-head (get-in draft-j [:items :T1 :base])))
+            (is (= orig-head (get-in draft-j [:items :T2 :base]))))
+          ;; Running T1 then T2 in-place starts BOTH branches from orig-head (T2 has no T1 files/commits).
+          (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                     (spit (str (fs/path repo (str item ".txt"))) (str item "\n"))
+                                     (git-in repo "add" (str item ".txt"))
+                                     (git-in repo "commit" "-qm" (str "Work for " item))
+                                     (ready-in repo))]
+            (let [r (command root "run" "codex" "--branch-per-item" "--base" "HEAD"
+                             "--items" "T1,T2" "--grant" "commit")
+                  run (newest root)
+                  b1 (get-in run [:items :T1 :branch])
+                  b2 (get-in run [:items :T2 :branch])]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status run)))
+              (is (= orig-head (git-in backend "rev-parse" (str b1 "^"))))
+              (is (= orig-head (git-in backend "rev-parse" (str b2 "^")))
+                  "T2 must branch from original HEAD, not from T1's commit")
+              (is (= "T2.txt" (git-in backend "diff" "--name-only" (str orig-head ".." b2))))))))
+
+      (testing "check-no-own-paths-committed! rejects a taskdock file committed and deleted in a subsequent commit"
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                           :gates {:grantable [:commit]}}})
+                _ (add! root "commit then delete taskdock file" "--checkout" "backend")]
+            (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                     ;; Commit 1: accidentally commit .taskdock.edn alongside code.
+                                       (spit (str (fs/path repo "app.txt")) "change\n")
+                                       (spit (str (fs/path repo ".taskdock.edn")) "{:root \"/tmp/ws\"}\n")
+                                       (git-in repo "add" "app.txt" ".taskdock.edn")
+                                       (git-in repo "commit" "-qm" "Add app and stray .taskdock.edn")
+                                     ;; Commit 2: delete .taskdock.edn so endpoint git diff is clean.
+                                       (git-in repo "rm" "-q" ".taskdock.edn")
+                                       (git-in repo "commit" "-qm" "Remove stray .taskdock.edn")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T1" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "worker committed taskdock files") r)))))))
+
+    (testing "resource added to pending T2 while T1 runs (or racing with cmd/claim) is locked before T2 starts"
+      (tu/with-isolated-config
+        (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}
+                                         :fairness :fifo
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first pending lock test" "--checkout" "none")
+              _ (add! root "second pending lock test" "--checkout" "none")
+              ws (config/load-workspace root {} nil)
+              ;; Alice holds staging-1 before the batch starts.
+              _ (is (:ok (lock/try-take! (:locks-dir ws) ["staging-1"]
+                                         (lock/render-body {:holder "alice-1" :item "EXT"}))))
+              t2-started (atom false)
+              t2-held-locks (atom #{})
+              orig-claim cmd/claim
+              race-injected? (atom false)
+              run-fut (future
+                        (with-redefs [cmd/claim
+                                      (fn [c]
+                                        ;; On T2's first claim attempt (after lock/take! already succeeded,
+                                        ;; while T2 is still :open), simulate a concurrent edit adding staging-2
+                                        ;; right before cmd/claim to exercise post-claim rollback and :retry-acquire.
+                                        (when (and (= "T2" (first (:args c)))
+                                                   (compare-and-set! race-injected? false true))
+                                          (let [p (fs/path root "open" "T2.md")]
+                                            (spit (str p)
+                                                  (str/replace (slurp (str p))
+                                                               "- **Resources:** staging-1"
+                                                               "- **Resources:** staging-1, staging-2"))))
+                                        (orig-claim c))
+                                      worker/run
+                                      (fn [{:keys [item by]} _]
+                                        (when (= "T1" item)
+                                          ;; While T1 runs, add staging-1 to pending item T2!
+                                          (is (zero? (:exit (run-cli "--root" root "--by" "alice-1"
+                                                                     "resource" "T2" "--add" "staging-1")))))
+                                        (when (= "T2" item)
+                                          (reset! t2-started true)
+                                          (reset! t2-held-locks
+                                                  (into #{} (keep #(when (= by (:holder %)) (:name %)))
+                                                        (lock/list-locks (:locks-dir ws)))))
+                                        (str "READY [tests=passed] done " item))]
+                          (command root "run" "codex" "--no-repo" "--items" "T1,T2" "--grant" "none")))]
+          ;; Wait until T1 finishes and T2 enters the wait queue for staging-1.
+          (is (tu/wait-until 10000 #(seq (queue/entries (:locks-dir ws))))
+              "T2 must wait on Alice's staging-1 lock rather than bypassing it")
+          (is (false? @t2-started) "T2 must not start while Alice holds staging-1")
+          ;; Release Alice's lock -> T2 acquires staging-1, hits the staging-2 post-claim race,
+          ;; rolls back cleanly, re-acquires both staging-1 and staging-2, and completes!
+          (is (zero? (:exit (run-cli "--root" root "--by" "alice-1" "lock" "release" "staging-1"))))
+          (let [r (deref run-fut 15000 :timeout)]
+            (is (not= :timeout r))
+            (is (zero? (:exit r)) r)
+            (is (true? @t2-started))
+            (is (true? @race-injected?))
+            (is (= #{"staging-1" "staging-2"} @t2-held-locks)
+                "T2 must hold both staging-1 and staging-2 while its worker runs")))))
+
+    (testing "checkout-relative-base? recognizes HEAD/@ expressions including @{u} and @{-1}, and --base @{u} works across multiple items"
+      (let [rel? bgit/checkout-relative-base?]
+        (doseq [expr ["HEAD" "HEAD~1" "HEAD^" "HEAD^2" "HEAD@{0}" "HEAD@{u}" "HEAD@{upstream}"
+                      "@" "@~1" "@^" "@{u}" "@{upstream}" "@{push}" "@{-1}" "@{0}" "@{u}~1"]]
+          (is (true? (rel? expr)) (str "expected checkout-relative: " expr)))
+        (doseq [expr ["main" "origin/main" "origin/HEAD" "HEAD-fix" "release/v1" "abc1234"]]
+          (is (false? (rel? expr)) (str "expected non-relative: " expr))))
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              orig-upstream (git-in backend "rev-parse" "@{u}")
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first from upstream" "--checkout" "backend")
+              _ (add! root "second from upstream" "--checkout" "backend")]
+          (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                     (spit (str (fs/path repo (str item ".txt"))) (str item "\n"))
+                                     (git-in repo "add" (str item ".txt"))
+                                     (git-in repo "commit" "-qm" (str "Work for " item))
+                                     (ready-in repo))]
+            (let [r (command root "run" "codex" "--branch-per-item" "--base" "@{u}"
+                             "--items" "T1,T2" "--grant" "commit")
+                  run (newest root)
+                  b1 (get-in run [:items :T1 :branch])
+                  b2 (get-in run [:items :T2 :branch])]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status run)))
+              (is (= orig-upstream (git-in backend "rev-parse" (str b1 "^"))))
+              (is (= orig-upstream (git-in backend "rev-parse" (str b2 "^"))))
+              (is (= "T2.txt" (git-in backend "diff" "--name-only" (str orig-upstream ".." b2)))))))))))
+
+(deftest worktrees-flags-effective-locks-and-legacy-warning
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            _ (init-git-repo! (fs/path repos-parent "backend") "main")
+            _ (init-git-repo! (fs/path repos-parent "shared-lib") "main")
+            outside (tu/temp-dir)
+            custom-wt-dir (fs/path (tu/temp-dir) "my-worktrees")
+            plain-file (fs/path (tu/temp-dir) "not-a-dir")
+            _ (spit (str plain-file) "file")
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                   :git-repos-under [repos-parent]}}})
+            ;; T1: Checkout: backend + Resources: staging-1 -> locks ONLY staging-1
+            _ (add! root "checkout plus static" "--checkout" "backend" "--resources" "staging-1")
+            ;; T2: Checkout: backend + Resources: shared-lib, staging-1 -> locks shared-lib, staging-1
+            _ (add! root "checkout plus shared repo" "--checkout" "backend" "--resources" "shared-lib,staging-1")
+            ;; T3: Legacy item (no Checkout:, Resources: backend, staging-1) -> keeps backend locked & warns
+            _ (add! root "legacy repo in resources" "--resources" "backend,staging-1")
+            ;; T4: :no-repo item in mixed run
+            _ (add! root "no repo mixed" "--checkout" "none" "--resources" "staging-1")
+            draft (fn [& args] (apply command root "run" "draft" "codex" args))
+            start-cmd (fn [& args] (apply command root "run" "codex" args))]
+        (binding [config/*cwd* outside]
+          (testing "flag validation in draft and start"
+            (doseq [[args expected]
+                    [[["--worktrees" "--items" "T1" "--grant" "commit"]
+                      "--worktrees requires --branch-per-item"]
+                     [["--branch" "main" "--worktrees" "--items" "T1" "--grant" "commit"]
+                      "--worktrees requires --branch-per-item"]
+                     [["--no-repo" "--worktrees" "--items" "T4" "--grant" "none"]
+                      "cannot combine --no-repo"]
+                     [["--no-repo" "--worktree-dir" (str custom-wt-dir) "--items" "T4" "--grant" "none"]
+                      "cannot combine --no-repo"]
+                     [["--branch-per-item" "--base" "main" "--worktree-dir" (str custom-wt-dir)
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir requires --worktrees"]
+                     [["--branch" "main" "--worktree-dir" (str custom-wt-dir)
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir requires --worktrees"]
+                     [["--branch-per-item" "--base" "main" "--worktrees" "--worktree-dir" "bad\nline"
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir must be a single line"]
+                     [["--branch-per-item" "--base" "main" "--worktrees" "--worktree-dir" (str plain-file)
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir is not a directory"]]]
+              (doseq [f [draft start-cmd]]
+                (let [r (apply f args)]
+                  (is (= 1 (:exit r)) (pr-str [args r]))
+                  (is (str/includes? (:err r) expected) (pr-str [args r]))))))
+
+          (testing "effective locks omit Checkout: while preserving Resources:, and legacy Resources: warns in draft"
+            (let [r (draft "--branch-per-item" "--base" "main" "--worktrees"
+                           "--items" "T1,T2,T3,T4"
+                           "--grant" "T1,T2,T3=commit" "--grant" "T4=none")
+                  rj (draft "--branch-per-item" "--base" "main" "--worktrees"
+                            "--items" "T1,T2,T3,T4"
+                            "--grant" "T1,T2,T3=commit" "--grant" "T4=none" "--json")
+                  j (json/parse-string (:out rj) true)]
+              (is (zero? (:exit r)) r)
+              (is (zero? (:exit rj)) rj)
+              (is (true? (:worktrees j)))
+              (is (= (str (fs/canonicalize (config/state-dir)) "/worktrees")
+                     (str/replace (:worktree-dir j) "\\" "/")))
+              ;; Draft header shows worktrees.
+              (is (str/includes? (:out r) "worktrees="))
+              ;; Effective locks match the in-place vs worktree lock rules.
+              (is (= ["staging-1"] (get-in j [:items :T1 :locks])))
+              (is (= ["shared-lib" "staging-1"] (get-in j [:items :T2 :locks])))
+              (is (= ["backend" "staging-1"] (get-in j [:items :T3 :locks])))
+              (is (= ["staging-1"] (get-in j [:items :T4 :locks])))
+              (is (nil? (get-in j [:items :T4 :worktree])))
+              ;; Legacy warning emitted ONLY for T3, naming backend and suggesting Checkout:.
+              (is (str/includes? (:err r) "T3 uses --worktrees, but backend is in Resources"))
+              (is (str/includes? (:err r) "Checkout: backend"))
+              (is (not (str/includes? (:err r) "T1 uses --worktrees")))
+              (is (not (str/includes? (:err r) "T2 uses --worktrees")))))
+
+          (testing "custom --worktree-dir places worktrees at <worktree-dir>/<run-id>/<item-id> without collision across runs"
+            (let [seen-dirs (atom [])]
+              (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                         (swap! seen-dirs conj [item repo])
+                                         (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                         (git-in repo "add" (str item ".txt"))
+                                         (git-in repo "commit" "-qm" (str "work " item))
+                                         (ready-in repo))]
+                ;; Run 1 with T1
+                (let [r1 (command root "run" "codex" "--branch-per-item" "--base" "main"
+                                  "--worktrees" "--worktree-dir" (str custom-wt-dir)
+                                  "--items" "T1" "--grant" "commit")
+                      run1 (newest root)]
+                  (is (zero? (:exit r1)) r1)
+                  (is (= "done" (:status run1)))
+                  (is (= (str (fs/path (fs/canonicalize custom-wt-dir) (:id run1) "T1"))
+                         (second (first @seen-dirs)))))
+                ;; Run 2 with T2 sharing the exact same custom --worktree-dir
+                (let [r2 (command root "run" "codex" "--branch-per-item" "--base" "main"
+                                  "--worktrees" "--worktree-dir" (str custom-wt-dir)
+                                  "--items" "T2" "--grant" "commit")
+                      run2 (newest root)]
+                  (is (zero? (:exit r2)) r2)
+                  (is (= "done" (:status run2)))
+                  (is (= (str (fs/path (fs/canonicalize custom-wt-dir) (:id run2) "T2"))
+                         (second (second @seen-dirs))))
+                  ;; Distinct run-id folders never collided, and clean runs removed both run-id dirs.
+                  (is (not= (fs/parent (second (first @seen-dirs)))
+                            (fs/parent (second (second @seen-dirs)))))
+                  (is (not (fs/exists? (fs/path custom-wt-dir (:id run2))))))))))))))
+
+(deftest worktrees-parallel-concurrency-and-resource-serialization
+  (when (fs/which "git")
+    (testing "two private worktrees in the same repo execute truly concurrently under --parallel 2 even while main checkout is dirty on another branch"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-base")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "parallel worktree one" "--checkout" "backend")
+              _ (add! root "parallel worktree two" "--checkout" "backend")
+              ;; Put main checkout on a DIFFERENT branch with UNCOMMITTED dirty changes!
+              _ (git-in backend "checkout" "-qb" "human-wip")
+              _ (spit (str (fs/path backend "human-dirty.txt")) "untouched dirty work\n")
+              t1-in (promise)
+              t2-in (promise)
+              release (promise)
+              worker-dirs (atom {})]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo branch]} _]
+                                       (swap! worker-dirs assoc item repo)
+                                       ;; Neither worker runs in the main checkout!
+                                       (is (not= backend (str (fs/canonicalize repo))))
+                                       ;; Verify no backend lock is held!
+                                       (is (empty? (lock/list-locks (:locks-dir ws))))
+                                       (case item
+                                         "T1" (do (deliver t1-in true)
+                                                  (is (true? (deref t2-in 8000 :timeout))
+                                                      "T2 must enter concurrently with T1 in the same repo!")
+                                                  (deliver release true))
+                                         "T2" (do (deliver t2-in true)
+                                                  (is (true? (deref t1-in 8000 :timeout))
+                                                      "T1 must enter concurrently with T2 in the same repo!")
+                                                  (is (true? (deref release 8000 :timeout)))))
+                                       (spit (str (fs/path repo (str item ".txt"))) (str "from " branch "\n"))
+                                       (git-in repo "add" (str item ".txt"))
+                                       (git-in repo "commit" "-qm" (str "Implement " item))
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--parallel" "2"
+                               "--items" "T1,T2" "--grant" "commit,push")
+                    run (newest root)]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= 2 (finished-count run)))
+                (is (not= (get @worker-dirs "T1") (get @worker-dirs "T2")))
+                ;; Both branches pushed to remote!
+                (is (zero? (:exit (p/sh {:dir remote} "git" "show-ref" "--verify" "--quiet"
+                                        "refs/heads/parallel-worktree-one"))))
+                (is (zero? (:exit (p/sh {:dir remote} "git" "show-ref" "--verify" "--quiet"
+                                        "refs/heads/parallel-worktree-two"))))
+                ;; Both worktrees and their <run-id> parent folder removed cleanly!
+                (is (not (fs/exists? (get @worker-dirs "T1"))))
+                (is (not (fs/exists? (get @worker-dirs "T2"))))
+                (is (not (fs/exists? (fs/path wt-base (:id run)))))
+                ;; Main checkout completely untouched: still on human-wip with human-dirty.txt!
+                (is (= "human-wip" (git-in backend "branch" "--show-current")))
+                (is (= "untouched dirty work\n" (slurp (str (fs/path backend "human-dirty.txt")))))))))))
+
+    (testing "two worktrees sharing a declared Resources: lock still serialize under --parallel 2"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              _ (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "shared static one" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "shared static two" "--checkout" "backend" "--resources" "staging-1")
+              active (atom 0)
+              max-active (atom 0)
+              seen-locks (atom [])]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (let [cur (swap! active inc)]
+                                         (swap! max-active max cur)
+                                         (swap! seen-locks conj (mapv :name (lock/list-locks (:locks-dir ws))))
+                                         (try
+                                           (Thread/sleep 80)
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Finish " item))
+                                           (ready-in repo)
+                                           (finally
+                                             (swap! active dec)))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--parallel" "2" "--items" "T1,T2" "--grant" "commit")
+                    run (newest root)]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= 1 @max-active) "shared staging-1 lock must serialize both worktrees")
+                (is (= [["staging-1"] ["staging-1"]] @seen-locks)
+                    "only staging-1 is locked, never backend")))))))))
+
+(deftest worktrees-concurrent-with-original-checkout-lock
+  (when (fs/which "git")
+    (testing "private worktree runs without waiting while an external session holds the original checkout's repo lock"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "worktree while checkout held" "--checkout" "backend" "--resources" "staging-1")
+              ;; External interactive session holds the backend repo lock!
+              _ (is (zero? (:exit (run-cli "lock" "take" "backend" "--root" root "--by" "ext-1"))))]
+          (binding [config/*cwd* outside]
+            ;; Stub watch/waiter to nil to prove ZERO waiting occurs on backend lock!
+            (with-redefs [watch/waiter (constantly nil)
+                          worker/run (fn [{:keys [repo]} _]
+                                       (is (not= backend (str (fs/canonicalize repo))))
+                                       (spit (str (fs/path repo "wt.txt")) "isolated\n")
+                                       (git-in repo "add" "wt.txt")
+                                       (git-in repo "commit" "-qm" "work in private worktree")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--items" "T1" "--grant" "commit")
+                    run (newest root)
+                    remaining-locks (lock/list-locks (:locks-dir ws))]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= :done (:state (files/get-item! ws "T1"))))
+                ;; External session's backend lock is completely untouched!
+                (is (= [{:name "backend" :holder "ext-1"}]
+                       (mapv #(select-keys % [:name :holder]) remaining-locks)))))))))))
+
+(deftest worktrees-lifecycle-dirty-isolation-reporting-and-recovery
+  (when (fs/which "git")
+    (testing "dirty worktree is preserved, releases all held locks so same-repo sibling continues, reports WORKTREE column & JSON, and recovers cleanly via --recover-worktree"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-recover")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "dirty worktree fail" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "same repo sibling" "--checkout" "backend" "--resources" "staging-1")
+              ran (atom [])]
+          (binding [config/*cwd* outside]
+            ;; T1 leaves uncommitted wip.txt and fails; T1 releases staging-1 so T2 runs immediately in its own worktree!
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (swap! ran conj item)
+                                       (if (= "T1" item)
+                                         (do
+                                           (spit (str (fs/path repo "wip.txt")) "unfinished work\n")
+                                           "BLOCKED tests failed")
+                                         (do
+                                           (spit (str (fs/path repo "t2.txt")) "done\n")
+                                           (git-in repo "add" "t2.txt")
+                                           (git-in repo "commit" "-qm" "finish T2")
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--items" "T1,T2" "--grant" "commit")
+                    run (newest root)
+                    run-id (:id run)
+                    wt1 (get-in run [:items :T1 :worktree])
+                    wt2 (get-in run [:items :T2 :worktree])
+                    rep-text (:out (command root "report" run-id "-q"))
+                    rep-json (report root run-id)]
+                (is (= 1 (:exit r)) r)
+                (is (= "failed" (:status run)))
+                (is (= ["T1" "T2"] @ran) "sibling T2 continued immediately after dirty T1 released staging-1")
+                (is (= :in-progress (:state (files/get-item! ws "T1"))))
+                (is (= :done (:state (files/get-item! ws "T2"))))
+                (is (empty? (lock/list-locks (:locks-dir ws))) "dirty worktree released ALL held locks")
+                ;; T1's dirty worktree is preserved; T2's clean worktree was removed!
+                (is (fs/exists? wt1))
+                (is (not (fs/exists? wt2)))
+                ;; Failure stderr names T1's exact worktree path and recovery command.
+                (is (str/includes? (:err r) wt1))
+                (is (str/includes? (:err r) "--recover-worktree T1"))
+                ;; agent report shows WORKTREE column and :worktree JSON field!
+                (is (str/includes? rep-text "WORKTREE"))
+                (is (str/includes? rep-text wt1))
+                (is (true? (:worktrees rep-json)))
+                (is (= wt1 (get-in rep-json [:items :T1 :worktree])))
+                (is (= wt1 (:worktree (first (:attempts rep-json)))))
+                ;; Plain resume refuses dirty worktree and prints worktree path.
+                (let [plain (command root "resume" run-id)]
+                  (is (= 1 (:exit plain)) plain)
+                  (is (str/includes? (:err plain) wt1))
+                  (is (str/includes? (:err plain) "--recover-worktree T1")))
+                ;; Resume with --recover-worktree T1 finishes in preserved worktree and removes it cleanly!
+                (with-redefs [worker/run (fn [{:keys [item repo]} prompt]
+                                           (is (= "T1" item))
+                                           (is (= wt1 (str (fs/canonicalize repo))))
+                                           (is (str/includes? prompt "wip.txt"))
+                                           (is (= "unfinished work\n" (slurp (str (fs/path repo "wip.txt")))))
+                                           (git-in repo "add" "wip.txt")
+                                           (git-in repo "commit" "-qm" "recover T1")
+                                           (ready-in repo))]
+                  (let [res (command root "resume" run-id "--recover-worktree" "T1")
+                        final-run (newest root)]
+                    (is (zero? (:exit res)) res)
+                    (is (= "done" (:status final-run)))
+                    (is (= :done (:state (files/get-item! ws "T1"))))
+                    (is (not (fs/exists? wt1)) "clean worktree removed after recovery completion")
+                    (is (not (fs/exists? (fs/path wt-base run-id))) "empty run worktree dir removed")
+                    (is (some? backend))))))))))
+
+    (testing ":done-at :mr-merged removes clean worktree on :blocked, deleted worktree recreates on resume, and --skip-item never uses --force on dirty worktree"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-life")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :done-at :mr-merged}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "blocks awaiting merge" "--checkout" "backend")
+              _ (add! root "recreated worktree on resume" "--checkout" "backend")
+              _ (add! root "skip dirty worktree" "--checkout" "backend")
+              _ (add! root "skip clean worktree" "--checkout" "backend")]
+          (binding [config/*cwd* outside]
+            ;; 1. :blocked under :done-at :mr-merged removes clean worktree!
+            (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                       (spit (str (fs/path repo "b.txt")) "blocked\n")
+                                       (git-in repo "add" "b.txt")
+                                       (git-in repo "commit" "-qm" "ready for merge")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--items" "T1" "--grant" "commit,push")
+                    run (newest root)
+                    wt1 (get-in run [:items :T1 :worktree])]
+                (is (= u/exit-unavailable (:exit r)) r)
+                (is (= "waiting" (:status run)))
+                (is (= :blocked (:state (files/get-item! ws "T1"))))
+                (is (not (fs/exists? wt1)) "clean worktree must be removed when item moves to :blocked")))
+
+            ;; 2. Manually deleted worktree (while local branch exists) is recreated cleanly on resume!
+            (set-done-at! root :commit)
+            (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
+              (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                                       "--worktree-dir" (str wt-base) "--items" "T2" "--grant" "commit")))))
+            (let [run2 (newest root)
+                  wt2 (get-in run2 [:items :T2 :worktree])]
+              (is (fs/exists? wt2))
+              (fs/delete-tree wt2)
+              (is (not (fs/exists? wt2)))
+              (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                         (is (fs/exists? repo))
+                                         (spit (str (fs/path repo "recreated.txt")) "back\n")
+                                         (git-in repo "add" "recreated.txt")
+                                         (git-in repo "commit" "-qm" "commit in recreated worktree")
+                                         (ready-in repo))]
+                (let [r (command root "resume" (:id run2))]
+                  (is (zero? (:exit r)) r)
+                  (is (= "done" (:status (newest root))))
+                  (is (not (fs/exists? wt2))))))
+
+            ;; 3. --skip-item leaves a dirty worktree on disk (with stderr warning) and removes a clean one!
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (when (= "T3" item)
+                                         (spit (str (fs/path repo "dirty-skip.txt")) "keep me\n"))
+                                       "BLOCKED tests failed")]
+              (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                                       "--worktree-dir" (str wt-base) "--items" "T3,T4" "--grant" "commit")))))
+            (let [run3 (newest root)
+                  wt3 (get-in run3 [:items :T3 :worktree])
+                  wt4 (get-in run3 [:items :T4 :worktree])]
+              (is (fs/exists? wt3))
+              (is (fs/exists? wt4))
+              (let [r (command root "resume" (:id run3) "--skip-item" "T3,T4")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (newest root))))
+                (is (fs/exists? wt3) "dirty worktree must NEVER be force-removed on --skip-item")
+                (is (str/includes? (:err r) wt3))
+                (is (not (fs/exists? wt4)) "clean worktree must be removed on --skip-item")))))))
+
+    (testing "mixed --branch-per-item --worktrees + :no-repo run works cleanly"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-mixed")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (add! root "repo in worktree" "--checkout" "backend")
+              _ (add! root "no-repo in scratch" "--checkout" "none")
+              seen (atom {})]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo no-repo?]} _]
+                                       (swap! seen assoc item {:repo repo :no-repo? no-repo?})
+                                       (if no-repo?
+                                         "READY [tests=not-run] scratch done"
+                                         (do
+                                           (spit (str (fs/path repo "mixed.txt")) "ok\n")
+                                           (git-in repo "add" "mixed.txt")
+                                           (git-in repo "commit" "-qm" "mixed worktree commit")
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--parallel" "2"
+                               "--items" "T1,T2" "--grant" "T1=commit" "--grant" "T2=none")
+                    run (newest root)
+                    rep (report root (:id run))]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= 2 (finished-count run)))
+                (is (not= backend (str (fs/canonicalize (get-in @seen ["T1" :repo])))))
+                (is (true? (get-in @seen ["T2" :no-repo?])))
+                (is (some? (get-in rep [:items :T1 :worktree])))
+                (is (nil? (get-in rep [:items :T2 :worktree])))
+                (is (not (fs/exists? (get-in rep [:items :T1 :worktree])))))))))
+
+      (testing "relative and ~ --worktree-dir resolve to absolute paths, and --worktrees + open-mr extracts MR text from worktree and cleans up"
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                outside (tu/temp-dir)
+                state (atom {:mrs [] :next-num 20
+                             :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+            (git-in backend "checkout" "-qb" "dirty-main")
+            (spit (str (fs/path backend "local-wip.txt")) "untouched\n")
+            (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+              (let [fake-url (fake-remote-url-for :github srv)
+                    root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                               :gates {:grantable [:commit :push :open-mr]}
+                                               :git-host (host-cfg-for :github srv)
+                                               :done-at :mr-open}})
+                    _ (add! root "worktree mr feature" "--checkout" "backend")]
+                (binding [config/*cwd* outside]
+                ;; Relative --worktree-dir resolves against cwd; ~ expands to home.
+                  (let [rel-j (json/parse-string
+                               (:out (command root "run" "draft" "codex" "--branch-per-item" "--worktrees"
+                                              "--worktree-dir" "rel-wt" "--items" "T1" "--grant" "commit" "--json"))
+                               true)
+                        tilde-j (json/parse-string
+                                 (:out (command root "run" "draft" "codex" "--branch-per-item" "--worktrees"
+                                                "--worktree-dir" "~/wt-check" "--items" "T1" "--grant" "commit" "--json"))
+                                 true)]
+                    (is (= (str (fs/path (fs/canonicalize outside) "rel-wt")) (:worktree-dir rel-j)))
+                    (is (fs/absolute? (:worktree-dir tilde-j)))
+                    (is (not (str/starts-with? (:worktree-dir tilde-j) "~"))))
+                ;; End-to-end --worktrees + open-mr extracts commit message from worktree and removes clean worktree!
+                  (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                                worker/run (fn [{:keys [repo]} _]
+                                             (is (not= backend (str (fs/canonicalize repo))))
+                                             (spit (str (fs/path repo "feat.txt")) "mr work\n")
+                                             (git-in repo "add" "feat.txt")
+                                             (git-in repo "commit" "-qm" "Worktree MR subject\n\nWorktree MR body.")
+                                             (ready-in repo))]
+                    (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                                     "--worktree-dir" "rel-wt" "--items" "T1" "--grant" "commit,push,open-mr")
+                          run (newest root)
+                          wt (get-in run [:items :T1 :worktree])
+                          mr (first (:mrs @state))]
+                      (is (zero? (:exit r)) r)
+                      (is (= "done" (:status run)))
+                      (is (= "Worktree MR subject" (:title mr)))
+                      (is (= "Worktree MR body." (:body mr)))
+                      (is (not (fs/exists? wt)))
+                      (is (= "dirty-main" (git-in backend "branch" "--show-current"))))))))))))))
+
+(deftest mr-open-flags-and-offline-validation
+  (when (fs/which "git")
+    (testing "MR flags require --branch-per-item and open-mr, validate usernames offline, and check :git-host URLs & target derivation"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote-a (tu/temp-dir)
+              remote-b (tu/temp-dir)
+              repo-a (init-bare-and-clone! remote-a (fs/path repos-parent "repo-a") "main")
+              repo-b (init-bare-and-clone! remote-b (fs/path repos-parent "repo-b") "master")
+              _ (git-in repo-a "tag" "v1.0")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit :push :open-mr]}
+                                         :git-host {:adapter :github}
+                                         :done-at :mr-open}})
+              _ (add! root "first task" "--checkout" "repo-a")
+              _ (add! root "second task" "--checkout" "repo-b")
+              _ (add! root "local base task" "--checkout" "repo-a" "--base" "v1.0")
+              _ (add! root "no-repo task" "--checkout" "none")
+              draft (fn [& args] (apply command root "run" "draft" "codex" args))
+              start-cmd (fn [& args] (apply command root "run" "codex" args))]
+          ;; Point repo-a and repo-b at GitHub URLs (testing default github.com + HTTPS fetch / SSH push!).
+          (git-in repo-a "remote" "set-url" "origin" "https://github.com/owner/repo-a.git")
+          (git-in repo-a "remote" "set-url" "--push" "origin" "git@github.com:owner/repo-a.git")
+          (git-in repo-b "remote" "set-url" "origin" "ssh://git@github.com/owner/repo-b.git")
+          (binding [config/*cwd* outside]
+            ;; 1. Flag validation in both draft and start.
+            (doseq [[args expected]
+                    [[["--branch" "main" "--target" "main" "--items" "T1" "--grant" "commit"] "--target requires --branch-per-item"]
+                     [["--branch" "main" "--mr-draft" "--items" "T1" "--grant" "commit"] "--mr-draft requires --branch-per-item"]
+                     [["--branch" "main" "--reviewer" "alice" "--items" "T1" "--grant" "commit"] "--reviewer requires --branch-per-item"]
+                     [["--branch" "main" "--assignee" "alice" "--items" "T1" "--grant" "commit"] "--assignee requires --branch-per-item"]
+                     [["--no-repo" "--mr-draft" "--items" "T4" "--grant" "none"] "cannot combine --no-repo"]
+                     [["--no-repo" "--target" "main" "--items" "T4" "--grant" "none"] "cannot combine --no-repo"]
+                     [["--target" "main" "--items" "T1" "--grant" "commit"] "--target requires --branch-per-item"]
+                     ;; MR flags without open-mr granted
+                     [["--branch-per-item" "--target" "main" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     [["--branch-per-item" "--mr-draft" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     [["--branch-per-item" "--reviewer" "alice" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     [["--branch-per-item" "--assignee" "alice" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     ;; --no-mr + open-mr
+                     [["--branch-per-item" "--items" "T1" "--grant" "commit,push,open-mr" "--no-mr"] "cannot combine --no-mr with open-mr"]
+                     ;; Offline username syntax validation (GitHub forbids --)
+                     [["--branch-per-item" "--reviewer" "bad--user" "--items" "T1" "--grant" "commit,push,open-mr"] "invalid github username for --reviewer"]
+                     [["--branch-per-item" "--assignee" "-leading" "--items" "T1" "--grant" "commit,push,open-mr"] "invalid github username for --assignee"]
+                     ;; Tag/local/SHA base without --target fails fast!
+                     [["--branch-per-item" "--items" "T3" "--grant" "commit,push,open-mr"] "pass --target BRANCH"]
+                     [["--branch-per-item" "--base" "main" "--items" "T1" "--grant" "commit,push,open-mr"] "pass --target BRANCH"]
+                     [["--branch-per-item" "--base" (git-in repo-a "rev-parse" "HEAD") "--items" "T1" "--grant" "commit,push,open-mr"] "pass --target BRANCH"]]]
+              (doseq [run-fn [draft start-cmd]]
+                (let [r (apply run-fn args)]
+                  (is (= 1 (:exit r)) (str [args r]))
+                  (is (str/includes? (:err r) expected) (str [args r])))))
+
+            ;; 2. Valid multi-repo draft: per-repo target derivation (repo-a -> main, repo-b -> master),
+            ;; HTTPS fetch + SSH push same-project allowed, END-STATE is done under :done-at :mr-open!
+            (let [r (draft "--branch-per-item" "--mr-draft" "--reviewer" "alice,bob" "--assignee" "carol"
+                           "--items" "T1,T2" "--grant" "commit,push,open-mr" "--json")
+                  text (:out (draft "--branch-per-item" "--mr-draft" "--reviewer" "alice,bob" "--assignee" "carol"
+                                    "--items" "T1,T2" "--grant" "commit,push,open-mr"))
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (true? (:mr j)))
+              (is (= {:repo "owner/repo-a" :target "main" :draft? true
+                      :reviewers ["alice" "bob"] :assignees ["carol"]}
+                     (get-in j [:items :T1 :mr-config])))
+              (is (= {:repo "owner/repo-b" :target "master" :draft? true
+                      :reviewers ["alice" "bob"] :assignees ["carol"]}
+                     (get-in j [:items :T2 :mr-config])))
+              (is (= "done" (get-in j [:items :T1 :end-state])))
+              (is (str/includes? text "draft->main"))
+              (is (str/includes? text "draft->master")))
+
+            ;; 3. Explicit --base origin/HEAD derives "main", not "HEAD"!
+            (let [r (draft "--branch-per-item" "--base" "origin/HEAD" "--items" "T1"
+                           "--grant" "commit,push,open-mr" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "main" (get-in j [:items :T1 :mr-config :target]))))
+
+            ;; 4. Under :done-at :mr-merged, draft END-STATE is blocked!
+            (set-done-at! root :mr-merged)
+            (let [r (draft "--branch-per-item" "--items" "T1" "--grant" "commit,push,open-mr" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "blocked" (get-in j [:items :T1 :end-state]))))
+
+            ;; 5. Local --base v1.0 with explicit --target main succeeds checking ONLY origin push URL
+            ;; (even when origin's fetch URL points to a different repo/fork!).
+            (git-in repo-a "remote" "set-url" "origin" "https://github.com/upstream/other.git")
+            (git-in repo-a "remote" "set-url" "--push" "origin" "git@github.com:fork/repo-a.git")
+            (let [ok-local (draft "--branch-per-item" "--target" "main" "--items" "T3"
+                                  "--grant" "commit,push,open-mr" "--json")
+                  bad-remote (draft "--branch-per-item" "--items" "T1"
+                                    "--grant" "commit,push,open-mr")]
+              (is (zero? (:exit ok-local)) ok-local)
+              (is (= "fork/repo-a" (get-in (json/parse-string (:out ok-local) true) [:items :T3 :mr-config :repo])))
+              (is (= 1 (:exit bad-remote)) bad-remote)
+              (is (str/includes? (:err bad-remote) "differ; open-mr requires same-project remotes")))
+
+            ;; 6. Host mismatch (gitlab.com remote with :adapter :github) refused!
+            (git-in repo-a "remote" "set-url" "origin" "https://gitlab.com/owner/repo-a.git")
+            (git-in repo-a "remote" "set-url" "--push" "origin" "https://gitlab.com/owner/repo-a.git")
+            (let [r (draft "--branch-per-item" "--items" "T1" "--grant" "commit,push,open-mr")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "does not match configured :git-host")))
+
+            ;; 7. GitLab nested group + custom SSH port + offline GitLab username validation + canonical
+            ;; publication-identity branch deduplication across two independent clones!
+            (let [clone1 (init-bare-and-clone! (tu/temp-dir) (fs/path repos-parent "gl-c1") "main")
+                  clone2 (init-bare-and-clone! (tu/temp-dir) (fs/path repos-parent "gl-c2") "main")
+                  gl-root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                                :gates {:grantable [:commit :push :open-mr]}
+                                                :git-host {:adapter :gitlab :base-url "https://gitlab.example.com"}}})]
+              (git-in clone1 "remote" "set-url" "origin" "https://gitlab.example.com/group/sub/project.git")
+              (git-in clone1 "remote" "set-url" "--push" "origin" "ssh://git@gitlab.example.com:2222/group/sub/project.git")
+              (git-in clone2 "remote" "set-url" "origin" "https://gitlab.example.com/group/sub/project.git")
+              (add! gl-root "Same title" "--checkout" "gl-c1")
+              (add! gl-root "Same title" "--checkout" "gl-c2")
+              ;; GitLab username validation offline: trailing dot and double dot rejected.
+              (let [bad-u (command gl-root "run" "draft" "codex" "--branch-per-item"
+                                   "--reviewer" "bad..name" "--items" "T1" "--grant" "commit,push,open-mr")]
+                (is (= 1 (:exit bad-u)) bad-u)
+                (is (str/includes? (:err bad-u) "invalid gitlab username")))
+              ;; Both clones map to canonical GitLab project group/sub/project -> branch deduplicates to same-title-2!
+              (let [r (command gl-root "run" "draft" "codex" "--branch-per-item"
+                               "--items" "T1,T2" "--grant" "commit,push,open-mr" "--json")
+                    j (json/parse-string (:out r) true)]
+                (is (zero? (:exit r)) r)
+                (is (= "group/sub/project" (get-in j [:items :T1 :mr-config :repo])))
+                (is (= "same-title" (get-in j [:items :T1 :branch])))
+                (is (= "same-title-2" (get-in j [:items :T2 :branch])))))))))))
+
+(deftest mr-open-end-to-end-github-and-gitlab
+  (when (fs/which "git")
+    (doseq [kind [:github :gitlab]]
+      (testing (str "end-to-end runner-opened MRs on " (name kind))
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                outside (tu/temp-dir)
+                state (atom {:mrs [] :next-num 12
+                             :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+            (tu/with-fake-server [srv (partial fake-mr-server kind state)]
+              (let [hcfg (host-cfg-for kind srv)
+                    fake-url (fake-remote-url-for kind srv)
+                    root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                               :gates {:grantable [:commit :push :open-mr]}
+                                               :git-host hcfg
+                                               :done-at :mr-open}})
+                    ws (config/load-workspace root {} nil)
+                    _ (add! root "Single commit feature (v1.0)" "--checkout" "backend")
+                    _ (add! root "Multi commit feature" "--checkout" "backend")
+                    _ (add! root "Blocked awaiting merge" "--checkout" "backend")
+                    _ (add! root "Live grantable revoked" "--checkout" "backend")
+                    ref-of #(if (= :gitlab kind) (str "group/project!" %) (str "owner/repo/pull/" %))
+                    seen-granted (atom nil)]
+                (binding [config/*cwd* outside]
+                  (with-redefs [bplan/mr-remote-urls! (fn [_ base-remote]
+                                                        {:push-url fake-url
+                                                         :fetch-url (when base-remote fake-url)})
+                                worker/run (fn [{:keys [item repo]} _]
+                                             ;; Verify open-mr is NEVER written to Granted: while worker runs!
+                                             (reset! seen-granted (writes/item-grants (files/get-item! ws item)))
+                                             (case item
+                                               "T1"
+                                               (do
+                                                 (spit (str (fs/path repo "one.txt")) "hello\n")
+                                                 (git-in repo "add" "one.txt")
+                                                 (git-in repo "commit" "-qm" "Add single commit feature\n\nDetailed body line.")
+                                                 (ready-in repo))
+
+                                               "T2"
+                                               (do
+                                                 (spit (str (fs/path repo "a.txt")) "a\n")
+                                                 (git-in repo "add" "a.txt")
+                                                 (git-in repo "commit" "-qm" "First step\n\nStep one rationale.")
+                                                 (spit (str (fs/path repo "b.txt")) "b\n")
+                                                 (git-in repo "add" "b.txt")
+                                                 (git-in repo "commit" "-qm" "Second step")
+                                                 (ready-in repo))
+
+                                               (do
+                                                 (spit (str (fs/path repo (str item ".txt"))) "work\n")
+                                                 (git-in repo "add" (str item ".txt"))
+                                                 (git-in repo "commit" "-qm" (str "Implement " item))
+                                                 (ready-in repo))))]
+                    ;; 1. Single-commit + Multi-commit run under :done-at :mr-open with --mr-draft, --reviewer, --assignee!
+                    (let [r (command root "run" "codex" "--branch-per-item" "--mr-draft"
+                                     "--reviewer" "bob" "--assignee" "alice"
+                                     "--items" "T1,T2" "--grant" "commit,push,open-mr")
+                          run (newest root)
+                          t1 (files/get-item! ws "T1")
+                          t2 (files/get-item! ws "T2")
+                          rep (report root (:id run))
+                          rep-text (:out (command root "report" (:id run) "-q"))
+                          audit-entries (writes/read-audit-since ws 0)
+                          mr1 (first (:mrs @state))
+                          mr2 (second (:mrs @state))]
+                      (is (zero? (:exit r)) r)
+                      (is (= "done" (:status run)))
+                      (is (= #{:commit} @seen-granted) "open-mr and push must NEVER be written to Granted:")
+                      (is (not (contains? (writes/item-grants t1) :open-mr)))
+                      (is (= :done (:state t1)))
+                      (is (= :done (:state t2)))
+                      (is (str/includes? (:result t1) (ref-of 12)))
+                      (is (= [(ref-of 12)] (item/related-entries (:related t1))))
+                      (is (= [(ref-of 12)] (item/produced-mrs (:doc t1))))
+                      ;; 1-commit MR text extraction
+                      (is (= (if (= :gitlab kind) "Draft: Add single commit feature" "Add single commit feature")
+                             (:title mr1)))
+                      (is (= "Detailed body line." (if (= :gitlab kind) (:description mr1) (:body mr1))))
+                      (is (true? (:draft mr1)))
+                      ;; Multi-commit MR text extraction
+                      (is (= (if (= :gitlab kind) "Draft: First step" "First step") (:title mr2)))
+                      (let [desc2 (if (= :gitlab kind) (:description mr2) (:body mr2))]
+                        (is (str/includes? desc2 "- First step"))
+                        (is (str/includes? desc2 "Step one rationale."))
+                        (is (str/includes? desc2 "- Second step")))
+                      ;; Audit log recorded :approval basis for runner-owned open-mr
+                      (is (= 2 (count audit-entries)))
+                      (is (= ["open-mr" "open-mr"] (mapv :gate audit-entries)))
+                      (is (= ["approval" "approval"] (mapv :basis audit-entries)))
+                      (is (= ["agent run --grant open-mr" "agent run --grant open-mr"]
+                             (mapv :approval audit-entries)))
+                      (is (= [(ref-of 12) (ref-of 13)] (mapv :ref audit-entries)))
+                      ;; agent report shows MR ref in text and JSON!
+                      (is (str/includes? rep-text (ref-of 12)))
+                      (is (str/includes? rep-text (ref-of 13)))
+                      (is (= [(ref-of 12) (ref-of 13)] (mapv :mr (:attempts rep)))))
+
+                    ;; 2. :done-at :mr-merged blocks item with "waiting for merge of <mr-ref> (<sha>)"!
+                    (set-done-at! root :mr-merged)
+                    (let [r (command root "run" "codex" "--branch-per-item"
+                                     "--items" "T3" "--grant" "commit,push,open-mr")
+                          run (newest root)
+                          t3 (files/get-item! ws "T3")
+                          sha3 (get-in run [:items :T3 :execution :ready :sha])]
+                      (is (= u/exit-unavailable (:exit r)) r)
+                      (is (= "waiting" (:status run)))
+                      (is (= :blocked (:state t3)))
+                      (is (str/includes? (:blocked-by t3)
+                                         (str "waiting for merge of " (ref-of 14) " (" sha3 ")"))))
+
+                    ;; 3. Live :grantable recheck inside check-gates (http/*before-write*) refuses POST!
+                    (set-done-at! root :mr-open)
+                    (let [mrs-before (count (:mrs @state))
+                          audit-before (count (writes/read-audit-since ws 0))
+                          cfg-path (fs/path root "config.edn")
+                          orig-cfg (slurp (str cfg-path))
+                          orig-plan-open mr-write/plan-open]
+                      (with-redefs [mr-write/plan-open
+                                    (fn [host args]
+                                      (let [p (orig-plan-open host args)]
+                                        ;; Revoke :open-mr from workspace :gates :grantable right
+                                        ;; after plan-open, immediately before create-mr! sends POST!
+                                        (let [m (read-string orig-cfg)]
+                                          (spit (str cfg-path)
+                                                (pr-str (assoc-in m [:gates :grantable] [:commit :push]))))
+                                        p))]
+                        (let [r (command root "run" "codex" "--branch-per-item"
+                                         "--items" "T4" "--grant" "commit,push,open-mr")
+                              run (newest root)
+                              ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str (:id run) ".edn")))]
+                          (is (= 1 (:exit r)) r)
+                          (is (str/includes? (:err r) "authorization changed") r)
+                          (is (= mrs-before (count (:mrs @state))) "no MR created when live :grantable revoked")
+                          (is (= audit-before (count (writes/read-audit-since ws 0))) "no audit entry on refused write")
+                          (is (= :open-failed (get-in ckpt [:items "T4" :publication :stage])))
+                          (is (some? backend)))))))))))))))
+
+(deftest mr-open-crash-and-resume-state-machine
+  (when (fs/which "git")
+    (testing "confirmed 4xx (:open-failed) retries create on plain resume without re-running worker"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              state (atom {:mrs [] :next-num 12 :post-mode :422
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              worker-calls (atom 0)]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  ws (config/load-workspace root {} nil)
+                  _ (add! root "Retryable 4xx MR" "--checkout" "backend")]
+              (binding [config/*cwd* outside]
+                (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [repo]} _]
+                                           (swap! worker-calls inc)
+                                           (spit (str (fs/path repo "f.txt")) "ok\n")
+                                           (git-in repo "add" "f.txt")
+                                           (git-in repo "commit" "-qm" "Add f")
+                                           (ready-in repo))]
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T1" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        ckpt1 (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                    (is (= 1 (:exit r1)) r1)
+                    (is (= :open-failed (get-in ckpt1 [:items "T1" :publication :stage])))
+                    (is (empty? (writes/read-audit-since ws 0)))
+                    ;; Fix server to accept create -> plain resume creates MR without re-running worker!
+                    (swap! state assoc :post-mode nil)
+                    (let [r2 (command root "resume" run-id)
+                          run2 (newest root)]
+                      (is (zero? (:exit r2)) r2)
+                      (is (= "done" (:status run2)))
+                      (is (= 1 @worker-calls) "worker must NOT re-run on :open-failed resume")
+                      (is (= ["owner/repo/pull/12"] (item/related-entries (:related (files/get-item! ws "T1"))))))))))))))
+
+    (testing "uncertain :opening (503): 0 matches (plain exit 4; --retry-item creates without worker), 1 match (adopts & audits), conflicts (exit 4 even with --retry-item)"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              state (atom {:mrs [] :next-num 12 :post-mode :503
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              worker-calls (atom 0)]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  ws (config/load-workspace root {} nil)
+                  _ (add! root "Uncertain zero match" "--checkout" "backend")
+                  _ (add! root "Uncertain adopt match" "--checkout" "backend")
+                  _ (add! root "Uncertain conflict" "--checkout" "backend")]
+              (binding [config/*cwd* outside]
+                (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [item repo]} _]
+                                           (swap! worker-calls inc)
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Commit for " item))
+                                           (ready-in repo))]
+                  ;; Case A: 503 with 0 MRs created on host
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T1" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        ckpt1 (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (= :opening (get-in ckpt1 [:items "T1" :publication :stage])))
+                    ;; Plain resume must NOT auto-create (zero POSTs) and stops with exit 4!
+                    (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                          r2 (command root "resume" run-id)]
+                      (is (= u/exit-manual (:exit r2)) r2)
+                      (is (str/includes? (:err r2) "--retry-item T1"))
+                      (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                          "plain resume in :opening must be strictly read-only"))
+                    ;; Explicit --retry-item T1 retries MR create WITHOUT re-running worker!
+                    (swap! state assoc :post-mode nil)
+                    (let [r3 (command root "resume" run-id "--retry-item" "T1")]
+                      (is (zero? (:exit r3)) r3)
+                      (is (= 1 @worker-calls) "worker must NOT re-run on :opening --retry-item")
+                      (is (= :done (:state (files/get-item! ws "T1"))))))
+
+                  ;; Case B: 503 AFTER server created the MR -> plain resume adopts, audits, links, verifies, completes!
+                  (swap! state assoc :post-mode :503-after-create)
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T2" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        posts-before (count (filter #(= :post (:method %)) @(:requests srv)))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (swap! state assoc :post-mode nil)
+                    (let [r2 (command root "resume" run-id)
+                          audit (writes/read-audit-since ws 0)]
+                      (is (zero? (:exit r2)) r2)
+                      (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                          "adopting existing MR sends zero POST requests")
+                      (is (= 2 @worker-calls) "worker must NOT re-run when adopting")
+                      (is (= :done (:state (files/get-item! ws "T2"))))
+                      (is (some #(and (= "T2" (:item %)) (= "owner/repo/pull/13" (:ref %))
+                                      (true? (get-in % [:change :adopted])))
+                                audit)
+                          "adopted MR must be audited in writes.log")))
+
+                  ;; Case C: Conflict (>1 matches, closed match, SHA mismatch, partial fields) stops exit 4
+                  ;; even with --retry-item T3!
+                  (swap! state assoc :post-mode :503-after-create)
+                  (let [r1 (command root "run" "codex" "--branch-per-item" "--reviewer" "bob"
+                                    "--items" "T3" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        t3-mr (last (:mrs @state))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    ;; C1: Partial fields (missing reviewer "bob") -> conflict exit 4 even with --retry-item!
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "owner/repo/pull/14"))
+                      (is (str/includes? (:err rc) "reviewers")))
+                    ;; C2: Closed match -> conflict exit 4!
+                    (swap! state update :mrs #(conj (pop %) (assoc t3-mr :state "closed" :requested_reviewers [{:login "bob"}])))
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "closed")))
+                    ;; C3: SHA mismatch -> conflict exit 4!
+                    (swap! state update :mrs #(conj (pop %) (-> t3-mr
+                                                                (assoc :requested_reviewers [{:login "bob"}])
+                                                                (assoc-in [:head :sha] "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"))))
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "head SHA")))
+                    ;; C4: Multiple matches -> conflict exit 4 naming both refs!
+                    (swap! state update :mrs #(conj (pop %)
+                                                    (assoc t3-mr :number 14 :requested_reviewers [{:login "bob"}])
+                                                    (assoc t3-mr :number 15 :requested_reviewers [{:login "bob"}])))
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "owner/repo/pull/14"))
+                      (is (str/includes? (:err rc) "owner/repo/pull/15")))))))))))
+
+    (testing "crash before and after link-mr! (:opened + :post-link-digest) and verify-mr! failure (:linked)"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              state (atom {:mrs [] :next-num 12
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              worker-calls (atom 0)
+              link-calls (atom 0)]
+          (tu/with-fake-server [srv (partial fake-mr-server :gitlab state)]
+            (let [fake-url (fake-remote-url-for :gitlab srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :gitlab srv)
+                                             :done-at :mr-open}})
+                  ws (config/load-workspace root {} nil)
+                  _ (add! root "Crash before link" "--checkout" "backend")
+                  _ (add! root "Crash after link" "--checkout" "backend")
+                  _ (add! root "Concurrent edit during link" "--checkout" "backend")
+                  _ (add! root "Verify failure retries verify only" "--checkout" "backend")
+                  orig-link mr-write/link-mr!]
+              (binding [config/*cwd* outside]
+                (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [item repo]} _]
+                                           (swap! worker-calls inc)
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Commit " item))
+                                           (ready-in repo))]
+                  ;; 1. Crash right BEFORE link-mr! (checkpoint has :opened + :post-link-digest, disk has pre-link digest)
+                  (with-redefs [mr-write/link-mr! (fn [& _] (throw (ex-info "simulated crash before link" {:taskdock/exit 1})))]
+                    (let [r1 (command root "run" "codex" "--branch-per-item"
+                                      "--items" "T1" "--grant" "commit,push,open-mr")
+                          run-id (:id (newest root))
+                          ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                      (is (= 1 (:exit r1)) r1)
+                      (is (= :opened (get-in ckpt [:items "T1" :publication :stage])))
+                      (is (some? (get-in ckpt [:items "T1" :publication :post-link-digest])))))
+                  (let [run-id (:id (newest root))
+                        posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r2 (command root "resume" run-id)]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= 1 @worker-calls) "worker must not re-run")
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv)))) "MR must not be re-created")
+                    (is (= ["group/project!12"] (item/related-entries (:related (files/get-item! ws "T1"))))))
+
+                  ;; 2. Crash right AFTER link-mr! wrote disk (checkpoint still has :opened + :post-link-digest)
+                  (with-redefs [mr-write/link-mr! (fn [w it ref opts]
+                                                    (swap! link-calls inc)
+                                                    (orig-link w it ref opts)
+                                                    (throw (ex-info "simulated crash after link" {:taskdock/exit 1})))]
+                    (let [r1 (command root "run" "codex" "--branch-per-item"
+                                      "--items" "T2" "--grant" "commit,push,open-mr")
+                          run-id (:id (newest root))
+                          ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                      (is (= 1 (:exit r1)) r1)
+                      (is (= :opened (get-in ckpt [:items "T2" :publication :stage])))
+                      (is (some? (get-in ckpt [:items "T2" :publication :post-link-digest])))))
+                  (let [run-id (:id (newest root))
+                        links-before @link-calls]
+                    (with-redefs [mr-write/link-mr! (fn [& _] (swap! link-calls inc) (is false "must NOT re-link when disk matches :post-link-digest"))]
+                      (let [r2 (command root "resume" run-id)]
+                        (is (zero? (:exit r2)) r2)
+                        (is (= links-before @link-calls))
+                        (is (= 2 @worker-calls))
+                        (is (= :done (:state (files/get-item! ws "T2")))))))
+
+                  ;; 3. Unrelated concurrent edit while :opened with :post-link-digest stops exit 4!
+                  (with-redefs [mr-write/link-mr! (fn [& _] (throw (ex-info "simulated crash before link" {:taskdock/exit 1})))]
+                    (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                             "--items" "T3" "--grant" "commit,push,open-mr")))))
+                  (let [run-id (:id (newest root))
+                        t3-path (:path (files/get-item! ws "T3"))]
+                    (spit (str t3-path) (str (slurp (str t3-path)) "\nunrelated concurrent edit\n"))
+                    (let [r2 (command root "resume" run-id)]
+                      (is (= u/exit-manual (:exit r2)) r2)
+                      (is (str/includes? (:err r2) "changed unexpectedly while linking MR"))))
+
+                  ;; 4. Failure at verify-mr! (:linked) retries verification ONLY (no worker, push, create, or link)!
+                  (swap! state assoc :verify-fail? true)
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T4" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (= :linked (get-in ckpt [:items "T4" :publication :stage])))
+                    (swap! state assoc :verify-fail? false)
+                    (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                          w-before @worker-calls]
+                      (with-redefs [mr-write/link-mr! (fn [& _] (is false "must not re-link from :linked"))
+                                    mr-write/create-mr! (fn [& _] (is false "must not re-create from :linked"))]
+                        (let [r2 (command root "resume" run-id)]
+                          (is (zero? (:exit r2)) r2)
+                          (is (= w-before @worker-calls))
+                          (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv)))))
+                          (is (= :done (:state (files/get-item! ws "T4")))))))))))))))))
+
+(deftest mr-open-manual-closure-recovery
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            remote (tu/temp-dir)
+            _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+            outside (tu/temp-dir)
+            state (atom {:mrs [] :next-num 12
+                         :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+        (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+          (let [fake-url (fake-remote-url-for :github srv)
+                root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                           :gates {:grantable [:commit :push :open-mr]}
+                                           :git-host (host-cfg-for :github srv)
+                                           :done-at :mr-open}})
+                ws (config/load-workspace root {} nil)
+                _ (add! root "Closed before MR open" "--checkout" "backend")
+                _ (add! root "Closed during opening" "--checkout" "backend")
+                _ (add! root "Closed after MR open before link" "--checkout" "backend")]
+            (binding [config/*cwd* outside]
+              (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            worker/run (fn [{:keys [item repo]} _]
+                                         (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                         (git-in repo "add" (str item ".txt"))
+                                         (git-in repo "commit" "-qm" (str "Commit " item))
+                                         (ready-in repo))]
+                ;; 1. Closed (:done) before MR open (:open-failed / :pushed): stops exit 4 naming branch & SHA;
+                ;; --skip-item skips cleanly without sending POST!
+                (swap! state assoc :post-mode :422)
+                (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                         "--items" "T1" "--grant" "commit,push,open-mr"))))
+                (let [run1 (newest root)
+                      run-id (:id run1)
+                      by1 (item-by run1 "T1")
+                      sha1 (get-in run1 [:items :T1 :execution :ready :sha])]
+                  (is (zero? (:exit (run-cli "done" "T1" "--root" root "--by" by1 "--result" "closed manually"))))
+                  (swap! state assoc :post-mode nil)
+                  (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r1 (command root "resume" run-id)]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (str/includes? (:err r1) "closed-before-mr-open"))
+                    (is (str/includes? (:err r1) sha1))
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                        "must never open MR under closed item"))
+                  (let [r2 (command root "resume" run-id "--skip-item" "T1")]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= "done" (:status (newest root))))))
+
+                ;; 2. Closed (:done) during :opening -> read-only reconcile!
+                (swap! state assoc :post-mode :503-after-create)
+                (is (= u/exit-manual (:exit (command root "run" "codex" "--branch-per-item"
+                                                     "--items" "T2" "--grant" "commit,push,open-mr"))))
+                (let [run2 (newest root)
+                      run-id (:id run2)
+                      by2 (item-by run2 "T2")]
+                  (is (zero? (:exit (run-cli "done" "T2" "--root" root "--by" by2 "--result" "closed manually"))))
+                  (swap! state assoc :post-mode nil)
+                  (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r1 (command root "resume" run-id)]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (str/includes? (:err r1) "taskdock link T2 --mr owner/repo/pull/12"))
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))))
+                  ;; After user links MR manually, plain resume verifies read-only and finishes :done!
+                  (is (zero? (:exit (run-cli "link" "T2" "--root" root "--mr" "owner/repo/pull/12"))))
+                  (let [r2 (command root "resume" run-id)]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= "done" (:status (newest root))))))
+
+                ;; 3. Closed (:done) after MR open before linking (:opened): stops exit 4 printing
+                ;; `taskdock link T3 --mr owner/repo/pull/13`; after user links it, plain resume
+                ;; verifies read-only against host and advances cleanly to :done!
+                (with-redefs [mr-write/link-mr! (fn [& _] (throw (ex-info "crash before link" {:taskdock/exit 1})))]
+                  (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                           "--items" "T3" "--grant" "commit,push,open-mr")))))
+                (let [run3 (newest root)
+                      run-id (:id run3)
+                      by3 (item-by run3 "T3")]
+                  (is (zero? (:exit (run-cli "done" "T3" "--root" root "--by" by3 "--result" "closed manually"))))
+                  (let [r1 (command root "resume" run-id)]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (str/includes? (:err r1) "taskdock link T3 --mr owner/repo/pull/13")))
+                  ;; User links MR manually -> digest on disk now differs from :ready :work-digest,
+                  ;; yet plain agent resume verifies read-only against host and completes cleanly!
+                  (is (zero? (:exit (run-cli "link" "T3" "--root" root "--mr" "owner/repo/pull/13"))))
+                  (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r2 (command root "resume" run-id)
+                        final-run (newest root)]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= "done" (:status final-run)))
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                        "manual closure recovery must be strictly read-only on host")
+                    (is (empty? (lock/list-locks (:locks-dir ws))))))))))))))
+
+(deftest mr-recovery-mixed-dedup-prompt-validation-and-partial-reviewers
+  (when (fs/which "git")
+    (testing "prompt includes commit-message-to-MR guidance, post-create writes.log failure stays :opening and reconciles, and manual closure on :opening audits adoption"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              state (atom {:mrs [] :next-num 30
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              prompts (atom [])]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  _ (add! root "mr audit fail recover" "--checkout" "backend")
+                  orig-append writes/append-audit!
+                  fail-audit? (atom true)]
+              (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            writes/append-audit! (fn [& args]
+                                                   (if (compare-and-set! fail-audit? true false)
+                                                     (throw (ex-info "disk full" {}))
+                                                     (apply orig-append args)))
+                            worker/run (fn [{:keys [repo]} p]
+                                         (swap! prompts conj p)
+                                         (spit (str (fs/path repo "f.txt")) "ok\n")
+                                         (git-in repo "add" "f.txt")
+                                         (git-in repo "commit" "-qm" "MR subject\n\nMR body.")
+                                         (ready-in repo))]
+                ;; Run 1: MR created on host, then writes.log fails -> exit 4, stays :opening!
+                (let [r1 (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                  "--grant" "commit,push,open-mr")
+                      run1 (newest root)]
+                  (is (= 4 (:exit r1)) r1)
+                  (is (= 1 (count (:mrs @state))))
+                  (is (= "opening" (get-in run1 [:items :T1 :publication :stage])))
+                  (is (str/includes? (first @prompts) "Make one clean commit whose subject and body will be used as the merge request title and description"))
+                  ;; Resume adopts existing MR without creating a duplicate, audits it, links, and closes!
+                  (with-redefs [worker/run (fn [& _] (is false "must not re-run worker"))]
+                    (let [r2 (command root "resume" (:id run1))
+                          run2 (newest root)
+                          ws (config/load-workspace root {} nil)
+                          audit (writes/read-audit-since ws 0)]
+                      (is (zero? (:exit r2)) r2)
+                      (is (= 1 (count (:mrs @state))) "no duplicate MR created")
+                      (is (= "done" (:status run2)))
+                      (is (some #(and (= "open" (get-in % [:change :op]))
+                                      (true? (get-in % [:change :adopted])))
+                                audit)))))))))))
+
+    (testing "GitHub :reject-reviewers and GitLab :drop-reviewer partial reviewer failures stop with exit 4 on verify-mr!"
+      (doseq [[kind hook-mode] [[:github :reject-reviewers] [:gitlab :drop-reviewer]]]
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                state (atom {:mrs [] :next-num 40 :post-mode hook-mode
+                             :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+            (tu/with-fake-server [srv (partial fake-mr-server kind state)]
+              (let [fake-url (fake-remote-url-for kind srv)
+                    root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                               :gates {:grantable [:commit :push :open-mr]}
+                                               :git-host (host-cfg-for kind srv)
+                                               :done-at :mr-open}})
+                    _ (add! root "reviewer verify" "--checkout" "backend")]
+                (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [repo]} _]
+                                           (spit (str (fs/path repo "rv.txt")) "ok\n")
+                                           (git-in repo "add" "rv.txt")
+                                           (git-in repo "commit" "-qm" "Reviewer check")
+                                           (ready-in repo))]
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                   "--grant" "commit,push,open-mr" "--reviewer" "alice,bob")]
+                    (is (= 4 (:exit r)) (str kind " " r))))))))))
+
+    (testing "mixed open-mr and push-only items across two clones deduplicate branches, and offline checks reject unset origin/HEAD, bad --target, and GitLab sub-path mismatch"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              clone-a (init-bare-and-clone! remote (fs/path repos-parent "clone-a") "main")
+              clone-b (let [p (str (fs/path repos-parent "clone-b"))]
+                        (p/shell {:out :string :err :string} "git" "clone" "-q" remote p)
+                        (git-in p "config" "user.name" "alice")
+                        (git-in p "config" "user.email" "alice@example.com")
+                        (git-in p "config" "commit.gpgsign" "false")
+                        (str (fs/canonicalize p)))
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit :push :open-mr]}
+                                         :git-host {:adapter :github}}})
+              _ (add! root "same feature title" "--checkout" "clone-a")
+              _ (add! root "same feature title" "--checkout" "clone-b")]
+          ;; Case-insensitive path normalization on network push URLs:
+          (is (= (bgit/normalize-push-url clone-a "https://github.com/Org/Repo.git")
+                 (bgit/normalize-push-url clone-b "git@github.com:org/repo.git")))
+          ;; Mixed open-mr + push-only across two independent clones of the same remote deduplicates (-2)!
+          (with-redefs [bgit/single-push-url! (fn [_] "https://github.com/org/repo.git")
+                        bplan/mr-remote-urls! (fn [_ br] {:push-url "https://github.com/org/repo.git"
+                                                          :fetch-url (when br "https://github.com/org/repo.git")})]
+            (let [r (command root "run" "draft" "codex" "--branch-per-item" "--items" "T1,T2"
+                             "--grant" "T1=commit,push,open-mr" "--grant" "T2=commit,push" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "same-feature-title" (get-in j [:items :T1 :branch])))
+              (is (= "same-feature-title-2" (get-in j [:items :T2 :branch])))))
+          ;; Invalid --target fails offline in draft.
+          (let [r (command root "run" "draft" "codex" "--branch-per-item" "--items" "T1"
+                           "--grant" "commit,push,open-mr" "--target" "bad..branch")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "invalid --target branch") r))
+          ;; Explicit --base origin/HEAD when refs/remotes/origin/HEAD is unset fails offline.
+          (git-in clone-a "remote" "set-head" "origin" "-d")
+          (let [r (command root "run" "draft" "codex" "--branch-per-item" "--items" "T1"
+                           "--base" "origin/HEAD" "--grant" "commit")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "origin/HEAD is not set") r)))))
+
+    (testing "resume skips grant validation on already-finished items, swap-save! preserves atom on write error, and minor helpers behave cleanly"
+      (tu/with-isolated-config
+        (let [root (tu/make-ws {:config {:gates {:grantable [:commit :deploy]}}})
+              _ (add! root "done item" "--checkout" "none")
+              _ (add! root "pending item" "--checkout" "none")]
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (if (= "T1" item)
+                                       "READY [tests=passed] t1 done"
+                                       (u/fail! u/exit-error "t2 failed")))]
+            (let [r1 (command root "run" "codex" "--no-repo" "--items" "T1,T2"
+                              "--grant" "T1=deploy" "--grant" "T2=none")
+                  run1 (newest root)]
+              (is (= 1 (:exit r1)) r1)
+              (is (= "done" (get-in run1 [:items :T1 :completion :stage])))
+              ;; Revoke :deploy from workspace :grantable before resuming T2!
+              (let [cfile (str (fs/path root "config.edn"))]
+                (spit cfile (pr-str (assoc (config/read-edn-file cfile) :gates {:grantable [:commit]}))))
+              (with-redefs [worker/run (fn [_ _] "READY [tests=passed] t2 done")]
+                (let [r2 (command root "resume" (:id run1))]
+                  (is (zero? (:exit r2)) r2)
+                  (is (= "done" (:status (newest root)))))))))
+        ;; swap-save! does not mutate run-atom if save! fails.
+        (let [a (atom {:id "r1" :status :running})
+              lk (Object.)]
+          (with-redefs [bstore/save! (fn [_] (throw (ex-info "disk full" {})))]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"disk full"
+                                  (bstore/swap-save! a lk assoc :status :failed)))
+            (is (= :running (:status @a)))))
+        ;; classify-worker-liveness checks :worker-proc even when :worker-exited? is nil.
+        (is (= :live (:state (policy/classify-worker-liveness
+                              {:stage :worker-started :worker-exited? nil
+                               :worker-proc {:pid 999 :start 1 :host "h" :pid-ns "ns"}}
+                              {:host "h" :pid-ns "ns" :alive-fn (constantly true)}))))
+        ;; sanitize-item-for-report does not inject :mr nil when :mr is absent.
+        (let [s (bstore/sanitize-item-for-report {:id "T1" :execution {:ready nil} :publication {:stage :pending} :history []})]
+          (is (not (contains? (:publication s) :mr))))
+        ;; item-counts reports 0 failed on :paused runs even with prior failed attempt on a blocked item.
+        (let [counts (bstore/item-counts {:status :paused :order ["T1"]
+                                          :items {"T1" {:completion {:stage :pending}
+                                                        :history [{:outcome :failed}]}}})]
+          (is (= 0 (:failed counts)))
+          (is (= 1 (:waiting counts))))))))

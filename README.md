@@ -524,6 +524,11 @@ and a prompt. The prompt must stand on its own, since the session that runs it s
 your context nor the memory of the session that wrote it. The fields are `Added`, `Related`,
 `Waits on`, an optional `Not before`, `Resources`, optional `Checkout`, `Branch` and `Base`, `Needs from the user` and `Done when`.
 Taskdock adds lines such as `Claimed`, `Phase` and `Result` as the item moves.
+`Checkout` names a configured repo resource (`:git-repos-under`) to work in, or `none` for
+repo-free work; it is locked on `start` and in-place batch runs, omitted from locks when a
+batch uses `--worktrees`, and cannot change while the item is claimed. `Branch` and `Base`
+optionally override the branch name and base ref in `--branch-per-item` runs. Set or clear
+these fields with `add`, `set`, or `unset`.
 `taskdock answer` adds your answers to an
 agent's questions at the end, as a dated `**Answers:**` block, so the next session that takes the
 item reads them. `taskdock release T1 --note-file F` appends a dated `**Status:**` block
@@ -2209,7 +2214,7 @@ from the config.
 | `:git-host` | `{:adapter :none}` | the git host for merge-request states; see below. |
 | `:cache` | `{:max-age "2m"}` | how long `refs`, `tickets`, `mrs` and `status` reuse a server's answer. With `-q` they use it at any age. |
 | `:gates` | `{}` | changes to the approval gates; see below. |
-| `:done-at` | `:commit` | when code work counts as done, as `AGENTS.md` tells the agents: `:commit`, `:push`, `:mr-open`, `:mr-merged` or `:manual` (the item's "Done when" line decides). |
+| `:done-at` | `:commit` | when code work counts as done, as `AGENTS.md` tells interactive agents and as `agent run` enforces when deciding whether to close as `done` or leave `blocked`: `:commit`, `:push`, `:mr-open`, `:mr-merged` or `:manual` (the item's "Done when" line decides). |
 | `:fairness` | `:fifo` | `:fifo`: lock waiters are served first come, first served. `:none`: whoever finds the lock free first takes it. |
 | `:notify-cmd` | `nil` | a command `ask` and `await-approval` run, with the message as the last argument: `["notify-send" "taskdock"]`. |
 | `:agents` | see below | per-agent settings for `AGENTS.md` and `agent spawn`. |
@@ -3200,8 +3205,14 @@ T2 to publish in a branch-per-item run.
 - `open-mr` requires `--branch-per-item` and `push` and conflicts with `--no-mr`.
   The runner asks for one commit and uses its subject and body as the MR title and description.
   Keep taskdock IDs out of commit messages.
+- `merge`, `add-item`, `move-item`, `approve-mr`, `force-push`, `break-lock`, `bypass-checks`
+  and `secrets` are refused unconditionally in `agent run`, regardless of workspace `:gates`
+  overrides.
 
-Only worker grants appear in the item's `Granted:` field. The runner handles pushes and MR
+Only worker grants appear in the item's `Granted:` field. The runner strips inherited
+`TASKDOCK_BY`, `TASKDOCK_ROOT` and `TASKDOCK_WORKSPACE` from each worker and sets
+`TASKDOCK_BY` only when the item grants a Taskdock-mediated remote write (`ticket-create`,
+`ticket-note`, `ticket-update` or `mr-comment`). The runner handles pushes and MR
 creation itself. It pushes verified commits to origin's single push URL without force,
 checks the remote head, and links and verifies any requested MR. Workers follow their
 instructions on trust.
@@ -3244,6 +3255,10 @@ worker replies and logs. Missing values appear as `-` or JSON `null`.
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
 reuses the saved agent, strategy, checkouts and grants on the same machine and workspace:
 
+- **Failure isolation (`--parallel N`):** A failed `--branch` item pauses only that checkout's
+  shared branch while independent checkouts keep running. In `--branch-per-item` or `--no-repo`
+  mode, a clean failure (or any private worktree failure) releases locks so sibling items can
+  continue; a dirty in-place failure retains its locks until recovered.
 - **Liveness and side effects:** The runner tracks each spawned worker's process identity and
   refuses to replace a still-running worker (exit 1). If liveness cannot be verified (e.g.
   different host/PID namespace), or an interrupted worker had remote-write or external grants

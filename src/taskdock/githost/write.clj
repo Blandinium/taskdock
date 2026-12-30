@@ -12,6 +12,8 @@
             [taskdock.writes :as writes])
   (:import [java.net URI]))
 
+;; ------------------------------------------------------------- host & field helpers
+
 (defn- live!
   "Read fresh adapter data and report a missing or invalid MR."
   [adapter operation ref & args]
@@ -44,7 +46,9 @@
         (let [[host port] (url-host-port ref)]
           (and (= live-host host) (or (nil? port) (= live-port port)))))))
 
-(defn- username-set [names]
+(defn- username-set
+  "Lower-cased set of usernames for order- and case-insensitive comparison."
+  [names]
   (into #{} (map str/lower-case) names))
 
 (defn- same-field?
@@ -55,6 +59,8 @@
             (= (normalize (or a "")) (normalize (or b ""))))
     (:assignees :reviewers) (= (username-set a) (username-set b))
     (= a b)))
+
+;; ------------------------------------------------------------- username & people resolution
 
 (def ^:private github-user-re #"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$")
 (def ^:private gitlab-user-re #"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
@@ -100,16 +106,25 @@
             (let [valid (validate-usernames! kind flag names)]
               [field (vec (distinct (map lookup valid)))])))))
 
+(defn- read-people-flag!
+  "Read a comma-list username flag from opts when present, failing on an empty list."
+  [opts flag]
+  (when (contains? opts flag)
+    (let [names (u/split-lists (get opts flag))]
+      (when (empty? names)
+        (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
+      names)))
+
 (defn- people-plan
   "Resolve every requested username before applying any write, sharing lookups across both roles."
   [adapter opts]
   (let [roles (for [[flag field] [[:assignee :assignees] [:reviewer :reviewers]]
-                    :when (contains? opts flag)]
-                (let [names (u/split-lists (get opts flag))]
-                  (when (empty? names)
-                    (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
-                  [flag field names]))]
+                    :let [names (read-people-flag! opts flag)]
+                    :when names]
+                [flag field names])]
     (resolve-people adapter roles)))
+
+;; ------------------------------------------------------------- open planning
 
 (defn plan-open
   "Validate fields, resolve users and target branch, and check for an existing open MR
@@ -138,6 +153,8 @@
     (cond-> {:op :open :repo repo :source source :target target :fields fields :people people}
       sha (assoc :sha sha))))
 
+;; ------------------------------------------------------------- CLI write planning
+
 (defn- target-ref!
   "Resolve once so the draft, item grant, write, audit and read-back use the same project."
   [adapter ctx]
@@ -154,14 +171,8 @@
       (let [title (cmd/opt! ctx :title)
             text (when (or (contains? opts :text) (contains? opts :text-file))
                    (writes/text-input! ctx))
-            read-people (fn [flag]
-                          (when (contains? opts flag)
-                            (let [names (u/split-lists (get opts flag))]
-                              (when (empty? names)
-                                (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
-                              names)))
-            assignees (read-people :assignee)
-            reviewers (read-people :reviewer)
+            assignees (read-people-flag! opts :assignee)
+            reviewers (read-people-flag! opts :reviewer)
             repo (cmd/opt! ctx :repo)
             source (cmd/opt! ctx :source)
             target (when (contains? opts :target) (cmd/opt! ctx :target))]
@@ -438,6 +449,8 @@
              no-checks? (assoc :no-checks true))
            ((:merge-options adapter) ref detail opts))))
 
+;; ------------------------------------------------------------- draft & hash rendering
+
 (defn- merge-checks-draft
   "Render the checks, approvals and readiness that merge-plan! confirmed."
   [{:keys [checks no-checks approvals readiness]}]
@@ -540,6 +553,8 @@
              ;; An approval has no hash: only the user runs it, with --sha.
              (not= :approve op) (assoc :draft-hash draft-hash))}))
 
+;; ------------------------------------------------------------- read-back verification
+
 (defn- matching-note?
   "Match the server-issued ID and text after host normalization."
   [adapter id text note]
@@ -603,6 +618,8 @@
       (set (for [r refs :when (false? (:pull-request (get found (lookups/ticket-key env r))))]
              r)))
     #{}))
+
+;; ------------------------------------------------------------- composable open & reconciliation API
 
 (defn- audit-entry
   "The writes.log entry for a plan. extra adds what the receipt says about the change."
@@ -736,10 +753,14 @@
         ref (or (:ref receipt) (:ref plan))]
     (writes/verify! (partial verified? host) plan receipt ref)))
 
-(defn- format-people [names]
+(defn- format-people
+  "Render a sequence of usernames for mismatch diagnostics."
+  [names]
   (if (seq names) (str/join ", " names) "none"))
 
-(defn- describe-field-mismatch [field expected actual]
+(defn- describe-field-mismatch
+  "Describe a single MR field mismatch between expected and live values."
+  [field expected actual]
   (case field
     :title (str "title differs (got " (pr-str actual) ", expected " (pr-str expected) ")")
     :text "description differs"
@@ -801,6 +822,8 @@
                                            (str ref " (" (name (or state :unknown)) ")"))
                                          candidates)))
        :candidates candidates})))
+
+;; ------------------------------------------------------------- CLI execution & dispatch
 
 (defn- apply-open-plan!
   "CLI execution of an `:open` plan: create and audit, link to the claimed item, verify on

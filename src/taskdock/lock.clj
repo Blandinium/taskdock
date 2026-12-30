@@ -26,7 +26,10 @@
     (u/fail! u/exit-error (str "bad resource name: " n " (letters, digits, . _ @ + -)")))
   n)
 
-(defn lock-path [locks-dir n] (fs/path locks-dir n))
+(defn lock-path
+  "Path to the lock file for resource n inside locks-dir."
+  [locks-dir n]
+  (fs/path locks-dir n))
 
 ;; A body value on one line (the body is one `key: value` per line); blank becomes `-`.
 (defn- one-line [s] (if (str/blank? (str s)) "-" (str/replace (str/trim (str s)) #"\s*[\r\n]+\s*" " ")))

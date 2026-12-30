@@ -1,0 +1,530 @@
+(ns taskdock.batch.reconcile
+  "Resume option parsing, writes.log audit probing, failure-reason sanitization, and
+  crash/manual-state reconciliation actions executed by the scheduler before launching new work."
+  (:require [babashka.fs :as fs]
+            [clojure.set :as set]
+            [clojure.string :as str]
+            [taskdock.batch.exec :as bexec]
+            [taskdock.batch.git :as bgit]
+            [taskdock.batch.plan :as bplan]
+            [taskdock.batch.policy :as policy]
+            [taskdock.batch.store :as bstore]
+            [taskdock.commands :as cmd]
+            [taskdock.githost.write :as mr-write]
+            [taskdock.store.files :as files]
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
+
+;; ------------------------------------------------------------- resume opts, audit & safe failure text
+
+(defn parse-resume-opts!
+  "Parse and validate --recover-worktree, --retry-item and --skip-item against the run's :order."
+  [ws {:keys [id order]} opts]
+  (let [order-set (set order)
+        parse (fn [k]
+                (let [v (get opts k)]
+                  (if (seq v)
+                    (set (cmd/id-list ws (u/split-lists v)))
+                    #{})))
+        recover (parse :recover-worktree)
+        retry (parse :retry-item)
+        skip (parse :skip-item)
+        unknown (sort (set/difference (set/union recover retry skip) order-set))]
+    (policy/check! (empty? unknown) (str "not in run " id ": " (str/join ", " unknown)))
+    (let [skip-retry (sort (set/intersection skip retry))]
+      (policy/check! (empty? skip-retry)
+                     (str "cannot combine --skip-item with --retry-item for: " (str/join ", " skip-retry))))
+    (let [skip-recover (sort (set/intersection skip recover))]
+      (policy/check! (empty? skip-recover)
+                     (str "cannot combine --skip-item with --recover-worktree for: " (str/join ", " skip-recover))))
+    {:recover-worktree recover :retry-item retry :skip-item skip}))
+
+(defn probe-audit-state
+  "Read structured writes.log audit metadata since the item's earliest recorded writes.log
+  offset for this attempt chain, for entries matching this item's :by and :id."
+  [ws {:keys [id grants execution] :as item-facts}]
+  (when (and (policy/interrupted? item-facts)
+             (seq (policy/audited-worker-grants grants)))
+    (let [offset (or (:first-writes-log-offset execution) (:writes-log-offset execution))
+          by (:by execution)]
+      (if (nil? offset)
+        {:entries []}
+        (try
+          (let [entries (writes/read-audit-since ws offset)
+                matching (filter #(and (= by (:by %)) (= id (:item %))) entries)]
+            {:entries (mapv policy/audit-entry-metadata matching)})
+          (catch Exception e
+            {:error (or (ex-message e) "could not read writes.log")}))))))
+
+(defn next-step
+  "Build the recovery instruction for a failed run. Plain resume refuses a dirty checkout or
+  interrupted remote-write/external grants, so tell the user which flags to pass."
+  [run id]
+  (let [item-facts (get-in run [:items id])
+        wt (:worktree item-facts)
+        wt-exists? (and wt (fs/exists? wt))
+        work-dir (bgit/item-work-dir item-facts)
+        resume-cmd (str "run taskdock agent resume " (:id run))
+        has-side-effects? (and (policy/interrupted? item-facts)
+                               (boolean (or (seq (policy/audited-worker-grants (:grants item-facts)))
+                                            (seq (policy/external-worker-grants (:grants item-facts))))))
+        ;; This runs while another failure is reported, so a Git error must not replace it.
+        dirty? (and (not= :no-repo (:mode item-facts))
+                    (policy/interrupted? item-facts)
+                    work-dir
+                    (fs/exists? work-dir)
+                    (boolean (try (seq (bgit/changes {:repo work-dir :workspace (:workspace run)}))
+                                  (catch Exception _ nil))))
+        where (if wt-exists? (str "worktree " wt) "checkout")]
+    (cond
+      (and dirty? has-side-effects?)
+      (str "The " where " has uncommitted changes and the worker ran with external grants. "
+           "Inspect changes and external state, then " resume-cmd
+           " --retry-item " id " --recover-worktree " id)
+
+      dirty?
+      (str "The " where " has uncommitted changes. Move out what does not belong to " id
+           ", then " resume-cmd " --recover-worktree " id)
+
+      has-side-effects?
+      (str (when wt-exists? (str "Worktree: " wt ". "))
+           "Inspect external state, then " resume-cmd " --retry-item " id)
+
+      :else
+      (str (when wt-exists? (str "Worktree: " wt ". "))
+           "Then " resume-cmd))))
+
+(defn safe-failure-reason
+  "A checkpoint-safe failure reason that never contains file paths or private prose."
+  [e item-facts]
+  (let [msg (or (ex-message e) "")]
+    (or (::policy/failure (ex-data e))
+        (::policy/safe-reason (ex-data e))
+        (when (str/starts-with? msg "git push failed in ") "git push failed")
+        (when (str/starts-with? msg "git fetch failed in ") "git fetch failed")
+        (when (str/starts-with? msg "git checkout failed in ") "git checkout failed")
+        (when (str/starts-with? msg "git worktree failed in ") "git worktree failed")
+        (when (str/starts-with? msg "local branch already exists:") "local branch already exists")
+        (when (str/starts-with? msg "remote branch already exists:") "remote branch already exists")
+        (when (str/starts-with? msg policy/dirty-worktree-msg) policy/dirty-worktree-msg)
+        (if (get-in item-facts [:execution :ready]) "completion failed" "item setup failed"))))
+
+(defn safe-obligation-reason
+  "A checkpoint-safe reason for a derived failure obligation."
+  [{:keys [type pid message]}]
+  (case type
+    :live-worker (str "worker process " pid " still running")
+    :uncertain-liveness "uncertain worker liveness"
+    :uncertain-side-effects "uncertain external side effects"
+    :verify-failed "post-worker verification failed"
+    :audit-log-error "audit log unreadable"
+    :dirty-worktree policy/dirty-worktree-msg
+    :state-drift "state drift"
+    :stale-ready "item changed since verification"
+    :claimed-by-other "claimed elsewhere"
+    :needs-from-user "item has open questions"
+    :manual-reconciliation "manual reconciliation required"
+    (or message "item failed")))
+
+;; ------------------------------------------------------------- skip & external finish
+
+(defn- check-closed-shared-branch!
+  "Verify HEAD ancestry and remote consistency on a shared branch whose item was closed
+  outside this run. Returns [sha remote-sha]."
+  [repo branch workspace cursor id live-item]
+  (let [target {:repo repo :branch branch :workspace workspace :push? (:push? cursor)}
+        sha (bgit/head target)
+        current (bgit/remote target)]
+    (policy/check! (bgit/descends? repo (:head cursor) sha) "local HEAD changed since checkpoint")
+    (when (:push? cursor)
+      (policy/check! (or (= sha current) (and (= sha (:head cursor)) (= (:upstream cursor) current)))
+                     (str id " is " (name (:state live-item))
+                          ", but local and remote branch heads differ. "
+                          "Push its commits or remove them before resuming")))
+    [sha current]))
+
+(defn- finish-skipped-item!
+  "Release locks/session, remove scratch dir and clean worktree, warn on stderr, and record
+  a :skipped completion (advancing the shared-branch cursor when new-head is non-nil)."
+  [ctx run-atom save-lock id item-facts warning explicit-skip? new-head new-upstream]
+  (let [run @run-atom
+        {:keys [mode repo execution]} item-facts]
+    (bexec/release-item-session! ctx (:by execution))
+    (when (= :no-repo mode)
+      (bstore/cleanup-scratch-dir! (:id run) id))
+    (bgit/cleanup-worktree! run item-facts)
+    (u/warn! warning)
+    (let [now (u/epoch-ms)]
+      (bstore/swap-save! run-atom save-lock
+                         (fn [r]
+                           (cond-> (-> r
+                                       (bstore/append-item-attempt id {:by (:by execution) :started now :ended now :outcome :skipped})
+                                       (assoc-in [:items id :completion]
+                                                 (cond-> {:stage :skipped :target-state nil}
+                                                   explicit-skip? (assoc :explicit-skip? true))))
+                             (some? new-head)
+                             (-> (assoc-in [:shared-branches repo :head] new-head)
+                                 (assoc-in [:shared-branches repo :upstream] new-upstream))))))))
+
+(defn execute-skip-item!
+  "Drop an item from the run via --skip-item without changing its workspace state.
+  Releases locks held by the item's session, removes any :no-repo scratch dir, and on
+  :shared-branch verifies clean tree and cursor HEAD consistency."
+  [ctx run-atom save-lock id live-item]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [mode repo branch execution]} item-facts
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        closed? (#{:done :dropped} (:state live-item))
+        live-by-id (cmd/lookup-fn (files/load-all (:ws ctx)))
+        need-git-check? (and (= :shared-branch mode)
+                             cursor
+                             (or (= id (policy/shared-branch-head-id (:items run) cursor live-by-id))
+                                 (not= :pending (:stage execution))
+                                 closed?))
+        [new-head new-upstream]
+        (when need-git-check?
+          (if closed?
+            (check-closed-shared-branch! repo branch (:workspace run) cursor id live-item)
+            (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
+                  sha (bgit/head target)
+                  current (bgit/remote target)]
+              ;; Live item is still open/in-progress/blocked: never leave unverified commits
+              ;; ahead of the shared-branch cursor.
+              (policy/check! (= sha (:head cursor))
+                             (str "cannot skip " id ": local HEAD has unverified commits ahead of checkpoint"))
+              (when (:push? cursor)
+                (policy/check! (= current (:upstream cursor)) "remote branch changed since checkpoint"))
+              [sha current])))]
+    (finish-skipped-item! ctx run-atom save-lock id item-facts (str id " skipped") true new-head new-upstream)))
+
+(defn execute-reconcile-external!
+  "Move past an unstarted/unverified item that was closed or dropped outside this run.
+  Its commits were never verified here, so the runner does not push them."
+  [ctx run-atom save-lock id live-item]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [mode repo branch]} item-facts
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        [sha current]
+        (when (and (= :shared-branch mode) cursor)
+          (check-closed-shared-branch! repo branch (:workspace run) cursor id live-item))]
+    (finish-skipped-item! ctx run-atom save-lock id item-facts
+                          (str id " is already " (name (:state live-item)) ", skipped")
+                          false sha current)))
+
+(defn execute-reconcile-blocked-finished!
+  "An item previously moved to :blocked by the runner is now live :done or :dropped."
+  [ctx run-atom save-lock id live-item]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [mode execution]} item-facts
+        by (:by execution)
+        stage (if (= :done (:state live-item)) :done :skipped)]
+    (bexec/release-item-session! ctx by)
+    (when (= :no-repo mode)
+      (bstore/cleanup-scratch-dir! (:id run) id))
+    (bgit/cleanup-worktree! run item-facts)
+    (bstore/swap-save! run-atom save-lock
+                       (fn [r]
+                         (assoc-in r [:items id :completion] {:stage stage :target-state (when (= :done stage) :done)})))))
+
+;; ------------------------------------------------------------- MR opening & manual closure recovery
+
+(defn execute-reconcile-opening!
+  "Strictly read-only host reconciliation when resuming an item in :publication :stage :opening.
+  Never auto-creates an MR:
+  - :match adopts :ref/:url, audits via audit-adopted-open! (idempotent), and advances to :opened.
+  - :none stops with exit 4 on plain resume, or transitions to :open-failed when --retry-item ID
+    was passed (preserving :execution :ready so the worker is NOT re-run).
+  - :conflict always stops with exit 4 naming the conflicting MR(s), even with --retry-item."
+  [{:keys [ws]} run-atom save-lock id live-item retry?]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [execution publication]} item-facts
+        {:keys [by ready]} execution
+        mr (:mr publication)
+        host (bplan/host-adapter! ws)
+        rec (mr-write/reconcile-open! host mr)]
+    (case (:status rec)
+      :match
+      (let [{:keys [ref url]} rec
+            check-gates (bexec/runner-mr-check-gates by)
+            checks (check-gates ws live-item)
+            approved "agent run --grant open-mr"]
+        (mr-write/audit-adopted-open! ws by live-item approved checks (assoc mr :op :open) ref)
+        (bstore/swap-save! run-atom save-lock
+                           (fn [r]
+                             (-> r
+                                 (assoc-in [:items id :publication :stage] :opened)
+                                 (assoc-in [:items id :publication :mr :ref] ref)
+                                 (assoc-in [:items id :publication :mr :url] url)))))
+
+      :none
+      (if retry?
+        (do
+          (when (not= (:work-digest ready) (policy/work-digest live-item))
+            (u/fail! u/exit-manual
+                     (str id " changed since verification. Inspect the item and commits before resuming.")))
+          (bstore/swap-save! run-atom save-lock
+                             assoc-in [:items id :publication :stage] :open-failed))
+        (u/fail! u/exit-manual
+                 (str id ": MR creation outcome was uncertain and no matching MR was found for "
+                      (:source mr) " -> " (:target mr) " in " (:repo mr)
+                      ". Re-run agent resume if the host is still creating it, or confirm on the host and run taskdock agent resume "
+                      (:id run) " --retry-item " id)
+                 {::policy/safe-reason "MR reconciliation found no match"}))
+
+      :conflict
+      (u/fail! u/exit-manual
+               (str id ": MR reconciliation conflict: " (:details rec)
+                    ". Resolve manually before resuming or pass --skip-item " id)
+               {::policy/safe-reason "MR reconciliation conflict"}))))
+
+(defn- verify-and-finish-closed-mr!
+  "Verify an already-opened MR on a manually closed (:done) item and either finish cleanup
+  (when the MR is linked in Related:) or stop with exit 4 instructing the user to link it."
+  [ctx run-atom save-lock host id live-item by sha stage mr]
+  (let [ref (:ref mr)
+        url (:url mr)]
+    (when (not= :verified stage)
+      (try
+        (mr-write/verify-mr! host (assoc mr :op :open) {:ref ref :url url})
+        (catch Exception e
+          (u/fail! u/exit-manual
+                   (str id " is done, but verification of " ref " failed: " (ex-message e))
+                   {::policy/safe-reason "MR verification failed"}))))
+    (if (bexec/mr-linked-on-item? host ref url live-item)
+      (do
+        (when (not= :verified stage)
+          (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified))
+        (bexec/release-item-session! ctx by)
+        (bgit/cleanup-worktree! @run-atom (get-in @run-atom [:items id]))
+        (bexec/advance-cursor-and-finish! run-atom save-lock id
+                                          {:stage :done :sha sha :upstream nil :outcome :done}))
+      (u/fail! u/exit-manual
+               (str id " is done, but MR " ref " is not linked on the item. Run: taskdock link "
+                    id " --mr " (u/shell-quote ref) " (then agent resume " (:id @run-atom)
+                    "), or pass --skip-item " id)
+               {::policy/safe-reason "MR not linked on closed item"}))))
+
+(defn execute-finish-verified-closed!
+  "Handle a verified item that was closed (:done) by hand before completion finished, without
+  bypassing active-claim checks in writes.clj:
+  - Always finishes any pending verified Git push first.
+  - When :open-mr is not granted, releases session/cleanup and marks :done.
+  - When :open-mr is granted:
+      * :pending / :pushed / :open-failed -> cannot open MR on a closed item; stops with exit 4.
+      * :opening -> reconciles read-only against host; adopts on :match and verifies/checks link.
+      * :opened / :linked / :verified -> verifies on host and requires MR link on the item."
+  [{:keys [ws] :as ctx} run-atom save-lock id live-item]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [mode repo branch grants execution publication]} item-facts
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        ready (:ready execution)
+        sha (:sha ready)
+        by (:by execution)
+        open-mr? (contains? grants :open-mr)
+        push-needed? (and (or (contains? grants :push) (:push? cursor))
+                          (not (and (policy/pushed-or-beyond-stages (:stage publication))
+                                    (= sha (:pushed-sha publication)))))]
+    (bstore/swap-save! run-atom save-lock
+                       (fn [r]
+                         (bstore/append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
+                                                           :sha sha :verification "reused verified result"})))
+    ;; Finish any pending verified Git push first (Git does not need an active Taskdock claim).
+    (when (or (not open-mr?) push-needed?)
+      (bexec/check-result! ready live-item)
+      (if push-needed?
+        (bexec/publish-git! run-atom save-lock id {:allow-unlocked? true})
+        (when (= :shared-branch mode)
+          (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+            (policy/check! (= sha (bgit/head target)) "local HEAD changed before completion")))))
+    (if-not open-mr?
+      (do
+        (bexec/release-item-session! ctx by)
+        (when (= :no-repo mode)
+          (bstore/cleanup-scratch-dir! (:id run) id))
+        (bgit/cleanup-worktree! @run-atom (get-in @run-atom [:items id]))
+        (bexec/advance-cursor-and-finish! run-atom save-lock id
+                                          {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done}))
+      (let [cur-facts (get-in @run-atom [:items id])
+            pub (:publication cur-facts)
+            stage (:stage pub)]
+        (cond
+          (#{:pending :pushed :open-failed} stage)
+          (u/fail! u/exit-manual
+                   (str id " is done, so the runner cannot open its MR. Pushed branch: "
+                        branch " (" sha "). Open and link the MR manually, or pass --skip-item " id)
+                   {::policy/safe-reason "manual closure before MR open"})
+
+          (= :opening stage)
+          (let [host (bplan/host-adapter! ws)
+                mr (:mr pub)
+                rec (mr-write/reconcile-open! host mr)]
+            (case (:status rec)
+              :none
+              (u/fail! u/exit-manual
+                       (str id " is done and MR creation outcome was uncertain; no matching MR found on host for "
+                            branch " (" sha "). Open and link the MR manually, or pass --skip-item " id)
+                       {::policy/safe-reason "manual closure with uncertain MR open"})
+
+              :conflict
+              (u/fail! u/exit-manual
+                       (str id " is done and MR reconciliation found a conflict: " (:details rec)
+                            ". Resolve manually or pass --skip-item " id)
+                       {::policy/safe-reason "manual closure with MR conflict"})
+
+              :match
+              (let [{:keys [ref url]} rec
+                    adopted-mr (assoc mr :ref ref :url url)
+                    audit-checks [{:gate :open-mr :basis :approval :granted true :forbidden false}]]
+                (mr-write/audit-adopted-open! ws by live-item "agent run --grant open-mr"
+                                              audit-checks (assoc mr :op :open) ref)
+                (bstore/swap-save! run-atom save-lock
+                                   (fn [r]
+                                     (-> r
+                                         (assoc-in [:items id :publication :stage] :opened)
+                                         (assoc-in [:items id :publication :mr :ref] ref)
+                                         (assoc-in [:items id :publication :mr :url] url))))
+                (verify-and-finish-closed-mr! ctx run-atom save-lock host id live-item by sha :opened adopted-mr))))
+
+          (#{:opened :linked :verified} stage)
+          (let [host (bplan/host-adapter! ws)]
+            (verify-and-finish-closed-mr! ctx run-atom save-lock host id live-item by sha stage (:mr pub)))
+
+          :else
+          (u/fail! u/exit-manual
+                   (str id " is done with unexpected publication stage " (name (or stage :unknown)))
+                   {::policy/safe-reason "manual closure unexpected publication stage"}))))))
+
+;; ------------------------------------------------------------- 3-state :completing & retry reset
+
+(defn execute-finish-completing!
+  "Resume an item whose :completion :stage was :completing when the runner stopped.
+  Verifies Git HEAD outside files/with-item-write so write-monitor is never held across git
+  subprocesses, then recovers all three files/transition! states under files/with-item-write
+  and runs idempotent session cleanup and cursor advancement."
+  [{:keys [ws] :as ctx} run-atom save-lock id _live-item]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [mode repo worktree branch execution completion]} item-facts
+        target-state (or (:target-state completion) :done)
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        {:keys [by ready]} execution
+        {:keys [sha]} ready
+        pre-live (files/find-item ws id)
+        pre-digest (when (:doc pre-live) (policy/work-digest pre-live))]
+    ;; Record a recovery attempt so report and runs reflect completion cleanly after an interrupt.
+    (when (not= :running (:outcome (peek (:history item-facts))))
+      (bstore/swap-save! run-atom save-lock
+                         (fn [r]
+                           (bstore/append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
+                                                             :sha sha :verification "resumed completion"}))))
+    ;; Verify Git state before acquiring files/with-item-write (and without unlocked branch switches).
+    (when (and (not= :no-repo mode)
+               (= :state-1-ready (policy/classify-completing item-facts pre-live pre-digest)))
+      (case mode
+        :shared-branch
+        (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+          (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing"))
+
+        :own-branch
+        (if (and worktree (fs/exists? worktree))
+          (let [wt-target {:repo worktree :branch branch :workspace (:workspace run)}]
+            (policy/check! (= sha (bgit/head wt-target)) "local HEAD changed while completing"))
+          ;; In-place or deleted worktree: verify refs/heads/<branch> without switching branches.
+          (policy/check! (= sha (bgit/local-branch-sha repo branch)) "local HEAD changed while completing"))
+
+        nil))
+    (let [final-stage
+          (files/with-item-write ws id nil
+            (fn []
+              (let [live (files/find-item ws id)
+                    live-digest (when (:doc live) (policy/work-digest live))]
+                (case (policy/classify-completing item-facts live live-digest)
+                  :state-1-ready
+                  (do
+                    (bexec/check-result! ready (bexec/check-owner! ws item-facts))
+                    (let [r (if (= :done target-state)
+                              (cmd/done (assoc ctx :by by :args [id] :opts {:result (policy/done-result-text item-facts)})
+                                        (partial bexec/check-result! ready))
+                              (let [reason (or (:reason completion)
+                                               (policy/blocked-reason-text (policy/live-done-at ws) item-facts))]
+                                (cmd/block (assoc ctx :by by :args [id] :opts {:reason reason})
+                                           (partial bexec/check-result! ready))))]
+                      (u/warn! (:text r)))
+                    target-state)
+
+                  :state-2-rewrite
+                  ;; Crash between fsx/move! and rewrite-path!: apply only the metadata rewrite
+                  ;; under the held item write lock, verifying work-digest first.
+                  (do
+                    (if (= :done target-state)
+                      (files/rewrite! ws id {:states #{:done}
+                                             :verb "close"
+                                             :check (partial bexec/check-result! ready)
+                                             :update (cmd/done-update (policy/done-result-text item-facts))})
+                      (let [reason (or (:reason completion)
+                                       (policy/blocked-reason-text (policy/live-done-at ws) item-facts))]
+                        (files/rewrite! ws id {:states #{:blocked}
+                                               :verb "block"
+                                               :check (partial bexec/check-result! ready)
+                                               :update (cmd/block-update reason)})))
+                    target-state)
+
+                  :state-3-cleanup
+                  target-state
+
+                  :external-after-block
+                  (if (= :done (:state live)) :done :skipped)
+
+                  :state-1-stale
+                  (u/fail! u/exit-manual
+                           (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
+                                (:id run) " --retry-item " id " (or --skip-item " id ")"))
+
+                  :manual-reconciliation
+                  (u/fail! u/exit-manual
+                           (str id " was completing as " (name target-state)
+                                " but is now " (if live (name (:state live)) "missing")
+                                " in an unexpected state. Inspect before resuming or pass --skip-item " id))))))]
+      (bexec/finish-completion-cleanup! ctx run-atom save-lock id final-stage))))
+
+(defn apply-retry-reset!
+  "Clear stale :ready or state-drift obligations on an item when --retry-item ID was given,
+  keeping its claim owner if still claimed by it and preserving :pushed-sha so work! can
+  recognize this run's own earlier push."
+  [run-atom save-lock id live-item]
+  (bstore/swap-save! run-atom save-lock
+                     (fn [r]
+                       (let [item-facts (get-in r [:items id])
+                             exec (:execution item-facts)
+                             comp-stage (get-in item-facts [:completion :stage])
+                             keep-claim? (and (= :in-progress (:state live-item))
+                                              (some? (:by exec))
+                                              (= (:by exec) (:claimed-by live-item)))
+                             drifted? (policy/shared-branch-finished-stages comp-stage)
+                             clear-base? (and drifted?
+                                              (= :own-branch (:mode item-facts))
+                                              (not (bgit/local-branch-exists? (:repo item-facts) (:branch item-facts))))
+                             prev-sha (get-in exec [:ready :sha])]
+                         (cond-> (-> r
+                                     (assoc-in [:items id :completion] {:stage :pending :target-state nil})
+                                     (assoc-in [:items id :execution :stage] (if keep-claim? :acquired :pending))
+                                     (assoc-in [:items id :execution :by] (when keep-claim? (:by exec)))
+                                     (update-in [:items id :execution] dissoc :verify-failed)
+                                     (assoc-in [:items id :execution :ready]
+                                               (when (and (not drifted?) prev-sha) {:sha prev-sha})))
+                           clear-base?
+                           (-> (assoc-in [:items id :execution :base-sha] nil)
+                               (assoc-in [:items id :execution :before-sha] nil)
+                               (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))
+
+                           (not clear-base?)
+                           (-> (assoc-in [:items id :publication :stage] :pending)
+                               (update-in [:items id :publication] dissoc :post-link-digest))
+
+                           drifted?
+                           (update-in [:items id :execution] dissoc :first-writes-log-offset))))))
