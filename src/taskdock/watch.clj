@@ -88,53 +88,100 @@
   [proc]
   (try (p/destroy-tree proc) (catch Exception _ nil)))
 
+(defn cancel-handle
+  "Create a cancellable handle for `wait-for-change!` or `wait-for-delete!`.
+  Pass it to `cancel!` from another thread to wake a blocked wait immediately."
+  []
+  (atom {:cancelled? false :proc nil}))
+
+(defn cancel!
+  "Cancel a handle created by `cancel-handle`, destroying any running watcher subprocess
+  immediately. Safe to call before, during, or after a wait, repeatedly, or with nil."
+  [handle]
+  (when handle
+    (let [[_ after] (swap-vals! handle assoc :cancelled? true)]
+      (when-let [proc (:proc after)]
+        (kill! proc)))))
+
+(defn- cancelled? [cancel]
+  (boolean (and cancel (:cancelled? @cancel))))
+
 (defn- wait-for-event!
   "Arm a watcher on dirs (one folder or several), then call (recheck). If recheck returns
   truthy, return :recheck at once. Otherwise block until a file in one of the folders is deleted
-  or renamed away (:event), or until timeout-ms (capped at the safety wake) passes (:timeout).
-  With arrivals? also wake on creates and renames into a folder."
-  [dirs timeout-ms recheck arrivals?]
-  (let [ms (long (max 1 (min (or timeout-ms safety-wake-ms) safety-wake-ms)))
-        ;; The tools take whole seconds; round up so the tool never gives up before we do.
-        secs (max 1 (long (Math/ceil (/ ms 1000.0))))
-        {:keys [cmd env armed-line]} (or (waiter (if (sequential? dirs) dirs [dirs]) secs arrivals?)
-                                         (u/fail! u/exit-error (missing-tool-message)))
-        proc (p/process cmd (cond-> {:out :pipe :err :pipe}
-                              env (assoc :extra-env env)))
-        ;; If taskdock is killed (Ctrl-C) while waiting, do not leave the waiter running.
-        hook (Thread. ^Runnable (fn [] (kill! proc)))]
-    (.addShutdownHook (Runtime/getRuntime) hook)
-    (try
-      ;; Step 1: block until the watcher reports that its watch is live. Only then is it safe
-      ;; to look at the locks: a release from now on is sure to wake us.
-      (when armed-line
-        (let [rdr (io/reader (:err proc))]
-          (loop []
-            (let [l (.readLine ^java.io.BufferedReader rdr)]
-              (cond
-                (nil? l) (u/fail! u/exit-error (str "the file watcher stopped before it was armed: "
-                                                    (first cmd)))
-                (re-find armed-line l) nil
-                :else (recur))))))
-      ;; Step 2: look again. The lock may have been released between our failed attempt and
-      ;; the watch going live; that release made no event we could see.
-      (if (recheck)
-        :recheck
-        ;; Step 3: block until the watcher exits (an event) or the time is up. Exit 0 means an
-        ;; event for every tool; anything else (inotifywait's 2) is a timeout.
-        (if (.waitFor ^Process (:proc proc) ms TimeUnit/MILLISECONDS)
-          (if (zero? (.exitValue ^Process (:proc proc))) :event :timeout)
-          :timeout))
-      (finally
-        (kill! proc)
-        (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil))))))
+  or renamed away (:event), cancelled via cancel (:cancelled), or until timeout-ms (capped at the
+  safety wake) passes (:timeout). With arrivals? also wake on creates and renames into a folder."
+  [dirs timeout-ms recheck arrivals? cancel]
+  (if (cancelled? cancel)
+    :cancelled
+    (let [ms (long (max 1 (min (or timeout-ms safety-wake-ms) safety-wake-ms)))
+          ;; The tools take whole seconds; round up so the tool never gives up before we do.
+          secs (max 1 (long (Math/ceil (/ ms 1000.0))))
+          {:keys [cmd env armed-line]} (or (waiter (if (sequential? dirs) dirs [dirs]) secs arrivals?)
+                                           (u/fail! u/exit-error (missing-tool-message)))
+          proc (p/process cmd (cond-> {:out :pipe :err :pipe}
+                                env (assoc :extra-env env)))
+          ;; If taskdock is killed (Ctrl-C) while waiting, do not leave the waiter running.
+          hook (Thread. ^Runnable (fn [] (kill! proc)))]
+      (.addShutdownHook (Runtime/getRuntime) hook)
+      (try
+        ;; Atomically publish proc into cancel; if cancel! ran while proc was starting, kill it
+        ;; right away in finally and return :cancelled without waiting for armed-line.
+        (if (when cancel (:cancelled? (swap! cancel assoc :proc proc)))
+          :cancelled
+          (let [arm-status
+                ;; Step 1: block until the watcher reports that its watch is live. Only then is it
+                ;; safe to look at the locks: a release from now on is sure to wake us.
+                (when armed-line
+                  (let [rdr (io/reader (:err proc))]
+                    (try
+                      (loop []
+                        (let [l (.readLine ^java.io.BufferedReader rdr)]
+                          (cond
+                            (nil? l)
+                            (if (cancelled? cancel)
+                              :cancelled
+                              (u/fail! u/exit-error (str "the file watcher stopped before it was armed: "
+                                                         (first cmd))))
+                            (re-find armed-line l) nil
+                            :else (recur))))
+                      (catch java.io.IOException e
+                        (if (cancelled? cancel)
+                          :cancelled
+                          (throw e))))))]
+            (cond
+              (= :cancelled arm-status) :cancelled
+              (cancelled? cancel) :cancelled
+              ;; Step 2: look again. The lock may have been released between our failed attempt and
+              ;; the watch going live; that release made no event we could see.
+              (recheck) :recheck
+              (cancelled? cancel) :cancelled
+              ;; Step 3: block until the watcher exits (an event), is cancelled, or the time is up.
+              ;; Exit 0 means an event for every tool; anything else (inotifywait's 2) is a timeout.
+              :else
+              (let [exited? (.waitFor ^Process (:proc proc) ms TimeUnit/MILLISECONDS)]
+                (cond
+                  (cancelled? cancel) :cancelled
+                  (not exited?) :timeout
+                  (zero? (.exitValue ^Process (:proc proc))) :event
+                  :else :timeout)))))
+        (finally
+          (when cancel (swap! cancel assoc :proc nil))
+          (kill! proc)
+          (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil)))))))
 
 (defn wait-for-delete!
-  "Watch for deletions and renames away, rechecking after arming before blocking."
-  [dirs timeout-ms recheck]
-  (wait-for-event! dirs timeout-ms recheck false))
+  "Watch for deletions and renames away, rechecking after arming before blocking.
+  Optional 4th argument `cancel` is a handle from `cancel-handle`."
+  ([dirs timeout-ms recheck]
+   (wait-for-event! dirs timeout-ms recheck false nil))
+  ([dirs timeout-ms recheck cancel]
+   (wait-for-event! dirs timeout-ms recheck false cancel)))
 
 (defn wait-for-change!
-  "Watch for arrivals and departures, rechecking after arming before blocking."
-  [dirs timeout-ms recheck]
-  (wait-for-event! dirs timeout-ms recheck true))
+  "Watch for arrivals and departures, rechecking after arming before blocking.
+  Optional 4th argument `cancel` is a handle from `cancel-handle`."
+  ([dirs timeout-ms recheck]
+   (wait-for-event! dirs timeout-ms recheck true nil))
+  ([dirs timeout-ms recheck cancel]
+   (wait-for-event! dirs timeout-ms recheck true cancel)))

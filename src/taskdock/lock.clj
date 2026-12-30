@@ -121,7 +121,7 @@
       ;; is made, so the ages in `status` and `lock list` count from the take, not the wait start.
       (try-take! locks-dir names (render-body m)))))
 
-(defn- blocked-key
+(defn blocked-key
   "What a failed attempt waits on. on-wait reports it only when it changes, so the user sees
   \"waiting for X\" once, not every round."
   [r]
@@ -129,7 +129,7 @@
     [:queue (:path e)]
     [:lock (:held r) (get-in r [:lock :holder]) (get-in r [:lock :item])]))
 
-(defn- unblocked?
+(defn unblocked?
   "The recheck after the watcher is armed: has what blocked r gone away? A lock file deleted, or
   the entry ahead deleted or left behind by a dead process."
   [locks-dir r]
@@ -149,8 +149,11 @@
     overlapping waiters; with :wait it also queues itself.
   - :since-ms: with :wait and :fair, the queue time to use (an earlier round's, to keep its
     place); default now.
+  - :queue-entry: with falsy :wait, an existing entry from `queue/enqueue!`. Passed as this
+    taker's own entry so `queue/blocker` yields only to older overlapping waiters; on success
+    the entry is dequeued automatically.
   - :on-wait: called with the failed result once per change of what we wait for."
-  [locks-dir names m {:keys [wait timeout-ms on-wait fair since-ms]}]
+  [locks-dir names m {:keys [wait timeout-ms on-wait fair since-ms queue-entry]}]
   ;; Each round: read the queue, try to take everything. If blocked, arm a watcher on the locks
   ;; folder and the queue folder and sleep until a file is deleted (a release, or a waiter
   ;; leaving the queue), then try again. Between rounds this session holds nothing.
@@ -160,7 +163,10 @@
     (when wait (watch/check-available!))
     (fsx/ensure-dir! locks-dir)
     (if-not wait
-      (attempt! locks-dir names m fair nil)
+      (let [r (attempt! locks-dir names m fair queue-entry)]
+        (when (and (:ok r) queue-entry)
+          (queue/dequeue! queue-entry))
+        r)
       ;; A fair waiter queues before its first try, so a waiter that runs again with its old
       ;; time is ahead of everyone who queued after it, from the first try on.
       (let [me (when fair

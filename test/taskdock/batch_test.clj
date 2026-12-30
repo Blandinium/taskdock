@@ -10,10 +10,13 @@
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.item :as item]
+            [taskdock.lock :as lock]
+            [taskdock.queue :as queue]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]
+            [taskdock.watch :as watch]
             [taskdock.worker :as worker]
             [taskdock.writes :as writes]))
 
@@ -3831,17 +3834,17 @@
                   (is (= "done" (:status (latest root))))
                   (is (some? backend)))))))))
 
-    (testing "stop-vs-acquire race releases just-taken locks and pauses without claiming"
+    (testing "stop-vs-acquire race releases just-taken locks and pauses without claiming or creating a session"
       (tu/with-isolated-config
         (let [outside (tu/temp-dir)
               root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
               _ (add! root "first" "--checkout" "none" "--resources" "staging-1")
-              orig-take cmd/take-locks!
+              orig-take lock/take!
               ws (config/load-workspace root {} nil)]
           (binding [config/*cwd* outside]
-            (with-redefs [cmd/take-locks!
-                          (fn [w by names body opts]
-                            (let [res (orig-take w by names body opts)]
+            (with-redefs [lock/take!
+                          (fn [locks-dir names body opts]
+                            (let [res (orig-take locks-dir names body opts)]
                               ;; Simulate `agent stop` arriving right as locks are acquired.
                               (when-let [run (latest root)]
                                 (fsx/create-exclusive! (fs/path (config/state-dir) "runs" (str (:id run) ".stop")) ""))
@@ -3853,4 +3856,383 @@
                 (is (= "paused" (:status run)))
                 (is (= :open (:state (files/get-item! ws "T1"))) "item must not be claimed when stopped")
                 (is (empty? (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))
-                    "locks must be released immediately on stop")))))))))
+                    "locks must be released immediately on stop")
+                (is (empty? (session/all-sessions))
+                    "no orphan session file may be created when stopped before claim")))))))))
+
+;; ------------------------------------------------- Phase 4b: Lock-decoupled --parallel N scheduler
+
+(deftest parallel-flag-validation-and-resume
+  (when (fs/which "git")
+    (testing "--parallel validates 1..20 in draft and start, rejects 0, negative, >20 and non-integers"
+      (tu/with-isolated-config
+        (let [outside (tu/temp-dir)
+              root (tu/make-ws)
+              _ (add! root "one" "--checkout" "none")]
+          (binding [config/*cwd* outside]
+            (doseq [bad ["0" "-1" "21" "abc" "1.5"]
+                    sub [["run" "draft" "codex" "--items" "T1" "--grant" "none" "--parallel" bad]
+                         ["run" "codex" "--items" "T1" "--grant" "none" "--parallel" bad]]]
+              (let [r (apply command root sub)]
+                (is (= 1 (:exit r)) (pr-str [bad sub r]))))
+            (doseq [ok ["1" "2" "20"]]
+              (let [r (command root "run" "draft" "codex" "--items" "T1" "--grant" "none" "--parallel" ok)
+                    j (json/parse-string
+                       (:out (command root "run" "draft" "codex" "--items" "T1" "--grant" "none" "--parallel" ok "--json"))
+                       true)]
+                (is (zero? (:exit r)) r)
+                (is (str/includes? (:out r) (str "parallel=" ok)))
+                (is (= (parse-long ok) (:parallel j)))))))))
+
+    (testing ":parallel is saved in checkpoint and honored on agent resume"
+      (tu/with-isolated-config
+        (let [outside (tu/temp-dir)
+              root (tu/make-ws)
+              _ (add! root "first" "--checkout" "none")
+              _ (add! root "second" "--checkout" "none" "--waits-on" "T1")
+              _ (add! root "third" "--checkout" "none" "--waits-on" "T1")
+              t2-started (promise)
+              t3-started (promise)]
+          (binding [config/*cwd* outside]
+            ;; Pause right after T1 completes; T2 and T3 wait on T1 so only T1 runs first.
+            (with-redefs [worker/run (fn [{:keys [id item]} _]
+                                       (when (= "T1" item)
+                                         (is (zero? (:exit (command root "stop" id)))))
+                                       "READY done")]
+              (let [r (command root "run" "codex" "--items" "T1,T2,T3" "--grant" "none" "--parallel" "2")]
+                (is (zero? (:exit r)) r)
+                (is (= "paused" (:status (latest root))))
+                (is (= 2 (:parallel (latest root))))))
+            ;; On resume, T2 and T3 must run truly concurrently (both reach barrier before either finishes).
+            (let [id (:id (latest root))]
+              (with-redefs [worker/run (fn [{:keys [item]} _]
+                                         (case item
+                                           "T2" (do (deliver t2-started true)
+                                                    (is (deref t3-started 10000 false) "T3 must run concurrently with T2 on resume"))
+                                           "T3" (do (deliver t3-started true)
+                                                    (is (deref t2-started 10000 false) "T2 must run concurrently with T3 on resume")))
+                                         "READY done")]
+                (let [r (command root "resume" id)]
+                  (is (zero? (:exit r)) r)
+                  (is (= "done" (:status (latest root))))
+                  (is (= 3 (finished-count (latest root)))))))))))))
+
+(deftest parallel-external-lock-contention
+  (testing "--parallel 2: T1/T2 waiting on external staging-1/staging-2 do not block T3/T4, dequeue when full, keep FIFO since-ms, and complete on release"
+    (tu/with-isolated-config
+      (let [outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+            locks-dir (fs/path root "locks")
+            _ (add! root "needs s1" "--checkout" "none" "--resources" "staging-1")
+            _ (add! root "needs s2" "--checkout" "none" "--resources" "staging-2")
+            _ (add! root "ready 3" "--checkout" "none")
+            _ (add! root "ready 4" "--checkout" "none")
+            _ (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+            _ (is (zero? (:exit (run-cli "lock" "take" "staging-2" "--root" root "--by" "ext-2"))))
+            t3-in (promise)
+            t4-in (promise)
+            release-t34 (promise)
+            t1-first-ms (atom nil)
+            orig-enqueue queue/enqueue!
+            started (atom [])]
+        (binding [config/*cwd* outside]
+          (with-redefs [queue/enqueue! (fn [ld ms by body]
+                                         (when (and (= "T1" (:item body)) (nil? @t1-first-ms))
+                                           (reset! t1-first-ms ms))
+                                         (orig-enqueue ld ms by body))
+                        worker/run (fn [{:keys [item]} _]
+                                     (swap! started conj item)
+                                     (case item
+                                       "T3" (do (deliver t3-in true)
+                                                (deref release-t34 15000 nil))
+                                       "T4" (do (deliver t4-in true)
+                                                (deref release-t34 15000 nil))
+                                       nil)
+                                     "READY done")]
+            (let [run-fut (future (command root "run" "codex" "--items" "T1,T2,T3,T4"
+                                           "--grant" "none" "--parallel" "2"))]
+              ;; T3 and T4 must BOTH start concurrently while T1 and T2 hold 0 locks and 0 slots.
+              (is (deref t3-in 10000 false) "T3 started immediately despite T1/T2 waiting")
+              (is (deref t4-in 10000 false) "T4 started concurrently with T3")
+              ;; Because active == 2 == parallel, T1 and T2's queue entries MUST be dequeued!
+              (is (tu/wait-until 5000 #(empty? (tu/queue-files locks-dir)))
+                  "waiting entries must be dequeued while active == parallel")
+              (is (some? @t1-first-ms) "T1 recorded its original since-ms")
+              ;; External session takes staging-1 without yielding while runner is full!
+              (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" "ext-1"))))
+              (let [ext-r (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-free")]
+                (is (zero? (:exit ext-r)) (str "external session must not be starved while runner is full: " (:err ext-r))))
+              ;; Also enqueue a late external waiter after T1's original timestamp; when T1 re-enqueues
+              ;; after T3/T4 finish, T1 must sort AHEAD of ext-late (preserving its original since-ms).
+              (let [ext-late (queue/enqueue! locks-dir (+ @t1-first-ms 5000) "ext-late"
+                                             {:resources ["staging-1"] :workspace "w" :item "EXT"})]
+                (try
+                  ;; Release T3 and T4 -> worker completion wakes scheduler immediately and T1/T2 re-enqueue!
+                  (deliver release-t34 true)
+                  (is (tu/wait-until 10000
+                                     #(let [es (queue/entries locks-dir)]
+                                        (and (some (fn [e] (= "T1" (:item e))) es)
+                                             (some (fn [e] (= "T2" (:item e))) es))))
+                      "T1 and T2 re-enqueued after T3/T4 freed slots")
+                  (let [t1-entry (first (filter #(= "T1" (:item %)) (queue/entries locks-dir)))]
+                    (is (= @t1-first-ms (:ms t1-entry)) "T1 preserved its original FIFO since-ms")
+                    (is (< (:ms t1-entry) (:ms ext-late)) "T1 stays ahead of later external waiter"))
+                  ;; Release external locks -> T1 and T2 acquire (T1 ahead of ext-late!) and finish!
+                  (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" "ext-free"))))
+                  (is (zero? (:exit (run-cli "lock" "release" "staging-2" "--root" root "--by" "ext-2"))))
+                  (let [r (deref run-fut 15000 :hung)]
+                    (is (not= :hung r))
+                    (is (zero? (:exit r)) r)
+                    (is (= "done" (:status (latest root))))
+                    (is (= 4 (finished-count (latest root))))
+                    (is (= #{"T3" "T4"} (set (take 2 @started))) "T3 and T4 ran first")
+                    (is (= #{"T1" "T2"} (set (drop 2 @started))) "T1 and T2 ran after external locks freed"))
+                  (finally
+                    (queue/dequeue! ext-late))))))))))
+
+  (testing "--parallel 1: T1 waiting on external staging-1 does not block ready T2"
+    (tu/with-isolated-config
+      (let [outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            locks-dir (fs/path root "locks")
+            _ (add! root "needs s1" "--checkout" "none" "--resources" "staging-1")
+            _ (add! root "ready 2" "--checkout" "none")
+            _ (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+            t2-in (promise)
+            release-t2 (promise)
+            order (atom [])]
+        (binding [config/*cwd* outside]
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (swap! order conj item)
+                                     (when (= "T2" item)
+                                       (deliver t2-in true)
+                                       (deref release-t2 15000 nil))
+                                     "READY done")]
+            (let [run-fut (future (command root "run" "codex" "--items" "T1,T2"
+                                           "--grant" "none" "--parallel" "1"))]
+              (is (deref t2-in 10000 false) "T2 must run immediately even under --parallel 1")
+              (is (tu/wait-until 5000 #(empty? (tu/queue-files locks-dir)))
+                  "T1 dequeued while active == 1")
+              (deliver release-t2 true)
+              ;; Wait until T1 re-enqueues and sleeps on staging-1, then release staging-1.
+              (is (tu/wait-until 10000 #(some (fn [e] (= "T1" (:item e))) (queue/entries locks-dir)))
+                  "T1 re-enqueued after T2 finished")
+              (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" "ext-1"))))
+              (let [r (deref run-fut 15000 :hung)]
+                (is (not= :hung r))
+                (is (zero? (:exit r)) r)
+                (is (= ["T2" "T1"] @order))
+                (is (= "done" (:status (latest root)))))))))))
+
+  (testing "worker completion wakes a sleeping shared watcher immediately (well below safety-wake-ms)"
+    (tu/with-isolated-config
+      (let [outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            locks-dir (fs/path root "locks")
+            _ (add! root "needs s1" "--checkout" "none" "--resources" "staging-1")
+            _ (add! root "runs fast" "--checkout" "none")
+            _ (add! root "waits on T2" "--checkout" "none" "--waits-on" "T2")
+            _ (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+            t2-in (promise)
+            release-t2 (promise)
+            t3-in (promise)]
+        (binding [config/*cwd* outside]
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (case item
+                                       "T2" (do (deliver t2-in true)
+                                                (deref release-t2 15000 nil))
+                                       "T3" (deliver t3-in true)
+                                       nil)
+                                     "READY done")]
+            (let [run-fut (future (command root "run" "codex" "--items" "T1,T2,T3"
+                                           "--grant" "none" "--parallel" "2"))]
+              ;; T1 waits on staging-1 (1 free slot -> watcher is armed!), T2 is active, T3 waits on T2.
+              (is (deref t2-in 10000 false))
+              (is (tu/wait-until 5000 #(some (fn [e] (= "T1" (:item e))) (queue/entries locks-dir))))
+              ;; Let the shared watcher arm, then finish T2 -> T2 cancels the watcher and T3 starts right away!
+              (Thread/sleep 300)
+              (let [t0 (System/currentTimeMillis)]
+                (deliver release-t2 true)
+                (is (deref t3-in 10000 false) "T3 must start promptly after T2 finishes")
+                (is (< (- (System/currentTimeMillis) t0) 10000) "woke watcher immediately"))
+              (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" "ext-1"))))
+              (let [r (deref run-fut 15000 :hung)]
+                (is (not= :hung r))
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))))))))))
+
+(deftest parallel-serialization-and-concurrency
+  (when (fs/which "git")
+    (testing "items sharing a resource lock serialize even under --parallel 2"
+      (tu/with-isolated-config
+        (let [outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+              _ (add! root "first" "--checkout" "none" "--resources" "staging-1")
+              _ (add! root "second" "--checkout" "none" "--resources" "staging-1")
+              in-flight (atom 0)
+              max-in-flight (atom 0)]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [_ _]
+                                       (let [n (swap! in-flight inc)]
+                                         (swap! max-in-flight max n)
+                                         (Thread/sleep 150)
+                                         (swap! in-flight dec))
+                                       "READY done")]
+              (let [r (command root "run" "codex" "--items" "T1,T2" "--grant" "none" "--parallel" "2")]
+                (is (zero? (:exit r)) r)
+                (is (= 1 @max-in-flight) "overlapping lock items must never run concurrently")))))))
+
+    (testing "items targeting the same checkout serialize even without configured repo locks"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (add! root "third" "--resources" "none")
+              _ (add! root "fourth" "--resources" "none")
+              in-flight (atom 0)
+              max-in-flight (atom 0)]
+          (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                     (let [n (swap! in-flight inc)]
+                                       (swap! max-in-flight max n)
+                                       (Thread/sleep 150)
+                                       (swap! in-flight dec))
+                                     (ready-in repo))]
+            (let [r (command root "run" "codex" "--branch" "feature" "--items" "T3,T4"
+                             "--grant" "commit" "--parallel" "2")]
+              (is (zero? (:exit r)) r)
+              (is (= 1 @max-in-flight) "same execution directory must serialize"))))))
+
+    (testing "items targeting different checkouts (and mixed repo + :no-repo) run truly concurrently under --parallel 2"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend"))
+              frontend (init-git-repo! (fs/path repos-parent "frontend"))
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (add! root "backend task" "--checkout" "backend")
+              _ (add! root "frontend task" "--checkout" "frontend")
+              _ (add! root "no-repo task" "--checkout" "none")
+              b-in (promise)
+              f-in (promise)]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo no-repo?]} _]
+                                       (case item
+                                         "T1" (do (deliver b-in true)
+                                                  (is (deref f-in 10000 false) "frontend must overlap with backend"))
+                                         "T2" (do (deliver f-in true)
+                                                  (is (deref b-in 10000 false) "backend must overlap with frontend"))
+                                         nil)
+                                       (if no-repo?
+                                         "READY done"
+                                         (do
+                                           (git-in repo "commit" "--allow-empty" "-qm" item)
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1,T2,T3"
+                               "--grant" "commit" "--grant" "T3=none" "--parallel" "2")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))
+                (is (= 3 (finished-count (latest root))))
+                (is (some? backend))
+                (is (some? frontend))))))))))
+
+(deftest agent-stop-while-waiting-on-external-locks
+  (testing "agent stop while T1 waits on external lock and T2 is active: dequeues T1, leaves no orphan session, finishes T2, records :paused"
+    (tu/with-isolated-config
+      (let [outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            locks-dir (fs/path root "locks")
+            ws (config/load-workspace root {} nil)
+            _ (add! root "needs s1" "--checkout" "none" "--resources" "staging-1")
+            _ (add! root "active 2" "--checkout" "none")
+            _ (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+            t2-in (promise)
+            release-t2 (promise)]
+        (binding [config/*cwd* outside]
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (when (= "T2" item)
+                                       (deliver t2-in true)
+                                       (deref release-t2 15000 nil))
+                                     "READY done")]
+            (let [run-fut (future (command root "run" "codex" "--items" "T1,T2"
+                                           "--grant" "none" "--parallel" "2"))]
+              (is (deref t2-in 10000 false) "T2 active")
+              (is (tu/wait-until 5000 #(some (fn [e] (= "T1" (:item e))) (queue/entries locks-dir)))
+                  "T1 queued on staging-1")
+              (let [run-id (:id (latest root))]
+                ;; Request stop: watcher wakes via .stop, T1 dequeues immediately while T2 is still running!
+                (is (zero? (:exit (command root "stop" run-id))))
+                (is (tu/wait-until 10000 #(empty? (tu/queue-files locks-dir)))
+                    "T1 queue entry must be removed immediately on agent stop")
+                ;; Now let active T2 finish cleanly.
+                (deliver release-t2 true)
+                (let [r (deref run-fut 15000 :hung)
+                      run (latest root)
+                      runner-sessions (remove #(= "ext-1" (:id %)) (session/all-sessions))]
+                  (is (not= :hung r))
+                  (is (zero? (:exit r)) r)
+                  (is (= "paused" (:status run)))
+                  (is (= :open (:state (files/get-item! ws "T1"))))
+                  (is (= :done (:state (files/get-item! ws "T2"))))
+                  (is (empty? (tu/queue-files locks-dir)))
+                  ;; Only T2 ever created a runner session file (and it is ended); T1 left zero orphan sessions!
+                  (is (= 1 (count runner-sessions)) (pr-str runner-sessions))
+                  (is (= :ended (:state (first runner-sessions))))))))))))
+
+  (testing "agent stop while sleeping exclusively on external lock wakes immediately with zero session files"
+    (tu/with-isolated-config
+      (let [outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            locks-dir (fs/path root "locks")
+            ws (config/load-workspace root {} nil)
+            _ (add! root "needs s1" "--checkout" "none" "--resources" "staging-1")
+            _ (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))]
+        (binding [config/*cwd* outside]
+          (with-redefs [worker/run (fn [& _] (is false "worker must not start"))]
+            (let [run-fut (future (command root "run" "codex" "--items" "T1"
+                                           "--grant" "none" "--parallel" "1"))]
+              (is (tu/wait-until 5000 #(some (fn [e] (= "T1" (:item e))) (queue/entries locks-dir)))
+                  "T1 queued on staging-1")
+              (Thread/sleep 300)
+              (let [t0 (System/currentTimeMillis)
+                    run-id (:id (latest root))]
+                (is (zero? (:exit (command root "stop" run-id))))
+                (let [r (deref run-fut 10000 :hung)
+                      elapsed (- (System/currentTimeMillis) t0)]
+                  (is (not= :hung r))
+                  (is (zero? (:exit r)) r)
+                  (is (< elapsed 5000) (str "stop woke watcher after " elapsed " ms"))
+                  (is (= "paused" (:status (latest root))))
+                  (is (= :open (:state (files/get-item! ws "T1"))))
+                  (is (empty? (tu/queue-files locks-dir)))
+                  (is (empty? (remove #(= "ext-1" (:id %)) (session/all-sessions)))
+                      "stopped waiter left zero runner session files"))))))))))
+
+(deftest no-contention-run-does-not-require-file-watcher
+  (testing "run with no external lock contention succeeds even when watch/waiter returns nil"
+    (tu/with-isolated-config
+      (let [outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            _ (add! root "first" "--checkout" "none" "--resources" "staging-1")
+            _ (add! root "second" "--checkout" "none" "--resources" "staging-1")
+            _ (add! root "third" "--checkout" "none" "--waits-on" "T1")]
+        (binding [config/*cwd* outside]
+          (with-redefs [watch/waiter (constantly nil)
+                        worker/run (fn [_ _] "READY done")]
+            (let [r (command root "run" "codex" "--items" "T1,T2,T3"
+                             "--grant" "none" "--parallel" "2")]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status (latest root))))
+              (is (= 3 (finished-count (latest root))))))))))
+
+  (testing "external lock contention fails cleanly with missing-tool-message and cleans up queue entries when watch/waiter returns nil"
+    (tu/with-isolated-config
+      (let [outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            locks-dir (fs/path root "locks")
+            _ (add! root "needs s1" "--checkout" "none" "--resources" "staging-1")
+            _ (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))]
+        (binding [config/*cwd* outside]
+          (with-redefs [watch/waiter (constantly nil)
+                        worker/run (fn [& _] (is false "must not run"))]
+            (let [r (command root "run" "codex" "--items" "T1" "--grant" "none" "--parallel" "1")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "cannot wait:") r)
+              (is (empty? (tu/queue-files locks-dir)) "queue entry cleaned up in finally"))))))))

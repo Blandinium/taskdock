@@ -1,8 +1,10 @@
 (ns taskdock.lock-test
   (:require [babashka.fs :as fs]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [taskdock.lock :as lock]
+            [taskdock.queue :as queue]
             [taskdock.util :as u]
+            [taskdock.watch :as watch]
             [taskdock.test-util :as tu]))
 
 (deftest body-round-trip
@@ -64,3 +66,96 @@
           (is (not (.isBefore (u/parse-stamp (:since l)) taken))
               (str "since " (:since l) " is before the take at " (u/stamp-str taken)))))
       (finally (alter-var-root #'u/*now* (constantly nil))))))
+
+(deftest non-blocking-fair-queue-entry
+  (testing "head of queue succeeds and dequeues its own entry automatically"
+    (let [d (tu/temp-dir)
+          me (queue/enqueue! d 1000 "runner-1" {:resources ["a" "b"] :workspace "w" :item "T1"})]
+      (is (fs/exists? (:path me)))
+      (let [r (lock/take! d ["b" "a"] {:holder "runner-1" :item "T1" :workspace "w"}
+                          {:wait false :fair true :queue-entry me})]
+        (is (:ok r))
+        (is (= ["a" "b"] (:taken r)))
+        (is (not (fs/exists? (:path me))) "queue entry dequeued on success")
+        (is (= "runner-1" (:holder (lock/read-lock d "a"))))
+        (is (= "runner-1" (:holder (lock/read-lock d "b")))))))
+
+  (testing "yields to an older overlapping waiter without dequeuing its own entry"
+    (let [d (tu/temp-dir)
+          older (queue/enqueue! d 1000 "ext-1" {:resources ["a"] :workspace "w" :item "T0"})
+          me (queue/enqueue! d 2000 "runner-1" {:resources ["a" "b"] :workspace "w" :item "T1"})]
+      (try
+        (let [r (lock/take! d ["a" "b"] {:holder "runner-1" :item "T1" :workspace "w"}
+                            {:wait false :fair true :queue-entry me})]
+          (is (not (:ok r)))
+          (is (= "a" (:held r)))
+          (is (= (:path older) (get-in r [:queued :path])))
+          (is (fs/exists? (:path me)) "queue entry stays when blocked")
+          (is (empty? (lock/lock-names d)) "no partial locks taken"))
+        (finally
+          (queue/dequeue! older)
+          (queue/dequeue! me)))))
+
+  (testing "succeeds and dequeues when an older waiter has disjoint resources"
+    (let [d (tu/temp-dir)
+          older (queue/enqueue! d 1000 "ext-1" {:resources ["x"] :workspace "w" :item "T0"})
+          me (queue/enqueue! d 2000 "runner-1" {:resources ["a"] :workspace "w" :item "T1"})]
+      (try
+        (let [r (lock/take! d ["a"] {:holder "runner-1" :item "T1" :workspace "w"}
+                            {:wait false :fair true :queue-entry me})]
+          (is (:ok r))
+          (is (= ["a"] (:taken r)))
+          (is (not (fs/exists? (:path me))) "own entry dequeued on success")
+          (is (fs/exists? (:path older)) "older disjoint entry untouched"))
+        (finally
+          (queue/dequeue! older)
+          (queue/dequeue! me)))))
+
+  (testing "existing non-blocking caller without :queue-entry still yields to any overlapping waiter"
+    (let [d (tu/temp-dir)
+          me (queue/enqueue! d 1000 "runner-1" {:resources ["a"] :workspace "w" :item "T1"})]
+      (try
+        (let [r (lock/take! d ["a"] {:holder "other-1"} {:wait false :fair true})]
+          (is (not (:ok r)))
+          (is (= (:path me) (get-in r [:queued :path]))))
+        (finally
+          (queue/dequeue! me))))))
+
+(deftest watch-cancel-handle
+  (testing "pre-cancelled handle returns :cancelled immediately without spawning a watcher"
+    (let [d (tu/temp-dir)
+          h (watch/cancel-handle)]
+      (watch/cancel! h)
+      (with-redefs [watch/waiter (fn [& _] (is false "must not invoke waiter when pre-cancelled"))]
+        (is (= :cancelled (watch/wait-for-change! [d] watch/safety-wake-ms (constantly false) h))))))
+
+  (testing "cancelling while waiting wakes cleanly well below safety-wake-ms"
+    (let [d (tu/temp-dir)
+          h (watch/cancel-handle)
+          armed (promise)
+          t0 (System/currentTimeMillis)
+          w (future (watch/wait-for-change! [d] watch/safety-wake-ms
+                                            (fn [] (deliver armed true) false)
+                                            h))]
+      (is (deref armed 10000 false) "watcher armed and reached recheck")
+      (Thread/sleep 100)
+      (watch/cancel! h)
+      (let [res (deref w 10000 :hung)
+            elapsed (- (System/currentTimeMillis) t0)]
+        (is (= :cancelled res))
+        (is (< elapsed 10000) (str "woke after " elapsed " ms")))))
+
+  (testing "cancelling before armed-line arrives returns :cancelled instead of throwing"
+    (let [d (tu/temp-dir)
+          h (watch/cancel-handle)]
+      (with-redefs [watch/waiter (fn [_ _ _]
+                                   {:cmd ["bb" "--config" "/dev/null" "-e" "(Thread/sleep 30000)"]
+                                    :armed-line #"Watches established"})]
+        (let [t0 (System/currentTimeMillis)
+              w (future (watch/wait-for-change! [d] watch/safety-wake-ms (constantly false) h))]
+          (is (tu/wait-until 5000 #(some? (:proc @h))) "process spawned and registered")
+          (watch/cancel! h)
+          (let [res (deref w 10000 :hung)
+                elapsed (- (System/currentTimeMillis) t0)]
+            (is (= :cancelled res))
+            (is (< elapsed 5000) (str "woke after " elapsed " ms"))))))))

@@ -1,7 +1,8 @@
 (ns taskdock.batch
-  "Agent runs backed by a fact-based DAG checkpoint (:items + :shared-branches). The runner owns
-  claims, locks, grants and pushes. A worker handles one item at a time. Scheduling status and
-  recovery obligations are derived purely from persistent checkpoint facts and live state."
+  "Agent runs backed by a fact-based DAG checkpoint (:items + :shared-branches) and a
+  lock-decoupled parallel scheduler (--parallel N). The runner owns claims, locks, grants and
+  pushes; each worker handles one item at a time. Scheduling status and recovery obligations
+  are derived purely from persistent checkpoint facts and live state."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [clojure.set :as set]
@@ -13,11 +14,14 @@
             [taskdock.gates :as gates]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
+            [taskdock.queue :as queue]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
             [taskdock.util :as u]
+            [taskdock.watch :as watch]
             [taskdock.worker :as worker]
-            [taskdock.writes :as writes]))
+            [taskdock.writes :as writes])
+  (:import [java.util.concurrent LinkedBlockingQueue]))
 
 ;; ------------------------------------------------------------- git & checkout helpers
 
@@ -1275,7 +1279,10 @@
         effort (:reasoning opts)
         no-mr? (boolean (:no-mr opts))
         no-repo? (boolean (:no-repo opts))
+        parallel (if (contains? opts :parallel) (:parallel opts) 1)
         branch (when (contains? opts :branch) (cmd/opt! ctx :branch))]
+    (check! (and (integer? parallel) (<= 1 parallel 20))
+            "--parallel must be an integer from 1 to 20")
     (worker/validate! {:agent agent :reasoning effort})
     (when no-repo?
       (check! (not (some opts [:branch :branch-prefix :base :worktrees :worktree-dir :branch-per-item]))
@@ -1357,7 +1364,7 @@
        :agent agent
        :reasoning effort
        :strategy strategy
-       :parallel 1
+       :parallel parallel
        :mr false
        :no-mr no-mr?
        :order order
@@ -1492,6 +1499,7 @@
              :agent (:agent batch)
              :reasoning (:reasoning batch)
              :strategy :shared-branch
+             :parallel 1
              :order order
              :status status
              :pid (:pid batch)
@@ -1543,13 +1551,6 @@
   [run]
   (reduce (fn [r id] (update-item-attempt r id {:outcome :interrupted}))
           run (:order run)))
-
-(defn- new-owner! [agent]
-  ;; Register the selected agent before claim touches the session. A collision
-  ;; must never let this batch take over another session's claims or locks.
-  (loop []
-    (let [id (str agent "-" (random-uuid))]
-      (if (session/create! id agent) id (recur)))))
 
 (defn- attempt-rows [item-facts]
   (let [{:keys [id checkout branch worktree publication history]} item-facts
@@ -1606,6 +1607,7 @@
     {:data {:id (:id run)
             :agent (:agent run)
             :strategy (:strategy run)
+            :parallel (or (:parallel run) 1)
             :status status
             :started (:started run)
             :updated (:updated run)
@@ -1667,9 +1669,10 @@
 (defn- run-summary [run]
   (let [status (visible-status run)
         counts (item-counts run)]
-    (-> (select-keys run [:id :workspace :agent :reasoning :strategy :order
+    (-> (select-keys run [:id :workspace :agent :reasoning :strategy :parallel :order
                           :started :updated :failure :shared-branches])
-        (assoc :status status
+        (assoc :parallel (or (:parallel run) 1)
+               :status status
                :target (target-summary run)
                :counts counts
                :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))))))
@@ -1843,92 +1846,52 @@
     (cmd/lock-release (assoc ctx :by by :args [] :opts {:all true}))
     (cmd/session-end (assoc ctx :by by :args [] :opts {}))))
 
-(defn- acquire!
-  "Decoupled effective-lock acquisition and item claim:
-  1. Check locks already held by owner (reuse if all held, refuse if partial).
-  2. Otherwise take all effective :locks sorted all-or-nothing via take-locks!.
-  3. Immediately recheck the .stop file; if stopped, release taken locks and return {:stopped true}.
-  4. Invoke on-before-claim!, claim (:open) or verify (:in-progress), set Phase: working,
-     write worker-only Granted:, and verify ownership/readiness. Releases just-taken locks if
-     claiming or validation fails."
-  [{:keys [ws] :as ctx} run item-facts owner on-before-claim!]
-  (let [id (:id item-facts)
-        wgrants (worker-grants (:grants item-facts))
-        it (files/get-item! ws id)
-        ;; Check before waiting for locks, including on an already claimed retry.
-        _ (check-ready! it)
-        _ (case (:state it)
-            :open nil
-            :in-progress (check! (= owner (:claimed-by it)) (str id " claimed elsewhere"))
-            (u/fail! u/exit-conflict (str id " is " (name (:state it)))))
-        needed (vec (distinct (if (some? (:locks item-facts))
-                                (:locks item-facts)
-                                (derive-effective-locks! ws item-facts (:resources it)))))
-        ;; Never block forever waiting on a lock held by another item in this same run.
-        other-owners (into #{} (keep (fn [[other-id other-it]]
-                                       (when (not= other-id id)
-                                         (get-in other-it [:execution :by]))))
-                           (:items run))
-        needed-set (set needed)
-        self-held (some #(when (and (needed-set (:name %)) (other-owners (:holder %))) %)
-                        (lock/list-locks (:locks-dir ws)))
-        _ (check! (nil? self-held)
-                  (str "resource " (:name self-held) " is held by " (:item self-held) " in this run"))
-        held (into #{} (keep #(when (= owner (:holder %)) (:name %)))
-                   (lock/list-locks (:locks-dir ws)))
-        missing (vec (remove held needed))
-        _ (when (and (seq missing) (some held needed))
-            (u/fail! u/exit-error
-                     (str id ": session " owner " holds "
-                          (str/join ", " (filter held needed)) " but not "
-                          (str/join ", " missing)
-                          ": release them and resume so no session holds partial locks")))
-        take-id (str (random-uuid))
-        taken (if (empty? missing)
-                []
-                (let [r (cmd/take-locks! ws owner missing
-                                         {:holder owner :item id :workspace (:name ws)
-                                          :why (:title it) :take take-id}
-                                         {:wait true :key (str (:name ws) "/" id)})]
-                  (when-not (:ok r)
-                    (u/fail! u/exit-unavailable (str "held: " (lock/wait-line r))))
-                  (:taken r)))]
-    (if (fs/exists? (path (:id run) ".stop"))
-      (do
-        (when (seq taken)
-          (lock/release-taken! (:locks-dir ws) taken take-id))
-        {:stopped true})
-      (try
-        (let [cur (files/get-item! ws id)
-              _ (check-ready! cur)
-              _ (case (:state cur)
-                  :open nil
-                  :in-progress (check! (= owner (:claimed-by cur)) (str id " claimed elsewhere"))
-                  (u/fail! u/exit-conflict (str id " is " (name (:state cur)))))
-              _ (when on-before-claim! (on-before-claim!))
-              c (assoc ctx :by owner :args [id] :opts {})
-              _ (if (= :open (:state cur))
-                  (let [res (cmd/claim c)]
-                    (when (:exit res) (u/fail! (:exit res) (:text res))))
-                  (session/touch! owner ws))
-              _ (files/rewrite! ws id {:states #{:in-progress} :verb "set phase working"
-                                       :write-wait-ms 5000
-                                       :check (fn [current]
-                                                (check! (= owner (:claimed-by current))
-                                                        (str "lost claim on " id)))
-                                       :update #(item/set-field % "Phase" (files/phase-value "working" nil)
-                                                                {:after "Claimed"})})
-              grants-str (if (seq wgrants) (str/join "," (sort (map name wgrants))) "none")]
-          (when (u/no-value? (:granted (files/get-item! ws id)))
-            (cmd/grant (assoc c :args [id grants-str] :opts {:note (str "agent run --grant " grants-str)})))
-          (let [claimed (check-owner! ws (assoc-in item-facts [:execution :by] owner))]
-            ;; The item may have changed during a long wait.
-            (check-ready! claimed)
-            {:item claimed}))
-        (catch Exception e
-          (when (seq taken)
-            (lock/release-taken! (:locks-dir ws) taken take-id))
-          (throw e))))))
+(defn- item-locks-for
+  "Resolved effective locks for item-facts, falling back to live derivation for legacy runs."
+  [ws item-facts live-item]
+  (vec (distinct (if (some? (:locks item-facts))
+                   (:locks item-facts)
+                   (derive-effective-locks! ws item-facts (:resources live-item))))))
+
+(defn- item-exec-dir
+  "Execution working directory for in-process conflict avoidance: :worktree when set,
+  else :repo (nil for :no-repo items, which use private per-attempt scratch dirs)."
+  [{:keys [mode worktree repo]}]
+  (when (not= :no-repo mode)
+    (or worktree repo)))
+
+(defn- next-since-ms!
+  "Return a strictly increasing epoch millisecond timestamp so earlier items in :order
+  always sort ahead of later items in the FIFO queue."
+  [since-counter]
+  (swap! since-counter (fn [prev] (max (u/epoch-ms) (inc prev)))))
+
+(defn- dequeue-waiter!
+  "Remove item-id's queue entry while preserving its :since-ms and :by in waiters-atom."
+  [waiters-atom id]
+  (let [prev (first (swap-vals! waiters-atom
+                                (fn [m]
+                                  (if (contains? m id)
+                                    (assoc-in m [id :entry] nil)
+                                    m))))]
+    (when-let [e (get-in prev [id :entry])]
+      (queue/dequeue! e))))
+
+(defn- dequeue-all-waiters!
+  "Remove every active queue entry in waiters-atom while preserving each waiter's :since-ms."
+  [waiters-atom]
+  (let [prev (first (swap-vals! waiters-atom
+                                (fn [m]
+                                  (into {} (map (fn [[id w]] [id (assoc w :entry nil)])) m))))]
+    (doseq [{:keys [entry]} (vals prev) :when entry]
+      (queue/dequeue! entry))))
+
+(defn- drop-waiter!
+  "Remove item-id completely from waiters-atom and delete its queue entry if present."
+  [waiters-atom id]
+  (let [prev (first (swap-vals! waiters-atom dissoc id))]
+    (when-let [e (get-in prev [id :entry])]
+      (queue/dequeue! e))))
 
 (defn- ticket-create-entry? [by id entry]
   (and (= by (:by entry))
@@ -2497,73 +2460,209 @@
                       (cond-> drifted?
                         (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})))))))
 
-(defn- execute-run-item!
-  "Acquire effective locks and claim, run worker (or reuse verified result), publish, and
-  complete one item."
-  [{:keys [ws] :as ctx} run-atom save-lock id recover? retry-ctx]
+(defn- try-acquire-and-claim!
+  "Non-blocking, lock-decoupled acquisition and claim for one :run-item candidate:
+  1. Reuse all effective locks already held by owner (refuse partial holds).
+  2. Otherwise enqueue in the FIFO queue (without creating a session file yet) when fairness
+     is :fifo and call `lock/take!` with `:wait false :queue-entry me`.
+  3. On external contention, keep the item in `waiters-atom` (0 locks, 0 slots, no session
+     file), emit a wait notice once per blocker change, and return `{:status :waiting}`.
+  4. On lock acquisition, recheck `.stop` immediately; if present, release taken locks and
+     return `{:status :stopped}` without creating a session or claiming.
+  5. Otherwise create/touch session, claim (:open) or verify (:in-progress), set Phase:
+     working, write worker-only Granted:, and return `{:status :acquired ...}`. Releases
+     just-taken locks and ends any newly created session if claiming or validation fails."
+  [{:keys [ws] :as ctx} run-atom save-lock id waiters-atom since-counter]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [mode repo branch execution]} item-facts
-        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
-        fresh-owner? (nil? (:by execution))
-        owner (or (:by execution) (new-owner! (:agent run)))
-        ;; Clear legacy bad test markers before reusing a verified result (keep :sha so work!
-        ;; still recognizes this run's own push).
-        bad-marker? (and (:ready execution)
-                         (#{:failed :malformed} (test-outcome (get-in execution [:ready :summary]))))
-        record-claim-attempt!
-        (fn []
-          (let [current-run (swap-save! run-atom save-lock
+        execution (:execution item-facts)
+        wgrants (worker-grants (:grants item-facts))
+        locks-dir (:locks-dir ws)
+        stop-file (path (:id run) ".stop")
+        it (files/get-item! ws id)
+        _ (check-ready! it)
+        existing-owner (:by execution)
+        fresh-owner? (nil? existing-owner)
+        _ (case (:state it)
+            :open nil
+            :in-progress (check! (= existing-owner (:claimed-by it)) (str id " claimed elsewhere"))
+            (u/fail! u/exit-conflict (str id " is " (name (:state it)))))
+        waiter (get @waiters-atom id)
+        owner (or existing-owner (:by waiter) (str (:agent run) "-" (random-uuid)))
+        needed (item-locks-for ws item-facts it)
+        all-locks (lock/list-locks locks-dir)
+        ;; Never wait on a lock held by another item in this same run.
+        other-owners (into #{} (keep (fn [[other-id other-it]]
+                                       (when (not= other-id id)
+                                         (get-in other-it [:execution :by]))))
+                           (:items run))
+        needed-set (set needed)
+        self-held (some #(when (and (needed-set (:name %)) (other-owners (:holder %))) %) all-locks)
+        _ (check! (nil? self-held)
+                  (str "resource " (:name self-held) " is held by " (:item self-held) " in this run"))
+        held (into #{} (keep #(when (= owner (:holder %)) (:name %))) all-locks)
+        missing (vec (sort (distinct (remove held needed))))
+        _ (when (and (seq missing) (some held needed))
+            (u/fail! u/exit-error
+                     (str id ": session " owner " holds "
+                          (str/join ", " (filter held needed)) " but not "
+                          (str/join ", " missing)
+                          ": release them and resume so no session holds partial locks")))
+        fair? (= :fifo (get-in ws [:config :fairness]))
+        take-id (when (seq missing) (str (random-uuid)))
+        acquire-res
+        (if (empty? missing)
+          (do
+            (drop-waiter! waiters-atom id)
+            {:ok true :taken []})
+          (let [since-ms (or (:since-ms waiter) (next-since-ms! since-counter))
+                me (when fair?
+                     (let [prev-e (:entry waiter)]
+                       (if (and prev-e
+                                (fs/exists? (:path prev-e))
+                                (= missing (:resources prev-e)))
+                         prev-e
+                         (do
+                           (when prev-e (queue/dequeue! prev-e))
+                           (let [e (queue/enqueue! locks-dir since-ms owner
+                                                   {:resources missing
+                                                    :workspace (:name ws)
+                                                    :item id})]
+                             ;; Persist in waiters-atom before attempting lock/take! so cleanup
+                             ;; hooks always see this entry on interruption or failure.
+                             (swap! waiters-atom assoc id
+                                    {:by owner :since-ms since-ms :entry e :locks missing
+                                     :last-res (:last-res waiter) :last-key (:last-key waiter)})
+                             e)))))
+                r (lock/take! locks-dir missing
+                              {:holder owner :item id :workspace (:name ws)
+                               :why (:title it) :take take-id}
+                              {:wait false :fair fair? :queue-entry me})]
+            (if (:ok r)
+              (do
+                (swap! waiters-atom dissoc id)
+                r)
+              (let [k (lock/blocked-key r)]
+                (when (not= k (:last-key waiter))
+                  (u/warn! (str id ": waiting for " (lock/wait-line r))))
+                (swap! waiters-atom assoc id
+                       {:by owner :since-ms since-ms :entry me :locks missing
+                        :last-res r :last-key k})
+                r))))]
+    (cond
+      (not (:ok acquire-res))
+      {:status :waiting}
+
+      (fs/exists? stop-file)
+      (do
+        (when (seq (:taken acquire-res))
+          (lock/release-taken! locks-dir (:taken acquire-res) take-id))
+        {:status :stopped})
+
+      :else
+      (let [taken (:taken acquire-res)
+            created-session? (atom false)
+            claim-succeeded? (atom (not fresh-owner?))
+            ;; Clear legacy bad test markers before reusing a verified result (keep :sha so
+            ;; work! still recognizes this run's own push).
+            bad-marker? (and (:ready execution)
+                             (#{:failed :malformed} (test-outcome (get-in execution [:ready :summary]))))]
+        (try
+          (let [cur (files/get-item! ws id)
+                _ (check-ready! cur)
+                _ (case (:state cur)
+                    :open nil
+                    :in-progress (check! (= existing-owner (:claimed-by cur)) (str id " claimed elsewhere"))
+                    (u/fail! u/exit-conflict (str id " is " (name (:state cur)))))
+                _ (when fresh-owner?
+                    (check! (session/create! owner (:agent run))
+                            (str "session id already exists: " owner))
+                    (reset! created-session? true))
+                current-run (swap-save! run-atom save-lock
                                         (fn [r]
                                           (cond-> (-> r
                                                       (assoc-in [:items id :execution :by] owner)
                                                       (append-item-attempt id {:by owner :started (u/epoch-ms) :outcome :running}))
                                             bad-marker?
                                             (-> (assoc-in [:items id :execution :stage] :worker-started)
-                                                (update-in [:items id :execution :ready] dissoc :work-digest)))))]
-            (u/warn! (describe-run current-run) id owner)))
-        {:keys [stopped item]} (acquire! ctx run item-facts owner record-claim-attempt!)]
-    (if stopped
-      (when fresh-owner?
-        (session/end! owner))
-      (let [claimed item
-            _ (when (= :pending (get-in @run-atom [:items id :execution :stage]))
+                                                (update-in [:items id :execution :ready] dissoc :work-digest)))))
+                _ (u/warn! (describe-run current-run) id owner)
+                c (assoc ctx :by owner :args [id] :opts {})
+                _ (if (= :open (:state cur))
+                    (let [res (cmd/claim c)]
+                      (when (:exit res) (u/fail! (:exit res) (:text res)))
+                      (reset! claim-succeeded? true))
+                    (session/touch! owner ws))
+                _ (files/rewrite! ws id {:states #{:in-progress} :verb "set phase working"
+                                         :write-wait-ms 5000
+                                         :check (fn [current]
+                                                  (check! (= owner (:claimed-by current))
+                                                          (str "lost claim on " id)))
+                                         :update #(item/set-field % "Phase" (files/phase-value "working" nil)
+                                                                  {:after "Claimed"})})
+                grants-str (if (seq wgrants) (str/join "," (sort (map name wgrants))) "none")]
+            (when (u/no-value? (:granted (files/get-item! ws id)))
+              (cmd/grant (assoc c :args [id grants-str] :opts {:note (str "agent run --grant " grants-str)})))
+            (let [claimed (check-owner! ws (assoc-in item-facts [:execution :by] owner))]
+              (check-ready! claimed)
+              (when (= :pending (get-in @run-atom [:items id :execution :stage]))
                 (swap-save! run-atom save-lock assoc-in [:items id :execution :stage] :acquired))
-            after-acq (get-in @run-atom [:items id])
-            reuse? (and (ready-verified? after-acq)
-                        (= (get-in after-acq [:execution :ready :work-digest]) (work-digest claimed)))
-            _ (if reuse?
-                (swap-save! run-atom save-lock update-item-attempt id
-                            {:sha (get-in after-acq [:execution :ready :sha])
-                             :verification "reused verified result"})
-                (work! ctx run-atom save-lock id claimed recover? retry-ctx))
-            verified-item (get-in @run-atom [:items id])
-            ready (get-in verified-item [:execution :ready])
-            {:keys [sha]} ready
-            target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
-            done-at (live-done-at ws)
-            target-state (target-completion-state done-at verified-item)]
-        (check-result! ready (check-owner! ws verified-item))
-        (publish! run-atom save-lock id)
-        (when (not= :no-repo mode)
-          (check! (= sha (head target)) "local HEAD changed while publishing"))
-        ;; Checkpoint :completing before the item transition so any crash before move,
-        ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
-        (if (= :done target-state)
-          (let [result-text (done-result-text verified-item)]
-            (swap-save! run-atom save-lock assoc-in [:items id :completion]
-                        {:stage :completing :target-state :done})
-            ;; Recheck under the item write lock in case an edit raced the push.
-            (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
-                              (partial check-result! ready))]
-              (u/warn! (:text r))))
-          (let [reason-text (blocked-reason-text done-at verified-item)]
-            (swap-save! run-atom save-lock assoc-in [:items id :completion]
-                        {:stage :completing :target-state :blocked :reason reason-text})
-            (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
-                               (partial check-result! ready))]
-              (u/warn! (:text r)))))
-        (finish-completion-cleanup! ctx run-atom save-lock id target-state)))))
+              {:status :acquired
+               :owner owner
+               :claimed claimed
+               :locks (set needed)
+               :exec-dir (item-exec-dir item-facts)}))
+          (catch Exception e
+            (when (seq taken)
+              (lock/release-taken! locks-dir taken take-id))
+            (when @created-session?
+              (session/end! owner))
+            (when-not @claim-succeeded?
+              (swap-save! run-atom save-lock assoc-in [:items id :execution :by] existing-owner))
+            (throw e)))))))
+
+(defn- run-acquired-item!
+  "Execute the worker (or reuse verified result), publish, and complete an item whose locks
+  and claim have already been acquired."
+  [{:keys [ws] :as ctx} run-atom save-lock id owner claimed recover? retry-ctx]
+  (let [run @run-atom
+        after-acq (get-in run [:items id])
+        {:keys [mode repo branch]} after-acq
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        reuse? (and (ready-verified? after-acq)
+                    (= (get-in after-acq [:execution :ready :work-digest]) (work-digest claimed)))
+        _ (if reuse?
+            (swap-save! run-atom save-lock update-item-attempt id
+                        {:sha (get-in after-acq [:execution :ready :sha])
+                         :verification "reused verified result"})
+            (work! ctx run-atom save-lock id claimed recover? retry-ctx))
+        verified-item (get-in @run-atom [:items id])
+        ready (get-in verified-item [:execution :ready])
+        {:keys [sha]} ready
+        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
+        done-at (live-done-at ws)
+        target-state (target-completion-state done-at verified-item)]
+    (check-result! ready (check-owner! ws verified-item))
+    (publish! run-atom save-lock id)
+    (when (not= :no-repo mode)
+      (check! (= sha (head target)) "local HEAD changed while publishing"))
+    ;; Checkpoint :completing before the item transition so any crash before move,
+    ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
+    (if (= :done target-state)
+      (let [result-text (done-result-text verified-item)]
+        (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                    {:stage :completing :target-state :done})
+        ;; Recheck under the item write lock in case an edit raced the push.
+        (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
+                          (partial check-result! ready))]
+          (u/warn! (:text r))))
+      (let [reason-text (blocked-reason-text done-at verified-item)]
+        (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                    {:stage :completing :target-state :blocked :reason reason-text})
+        (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
+                           (partial check-result! ready))]
+          (u/warn! (:text r)))))
+    (finish-completion-cleanup! ctx run-atom save-lock id target-state)))
 
 ;; ------------------------------------------------------------- resume options & main execution loop
 
@@ -2664,44 +2763,49 @@
 
 (defn- derive-all
   "Derive scheduling status for every item in the run from live workspace, audit log, and git state."
-  [ctx ws run resume-opts]
-  (let [all-live (files/load-all ws)
-        lookup (cmd/lookup ctx ws all-live)
-        local (cmd/lookup-fn all-live)
-        now (u/now)
-        ;; Probe each shared-branch checkout at most once per pass, only when its head item
-        ;; is live open/in-progress and needs a git check.
-        git-cache (atom {})
-        git-for (fn [item-facts live-item]
-                  (when (and (= :shared-branch (:mode item-facts))
-                             (#{:open :in-progress} (:state live-item)))
-                    (let [repo (:repo item-facts)
-                          cursor (get-in run [:shared-branches repo])]
-                      (when (and cursor (= (:id item-facts) (shared-branch-head-id (:items run) cursor local)))
-                        (if (contains? @git-cache repo)
-                          (@git-cache repo)
-                          (let [st (probe-git-state run cursor)]
-                            (swap! git-cache assoc repo st)
-                            st))))))]
-    (reduce (fn [acc id]
-              (let [item-facts (get-in run [:items id])
-                    live-item (local id)
-                    unmet (when live-item (deps/unmet-waits live-item lookup))
-                    git-state (git-for item-facts live-item)
-                    audit-state (probe-audit-state ws item-facts)
-                    d (derive-item-status {:run-id (:id run)
-                                           :item-facts item-facts
-                                           :items (:items run)
-                                           :shared-branches (:shared-branches run)
-                                           :live-item live-item
-                                           :live-items local
-                                           :unmet-waits unmet
-                                           :now now
-                                           :git-state git-state
-                                           :audit-state audit-state
-                                           :resume-opts resume-opts})]
-                (assoc acc id (assoc d :live-item live-item))))
-            {} (:order run))))
+  ([ctx ws run resume-opts]
+   (derive-all ctx ws run resume-opts #{}))
+  ([ctx ws run resume-opts active-ids]
+   (let [all-live (files/load-all ws)
+         lookup (cmd/lookup ctx ws all-live)
+         local (cmd/lookup-fn all-live)
+         now (u/now)
+         ;; Probe each shared-branch checkout at most once per pass, only when its head item
+         ;; is live open/in-progress, not currently active, and needs a git check.
+         git-cache (atom {})
+         git-for (fn [item-facts live-item]
+                   (when (and (not (contains? active-ids (:id item-facts)))
+                              (= :shared-branch (:mode item-facts))
+                              (#{:open :in-progress} (:state live-item)))
+                     (let [repo (:repo item-facts)
+                           cursor (get-in run [:shared-branches repo])]
+                       (when (and cursor (= (:id item-facts) (shared-branch-head-id (:items run) cursor local)))
+                         (if (contains? @git-cache repo)
+                           (@git-cache repo)
+                           (let [st (probe-git-state run cursor)]
+                             (swap! git-cache assoc repo st)
+                             st))))))]
+     (reduce (fn [acc id]
+               (let [active? (contains? active-ids id)
+                     item-facts (get-in run [:items id])
+                     live-item (local id)
+                     unmet (when (and (not active?) live-item) (deps/unmet-waits live-item lookup))
+                     git-state (when-not active? (git-for item-facts live-item))
+                     audit-state (when-not active? (probe-audit-state ws item-facts))
+                     d (derive-item-status {:run-id (:id run)
+                                            :item-facts item-facts
+                                            :items (:items run)
+                                            :shared-branches (:shared-branches run)
+                                            :live-item live-item
+                                            :live-items local
+                                            :unmet-waits unmet
+                                            :now now
+                                            :git-state git-state
+                                            :audit-state audit-state
+                                            :resume-opts resume-opts
+                                            :active? active?})]
+                 (assoc acc id (assoc d :live-item live-item))))
+             {} (:order run)))))
 
 (defn- try-lock!
   "Acquire an exclusive OS lock on channel, treating same-JVM OverlappingFileLockException
@@ -2746,6 +2850,23 @@
             (lock/list-locks (:locks-dir ws)))
       #{})))
 
+(defn- failed-retained-dirs
+  "Execution working directories retained by :failed items in this run (every failed
+  :shared-branch item, or any failed repo item still holding locks)."
+  [ws run derived]
+  (let [locks-by-holder (group-by :holder (lock/list-locks (:locks-dir ws)))]
+    (into #{}
+          (keep (fn [[oid d]]
+                  (when (= :failed (:status d))
+                    (let [it (get-in run [:items oid])
+                          dir (item-exec-dir it)
+                          by (get-in it [:execution :by])]
+                      (when (and dir
+                                 (or (= :shared-branch (:mode it))
+                                     (seq (get locks-by-holder by))))
+                        dir)))))
+          derived)))
+
 (defn- overlay-failed-in-pass
   "Overlay per-item exceptions caught during this execute! pass onto derived statuses so
   failed items are never retried within the same pass and paused cursors are derived."
@@ -2771,6 +2892,133 @@
         (cmd/lock-release (assoc ctx :by by :args [] :opts {:all true}))
         (catch Exception _ nil)))))
 
+(defn- record-item-failure!
+  "Apply failure isolation and append/close the failed attempt in checkpoint history.
+  Returns the failure record for failed-in-pass."
+  [ctx run-atom save-lock id ^Throwable e]
+  (let [saved @run-atom
+        item-facts (get-in saved [:items id])
+        reason (safe-failure-reason e item-facts)]
+    (apply-failure-isolation! ctx item-facts)
+    (swap-save! run-atom save-lock
+                (fn [r]
+                  (let [attempts (get-in r [:items id :history])]
+                    (if (= :running (:outcome (peek attempts)))
+                      (update-item-attempt r id {:outcome :failed
+                                                 :ended (u/epoch-ms)
+                                                 :failure reason})
+                      (let [now (u/epoch-ms)]
+                        (append-item-attempt r id {:by (get-in item-facts [:execution :by])
+                                                   :started now
+                                                   :ended now
+                                                   :outcome :failed
+                                                   :failure reason}))))))
+    {:item-id id
+     :exception e
+     :reason reason
+     :exit (or (u/exit-code e) u/exit-error)}))
+
+(defn- apply-completion
+  [[active failed-in-pass] {:keys [item-id err]}]
+  [(dissoc active item-id)
+   (if err (assoc failed-in-pass item-id err) failed-in-pass)])
+
+(defn- drain-completions!
+  "Non-blocking drain of all finished worker outcomes currently in completion-q."
+  [^LinkedBlockingQueue completion-q active failed-in-pass]
+  (loop [state [active failed-in-pass]]
+    (if-let [done (.poll completion-q)]
+      (recur (apply-completion state done))
+      state)))
+
+(defn- launch-worker!
+  "Launch the worker/verify/publish/complete pipeline for an already-acquired item on a
+  background thread. Always pushes its outcome onto completion-q and cancels @current-watch
+  in finally so the scheduler wakes immediately without waiting for safety-wake-ms."
+  [ctx run-atom save-lock completion-q current-watch id owner claimed recover? retry-ctx]
+  (future
+    (let [outcome (atom {:item-id id :err nil})]
+      (try
+        (run-acquired-item! ctx run-atom save-lock id owner claimed recover? retry-ctx)
+        (catch Throwable e
+          (reset! outcome {:item-id id
+                           :err (record-item-failure! ctx run-atom save-lock id e)}))
+        (finally
+          (.put ^LinkedBlockingQueue completion-q @outcome)
+          (watch/cancel! @current-watch))))))
+
+(defn- finalize-run!
+  "Record terminal run status (:done, :paused, :waiting or :failed) once no active workers
+  and no runnable items remain."
+  [run-atom save-lock id derived failed-in-pass stop-requested?]
+  (let [run @run-atom
+        {:keys [status exit]} (derive-terminal-status (:order run) derived stop-requested?)]
+    (case status
+      (:done :paused)
+      (let [final (swap-save! run-atom save-lock
+                              #(-> % (assoc :status status) (dissoc :pid :failure)))]
+        {:text (describe-run final) :data (run-summary final)})
+
+      :waiting
+      (let [final (swap-save! run-atom save-lock
+                              #(-> % (assoc :status :waiting) (dissoc :pid :failure)))]
+        (doseq [item-id (:order final)
+                :let [d (get derived item-id)]
+                :when (and (= :waiting (:status d)) (:detail d))]
+          (u/warn! (:detail d)))
+        {:text (describe-run final) :data (run-summary final) :exit exit})
+
+      :failed
+      (let [failed-ids (vec (filter #(= :failed (:status (get derived %))) (:order run)))
+            derived-only-ids (vec (remove #(contains? failed-in-pass %) failed-ids))
+            ;; Print dirty paths and append history for derived-only failures.
+            _ (doseq [fid derived-only-ids
+                      ob (:obligations (get derived fid))
+                      :when (seq (:dirty-paths ob))]
+                (warn-paths! "uncommitted changes" (map second (:dirty-paths ob))))
+            now (u/epoch-ms)
+            _ (when (seq derived-only-ids)
+                (swap-save! run-atom save-lock
+                            (fn [r]
+                              (reduce (fn [acc fid]
+                                        (let [ob (first (:obligations (get derived fid)))
+                                              by (get-in acc [:items fid :execution :by])]
+                                          (append-item-attempt acc fid
+                                                               {:by by :started now :ended now
+                                                                :outcome :failed
+                                                                :failure (safe-obligation-reason ob)})))
+                                      r derived-only-ids))))
+            ;; Surface any secondary failures on stderr before failing with the primary one.
+            first-id (first failed-ids)
+            _ (doseq [fid (rest failed-ids)
+                      :let [msg (if-let [{:keys [exception]} (get failed-in-pass fid)]
+                                  (or (::failure (ex-data exception)) (ex-message exception))
+                                  (:message (first (:obligations (get derived fid)))))]]
+                (u/warn! (str fid ": " msg)))
+            saved @run-atom]
+        (if-let [{:keys [item-id exception]} (get failed-in-pass first-id)]
+          (if-let [worker-reason (::failure (ex-data exception))]
+            (let [failure (str worker-reason ". " (next-step saved item-id))
+                  full-failure (str item-id ": " failure)]
+              (swap-save! run-atom save-lock
+                          #(-> % (assoc :status :failed :failure full-failure) (dissoc :pid)))
+              (u/fail! exit full-failure))
+            (do
+              (swap-save! run-atom save-lock
+                          #(-> % (assoc :status :failed) (dissoc :pid)))
+              (u/warn! "Stopped. Inspect before agent resume" id)
+              (if (= exit (u/exit-code exception))
+                (throw exception)
+                (u/fail! exit (ex-message exception)))))
+          (let [first-ob (first (:obligations (get derived first-id)))
+                msg (str first-id ": " (:message first-ob))]
+            (swap-save! run-atom save-lock
+                        #(-> % (assoc :status :failed
+                                      :failure (str first-id ": " (safe-obligation-reason first-ob)))
+                             (dissoc :pid)))
+            (u/warn! "Stopped. Inspect before agent resume" id)
+            (u/fail! exit msg)))))))
+
 (defn- execute! [ctx id]
   ;; An OS lock also releases on a crash. Re-read inside it so concurrent resumes
   ;; cannot replay a stale checkpoint with the same claim owner.
@@ -2786,6 +3034,10 @@
           loaded (load-run ctx)
           _ (check! (not= :done (:status loaded)) "run already complete")
           _ (check! (not (get-in ctx [:opts :q])) "agent execution requires network access")
+          parallel (let [n (or (:parallel loaded) 1)]
+                     (check! (and (integer? n) (<= 1 n 20))
+                             "--parallel must be an integer from 1 to 20")
+                     n)
           _ (worker/validate! loaded)
           _ (doseq [it (vals (:items loaded))]
               (check-item-grants! ws it (:no-mr loaded)))
@@ -2794,147 +3046,235 @@
           initial-resume-opts (parse-resume-opts! ws loaded (:opts ctx))
           ;; Re-derive live :pending locks from disk and persist immediately.
           refreshed (rederive-pending-locks! ws loaded)
-          _ (fsx/delete! (path id ".stop"))
+          stop-file (path id ".stop")
+          _ (fsx/delete! stop-file)
+          locks-dir (:locks-dir ws)
+          qdir (queue/queue-dir locks-dir)
+          fair? (= :fifo (get-in ws [:config :fairness]))
           save-lock (Object.)
           run-atom (atom (save! (-> refreshed
                                     interrupt-running-attempts
                                     (dissoc :failure)
-                                    (assoc :status :running :pid (u/pid)))))]
-      (loop [resume-opts initial-resume-opts
-             failed-in-pass {}]
-        (let [stop-requested? (fs/exists? (path id ".stop"))
-              run @run-atom
-              raw-derived (derive-all ctx ws run resume-opts)
-              derived (overlay-failed-in-pass raw-derived failed-in-pass)
-              ;; Surface warnings from finished items once if any.
-              _ (doseq [item-id (:order run)
-                        :let [w (:warning (get derived item-id))]
-                        :when w]
-                  (u/warn! w))
-              retained (failed-retained-locks ws run derived)
-              next-id (when-not stop-requested?
-                        (first (filter (fn [item-id]
-                                         (let [d (get derived item-id)
-                                               it (get-in run [:items item-id])
-                                               cursor (when (= :shared-branch (:mode it))
-                                                        (get-in run [:shared-branches (:repo it)]))]
-                                           (and (= :runnable (:status d))
-                                                (not-any? retained (:locks it))
-                                                (or (nil? cursor)
-                                                    (not (shared-branch-paused? (:items run) cursor derived))))))
-                                       (:order run))))]
-          (if next-id
-            (let [{:keys [action recover? side-effect-retry? audit-entries live-item]} (get derived next-id)
-                  ;; Consume one-shot flags for this item so they never leak to later items.
-                  next-opts (case action
-                              :retry-item (update resume-opts :retry-item disj next-id)
-                              :skip-item (update resume-opts :skip-item disj next-id)
-                              (-> resume-opts
-                                  (update :recover-worktree disj next-id)
-                                  (update :retry-item disj next-id)))
-                  err (try
-                        (case action
-                          :retry-item (apply-retry-reset! run-atom save-lock next-id live-item)
-                          :skip-item (execute-skip-item! ctx run-atom save-lock next-id live-item)
-                          :reconcile-external-finish (execute-reconcile-external! ctx run-atom save-lock next-id live-item)
-                          :reconcile-blocked-finished (execute-reconcile-blocked-finished! ctx run-atom save-lock next-id live-item)
-                          :finish-verified-closed (execute-finish-verified-closed! ctx run-atom save-lock next-id live-item)
-                          :finish-completing (execute-finish-completing! ctx run-atom save-lock next-id live-item)
-                          :run-item (execute-run-item! ctx run-atom save-lock next-id recover?
-                                                       {:side-effect-retry? side-effect-retry?
-                                                        :audit-entries audit-entries}))
-                        nil
-                        (catch Exception e
-                          (let [saved @run-atom
-                                item-facts (get-in saved [:items next-id])
-                                reason (safe-failure-reason e item-facts)]
-                            (apply-failure-isolation! ctx item-facts)
-                            (swap-save! run-atom save-lock
-                                        (fn [r]
-                                          (let [attempts (get-in r [:items next-id :history])]
-                                            (if (= :running (:outcome (peek attempts)))
-                                              (update-item-attempt r next-id {:outcome :failed
-                                                                              :ended (u/epoch-ms)
-                                                                              :failure reason})
-                                              (let [now (u/epoch-ms)]
-                                                (append-item-attempt r next-id {:by (get-in item-facts [:execution :by])
-                                                                                :started now
-                                                                                :ended now
-                                                                                :outcome :failed
-                                                                                :failure reason}))))))
-                            {:item-id next-id
-                             :exception e
-                             :reason reason
-                             :exit (or (u/exit-code e) u/exit-error)})))]
-              (recur next-opts (if err (assoc failed-in-pass next-id err) failed-in-pass)))
-            ;; No runnable items remain (or stop requested).
-            (let [run @run-atom
-                  {:keys [status exit]} (derive-terminal-status (:order run) derived stop-requested?)]
-              (case status
-                (:done :paused)
-                (let [final (swap-save! run-atom save-lock
-                                        #(-> % (assoc :status status) (dissoc :pid :failure)))]
-                  {:text (describe-run final) :data (run-summary final)})
+                                    (assoc :status :running :pid (u/pid)))))
+          completion-q (LinkedBlockingQueue.)
+          current-watch (atom nil)
+          waiters-atom (atom {})
+          since-counter (atom 0)
+          ;; Clean up any remaining runner queue entries on Ctrl-C / SIGTERM.
+          hook (Thread. ^Runnable (fn [] (dequeue-all-waiters! waiters-atom)))]
+      (.addShutdownHook (Runtime/getRuntime) hook)
+      (try
+        (loop [resume-opts initial-resume-opts
+               active {}
+               failed-in-pass {}
+               warned-finished #{}]
+          (let [[active failed-in-pass] (drain-completions! completion-q active failed-in-pass)
+                stop-requested? (fs/exists? stop-file)
+                _ (when stop-requested?
+                    (dequeue-all-waiters! waiters-atom)
+                    (reset! waiters-atom {}))
+                run @run-atom
+                active-ids (set (keys active))
+                raw-derived (derive-all ctx ws run resume-opts active-ids)
+                derived (overlay-failed-in-pass raw-derived failed-in-pass)
+                new-warned (reduce (fn [seen item-id]
+                                     (if-let [w (and (not (contains? seen item-id))
+                                                     (:warning (get derived item-id)))]
+                                       (do (u/warn! w) (conj seen item-id))
+                                       seen))
+                                   warned-finished (:order run))]
+            (if stop-requested?
+              ;; Stop requested: wait for in-flight workers to finish cleanly before finalizing.
+              (if (seq active)
+                (let [first-done (.take completion-q)
+                      [active' failed'] (apply-completion [active failed-in-pass] first-done)
+                      [active'' failed''] (drain-completions! completion-q active' failed')]
+                  (recur resume-opts active'' failed'' new-warned))
+                (finalize-run! run-atom save-lock id derived failed-in-pass true))
+              (let [retained-locks (failed-retained-locks ws run derived)
+                    retained-dirs (failed-retained-dirs ws run derived)
+                    init-locks (into retained-locks (mapcat :locks) (vals active))
+                    init-dirs (into retained-dirs (keep :exec-dir) (vals active))
+                    ;; Prune waiters that are no longer runnable or now conflict with active/failed items.
+                    _ (doseq [[wid _] @waiters-atom
+                              :let [d (get derived wid)
+                                    it (get-in run [:items wid])
+                                    cursor (when (= :shared-branch (:mode it))
+                                             (get-in run [:shared-branches (:repo it)]))]]
+                        (cond
+                          (or (not= :runnable (:status d))
+                              (not= :run-item (:action d))
+                              (and cursor (shared-branch-paused? (:items run) cursor derived)))
+                          (drop-waiter! waiters-atom wid)
 
-                :waiting
-                (let [final (swap-save! run-atom save-lock
-                                        #(-> % (assoc :status :waiting) (dissoc :pid :failure)))]
-                  (doseq [item-id (:order final)
-                          :let [d (get derived item-id)]
-                          :when (and (= :waiting (:status d)) (:detail d))]
-                    (u/warn! (:detail d)))
-                  {:text (describe-run final) :data (run-summary final) :exit exit})
+                          (or (>= (count active) parallel)
+                              (some init-locks (item-locks-for ws it (:live-item d)))
+                              (contains? init-dirs (item-exec-dir it)))
+                          (dequeue-waiter! waiters-atom wid)))
+                    ;; Scan :order to execute reconciliation actions and launch up to parallel workers.
+                    {:keys [resume-opts active failed-in-pass active-locks active-dirs progressed? stopped?]}
+                    (loop [[item-id & more] (:order run)
+                           ro resume-opts
+                           act active
+                           fip failed-in-pass
+                           al init-locks
+                           ad init-dirs
+                           prog? false]
+                      (if-not item-id
+                        {:resume-opts ro :active act :failed-in-pass fip
+                         :active-locks al :active-dirs ad :progressed? prog? :stopped? false}
+                        (let [d (get derived item-id)
+                              it (get-in run [:items item-id])
+                              cursor (when (= :shared-branch (:mode it))
+                                       (get-in run [:shared-branches (:repo it)]))
+                              eligible? (and (= :runnable (:status d))
+                                             (or (nil? cursor)
+                                                 (not (shared-branch-paused? (:items run) cursor derived))))]
+                          (if-not eligible?
+                            (recur more ro act fip al ad prog?)
+                            (let [{:keys [action recover? side-effect-retry? audit-entries live-item]} d
+                                  locks (item-locks-for ws it live-item)
+                                  exec-dir (item-exec-dir it)
+                                  conflicts? (or (boolean (some al locks))
+                                                 (and exec-dir (contains? ad exec-dir)))]
+                              (cond
+                                (= :retry-item action)
+                                (let [ro' (update ro :retry-item disj item-id)
+                                      err (try
+                                            (apply-retry-reset! run-atom save-lock item-id live-item)
+                                            nil
+                                            (catch Throwable e
+                                              (record-item-failure! ctx run-atom save-lock item-id e)))]
+                                  {:resume-opts ro' :active act
+                                   :failed-in-pass (if err (assoc fip item-id err) fip)
+                                   :active-locks al :active-dirs ad :progressed? true :stopped? false})
 
-                :failed
-                (let [failed-ids (vec (filter #(= :failed (:status (get derived %))) (:order run)))
-                      derived-only-ids (vec (remove #(contains? failed-in-pass %) failed-ids))
-                      ;; Print dirty paths and append history for derived-only failures.
-                      _ (doseq [fid derived-only-ids
-                                ob (:obligations (get derived fid))
-                                :when (seq (:dirty-paths ob))]
-                          (warn-paths! "uncommitted changes" (map second (:dirty-paths ob))))
-                      now (u/epoch-ms)
-                      _ (when (seq derived-only-ids)
-                          (swap-save! run-atom save-lock
-                                      (fn [r]
-                                        (reduce (fn [acc fid]
-                                                  (let [ob (first (:obligations (get derived fid)))
-                                                        by (get-in acc [:items fid :execution :by])]
-                                                    (append-item-attempt acc fid
-                                                                         {:by by :started now :ended now
-                                                                          :outcome :failed
-                                                                          :failure (safe-obligation-reason ob)})))
-                                                r derived-only-ids))))
-                      ;; Surface any secondary failures on stderr before failing with the primary one.
-                      first-id (first failed-ids)
-                      _ (doseq [fid (rest failed-ids)
-                                :let [msg (if-let [{:keys [exception]} (get failed-in-pass fid)]
-                                            (or (::failure (ex-data exception)) (ex-message exception))
-                                            (:message (first (:obligations (get derived fid)))))]]
-                          (u/warn! (str fid ": " msg)))
-                      saved @run-atom]
-                  (if-let [{:keys [item-id exception]} (get failed-in-pass first-id)]
-                    (if-let [worker-reason (::failure (ex-data exception))]
-                      (let [failure (str worker-reason ". " (next-step saved item-id))
-                            full-failure (str item-id ": " failure)]
-                        (swap-save! run-atom save-lock
-                                    #(-> % (assoc :status :failed :failure full-failure) (dissoc :pid)))
-                        (u/fail! exit full-failure))
-                      (do
-                        (swap-save! run-atom save-lock
-                                    #(-> % (assoc :status :failed) (dissoc :pid)))
-                        (u/warn! "Stopped. Inspect before agent resume" id)
-                        (if (= exit (u/exit-code exception))
-                          (throw exception)
-                          (u/fail! exit (ex-message exception)))))
-                    (let [first-ob (first (:obligations (get derived first-id)))
-                          msg (str first-id ": " (:message first-ob))]
-                      (swap-save! run-atom save-lock
-                                  #(-> % (assoc :status :failed
-                                                :failure (str first-id ": " (safe-obligation-reason first-ob)))
-                                       (dissoc :pid)))
-                      (u/warn! "Stopped. Inspect before agent resume" id)
-                      (u/fail! exit msg))))))))))))
+                                (not= :run-item action)
+                                (if conflicts?
+                                  (recur more ro act fip al ad prog?)
+                                  (let [ro' (if (= :skip-item action) (update ro :skip-item disj item-id) ro)
+                                        err (try
+                                              (case action
+                                                :skip-item (execute-skip-item! ctx run-atom save-lock item-id live-item)
+                                                :reconcile-external-finish (execute-reconcile-external! ctx run-atom save-lock item-id live-item)
+                                                :reconcile-blocked-finished (execute-reconcile-blocked-finished! ctx run-atom save-lock item-id live-item)
+                                                :finish-verified-closed (execute-finish-verified-closed! ctx run-atom save-lock item-id live-item)
+                                                :finish-completing (execute-finish-completing! ctx run-atom save-lock item-id live-item))
+                                              nil
+                                              (catch Throwable e
+                                                (record-item-failure! ctx run-atom save-lock item-id e)))]
+                                    {:resume-opts ro' :active act
+                                     :failed-in-pass (if err (assoc fip item-id err) fip)
+                                     :active-locks al :active-dirs ad :progressed? true :stopped? false}))
+
+                                ;; :run-item: skip if no free worker slot or conflicts with active/failed items.
+                                (or (>= (count act) parallel) conflicts?)
+                                (recur more ro act fip al ad prog?)
+
+                                :else
+                                (let [res (try
+                                            (try-acquire-and-claim! ctx run-atom save-lock item-id waiters-atom since-counter)
+                                            (catch Throwable e
+                                              {:status :failed
+                                               :err (record-item-failure! ctx run-atom save-lock item-id e)}))]
+                                  (case (:status res)
+                                    :stopped
+                                    {:resume-opts ro :active act :failed-in-pass fip
+                                     :active-locks al :active-dirs ad :progressed? true :stopped? true}
+
+                                    :waiting
+                                    ;; External lock contention: 0 locks, 0 slots consumed — keep scanning :order!
+                                    (recur more ro act fip al ad prog?)
+
+                                    :failed
+                                    {:resume-opts ro :active act :failed-in-pass (assoc fip item-id (:err res))
+                                     :active-locks al :active-dirs ad :progressed? true :stopped? false}
+
+                                    :acquired
+                                    (let [ro' (-> ro
+                                                  (update :recover-worktree disj item-id)
+                                                  (update :retry-item disj item-id))
+                                          fut (launch-worker! ctx run-atom save-lock completion-q current-watch
+                                                              item-id (:owner res) (:claimed res) recover?
+                                                              {:side-effect-retry? side-effect-retry?
+                                                               :audit-entries audit-entries})
+                                          act' (assoc act item-id {:future fut
+                                                                   :locks (:locks res)
+                                                                   :exec-dir (:exec-dir res)
+                                                                   :by (:owner res)})
+                                          al' (into al (:locks res))
+                                          ad' (cond-> ad (:exec-dir res) (conj (:exec-dir res)))]
+                                      (recur more ro' act' fip al' ad' true))))))))))
+                    ;; Slot-aware FIFO dequeuing: when full (active == N) or stopped, remove ALL
+                    ;; waiting queue entries (preserving :since-ms) so external sessions are never
+                    ;; blocked behind a runner with no free slot. Also dequeue any waiter that now
+                    ;; conflicts with a newly launched active item.
+                    _ (cond
+                        stopped?
+                        (do (dequeue-all-waiters! waiters-atom)
+                            (reset! waiters-atom {}))
+
+                        (>= (count active) parallel)
+                        (dequeue-all-waiters! waiters-atom)
+
+                        :else
+                        (doseq [[wid w] @waiters-atom
+                                :let [it (get-in run [:items wid])]]
+                          (when (or (some active-locks (:locks w))
+                                    (contains? active-dirs (item-exec-dir it)))
+                            (dequeue-waiter! waiters-atom wid))))
+                    ;; Eligible waiters that can sleep on external locks right now (free slot available).
+                    sleeping-waiters (when (and (not stopped?) (< (count active) parallel))
+                                       (vec (keep (fn [[wid w]]
+                                                    (let [it (get-in run [:items wid])]
+                                                      (when (and (:last-res w)
+                                                                 (not (some active-locks (:locks w)))
+                                                                 (not (contains? active-dirs (item-exec-dir it))))
+                                                        w)))
+                                                  @waiters-atom)))]
+                (cond
+                  ;; Immediately re-derive if anything progressed, stopped, or a worker already finished.
+                  (or stopped? progressed? (not (.isEmpty completion-q)))
+                  (recur resume-opts active failed-in-pass new-warned)
+
+                  ;; Free slot + external-lock waiters: sleep on ONE shared cancellable watcher.
+                  ;; Lazy watch/check-available! — runs with no lock contention never need a watcher tool.
+                  (seq sleeping-waiters)
+                  (do
+                    (watch/check-available!)
+                    (fsx/ensure-dir! locks-dir)
+                    (when fair? (fsx/ensure-dir! qdir))
+                    (let [h (watch/cancel-handle)
+                          watch-dirs (if fair? [locks-dir qdir (folder)] [locks-dir (folder)])]
+                      (reset! current-watch h)
+                      (try
+                        (when (and (.isEmpty completion-q) (not (fs/exists? stop-file)))
+                          (watch/wait-for-change!
+                           watch-dirs nil
+                           (fn []
+                             (or (fs/exists? stop-file)
+                                 (not (.isEmpty completion-q))
+                                 (some (fn [{:keys [last-res]}]
+                                         (lock/unblocked? locks-dir last-res))
+                                       sleeping-waiters)))
+                           h))
+                        (finally
+                          (reset! current-watch nil))))
+                    (recur resume-opts active failed-in-pass new-warned))
+
+                  ;; Active workers running (at capacity or no external waiters): block on completion-q.
+                  (seq active)
+                  (let [first-done (.take completion-q)
+                        [active' failed'] (apply-completion [active failed-in-pass] first-done)
+                        [active'' failed''] (drain-completions! completion-q active' failed')]
+                    (recur resume-opts active'' failed'' new-warned))
+
+                  ;; No active workers, no runnable items, no external-lock waiters: done!
+                  :else
+                  (finalize-run! run-atom save-lock id derived failed-in-pass false))))))
+        (finally
+          (dequeue-all-waiters! waiters-atom)
+          (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil)))))))
 
 (defn start
   "Record a planned run and execute it in the foreground."
@@ -2959,7 +3299,7 @@
         now (u/epoch-ms)]
     (fsx/ensure-dir! (folder))
     (save! (-> planned
-               (dissoc :parallel :mr :warnings)
+               (dissoc :mr :warnings)
                (assoc :id id
                       :status :new
                       :started now

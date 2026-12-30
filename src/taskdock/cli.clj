@@ -56,6 +56,7 @@
    :branch (s "required current Git branch in the checkout")
    :checkout (many "override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable")
    :no-repo (b "run all selected items without a Git repository, in private per-attempt scratch directories")
+   :parallel {:coerce :long :desc "maximum active workers (1-20, default 1)"}
    :grant (many "required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable")
    :no-mr (b "never open a merge request (already the default)")
    :reasoning (s "Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max)")})
@@ -441,11 +442,11 @@
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME] [--checkout SPEC]... [--no-repo] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
-      :desc "preview a sequential batch for codex, claude, copilot, opencode or antigravity without claiming, launching or pushing" :run batch/draft :spec batch-spec}
+      :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
+      :desc "preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching or pushing" :run batch/draft :spec batch-spec}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run AGENT (--items IDS | --where N=V) [--branch NAME] [--checkout SPEC]... [--no-repo] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
-      :desc "run one fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI session per item on the current branch or without a repository" :run batch/start :spec batch-spec}
+      :usage "agent run AGENT (--items IDS | --where N=V) [--branch NAME] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
+      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on the current branch or without a repository" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
