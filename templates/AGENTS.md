@@ -11,7 +11,24 @@ approval gates or prohibitions in `AGENTS.md`.
 
 Run `taskdock -h` for every command, and `taskdock <command> -h` for its flags.
 
+## Unattended workers
+
+If `taskdock agent run` assigned you an item and an identity, use both exactly as given.
+Skip the interactive identity, pickup and cleanup steps. The runner manages the session,
+claim, locks, grants and item state. Never run `session end` or change the item yourself.
+
+Work only in the assigned checkout, worktree or scratch directory. Follow the runner's
+instructions and the gates below. Use only the worker grants in the prompt and pass
+`--item ITEM` on authorized taskdock writes. Leave branch changes, pushes and MR creation
+to the runner. Stage files by name and keep taskdock state out of commits.
+
+If you need clarification or another approval, report `BLOCKED` using the prompt's reason
+list. Finish or stop background work and end with the single `READY` or `BLOCKED` line
+the runner requests. The runner applies the workspace completion policy.
+
 ## Your identity
+
+The following workflow is for interactive sessions, including `taskdock agent spawn`.
 
 Pick one id at the start and keep it for the whole session. The table under "Per agent" says
 how for your agent; otherwise:
@@ -300,9 +317,17 @@ Write what you saw about the state of things as a fact with its source ("`git st
 Repeat `--needs` for each question and `--done` for each check. `add` prints the new item's
 path; its file name is the id (`.../open/{{prefix}}12.md` is `{{prefix}}12`), so a next
 `add --waits-on` can use it.
+Use `--checkout R` for the configured repo to work in, or `--checkout none` for repo-free
+work. Interactive start locks the named checkout. Use `--resources` for anything that must
+stay locked even in an isolated worktree. For branch-per-item runs, `--branch B` names the
+new branch and `--base REF` selects its starting point.
 {{fields}}
 
 ## Changing items
+
+Use `taskdock set ITEM checkout R`, `taskdock set ITEM branch B` or `taskdock set ITEM base REF`
+to change these fields and `taskdock unset ITEM FIELD` to remove one. Checkout cannot change
+while the item is claimed.
 
 On an open item, `taskdock edit ITEM` replaces only the parts you give it. Repeat `--needs`
 for the full list of questions and `--done` for the full list of checks. Use `--needs ""` or

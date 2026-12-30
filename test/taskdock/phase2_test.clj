@@ -735,6 +735,8 @@
       (doseq [a ["Claude Code" "Codex CLI" "GitHub Copilot CLI" "opencode" "Antigravity CLI"]]
         (is (str/includes? md (str "| " a " |")) a))
       (is (str/includes? md "CLAUDE_CODE_SESSION_ID"))
+      (is (str/includes? md "Unattended workers"))
+      (is (str/includes? md "`READY` or `BLOCKED`"))
       (is (str/includes? md "--timeout 4m"))
       (is (= "@AGENTS.md" (str/trim (slurp (str (fs/path root "CLAUDE.md"))))))
       (is (fs/exists? (fs/path root ".github" "copilot-instructions.md")))
@@ -743,6 +745,7 @@
       (let [r (run-cli "agent" "docs" "codex")]
         (is (zero? (:exit r)))
         (is (str/includes? (:out r) "~/.codex/AGENTS.md"))
+        (is (str/includes? (:out r) "use the assigned identity"))
         (is (str/includes? (:out r) (str "- me: " root)))
         (is (str/includes? (:out r) "Also read RULES.md in that workspace if it exists."))
         (is (str/includes? (:out r) "--timeout 4m"))

@@ -1,6 +1,18 @@
 # taskdock
 
-A todo queue for parallel coding agents.
+**taskdock is a local command-line tool for running several coding agents from one shared
+queue.** Give each agent a task, specify what needs to finish first, and name any shared
+resources it needs. Agents can work in parallel without picking up the same task twice or
+trying to use the same test server at once.
+
+For example, have one agent fix a bug while another adds a feature in a separate Git
+worktree. Queue a staging check for each change as a follow-up task. The agents can code in
+parallel while the staging checks run one at a time.
+
+Work interactively to answer questions along the way, or preview an unattended batch
+and authorize local commits, pushes or draft pull requests up front.
+
+[Quick start](#quick-start) · [Run a batch](#run-a-batch) · [Install](#install)
 
 1. [What it is](#what-it-is)
 2. [The flow](#the-flow)
@@ -18,29 +30,23 @@ A todo queue for parallel coding agents.
 
 ## What it is
 
-taskdock is a todo queue that many coding agent sessions share: Claude Code, Codex CLI, GitHub
-Copilot CLI, opencode and others. Each session claims one item, asks you its questions up front,
-waits for the shared resources it needs, then works alone until it is done or needs your yes.
-The items are plain Markdown files in a folder, and the locks are plain files too.
+taskdock keeps your queue in a folder of Markdown files. Each item holds a prompt, completion
+criteria and local context such as checkout names and test instructions. You can link work to
+Jira, Redmine, GitHub or GitLab while keeping those details on your machine.
 
-It is built for one person who works with many agents at once:
-
-- **Keep sessions short.** Split work into many small items, one session per item. A short
-  session has a short context: it costs fewer tokens and stays on track.
-- **Split off work instead of chasing every rabbit hole.** When you or an agent see something
-  else worth doing, write it down as a new item and carry on.
-- **Keep your own context out of the ticket.** An item holds what the agent needs and the
-  ticket should not: local paths, the name of a test box, how you run things on your machine.
-  Items mention tickets, but the ticket system never owns them.
-- **Run many agents at once without them getting in each other's way.** A lock on a shared
-  resource (a test server, a git clone, a device, an account) lets one session use it at a time.
-  The others wait in one blocking command, at no token cost.
-- **Answer first, then walk away.** Start several agents, answer all their questions, and do
-  something else. When you come back, each item is done or waiting on one approval.
+Use Codex CLI, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI. Sessions can
+share a queue even when they use different tools. Run `taskdock status` to see who is working,
+what is waiting and where someone needs your input.
 
 ## The flow
 
-Each agent session takes one item through these steps:
+**Unattended batches.** Preview the selection, locks, grants and expected outcomes with
+`taskdock agent run draft`. Start it with `taskdock agent run`. The runner starts a fresh
+session for each ready item, up to your parallel limit. It saves progress so you can inspect
+a run with `agent report` and continue with `agent resume`. See [Run a batch](#run-a-batch).
+
+**Interactive sessions.** Start agents yourself or use `taskdock agent spawn`. Each session
+takes one item through these steps:
 
 1. **Claim** an item, so no other session takes it.
 2. **Ask** you every question it needs, in one message, and record which approval gates you
@@ -72,7 +78,7 @@ platform. taskdock waits for locks with the watcher and never polls for them.
 | macOS | `fswatch` | `brew install fswatch` |
 | Windows | PowerShell | nothing: Windows has it |
 
-`git` is optional: when it is there, freeing the lock of a repo resource reminds you of
+Repository batches require Git. The queue works without it. With Git, releasing a repo lock warns of
 uncommitted changes and new untracked files in it, and `taskdock --version` can name the commit.
 
 Then either clone the repo and put its `bin/` folder on your `PATH`:
@@ -650,6 +656,12 @@ If the item is queued, stop the wait or let it time out first. If it holds locks
 them first when safe. The command never takes or releases locks. A changed list gives up
 the old queue place. Run `taskdock start T1 --wait` on the claimed item to lock the new set.
 
+Use `taskdock add --title "Fix search" --checkout app --resources staging-1` when the work
+belongs in the configured repo `app` and also needs the test server. Interactive `start` locks
+both. A [batch](#run-a-batch) using private worktrees can work in separate copies of `app`
+while still taking turns on `staging-1`. Change the checkout with `taskdock set T1 checkout app`
+or remove it with `taskdock unset T1 checkout` before claiming the item.
+
 ### Locks
 
 A lock is a file in the locks folder, named after the resource, that says who holds it, for
@@ -731,6 +743,8 @@ before the write.
 - `taskdock move draft ID --to W` shows what a move does; `taskdock move ID --to W` moves the
   item. It changes only your own machine, but it is the gate `move-item`: agents show you the
   draft first.
+- `taskdock agent run draft` previews a batch without claiming items or launching workers.
+  `taskdock agent run` executes the plan with the grants you specify.
 - `taskdock refresh draft` shows how the workspace agent files would change;
   `taskdock refresh` rewrites them.
 
@@ -783,7 +797,7 @@ its locks, `unblock` makes it open again.)
 Items can carry your own fields, such as `Product` or `Area`. Declare them in `:fields` with
 an optional default, a required flag and a list of allowed values. Set them with
 `add --field NAME=VALUE`, `set` and `unset`; filter on them with `--where NAME=VALUE` in `list`,
-`next` and `claim`.
+`next`, `claim`, `agent spawn` and `agent run`.
 
 ### Several workspaces
 
@@ -2983,11 +2997,13 @@ the config (`:user`, `:gates`, `:agents`, `:fields`, `:done-at`), `taskdock refr
 change and `taskdock refresh` rewrites them.
 
 The generated `AGENTS.md` tells agents to also read the workspace's optional `RULES.md`.
-For an existing workspace, run `taskdock refresh` to add this reminder. It leaves `RULES.md` alone.
+After upgrading, preview and refresh existing workspaces to pick up the unattended worker
+instructions. Refresh leaves `RULES.md` alone. Update any previously copied global instructions
+with the latest `taskdock agent docs AGENT` output too.
 
-An agent reads those files only when it starts in the workspace folder. Usually it starts in
-a project repo instead, so tell it once, in its global instructions, where your workspaces
-are. `taskdock agent docs AGENT` prints the lines to add, with your registered workspaces
+An interactive agent starting in a project repo may miss the workspace instructions.
+Tell it once, in its global instructions, where your workspaces are.
+`taskdock agent docs AGENT` prints the lines to add, with your registered workspaces
 filled in:
 
 ```sh
@@ -3001,6 +3017,9 @@ I use taskdock, a todo queue shared by parallel agent sessions. My workspaces:
 - demo: /home/alice/todo (ids like T12)
 
 When I ask you to pick up a todo item, or name an item id, read AGENTS.md in its workspace first and follow it. Also read RULES.md in that workspace if it exists. An id picks its workspace (`taskdock show OPS7`); otherwise pass `--workspace NAME`.
+For unattended `taskdock agent run` work, use the assigned identity and follow the worker prompt. The runner handles claims, locks and session cleanup.
+
+For interactive sessions:
 - Your --by: `--by "claude-$CLAUDE_CODE_SESSION_ID"` on every command (the variable is set in each Bash call). Never use another session's id.
 - Wait for locks: `taskdock start ITEM --wait` as a background command; you are told when it exits (Bash `run_in_background`).
 - When you have nothing in progress, and after an error: `taskdock session end --by <id>`. Waiting for an answer or an approval is not stopping.
@@ -3057,19 +3076,34 @@ permission prompts.
 
 ### Run a batch
 
-`taskdock agent run` runs fresh unattended worker sessions per item. Preview the plan first
-with `draft`, then run with the same arguments without `draft`.
+Use `taskdock agent run draft` to check each item's checkout, locks, grants, branch, MR
+and predicted end state. To start, repeat the command without `draft`. The plan is computed
+again from the current workspace.
 
-Choose an explicit execution strategy for repo items:
+Choose how to run the items.
 
-- **Shared branch** (`--branch NAME`): work through items in order on one existing branch.
+- **Shared branch** (`--branch NAME`): work through items in order on one existing branch
+  already checked out in each participating repo.
 - **Branch per item** (`--branch-per-item`): create a dedicated branch per repo item from
-  `--base REF`, the item's `Base:` field, or `origin/HEAD`. Add `--worktrees` (and optional
-  `--worktree-dir DIR`) to give each item an isolated Git worktree so items in the same repo
+  `--base REF`, the item's `Base:` field, or `origin/HEAD`, in that order. Set the new branch name
+  with `taskdock set T1 branch feat/search` or let taskdock derive it from the title and,
+  when there is exactly one, the linked ticket. `--branch-prefix` applies to generated names.
+  Add `--worktrees` (and optionally `--worktree-dir DIR`) for isolated worktrees so items in the same repo
   can run in parallel. Add `open-mr` to `--grant` (with optional `--target`, `--mr-draft`,
   `--reviewer`, `--assignee`) to have the runner open, link and verify a merge request per item.
 - **Repo-free** (`--no-repo`, `Checkout: none`, or `--checkout IDS=none`): run items without a
-  Git repository in private per-attempt scratch directories.
+  Git repository in private per-attempt scratch directories. These are temporary. Put the
+  result in the worker's summary if you need it after cleanup.
+
+The examples assume the named items exist. For `--where Batch=search`, tag items with
+`taskdock set T1 Batch search`. The MR example also needs a configured `:git-host` and
+permission to grant `open-mr` ahead of time. To enable it, add `:open-mr` to the workspace's
+`:gates` → `:grantable` list and refresh the workspace instructions. To keep the default
+grants and add MR creation, use this entry in `config.edn`:
+
+```clojure
+:gates {:grantable [:commit :push :deploy :ticket-update :ticket-note :open-mr]}
+```
 
 ```sh
 # Shared branch, pushing each verified item
@@ -3093,12 +3127,13 @@ Antigravity take `--reasoning`.
 `--items` keeps the order you give; a range includes every ID between its endpoints.
 `--where Batch=search` selects matching open items in dependency order (ready items by
 priority `high`, `normal`, `low`, then numeric ID). `agent resume` keeps the saved order even
-if priorities change. Items with text under "Needs from the user" are refused; record your
+if priorities change. Items with unanswered questions are refused. Record your
 answers with `taskdock answer T1 --text "..."` and clear the field with
 `taskdock edit T1 --needs "None known"`. `--where` skips deferred items (`Not before`); with
 `--items`, a single deferred item stops the batch before it starts. Unfinished dependencies
 must be in the selection (and earlier in `--items`), and dependent items wait for their
-prerequisites' completion and requested publication.
+prerequisites' completion and requested publication. A dependency orders work. It does
+not merge the prerequisite's branch into the dependent item's branch.
 
 **Checkouts and locks:** Each item resolves its checkout from `--no-repo` / `--checkout SPEC`,
 its `Checkout:` field (`none` or a configured repo resource name), a unique repo resource in
@@ -3154,19 +3189,37 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   the worker to edit, run checks and commit without asking, and only run it in a checkout you
   trust. See [Antigravity's headless mode reference](https://antigravity.google/docs/cli/headless).
 
-**Grants, publication and `:done-at`:** Pass `--grant GATES` as a run-wide default and optional
-`--grant IDS=GATES` per-item overrides (e.g. `--grant commit,push --grant T2=commit,push,open-mr`).
-The runner owns `push` and `open-mr` and never writes them to `Granted:` on the item; `Granted:`
-records only the worker's authorized gates. The runner tells the worker to run checks, commit
-only the requested changes (without taskdock IDs in commit messages or MR text), and leave
-pushes, MRs and item state to the runner. The worker follows these instructions on trust.
+#### Grants and completion
 
-With `push`, the runner pushes verified commits to origin's single push URL and checks the
-remote head without force-pushing. With `open-mr` (under `--branch-per-item`, unless `--no-mr`
-is passed), the runner extracts the MR title and description from the branch commits, creates
-the MR via the configured `:git-host`, links it to `Related:` and verifies it on the host.
-Each item finishes as `:done` or `:blocked` according to the workspace's live `:done-at`
-setting (`:commit` default, `:push`, `:mr-open`, `:mr-merged`, or `:manual`).
+Give a default with `--grant GATES`. An item-specific list replaces that default, so repeat
+every gate the item needs. For example, `--grant commit --grant T2=commit,push` allows only
+T2 to publish in a branch-per-item run.
+
+- Repo items require `commit`. Items sharing a branch in the same checkout must agree on `push`.
+- Repo-free items reject `commit`, `push` and `open-mr`. Use `--grant none` for read-only work.
+- `open-mr` requires `--branch-per-item` and `push` and conflicts with `--no-mr`.
+  The runner asks for one commit and uses its subject and body as the MR title and description.
+  Keep taskdock IDs out of commit messages.
+
+Only worker grants appear in the item's `Granted:` field. The runner handles pushes and MR
+creation itself. It pushes verified commits to origin's single push URL without force,
+checks the remote head, and links and verifies any requested MR. Workers follow their
+instructions on trust.
+
+The runner performs all requested publication steps before applying the workspace's current
+`:done-at` setting. Check `END-STATE` in the preview. A blocked item holds up its dependents.
+
+| `:done-at` | When a successful repo item closes automatically |
+|---|---|
+| `:commit` (default) | After local verification and any requested publication |
+| `:push` | After a verified push |
+| `:mr-open` | After a verified MR open |
+| `:mr-merged` | Never automatically. The runner leaves the item blocked for merging. |
+| `:manual` | Never automatically. Check the item's completion criteria yourself. |
+
+Successful repo-free items close automatically except under `:manual`.
+
+#### Monitoring and recovery
 
 Any uncommitted change stops the item, and stderr names the files. Changes to taskdock's own
 files do not count: the workspace folder and its locks folder, when they are inside the
@@ -3349,8 +3402,7 @@ never judged by its process; `doctor` reports it for you to remove.
 
 ## Why babashka
 
-taskdock runs on [babashka](https://babashka.org), a Clojure scripting runtime, and needs nothing
-else:
+taskdock runs on [babashka](https://babashka.org), a Clojure scripting runtime.
 
 - **Easy to install.** `bb` is one file on your `PATH`.
 - **Stable.** Its API rarely changes, so taskdock keeps working when you update `bb`.

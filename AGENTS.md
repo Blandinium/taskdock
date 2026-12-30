@@ -1,6 +1,7 @@
 # Working on taskdock
 
-taskdock is a todo queue for parallel coding agents, written in babashka. This file is for agents
+taskdock coordinates interactive coding sessions and unattended batches through a shared
+Markdown queue. It is written in babashka. This file is for agents
 that change the tool itself. (The `AGENTS.md` that `taskdock init` writes into a workspace comes
 from `templates/AGENTS.md`.) `README.md` describes what users see: commands, config, adapters.
 
@@ -48,7 +49,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 | `store.files` | the item store: states, atomic moves, new ids, rewrites |
 | `lock` | locks, all or nothing, waiting (with the fair queue) |
 | `repos` | repo resources: the snapshot of untracked files when a repo lock is taken, the reminder about changes when it is freed |
-| `batch` | `agent run`: sequential runs, one worker per item; claims, grants, pushes, checkpoints for `agent resume` and `agent report` |
+| `batch` | `agent run draft` and `agent run`, dependency scheduling, parallel workers, checkouts and worktrees, publication, completion and checkpoints for runs, reports, stop and resume |
 | `worker` | the noninteractive Codex, Claude Code, GitHub Copilot, OpenCode and Antigravity CLIs that `batch` starts; returns the final answer |
 | `queue` | the fair queue of lock waiters (`<locks>/.queue/`), stale entries |
 | `session` | session files in the user state folder, keep-place queue times |
@@ -79,7 +80,7 @@ again at a fixed interval with a floor (`githost.read`), and stops on HTTP 429.
 - Item commands are bare verbs (`claim`, `done`, `set`). Resource, session, agent and ticket
   commands are a noun group (`lock take`, `session end`, `ticket note`). A ticket write's draft is
   its own command, `ticket draft VERB`, so permission rules can tell it from the write. The same
-  holds for `mr draft VERB`, `move draft` and `refresh draft`; no command takes `--apply`.
+  holds for `mr draft VERB`, `agent run draft`, `move draft` and `refresh draft`. No command takes `--apply`.
 - Read-only commands never change state. Commands that change an item print its new path.
 - `--wait [--timeout]` waits for locks and, on `start`, for unfinished item dependencies first.
   Exit 0 means you have the locks. Exit 2 means the wait timed out. Set dependencies with `depend`.
@@ -105,8 +106,9 @@ out. New code follows the same style.
   `org.httpkit.server` in tests). No pods at run time; `bb lint` may use the clj-kondo pod.
 - Linux, macOS and Windows: build paths with `babashka.fs`, never with string `/`; expand `~`
   yourself; check process liveness with `ProcessHandle/of`. The only outside tools are the
-  native file watchers named above, and `git` for an optional check on repo resources;
-  taskdock works without it.
+  native file watchers named above and optional integrations. Keep the queue usable without
+  Git. Repository batches require Git, and unattended runs require the selected agent CLI.
+  Interactive spawn can use tmux or Windows Terminal.
 - One filesystem: a workspace and its locks folder (and every workspace sharing it) must be on
   one volume; refuse with exit 4 otherwise.
 - Secrets: tokens and auth emails come from files, commands or env vars, never argv. Never print
@@ -121,6 +123,11 @@ out. New code follows the same style.
 - Locks, claims and id markers are made with create-exclusive. Never check-then-act.
 - Taking locks is all or nothing, in sorted order. A session never holds some locks while it
   waits for others.
+- In a batch, acquire the item's effective locks before claiming it. Keep explicit resources
+  locked even when a checkout is replaced or isolated. Waiting for locks costs no worker slot.
+- The runner owns item state, push and MR creation. Keep runner-only grants out of the
+  worker's `Granted:` line. Resume from checkpoint facts and verify uncertain remote outcomes
+  before repeating writes. Apply the live workspace gates and `:done-at` policy.
 - Ids are never reused (`ids/` markers are never deleted).
 - The item format round-trips byte for byte; unknown fields are kept.
 - No remote write without its gates. No command takes `--apply`: a preview is always its own
