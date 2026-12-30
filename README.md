@@ -2028,14 +2028,15 @@ taskdock agent docs AGENT
 
 #### `agent run draft`
 
-Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching or pushing.
+Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF]] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
@@ -2043,22 +2044,26 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
+| `--mr-draft` | open merge requests as draft (requires --branch-per-item) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item) |
+| `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item, or without a repository.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally opening MRs), or without a repository.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF]] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
@@ -2066,10 +2071,13 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
+| `--mr-draft` | open merge requests as draft (requires --branch-per-item) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item) |
+| `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 
 #### `agent runs`

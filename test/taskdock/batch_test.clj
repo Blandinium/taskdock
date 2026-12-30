@@ -9,6 +9,7 @@
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
+            [taskdock.githost.write :as mr-write]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.queue :as queue]
@@ -4332,7 +4333,7 @@
                      [["--branch-per-item" "--base" "main" "--items" "T1" "--grant" "commit,push,open-mr" "--no-mr"]
                       "cannot combine --no-mr with open-mr"]
                      [["--branch-per-item" "--base" "main" "--items" "T1" "--grant" "commit,push,open-mr"]
-                      "open-mr is not implemented yet"]]]
+                      "open-mr requires :git-host :adapter"]]]
               (doseq [f [draft start-cmd]]
                 (let [r (apply f args)]
                   (is (= 1 (:exit r)) (pr-str [args r]))
@@ -4929,3 +4930,777 @@
                   (is (= ["T1" "T4" "T5" "T1" "T2" "T3"] @ran))
                   (is (some? backend))
                   (is (some? frontend)))))))))))
+
+;; ------------------------------------------------- Phase 6b: Runner-opened MRs & crash-safe MR recovery
+
+(def ^:private fake-mr-users {21 "alice" 22 "bob" 23 "carol"})
+
+(defn- fake-mr-server
+  "Stateful fake GitHub / GitLab HTTP server for batch open-mr tests.
+  State atom keys:
+  - :mrs        vector of stored MR maps (raw host format)
+  - :next-num   next MR/PR number (default 12)
+  - :head-sha   override head SHA returned on created/read MRs (or function of branch)
+  - :post-mode  nil (201) | :422 | :503 | :503-after-create | :reject-reviewers | :drop-reviewer
+  - :verify-fail? when true, GET detail returns mismatched title
+  - :before-post  optional (fn [] ...) called on POST before handling"
+  [kind state {:keys [uri method query json]}]
+  (let [gitlab? (= :gitlab kind)
+        project (if gitlab? "/api/v4/projects/group%2Fproject" "/api/v3/repos/owner/repo")
+        list-path (str project (if gitlab? "/merge_requests" "/pulls"))
+        params (tu/query-params query)
+        head-sha-for (fn [branch]
+                       (let [h (:head-sha @state)]
+                         (cond
+                           (fn? h) (h branch)
+                           (string? h) h
+                           :else "0123456789abcdef0123456789abcdef01234567")))
+        build-mr (fn [num body]
+                   (if gitlab?
+                     (let [title (:title body)
+                           draft? (str/starts-with? (str title) "Draft: ")
+                           asgn (mapv (fn [id] {:id id :username (fake-mr-users id)}) (:assignee_ids body))
+                           revs (cond->> (mapv (fn [id] {:id id :username (fake-mr-users id)}) (:reviewer_ids body))
+                                  (= :drop-reviewer (:post-mode @state)) (take 1)
+                                  true vec)]
+                       {:iid num
+                        :state "opened"
+                        :title title
+                        :description (str/trimr (or (:description body) ""))
+                        :draft draft?
+                        :source_branch (:source_branch body)
+                        :target_branch (:target_branch body)
+                        :source_project_id 6
+                        :target_project_id 6
+                        :sha (head-sha-for (:source_branch body))
+                        :web_url (str "https://example.com/group/project/-/merge_requests/" num)
+                        :assignees asgn
+                        :reviewers revs})
+                     {:number num
+                      :node_id (str "PR_" num)
+                      :state "open"
+                      :title (:title body)
+                      :body (:body body)
+                      :draft (boolean (:draft body))
+                      :html_url (str "https://example.com/owner/repo/pull/" num)
+                      :head {:ref (:head body)
+                             :sha (head-sha-for (:head body))
+                             :repo {:full_name "owner/repo"}}
+                      :base {:ref (:base body)
+                             :repo {:full_name "owner/repo"}}
+                      :assignees []
+                      :requested_reviewers []}))]
+    (cond
+      ;; User lookups
+      (= [uri method] ["/api/v4/users" :get])
+      (let [u (str/lower-case (or (get params "username") ""))
+            matches (into [] (keep (fn [[id nm]]
+                                     (when (= u nm) {:id id :username nm})))
+                          fake-mr-users)]
+        [200 matches])
+
+      (and (not gitlab?) (= method :get) (str/starts-with? uri "/api/v3/users/"))
+      (let [u (str/lower-case (last (str/split uri #"/")))
+            id (some (fn [[i nm]] (when (= u nm) i)) fake-mr-users)]
+        (if id [200 {:id id :login u :type "User"}] [404 {}]))
+
+      ;; Project / repo metadata
+      (= [uri method] [project :get])
+      [200 {:id 6 :default_branch "main"}]
+
+      ;; List MRs / PRs (used by open-target and reconcile-open!)
+      (= [uri method] [list-path :get])
+      (let [st-filter (get params "state")
+            src-filter (if gitlab?
+                         (get params "source_branch")
+                         (some-> (get params "head") (str/split #":" 2) second))
+            tgt-filter (if gitlab? (get params "target_branch") (get params "base"))
+            rows (filterv (fn [mr]
+                            (let [mr-src (if gitlab? (:source_branch mr) (get-in mr [:head :ref]))
+                                  mr-tgt (if gitlab? (:target_branch mr) (get-in mr [:base :ref]))
+                                  mr-open? (if gitlab? (= "opened" (:state mr)) (= "open" (:state mr)))]
+                              (and (or (nil? src-filter) (= src-filter mr-src))
+                                   (or (nil? tgt-filter) (= tgt-filter mr-tgt))
+                                   (or (nil? st-filter) (= "all" st-filter)
+                                       (and (#{"open" "opened"} st-filter) mr-open?)))))
+                          (or (:mrs @state) []))]
+        [200 rows])
+
+      ;; Create MR / PR
+      (= [uri method] [list-path :post])
+      (do
+        (when-let [f (:before-post @state)] (f))
+        (case (:post-mode @state)
+          :422 [422 {:message "Validation failed"}]
+          :503 [503 {:message "Service unavailable"}]
+          :503-after-create
+          (let [num (or (:next-num @state) 12)
+                mr (build-mr num json)]
+            (swap! state #(-> % (update :mrs (fnil conj []) mr) (assoc :next-num (inc num))))
+            [503 {:message "Gateway timeout after create"}])
+          (let [num (or (:next-num @state) 12)
+                mr (build-mr num json)]
+            (swap! state #(-> % (update :mrs (fnil conj []) mr) (assoc :next-num (inc num))))
+            [201 mr])))
+
+      ;; GitHub assignees follow-up PATCH /issues/:num
+      (and (not gitlab?) (= method :patch)
+           (re-matches (re-pattern (str (java.util.regex.Pattern/quote project) "/issues/(\\d+)")) uri))
+      (let [num (parse-long (last (str/split uri #"/")))]
+        (swap! state update :mrs
+               (fn [mrs]
+                 (mapv #(if (= num (:number %))
+                          (assoc % :assignees (mapv (fn [u] {:login u}) (:assignees json)))
+                          %)
+                       mrs)))
+        [200 {}])
+
+      ;; GitHub reviewers follow-up POST /pulls/:num/requested_reviewers
+      (and (not gitlab?) (= method :post)
+           (re-matches (re-pattern (str (java.util.regex.Pattern/quote list-path) "/(\\d+)/requested_reviewers")) uri))
+      (if (= :reject-reviewers (:post-mode @state))
+        [422 {:message "Reviewer rejected"}]
+        (let [[_ num-s] (re-find #"/pulls/(\d+)/requested_reviewers$" uri)
+              num (parse-long num-s)]
+          (swap! state update :mrs
+                 (fn [mrs]
+                   (mapv #(if (= num (:number %))
+                            (assoc % :requested_reviewers (mapv (fn [u] {:login u}) (:reviewers json)))
+                            %)
+                         mrs)))
+          [200 {}]))
+
+      ;; Single MR / PR GET (used by verify-mr!)
+      (and (= method :get)
+           (re-matches (re-pattern (str (java.util.regex.Pattern/quote list-path) "/(\\d+)")) uri))
+      (let [num (parse-long (last (str/split uri #"/")))
+            mr (some #(when (= num (if gitlab? (:iid %) (:number %))) %) (:mrs @state))]
+        (if mr
+          [200 (cond-> mr
+                 (:verify-fail? @state) (assoc :title "Tampered title on host"))]
+          [404 {}]))
+
+      :else [404 {}])))
+
+(defn- host-cfg-for
+  "Build :git-host config map for a fake server on kind (:github | :gitlab)."
+  [kind srv]
+  (if (= :gitlab kind)
+    {:adapter :gitlab :base-url (:url srv)}
+    {:adapter :github :base-url (str (:url srv) "/api/v3") :token-env "PATH"}))
+
+(defn- fake-remote-url-for
+  "Build the HTTP remote URL matching fake server `srv` and `kind`."
+  [kind srv]
+  (str (:url srv) (if (= :gitlab kind) "/group/project.git" "/owner/repo.git")))
+
+(deftest mr-open-flags-and-offline-validation
+  (when (fs/which "git")
+    (testing "MR flags require --branch-per-item and open-mr, validate usernames offline, and check :git-host URLs & target derivation"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote-a (tu/temp-dir)
+              remote-b (tu/temp-dir)
+              repo-a (init-bare-and-clone! remote-a (fs/path repos-parent "repo-a") "main")
+              repo-b (init-bare-and-clone! remote-b (fs/path repos-parent "repo-b") "master")
+              _ (git-in repo-a "tag" "v1.0")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit :push :open-mr]}
+                                         :git-host {:adapter :github}
+                                         :done-at :mr-open}})
+              _ (add! root "first task" "--checkout" "repo-a")
+              _ (add! root "second task" "--checkout" "repo-b")
+              _ (add! root "local base task" "--checkout" "repo-a" "--base" "v1.0")
+              _ (add! root "no-repo task" "--checkout" "none")
+              draft (fn [& args] (apply command root "run" "draft" "codex" args))
+              start-cmd (fn [& args] (apply command root "run" "codex" args))]
+          ;; Point repo-a and repo-b at GitHub URLs (testing default github.com + HTTPS fetch / SSH push!).
+          (git-in repo-a "remote" "set-url" "origin" "https://github.com/owner/repo-a.git")
+          (git-in repo-a "remote" "set-url" "--push" "origin" "git@github.com:owner/repo-a.git")
+          (git-in repo-b "remote" "set-url" "origin" "ssh://git@github.com/owner/repo-b.git")
+          (binding [config/*cwd* outside]
+            ;; 1. Flag validation in both draft and start.
+            (doseq [[args expected]
+                    [[["--branch" "main" "--target" "main" "--items" "T1" "--grant" "commit"] "--target requires --branch-per-item"]
+                     [["--branch" "main" "--mr-draft" "--items" "T1" "--grant" "commit"] "--mr-draft requires --branch-per-item"]
+                     [["--branch" "main" "--reviewer" "alice" "--items" "T1" "--grant" "commit"] "--reviewer requires --branch-per-item"]
+                     [["--branch" "main" "--assignee" "alice" "--items" "T1" "--grant" "commit"] "--assignee requires --branch-per-item"]
+                     [["--no-repo" "--mr-draft" "--items" "T4" "--grant" "none"] "cannot combine --no-repo"]
+                     [["--no-repo" "--target" "main" "--items" "T4" "--grant" "none"] "cannot combine --no-repo"]
+                     [["--target" "main" "--items" "T1" "--grant" "commit"] "--target requires --branch-per-item"]
+                     ;; MR flags without open-mr granted
+                     [["--branch-per-item" "--target" "main" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     [["--branch-per-item" "--mr-draft" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     [["--branch-per-item" "--reviewer" "alice" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     [["--branch-per-item" "--assignee" "alice" "--items" "T1" "--grant" "commit,push"] "require open-mr in --grant"]
+                     ;; --no-mr + open-mr
+                     [["--branch-per-item" "--items" "T1" "--grant" "commit,push,open-mr" "--no-mr"] "cannot combine --no-mr with open-mr"]
+                     ;; Offline username syntax validation (GitHub forbids --)
+                     [["--branch-per-item" "--reviewer" "bad--user" "--items" "T1" "--grant" "commit,push,open-mr"] "invalid github username for --reviewer"]
+                     [["--branch-per-item" "--assignee" "-leading" "--items" "T1" "--grant" "commit,push,open-mr"] "invalid github username for --assignee"]
+                     ;; Tag/local/SHA base without --target fails fast!
+                     [["--branch-per-item" "--items" "T3" "--grant" "commit,push,open-mr"] "pass --target BRANCH"]
+                     [["--branch-per-item" "--base" "main" "--items" "T1" "--grant" "commit,push,open-mr"] "pass --target BRANCH"]
+                     [["--branch-per-item" "--base" (git-in repo-a "rev-parse" "HEAD") "--items" "T1" "--grant" "commit,push,open-mr"] "pass --target BRANCH"]]]
+              (doseq [run-fn [draft start-cmd]]
+                (let [r (apply run-fn args)]
+                  (is (= 1 (:exit r)) (str [args r]))
+                  (is (str/includes? (:err r) expected) (str [args r])))))
+
+            ;; 2. Valid multi-repo draft: per-repo target derivation (repo-a -> main, repo-b -> master),
+            ;; HTTPS fetch + SSH push same-project allowed, END-STATE is done under :done-at :mr-open!
+            (let [r (draft "--branch-per-item" "--mr-draft" "--reviewer" "alice,bob" "--assignee" "carol"
+                           "--items" "T1,T2" "--grant" "commit,push,open-mr" "--json")
+                  text (:out (draft "--branch-per-item" "--mr-draft" "--reviewer" "alice,bob" "--assignee" "carol"
+                                    "--items" "T1,T2" "--grant" "commit,push,open-mr"))
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (true? (:mr j)))
+              (is (= {:repo "owner/repo-a" :target "main" :draft? true
+                      :reviewers ["alice" "bob"] :assignees ["carol"]}
+                     (get-in j [:items :T1 :mr-config])))
+              (is (= {:repo "owner/repo-b" :target "master" :draft? true
+                      :reviewers ["alice" "bob"] :assignees ["carol"]}
+                     (get-in j [:items :T2 :mr-config])))
+              (is (= "done" (get-in j [:items :T1 :end-state])))
+              (is (str/includes? text "draft->main"))
+              (is (str/includes? text "draft->master")))
+
+            ;; 3. Explicit --base origin/HEAD derives "main", not "HEAD"!
+            (let [r (draft "--branch-per-item" "--base" "origin/HEAD" "--items" "T1"
+                           "--grant" "commit,push,open-mr" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "main" (get-in j [:items :T1 :mr-config :target]))))
+
+            ;; 4. Under :done-at :mr-merged, draft END-STATE is blocked!
+            (set-done-at! root :mr-merged)
+            (let [r (draft "--branch-per-item" "--items" "T1" "--grant" "commit,push,open-mr" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "blocked" (get-in j [:items :T1 :end-state]))))
+
+            ;; 5. Local --base v1.0 with explicit --target main succeeds checking ONLY origin push URL
+            ;; (even when origin's fetch URL points to a different repo/fork!).
+            (git-in repo-a "remote" "set-url" "origin" "https://github.com/upstream/other.git")
+            (git-in repo-a "remote" "set-url" "--push" "origin" "git@github.com:fork/repo-a.git")
+            (let [ok-local (draft "--branch-per-item" "--target" "main" "--items" "T3"
+                                  "--grant" "commit,push,open-mr" "--json")
+                  bad-remote (draft "--branch-per-item" "--items" "T1"
+                                    "--grant" "commit,push,open-mr")]
+              (is (zero? (:exit ok-local)) ok-local)
+              (is (= "fork/repo-a" (get-in (json/parse-string (:out ok-local) true) [:items :T3 :mr-config :repo])))
+              (is (= 1 (:exit bad-remote)) bad-remote)
+              (is (str/includes? (:err bad-remote) "differ; open-mr requires same-project remotes")))
+
+            ;; 6. Host mismatch (gitlab.com remote with :adapter :github) refused!
+            (git-in repo-a "remote" "set-url" "origin" "https://gitlab.com/owner/repo-a.git")
+            (git-in repo-a "remote" "set-url" "--push" "origin" "https://gitlab.com/owner/repo-a.git")
+            (let [r (draft "--branch-per-item" "--items" "T1" "--grant" "commit,push,open-mr")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "does not match configured :git-host")))
+
+            ;; 7. GitLab nested group + custom SSH port + offline GitLab username validation + canonical
+            ;; publication-identity branch deduplication across two independent clones!
+            (let [clone1 (init-bare-and-clone! (tu/temp-dir) (fs/path repos-parent "gl-c1") "main")
+                  clone2 (init-bare-and-clone! (tu/temp-dir) (fs/path repos-parent "gl-c2") "main")
+                  gl-root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                                :gates {:grantable [:commit :push :open-mr]}
+                                                :git-host {:adapter :gitlab :base-url "https://gitlab.example.com"}}})]
+              (git-in clone1 "remote" "set-url" "origin" "https://gitlab.example.com/group/sub/project.git")
+              (git-in clone1 "remote" "set-url" "--push" "origin" "ssh://git@gitlab.example.com:2222/group/sub/project.git")
+              (git-in clone2 "remote" "set-url" "origin" "https://gitlab.example.com/group/sub/project.git")
+              (add! gl-root "Same title" "--checkout" "gl-c1")
+              (add! gl-root "Same title" "--checkout" "gl-c2")
+              ;; GitLab username validation offline: trailing dot and double dot rejected.
+              (let [bad-u (command gl-root "run" "draft" "codex" "--branch-per-item"
+                                   "--reviewer" "bad..name" "--items" "T1" "--grant" "commit,push,open-mr")]
+                (is (= 1 (:exit bad-u)) bad-u)
+                (is (str/includes? (:err bad-u) "invalid gitlab username")))
+              ;; Both clones map to canonical GitLab project group/sub/project -> branch deduplicates to same-title-2!
+              (let [r (command gl-root "run" "draft" "codex" "--branch-per-item"
+                               "--items" "T1,T2" "--grant" "commit,push,open-mr" "--json")
+                    j (json/parse-string (:out r) true)]
+                (is (zero? (:exit r)) r)
+                (is (= "group/sub/project" (get-in j [:items :T1 :mr-config :repo])))
+                (is (= "same-title" (get-in j [:items :T1 :branch])))
+                (is (= "same-title-2" (get-in j [:items :T2 :branch])))))))))))
+
+(defn- newest [root]
+  (last (json/parse-string (:out (command root "runs" "--json")) true)))
+
+(deftest mr-open-end-to-end-github-and-gitlab
+  (when (fs/which "git")
+    (doseq [kind [:github :gitlab]]
+      (testing (str "end-to-end runner-opened MRs on " (name kind))
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                outside (tu/temp-dir)
+                state (atom {:mrs [] :next-num 12
+                             :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+            (tu/with-fake-server [srv (partial fake-mr-server kind state)]
+              (let [hcfg (host-cfg-for kind srv)
+                    fake-url (fake-remote-url-for kind srv)
+                    root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                               :gates {:grantable [:commit :push :open-mr]}
+                                               :git-host hcfg
+                                               :done-at :mr-open}})
+                    ws (config/load-workspace root {} nil)
+                    _ (add! root "Single commit feature (v1.0)" "--checkout" "backend")
+                    _ (add! root "Multi commit feature" "--checkout" "backend")
+                    _ (add! root "Blocked awaiting merge" "--checkout" "backend")
+                    _ (add! root "Live grantable revoked" "--checkout" "backend")
+                    ref-of #(if (= :gitlab kind) (str "group/project!" %) (str "owner/repo/pull/" %))
+                    seen-granted (atom nil)]
+                (binding [config/*cwd* outside]
+                  (with-redefs [batch/mr-remote-urls! (fn [_ base-remote]
+                                                        {:push-url fake-url
+                                                         :fetch-url (when base-remote fake-url)})
+                                worker/run (fn [{:keys [item repo]} _]
+                                             ;; Verify open-mr is NEVER written to Granted: while worker runs!
+                                             (reset! seen-granted (writes/item-grants (files/get-item! ws item)))
+                                             (case item
+                                               "T1"
+                                               (do
+                                                 (spit (str (fs/path repo "one.txt")) "hello\n")
+                                                 (git-in repo "add" "one.txt")
+                                                 (git-in repo "commit" "-qm" "Add single commit feature\n\nDetailed body line.")
+                                                 (ready-in repo))
+
+                                               "T2"
+                                               (do
+                                                 (spit (str (fs/path repo "a.txt")) "a\n")
+                                                 (git-in repo "add" "a.txt")
+                                                 (git-in repo "commit" "-qm" "First step\n\nStep one rationale.")
+                                                 (spit (str (fs/path repo "b.txt")) "b\n")
+                                                 (git-in repo "add" "b.txt")
+                                                 (git-in repo "commit" "-qm" "Second step")
+                                                 (ready-in repo))
+
+                                               (do
+                                                 (spit (str (fs/path repo (str item ".txt"))) "work\n")
+                                                 (git-in repo "add" (str item ".txt"))
+                                                 (git-in repo "commit" "-qm" (str "Implement " item))
+                                                 (ready-in repo))))]
+                    ;; 1. Single-commit + Multi-commit run under :done-at :mr-open with --mr-draft, --reviewer, --assignee!
+                    (let [r (command root "run" "codex" "--branch-per-item" "--mr-draft"
+                                     "--reviewer" "bob" "--assignee" "alice"
+                                     "--items" "T1,T2" "--grant" "commit,push,open-mr")
+                          run (newest root)
+                          t1 (files/get-item! ws "T1")
+                          t2 (files/get-item! ws "T2")
+                          rep (report root (:id run))
+                          rep-text (:out (command root "report" (:id run) "-q"))
+                          audit-entries (writes/read-audit-since ws 0)
+                          mr1 (first (:mrs @state))
+                          mr2 (second (:mrs @state))]
+                      (is (zero? (:exit r)) r)
+                      (is (= "done" (:status run)))
+                      (is (= #{:commit} @seen-granted) "open-mr and push must NEVER be written to Granted:")
+                      (is (not (contains? (writes/item-grants t1) :open-mr)))
+                      (is (= :done (:state t1)))
+                      (is (= :done (:state t2)))
+                      (is (str/includes? (:result t1) (ref-of 12)))
+                      (is (= [(ref-of 12)] (item/related-entries (:related t1))))
+                      (is (= [(ref-of 12)] (item/produced-mrs (:doc t1))))
+                      ;; 1-commit MR text extraction
+                      (is (= (if (= :gitlab kind) "Draft: Add single commit feature" "Add single commit feature")
+                             (:title mr1)))
+                      (is (= "Detailed body line." (if (= :gitlab kind) (:description mr1) (:body mr1))))
+                      (is (true? (:draft mr1)))
+                      ;; Multi-commit MR text extraction
+                      (is (= (if (= :gitlab kind) "Draft: First step" "First step") (:title mr2)))
+                      (let [desc2 (if (= :gitlab kind) (:description mr2) (:body mr2))]
+                        (is (str/includes? desc2 "- First step"))
+                        (is (str/includes? desc2 "Step one rationale."))
+                        (is (str/includes? desc2 "- Second step")))
+                      ;; Audit log recorded :approval basis for runner-owned open-mr
+                      (is (= 2 (count audit-entries)))
+                      (is (= ["open-mr" "open-mr"] (mapv :gate audit-entries)))
+                      (is (= ["approval" "approval"] (mapv :basis audit-entries)))
+                      (is (= ["agent run --grant open-mr" "agent run --grant open-mr"]
+                             (mapv :approval audit-entries)))
+                      (is (= [(ref-of 12) (ref-of 13)] (mapv :ref audit-entries)))
+                      ;; agent report shows MR ref in text and JSON!
+                      (is (str/includes? rep-text (ref-of 12)))
+                      (is (str/includes? rep-text (ref-of 13)))
+                      (is (= [(ref-of 12) (ref-of 13)] (mapv :mr (:attempts rep)))))
+
+                    ;; 2. :done-at :mr-merged blocks item with "waiting for merge of <mr-ref> (<sha>)"!
+                    (set-done-at! root :mr-merged)
+                    (let [r (command root "run" "codex" "--branch-per-item"
+                                     "--items" "T3" "--grant" "commit,push,open-mr")
+                          run (newest root)
+                          t3 (files/get-item! ws "T3")
+                          sha3 (get-in run [:items :T3 :execution :ready :sha])]
+                      (is (= u/exit-unavailable (:exit r)) r)
+                      (is (= "waiting" (:status run)))
+                      (is (= :blocked (:state t3)))
+                      (is (str/includes? (:blocked-by t3)
+                                         (str "waiting for merge of " (ref-of 14) " (" sha3 ")"))))
+
+                    ;; 3. Live :grantable recheck inside check-gates (http/*before-write*) refuses POST!
+                    (set-done-at! root :mr-open)
+                    (let [mrs-before (count (:mrs @state))
+                          audit-before (count (writes/read-audit-since ws 0))
+                          cfg-path (fs/path root "config.edn")
+                          orig-cfg (slurp (str cfg-path))
+                          orig-plan-open mr-write/plan-open]
+                      (with-redefs [mr-write/plan-open
+                                    (fn [host args]
+                                      (let [p (orig-plan-open host args)]
+                                        ;; Revoke :open-mr from workspace :gates :grantable right
+                                        ;; after plan-open, immediately before create-mr! sends POST!
+                                        (let [m (read-string orig-cfg)]
+                                          (spit (str cfg-path)
+                                                (pr-str (assoc-in m [:gates :grantable] [:commit :push]))))
+                                        p))]
+                        (let [r (command root "run" "codex" "--branch-per-item"
+                                         "--items" "T4" "--grant" "commit,push,open-mr")
+                              run (newest root)
+                              ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str (:id run) ".edn")))]
+                          (is (= 1 (:exit r)) r)
+                          (is (str/includes? (:err r) "authorization changed") r)
+                          (is (= mrs-before (count (:mrs @state))) "no MR created when live :grantable revoked")
+                          (is (= audit-before (count (writes/read-audit-since ws 0))) "no audit entry on refused write")
+                          (is (= :open-failed (get-in ckpt [:items "T4" :publication :stage])))
+                          (is (some? backend)))))))))))))))
+
+(deftest mr-open-crash-and-resume-state-machine
+  (when (fs/which "git")
+    (testing "confirmed 4xx (:open-failed) retries create on plain resume without re-running worker"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              state (atom {:mrs [] :next-num 12 :post-mode :422
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              worker-calls (atom 0)]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  ws (config/load-workspace root {} nil)
+                  _ (add! root "Retryable 4xx MR" "--checkout" "backend")]
+              (binding [config/*cwd* outside]
+                (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [repo]} _]
+                                           (swap! worker-calls inc)
+                                           (spit (str (fs/path repo "f.txt")) "ok\n")
+                                           (git-in repo "add" "f.txt")
+                                           (git-in repo "commit" "-qm" "Add f")
+                                           (ready-in repo))]
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T1" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        ckpt1 (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                    (is (= 1 (:exit r1)) r1)
+                    (is (= :open-failed (get-in ckpt1 [:items "T1" :publication :stage])))
+                    (is (empty? (writes/read-audit-since ws 0)))
+                    ;; Fix server to accept create -> plain resume creates MR without re-running worker!
+                    (swap! state assoc :post-mode nil)
+                    (let [r2 (command root "resume" run-id)
+                          run2 (newest root)]
+                      (is (zero? (:exit r2)) r2)
+                      (is (= "done" (:status run2)))
+                      (is (= 1 @worker-calls) "worker must NOT re-run on :open-failed resume")
+                      (is (= ["owner/repo/pull/12"] (item/related-entries (:related (files/get-item! ws "T1"))))))))))))))
+
+    (testing "uncertain :opening (503): 0 matches (plain exit 4; --retry-item creates without worker), 1 match (adopts & audits), conflicts (exit 4 even with --retry-item)"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              state (atom {:mrs [] :next-num 12 :post-mode :503
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              worker-calls (atom 0)]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  ws (config/load-workspace root {} nil)
+                  _ (add! root "Uncertain zero match" "--checkout" "backend")
+                  _ (add! root "Uncertain adopt match" "--checkout" "backend")
+                  _ (add! root "Uncertain conflict" "--checkout" "backend")]
+              (binding [config/*cwd* outside]
+                (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [item repo]} _]
+                                           (swap! worker-calls inc)
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Commit for " item))
+                                           (ready-in repo))]
+                  ;; Case A: 503 with 0 MRs created on host
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T1" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        ckpt1 (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (= :opening (get-in ckpt1 [:items "T1" :publication :stage])))
+                    ;; Plain resume must NOT auto-create (zero POSTs) and stops with exit 4!
+                    (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                          r2 (command root "resume" run-id)]
+                      (is (= u/exit-manual (:exit r2)) r2)
+                      (is (str/includes? (:err r2) "--retry-item T1"))
+                      (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                          "plain resume in :opening must be strictly read-only"))
+                    ;; Explicit --retry-item T1 retries MR create WITHOUT re-running worker!
+                    (swap! state assoc :post-mode nil)
+                    (let [r3 (command root "resume" run-id "--retry-item" "T1")]
+                      (is (zero? (:exit r3)) r3)
+                      (is (= 1 @worker-calls) "worker must NOT re-run on :opening --retry-item")
+                      (is (= :done (:state (files/get-item! ws "T1"))))))
+
+                  ;; Case B: 503 AFTER server created the MR -> plain resume adopts, audits, links, verifies, completes!
+                  (swap! state assoc :post-mode :503-after-create)
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T2" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        posts-before (count (filter #(= :post (:method %)) @(:requests srv)))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (swap! state assoc :post-mode nil)
+                    (let [r2 (command root "resume" run-id)
+                          audit (writes/read-audit-since ws 0)]
+                      (is (zero? (:exit r2)) r2)
+                      (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                          "adopting existing MR sends zero POST requests")
+                      (is (= 2 @worker-calls) "worker must NOT re-run when adopting")
+                      (is (= :done (:state (files/get-item! ws "T2"))))
+                      (is (some #(and (= "T2" (:item %)) (= "owner/repo/pull/13" (:ref %))
+                                      (true? (get-in % [:change :adopted])))
+                                audit)
+                          "adopted MR must be audited in writes.log")))
+
+                  ;; Case C: Conflict (>1 matches, closed match, SHA mismatch, partial fields) stops exit 4
+                  ;; even with --retry-item T3!
+                  (swap! state assoc :post-mode :503-after-create)
+                  (let [r1 (command root "run" "codex" "--branch-per-item" "--reviewer" "bob"
+                                    "--items" "T3" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        t3-mr (last (:mrs @state))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    ;; C1: Partial fields (missing reviewer "bob") -> conflict exit 4 even with --retry-item!
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "owner/repo/pull/14"))
+                      (is (str/includes? (:err rc) "reviewers")))
+                    ;; C2: Closed match -> conflict exit 4!
+                    (swap! state update :mrs #(conj (pop %) (assoc t3-mr :state "closed" :requested_reviewers [{:login "bob"}])))
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "closed")))
+                    ;; C3: SHA mismatch -> conflict exit 4!
+                    (swap! state update :mrs #(conj (pop %) (-> t3-mr
+                                                                (assoc :requested_reviewers [{:login "bob"}])
+                                                                (assoc-in [:head :sha] "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"))))
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "head SHA")))
+                    ;; C4: Multiple matches -> conflict exit 4 naming both refs!
+                    (swap! state update :mrs #(conj (pop %)
+                                                    (assoc t3-mr :number 14 :requested_reviewers [{:login "bob"}])
+                                                    (assoc t3-mr :number 15 :requested_reviewers [{:login "bob"}])))
+                    (let [rc (command root "resume" run-id "--retry-item" "T3")]
+                      (is (= u/exit-manual (:exit rc)) rc)
+                      (is (str/includes? (:err rc) "owner/repo/pull/14"))
+                      (is (str/includes? (:err rc) "owner/repo/pull/15")))))))))))
+
+    (testing "crash before and after link-mr! (:opened + :post-link-digest) and verify-mr! failure (:linked)"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              state (atom {:mrs [] :next-num 12
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              worker-calls (atom 0)
+              link-calls (atom 0)]
+          (tu/with-fake-server [srv (partial fake-mr-server :gitlab state)]
+            (let [fake-url (fake-remote-url-for :gitlab srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :gitlab srv)
+                                             :done-at :mr-open}})
+                  ws (config/load-workspace root {} nil)
+                  _ (add! root "Crash before link" "--checkout" "backend")
+                  _ (add! root "Crash after link" "--checkout" "backend")
+                  _ (add! root "Concurrent edit during link" "--checkout" "backend")
+                  _ (add! root "Verify failure retries verify only" "--checkout" "backend")
+                  orig-link mr-write/link-mr!]
+              (binding [config/*cwd* outside]
+                (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [item repo]} _]
+                                           (swap! worker-calls inc)
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Commit " item))
+                                           (ready-in repo))]
+                  ;; 1. Crash right BEFORE link-mr! (checkpoint has :opened + :post-link-digest, disk has pre-link digest)
+                  (with-redefs [mr-write/link-mr! (fn [& _] (throw (ex-info "simulated crash before link" {:taskdock/exit 1})))]
+                    (let [r1 (command root "run" "codex" "--branch-per-item"
+                                      "--items" "T1" "--grant" "commit,push,open-mr")
+                          run-id (:id (newest root))
+                          ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                      (is (= 1 (:exit r1)) r1)
+                      (is (= :opened (get-in ckpt [:items "T1" :publication :stage])))
+                      (is (some? (get-in ckpt [:items "T1" :publication :post-link-digest])))))
+                  (let [run-id (:id (newest root))
+                        posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r2 (command root "resume" run-id)]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= 1 @worker-calls) "worker must not re-run")
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv)))) "MR must not be re-created")
+                    (is (= ["group/project!12"] (item/related-entries (:related (files/get-item! ws "T1"))))))
+
+                  ;; 2. Crash right AFTER link-mr! wrote disk (checkpoint still has :opened + :post-link-digest)
+                  (with-redefs [mr-write/link-mr! (fn [w it ref opts]
+                                                    (swap! link-calls inc)
+                                                    (orig-link w it ref opts)
+                                                    (throw (ex-info "simulated crash after link" {:taskdock/exit 1})))]
+                    (let [r1 (command root "run" "codex" "--branch-per-item"
+                                      "--items" "T2" "--grant" "commit,push,open-mr")
+                          run-id (:id (newest root))
+                          ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                      (is (= 1 (:exit r1)) r1)
+                      (is (= :opened (get-in ckpt [:items "T2" :publication :stage])))
+                      (is (some? (get-in ckpt [:items "T2" :publication :post-link-digest])))))
+                  (let [run-id (:id (newest root))
+                        links-before @link-calls]
+                    (with-redefs [mr-write/link-mr! (fn [& _] (swap! link-calls inc) (is false "must NOT re-link when disk matches :post-link-digest"))]
+                      (let [r2 (command root "resume" run-id)]
+                        (is (zero? (:exit r2)) r2)
+                        (is (= links-before @link-calls))
+                        (is (= 2 @worker-calls))
+                        (is (= :done (:state (files/get-item! ws "T2")))))))
+
+                  ;; 3. Unrelated concurrent edit while :opened with :post-link-digest stops exit 4!
+                  (with-redefs [mr-write/link-mr! (fn [& _] (throw (ex-info "simulated crash before link" {:taskdock/exit 1})))]
+                    (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                             "--items" "T3" "--grant" "commit,push,open-mr")))))
+                  (let [run-id (:id (newest root))
+                        t3-path (:path (files/get-item! ws "T3"))]
+                    (spit (str t3-path) (str (slurp (str t3-path)) "\nunrelated concurrent edit\n"))
+                    (let [r2 (command root "resume" run-id)]
+                      (is (= u/exit-manual (:exit r2)) r2)
+                      (is (str/includes? (:err r2) "changed unexpectedly while linking MR"))))
+
+                  ;; 4. Failure at verify-mr! (:linked) retries verification ONLY (no worker, push, create, or link)!
+                  (swap! state assoc :verify-fail? true)
+                  (let [r1 (command root "run" "codex" "--branch-per-item"
+                                    "--items" "T4" "--grant" "commit,push,open-mr")
+                        run-id (:id (newest root))
+                        ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (= :linked (get-in ckpt [:items "T4" :publication :stage])))
+                    (swap! state assoc :verify-fail? false)
+                    (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                          w-before @worker-calls]
+                      (with-redefs [mr-write/link-mr! (fn [& _] (is false "must not re-link from :linked"))
+                                    mr-write/create-mr! (fn [& _] (is false "must not re-create from :linked"))]
+                        (let [r2 (command root "resume" run-id)]
+                          (is (zero? (:exit r2)) r2)
+                          (is (= w-before @worker-calls))
+                          (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv)))))
+                          (is (= :done (:state (files/get-item! ws "T4")))))))))))))))))
+
+(deftest mr-open-manual-closure-recovery
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            remote (tu/temp-dir)
+            _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+            outside (tu/temp-dir)
+            state (atom {:mrs [] :next-num 12
+                         :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+        (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+          (let [fake-url (fake-remote-url-for :github srv)
+                root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                           :gates {:grantable [:commit :push :open-mr]}
+                                           :git-host (host-cfg-for :github srv)
+                                           :done-at :mr-open}})
+                ws (config/load-workspace root {} nil)
+                _ (add! root "Closed before MR open" "--checkout" "backend")
+                _ (add! root "Closed during opening" "--checkout" "backend")
+                _ (add! root "Closed after MR open before link" "--checkout" "backend")]
+            (binding [config/*cwd* outside]
+              (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            worker/run (fn [{:keys [item repo]} _]
+                                         (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                         (git-in repo "add" (str item ".txt"))
+                                         (git-in repo "commit" "-qm" (str "Commit " item))
+                                         (ready-in repo))]
+                ;; 1. Closed (:done) before MR open (:open-failed / :pushed): stops exit 4 naming branch & SHA;
+                ;; --skip-item skips cleanly without sending POST!
+                (swap! state assoc :post-mode :422)
+                (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                         "--items" "T1" "--grant" "commit,push,open-mr"))))
+                (let [run1 (newest root)
+                      run-id (:id run1)
+                      by1 (item-by run1 "T1")
+                      sha1 (get-in run1 [:items :T1 :execution :ready :sha])]
+                  (is (zero? (:exit (run-cli "done" "T1" "--root" root "--by" by1 "--result" "closed manually"))))
+                  (swap! state assoc :post-mode nil)
+                  (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r1 (command root "resume" run-id)]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (str/includes? (:err r1) "closed-before-mr-open"))
+                    (is (str/includes? (:err r1) sha1))
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                        "must never open MR under closed item"))
+                  (let [r2 (command root "resume" run-id "--skip-item" "T1")]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= "done" (:status (newest root))))))
+
+                ;; 2. Closed (:done) during :opening -> read-only reconcile!
+                (swap! state assoc :post-mode :503-after-create)
+                (is (= u/exit-manual (:exit (command root "run" "codex" "--branch-per-item"
+                                                     "--items" "T2" "--grant" "commit,push,open-mr"))))
+                (let [run2 (newest root)
+                      run-id (:id run2)
+                      by2 (item-by run2 "T2")]
+                  (is (zero? (:exit (run-cli "done" "T2" "--root" root "--by" by2 "--result" "closed manually"))))
+                  (swap! state assoc :post-mode nil)
+                  (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r1 (command root "resume" run-id)]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (str/includes? (:err r1) "taskdock link T2 --mr owner/repo/pull/12"))
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))))
+                  ;; After user links MR manually, plain resume verifies read-only and finishes :done!
+                  (is (zero? (:exit (run-cli "link" "T2" "--root" root "--mr" "owner/repo/pull/12"))))
+                  (let [r2 (command root "resume" run-id)]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= "done" (:status (newest root))))))
+
+                ;; 3. Closed (:done) after MR open before linking (:opened): stops exit 4 printing
+                ;; `taskdock link T3 --mr owner/repo/pull/13`; after user links it, plain resume
+                ;; verifies read-only against host and advances cleanly to :done!
+                (with-redefs [mr-write/link-mr! (fn [& _] (throw (ex-info "crash before link" {:taskdock/exit 1})))]
+                  (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                           "--items" "T3" "--grant" "commit,push,open-mr")))))
+                (let [run3 (newest root)
+                      run-id (:id run3)
+                      by3 (item-by run3 "T3")]
+                  (is (zero? (:exit (run-cli "done" "T3" "--root" root "--by" by3 "--result" "closed manually"))))
+                  (let [r1 (command root "resume" run-id)]
+                    (is (= u/exit-manual (:exit r1)) r1)
+                    (is (str/includes? (:err r1) "taskdock link T3 --mr owner/repo/pull/13")))
+                  ;; User links MR manually -> digest on disk now differs from :ready :work-digest,
+                  ;; yet plain agent resume verifies read-only against host and completes cleanly!
+                  (is (zero? (:exit (run-cli "link" "T3" "--root" root "--mr" "owner/repo/pull/13"))))
+                  (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
+                        r2 (command root "resume" run-id)
+                        final-run (newest root)]
+                    (is (zero? (:exit r2)) r2)
+                    (is (= "done" (:status final-run)))
+                    (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
+                        "manual closure recovery must be strictly read-only on host")
+                    (is (empty? (lock/list-locks (:locks-dir ws))))))))))))))

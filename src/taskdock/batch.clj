@@ -12,6 +12,8 @@
             [taskdock.deps :as deps]
             [taskdock.fsx :as fsx]
             [taskdock.gates :as gates]
+            [taskdock.githost.core :as githost]
+            [taskdock.githost.write :as mr-write]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.queue :as queue]
@@ -22,7 +24,8 @@
             [taskdock.watch :as watch]
             [taskdock.worker :as worker]
             [taskdock.writes :as writes])
-  (:import [java.util.concurrent LinkedBlockingQueue]))
+  (:import [java.net URI]
+           [java.util.concurrent LinkedBlockingQueue]))
 
 ;; ------------------------------------------------------------- git & checkout helpers
 
@@ -1027,7 +1030,7 @@
           {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
           {:status :finished :reason :skipped :action nil :obligations [] :exit nil})
 
-        ;; Live item is :done or :dropped.
+          ;; Live item is :done or :dropped.
         (#{:done :dropped} live-state)
         (cond
           (run-finished-stages comp-stage)
@@ -1044,17 +1047,25 @@
             {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil})
 
           (and ready-ok? (= :done live-state))
-          (cond
-            behind-branch?
-            {:status :waiting :reason :waiting-branch :action nil :obligations [] :exit nil}
+          (let [pub-stage (get-in item-facts [:publication :stage])]
+            (cond
+              behind-branch?
+              {:status :waiting :reason :waiting-branch :action nil :obligations [] :exit nil}
 
-            (not= (:work-digest ready) live-digest)
-            (fail-result :manual-reconciliation u/exit-manual
-                         {:type :manual-reconciliation
-                          :message (str id " changed since verification. Inspect the item and commits before resuming, or pass --skip-item " id)})
+                ;; When an MR was already attempted or opened, allow live-digest to differ
+                ;; (e.g. user ran `taskdock link ID --mr REF`); execute-finish-verified-closed!
+                ;; runs read-only reconcile/verify and checks whether the MR is linked.
+              (and (contains? grants :open-mr)
+                   (#{:opening :opened :linked :verified} pub-stage))
+              {:status :runnable :reason nil :action :finish-verified-closed :obligations [] :exit nil}
 
-            :else
-            {:status :runnable :reason nil :action :finish-verified-closed :obligations [] :exit nil})
+              (not= (:work-digest ready) live-digest)
+              (fail-result :manual-reconciliation u/exit-manual
+                           {:type :manual-reconciliation
+                            :message (str id " changed since verification. Inspect the item and commits before resuming, or pass --skip-item " id)})
+
+              :else
+              {:status :runnable :reason nil :action :finish-verified-closed :obligations [] :exit nil}))
 
           :else
           (if behind-branch?
@@ -1082,7 +1093,14 @@
               has-side-effects? (and is-interrupted? (boolean (or (seq c2) (seq c3))))
               audit-error (:error audit-state)
               audit-entries (vec (:entries audit-state))
-              dirty? (boolean (:dirty? git-state))]
+              dirty? (boolean (:dirty? git-state))
+              publication (:publication item-facts)
+              pub-stage (:stage publication)
+              post-link-digest (:post-link-digest publication)
+              mr-ref (get-in publication [:mr :ref])
+              post-link-match? (and (= :opened pub-stage)
+                                    (some? post-link-digest)
+                                    (= post-link-digest live-digest))]
           (cond
             ;; State drift: previously completed, skipped or runner-blocked item was reopened.
             (shared-branch-finished-stages comp-stage)
@@ -1110,8 +1128,39 @@
                          {:type :claimed-by-other
                           :message (str id " claimed elsewhere")})
 
+            ;; In-flight MR creation with uncertain outcome: always reconcile read-only first,
+            ;; never auto-create or discard :ready.
+            (= :opening pub-stage)
+            (if (= :in-progress live-state)
+              {:status :runnable :reason nil :action :reconcile-opening
+               :retry? retry? :obligations [] :exit nil}
+              (fail-result :manual-reconciliation u/exit-manual
+                           {:type :manual-reconciliation
+                            :message (str id " was opening an MR but is now " (name live-state)
+                                          ". Inspect the git host before resuming or pass --skip-item " id)}))
+
+            ;; In-flight MR linking recovery: disk must match either pre-link ready digest
+            ;; or saved :post-link-digest; any other digest is an unrelated concurrent edit.
+            (and (= :opened pub-stage) (some? post-link-digest)
+                 (or (not= :in-progress live-state)
+                     (not (or (= (:work-digest ready) live-digest) post-link-match?))))
+            (fail-result :manual-reconciliation u/exit-manual
+                         {:type :manual-reconciliation
+                          :message (str id " changed unexpectedly while linking MR " (or mr-ref "(unknown)")
+                                        ". Inspect the item before resuming or pass --skip-item " id)})
+
+            ;; Already-opened/linked/verified MR whose claim was lost or item edited concurrently.
+            (and (#{:opened :linked :verified} pub-stage)
+                 (or (not= :in-progress live-state)
+                     (and ready-ok? (not= (:work-digest ready) live-digest) (not post-link-match?))))
+            (fail-result :manual-reconciliation u/exit-manual
+                         {:type :manual-reconciliation
+                          :message (str id " already opened MR " (or mr-ref "(unknown)")
+                                        " but changed unexpectedly (" (name live-state)
+                                        "). Inspect the item and MR before resuming or pass --skip-item " id)})
+
             ;; Stale :ready digest mismatch: item changed after verification.
-            (and ready-ok? (not= (:work-digest ready) live-digest))
+            (and ready-ok? (not= (:work-digest ready) live-digest) (not post-link-match?))
             (if retry?
               {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
               (fail-result :stale-ready u/exit-manual
@@ -1452,25 +1501,240 @@
                  " (empty title slug); set an explicit Branch: field on " id))
     (str (or branch-prefix "") body)))
 
+;; ------------------------------------------------------------- git host & MR helpers
+
+(defn parse-git-remote-url
+  "Parse an HTTP(S), ssh://, git://, or SCP-style (git@host:owner/repo.git) Git remote URL
+  into {:scheme :host :port :project}, stripping leading '/', trailing '/', and trailing '.git'.
+  Returns nil for local paths or unparseable URLs."
+  [raw-url]
+  (let [s (str/trim (str raw-url))]
+    (when-not (or (str/blank? s) (re-find #"(?i)^file://" s))
+      (or (when-let [[_ scheme host port raw-path]
+                     (re-matches #"(?i)^(https?|ssh|git)://(?:[^/@]+@)?(\[[^\]]+\]|[^/:]+)(?::(\d+))?(/.*)$" s)]
+            (let [scheme-lc (str/lower-case scheme)
+                  host-lc (str/lower-case host)
+                  default-port (case scheme-lc "http" "80" "https" "443" "ssh" "22" "git" "9418" nil)
+                  clean-port (when (and (seq port) (not= port default-port)) port)
+                  project (-> raw-path
+                              (str/replace #"^/+" "")
+                              (str/replace #"/+$" "")
+                              (str/replace #"\.git$" "")
+                              (str/replace #"/+$" ""))]
+              {:scheme scheme-lc :host host-lc :port clean-port :project project}))
+          (when-let [[_ host raw-path]
+                     (re-matches #"^(?:[^/@]+@)?([^/\\:]{2,}):(.+)$" s)]
+            (let [project (-> raw-path
+                              (str/replace #"^/+" "")
+                              (str/replace #"/+$" "")
+                              (str/replace #"\.git$" "")
+                              (str/replace #"/+$" ""))]
+              {:scheme "ssh" :host (str/lower-case host) :port nil :project project}))))))
+
+(defn- parse-git-host-config!
+  "Normalize workspace :git-host config into {:kind :host :port :path-prefix} for same-project
+  URL checks. Defaults GitHub :base-url to github.com when omitted, and maps api.github.com
+  to github.com."
+  [hcfg]
+  (let [kind (:adapter hcfg)]
+    (check! (#{:github :gitlab} kind)
+            "open-mr requires :git-host :adapter (:github or :gitlab) in config.edn")
+    (when (= :gitlab kind)
+      (check! (and (string? (:base-url hcfg)) (not (str/blank? (:base-url hcfg))))
+              ":git-host needs :base-url"))
+    (let [raw-url (or (:base-url hcfg) (when (= :github kind) "https://github.com"))
+          uri (try (URI. (str/trim raw-url))
+                   (catch Exception _ nil))
+          scheme (some-> uri .getScheme str/lower-case)
+          raw-host (some-> uri .getHost str/lower-case)
+          raw-port (when uri (.getPort uri))]
+      (check! (and (#{"http" "https"} scheme) (seq raw-host))
+              ":git-host :base-url must be a valid http(s) URL")
+      (let [default-port (case scheme "http" 80 "https" 443 nil)
+            port (when (and (some? raw-port) (not= -1 raw-port) (not= raw-port default-port))
+                   (str raw-port))
+            host (if (and (= :github kind) (nil? port) (= "api.github.com" raw-host))
+                   "github.com"
+                   raw-host)
+            raw-path (some-> uri .getPath (str/replace #"/+$" ""))
+            path-prefix (when (and (= :gitlab kind) (seq raw-path))
+                          (let [p (str/replace raw-path #"/api/v4$" "")]
+                            (when (seq p) p)))]
+        {:kind kind :host host :port port :path-prefix path-prefix}))))
+
+(defn- match-git-host-project!
+  "Verify raw-url matches configured git-host {:kind :host :port :path-prefix} and extract
+  the canonical host project path (owner/repo for GitHub, group/project... for GitLab).
+  Never echoes raw-url in error messages."
+  [{:keys [kind host port path-prefix]} label raw-url]
+  (let [parsed (parse-git-remote-url raw-url)]
+    (check! (some? parsed)
+            (str label " does not match configured :git-host (" (name kind) ")"))
+    (let [http? (#{"http" "https"} (:scheme parsed))
+          host-ok? (= host (:host parsed))
+          port-ok? (if http? (= port (:port parsed)) true)
+          raw-project (:project parsed)
+          prefix-clean (when path-prefix (str/replace path-prefix #"^/+" ""))
+          project (if (and http? prefix-clean (str/starts-with? raw-project (str prefix-clean "/")))
+                    (subs raw-project (inc (count prefix-clean)))
+                    raw-project)
+          project-re (case kind
+                       :github #"^[\w.-]+/[\w.-]+$"
+                       :gitlab #"^[\w.-]+(?:/[\w.-]+)+$")]
+      (check! (and host-ok? port-ok?)
+              (str label " host does not match configured :git-host (" (name kind) ")"))
+      (check! (boolean (re-matches project-re project))
+              (str label " does not resolve to a valid " (name kind) " project path"))
+      project)))
+
+(defn- mr-remote-urls!
+  "Read origin's single push URL and (when base-remote is non-nil) base-remote's fetch URL."
+  [repo base-remote]
+  {:push-url (single-push-url! repo)
+   :fetch-url (when base-remote (git repo "remote" "get-url" base-remote))})
+
+(defn- resolve-mr-target-branch!
+  "Derive the MR target branch for an :own-branch item with :open-mr:
+  1. Explicit --target BRANCH overrides everything.
+  2. Otherwise derive from remote-tracking base ref (<remote>/<branch>, resolving <remote>/HEAD).
+  3. Otherwise (tag, raw SHA, local branch) fail fast requiring --target BRANCH."
+  [id repo base target-opt]
+  (if target-opt
+    target-opt
+    (if-let [{:keys [remote branch]} (remote-tracking-ref repo base)]
+      (if (= "HEAD" branch)
+        (let [r (p/sh {:dir repo :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                      "git" "symbolic-ref" (str "refs/remotes/" remote "/HEAD"))
+              sym (when (zero? (:exit r)) (str/trim (:out r)))
+              prefix (str "refs/remotes/" remote "/")]
+          (check! (and (seq sym) (str/starts-with? sym prefix))
+                  (str id ": cannot derive MR target branch from " base "; pass --target BRANCH"))
+          (subs sym (count prefix)))
+        branch)
+      (u/fail! u/exit-error
+               (str id ": cannot derive MR target branch from non-tracking base " base
+                    "; pass --target BRANCH")))))
+
+(defn- resolve-mr-config!
+  "Validate same-project remote URLs against :git-host and build the per-item :mr-config map."
+  [host-info id repo base {:keys [target-opt mr-draft? reviewers assignees]}]
+  (let [tracking (remote-tracking-ref repo base)
+        target (resolve-mr-target-branch! id repo base target-opt)
+        base-remote (:remote tracking)
+        {:keys [push-url fetch-url]} (mr-remote-urls! repo base-remote)
+        push-project (match-git-host-project! host-info (str id ": origin push URL") push-url)]
+    (when base-remote
+      (let [fetch-project (match-git-host-project! host-info
+                                                   (str id ": " base-remote " fetch URL")
+                                                   fetch-url)]
+        (check! (= (str/lower-case fetch-project) (str/lower-case push-project))
+                (str id ": " base-remote " fetch project (" fetch-project
+                     ") and origin push project (" push-project
+                     ") differ; open-mr requires same-project remotes"))))
+    {:repo push-project
+     :target target
+     :draft? (boolean mr-draft?)
+     :reviewers (vec reviewers)
+     :assignees (vec assignees)}))
+
+(defn- host-adapter!
+  "Build the configured git-host adapter for ws, failing if not configured."
+  [ws]
+  (let [hcfg (get-in ws [:config :git-host])]
+    (parse-git-host-config! hcfg)
+    (or (githost/adapter hcfg)
+        (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))))
+
+(defn extract-mr-text
+  "Extract MR {:title :text} from commits in base-sha..sha in chronological order.
+  - 1 commit: title is commit subject (falling back to stripped item title if blank);
+    text is commit body (nil if blank).
+  - Multiple commits: title is first commit subject (falling back to stripped item title if
+    blank); text formats commit subjects and bodies in chronological order."
+  [repo base-sha sha item-title]
+  (let [raw (run-git repo nil nil "log" "--reverse" "-z" "--format=%s%n%b"
+                     (str base-sha ".." sha))
+        records (nul-split raw)
+        commits (mapv (fn [rec]
+                        (let [[subj body] (str/split rec #"\r?\n" 2)]
+                          {:subject (str/trim (or subj ""))
+                           :body (str/trim (or body ""))}))
+                      records)
+        stripped (str/trim (strip-title-tags (or item-title "")))
+        fallback (if (seq stripped) stripped (str/trim (or item-title "")))]
+    (check! (seq commits) "no commits found between base and HEAD for MR content")
+    (if (= 1 (count commits))
+      (let [{:keys [subject body]} (first commits)]
+        {:title (if (seq subject) subject fallback)
+         :text (when (seq body) body)})
+      (let [first-subj (:subject (first commits))
+            body-text (str/join "\n\n"
+                                (for [{:keys [subject body]} commits]
+                                  (if (seq body)
+                                    (str "- " subject "\n\n" body)
+                                    (str "- " subject))))]
+        {:title (if (seq first-subj) first-subj fallback)
+         :text (when (seq body-text) body-text)}))))
+
+(defn- runner-mr-check-gates
+  "Custom check-gates callback for runner-owned MR creation via :approval basis.
+  Rechecks live workspace :gates (:open-mr must be in :grantable and :approval, and not
+  in :forbidden) and live item state (:in-progress claimed by `by`). Never relies on
+  open-mr appearing in Granted: on the item."
+  [by]
+  (fn [w current]
+    (let [{:keys [approval forbidden grantable]} (gates/effective (get-in w [:config :gates]))
+          approval-ids (set (map :id approval))
+          forbidden-ids (set (map :id forbidden))
+          grantable-ids (set grantable)
+          forbidden? (contains? forbidden-ids :open-mr)
+          ok? (and (not forbidden?)
+                   (contains? grantable-ids :open-mr)
+                   (contains? approval-ids :open-mr)
+                   (some? current)
+                   (= :in-progress (:state current))
+                   (= by (:claimed-by current)))]
+      [{:gate :open-mr
+        :basis (when ok? :approval)
+        :granted ok?
+        :forbidden forbidden?}])))
+
+(defn- mr-linked-on-item?
+  "True when `ref` (or its canonical host key / URL) appears in the item's Related: entries."
+  [host ref url live-item]
+  (let [entries (item/related-entries (item/field (:doc live-item) "Related"))
+        ref-key (or (when-let [rk (:ref-key host)] (rk ref)) ref)]
+    (boolean
+     (some (fn [entry]
+             (or (= entry ref)
+                 (and url (= entry url))
+                 (when-let [ek (when-let [rk (:ref-key host)] (rk entry))]
+                   (= (str/lower-case ek) (str/lower-case ref-key)))))
+           entries))))
+
 (defn- resolve-own-branches!
   "Resolve, deduplicate and validate branch names for every :own-branch item in order.
   - Explicit Branch: names are validated with git check-ref-format --branch and rejected on
     duplicate within any shared Git metadata identity (--git-common-dir) or shared publication
-    identity destination (normalized push URL when :push is granted).
+    identity destination (canonical :git-host project when :open-mr is granted, else normalized
+    push URL when :push is granted).
   - Generated branch names are truncated to 60 chars (reserving room for -2, -3, ... suffixes
     before truncation), deduplicated across shared Git metadata and publication identities
     (also avoiding explicit Branch: names in the same groups), and validated.
   - Verifies locally (refs/heads/<branch>) that no planned branch already exists."
-  [ws order raw-items items branch-prefix]
+  [ws order raw-items items branch-prefix host-kind]
   (let [own-ids (vec (filter #(= :own-branch (:mode (get items %))) order))
         prefix-min-len (if (seq branch-prefix) (count (trim-branch-end branch-prefix)) 0)
-        ;; Compute Git metadata identity (always) and publication identity (only when :push).
+        ;; Compute Git metadata identity (always) and publication identity (when :push/:open-mr).
         identities
         (into {}
               (map (fn [id]
-                     (let [{:keys [repo grants]} (get items id)
+                     (let [{:keys [repo grants mr-config]} (get items id)
                            git-key [:git-common (git-common-dir repo)]
-                           pub-key (when (contains? grants :push)
+                           pub-key (cond
+                                     (contains? grants :open-mr)
+                                     [:pub-mr host-kind (str/lower-case (:repo mr-config))]
+                                     (contains? grants :push)
                                      [:pub (normalize-push-url repo (single-push-url! repo))])]
                        [id (cond-> [git-key] pub-key (conj pub-key))])))
               own-ids)
@@ -1603,29 +1867,30 @@
 
 (defn- initial-item-facts
   "Construct the initial persistent fact map for one selected item."
-  [ws it {:keys [mode checkout repo branch base grants]}]
-  (let [facts {:id (:id it)
-               :mode mode
-               :checkout checkout
-               :repo repo
-               :worktree nil
-               :branch (when (not= :no-repo mode) branch)
-               :base (when (= :own-branch mode) base)
-               :grants grants
-               :title (:title it)
-               :execution {:stage :pending
-                           :by nil
-                           :worker-proc nil
-                           :worker-exited? nil
-                           :writes-log-offset nil
-                           :base-sha nil
-                           :before-sha nil
-                           :ready nil}
-               :publication {:stage :pending
-                             :pushed-sha nil}
-               :completion {:stage :pending
-                            :target-state nil}
-               :history []}]
+  [ws it {:keys [mode checkout repo branch base grants mr-config]}]
+  (let [facts (cond-> {:id (:id it)
+                       :mode mode
+                       :checkout checkout
+                       :repo repo
+                       :worktree nil
+                       :branch (when (not= :no-repo mode) branch)
+                       :base (when (= :own-branch mode) base)
+                       :grants grants
+                       :title (:title it)
+                       :execution {:stage :pending
+                                   :by nil
+                                   :worker-proc nil
+                                   :worker-exited? nil
+                                   :writes-log-offset nil
+                                   :base-sha nil
+                                   :before-sha nil
+                                   :ready nil}
+                       :publication {:stage :pending
+                                     :pushed-sha nil}
+                       :completion {:stage :pending
+                                    :target-state nil}
+                       :history []}
+                mr-config (assoc :mr-config mr-config))]
     (assoc facts :locks (derive-effective-locks! ws facts (:resources it)))))
 
 (defn- plan [{:keys [opts] :as ctx}]
@@ -1638,22 +1903,44 @@
         branch (when (contains? opts :branch) (cmd/opt! ctx :branch))
         branch-per-item? (boolean (:branch-per-item opts))
         has-prefix-opt? (contains? opts :branch-prefix)
-        has-base-opt? (contains? opts :base)]
+        has-base-opt? (contains? opts :base)
+        has-target-opt? (contains? opts :target)
+        mr-draft? (boolean (:mr-draft opts))
+        has-reviewer-opt? (contains? opts :reviewer)
+        has-assignee-opt? (contains? opts :assignee)
+        has-any-mr-opt? (or has-target-opt? mr-draft? has-reviewer-opt? has-assignee-opt?)]
     (check! (and (integer? parallel) (<= 1 parallel 20))
             "--parallel must be an integer from 1 to 20")
     (worker/validate! {:agent agent :reasoning effort})
     (when no-repo?
-      (check! (not (or branch branch-per-item? has-prefix-opt? has-base-opt?
+      (check! (not (or branch branch-per-item? has-prefix-opt? has-base-opt? has-any-mr-opt?
                        (:worktrees opts) (contains? opts :worktree-dir)))
-              "cannot combine --no-repo with Git branch or worktree flags"))
+              "cannot combine --no-repo with Git branch, MR or worktree flags"))
     (check! (not (and branch branch-per-item?))
             "cannot combine --branch and --branch-per-item")
     (when has-prefix-opt?
       (check! branch-per-item? "--branch-prefix requires --branch-per-item"))
     (when has-base-opt?
       (check! branch-per-item? "--base requires --branch-per-item"))
+    (when has-target-opt?
+      (check! branch-per-item? "--target requires --branch-per-item"))
+    (when mr-draft?
+      (check! branch-per-item? "--mr-draft requires --branch-per-item"))
+    (when has-reviewer-opt?
+      (check! branch-per-item? "--reviewer requires --branch-per-item"))
+    (when has-assignee-opt?
+      (check! branch-per-item? "--assignee requires --branch-per-item"))
     (let [branch-prefix (when has-prefix-opt? (cmd/opt! ctx :branch-prefix))
-          base-opt (when has-base-opt? (cmd/opt! ctx :base))]
+          base-opt (when has-base-opt? (cmd/opt! ctx :base))
+          target-opt (when has-target-opt? (cmd/opt! ctx :target))
+          raw-reviewers (when has-reviewer-opt?
+                          (let [xs (u/split-lists (:reviewer opts))]
+                            (check! (seq xs) "--reviewer needs at least one username")
+                            xs))
+          raw-assignees (when has-assignee-opt?
+                          (let [xs (u/split-lists (:assignee opts))]
+                            (check! (seq xs) "--assignee needs at least one username")
+                            xs))]
       (when branch-prefix
         (check! (valid-branch-name? (:root ws) (str branch-prefix "sample"))
                 (str "invalid --branch-prefix: " branch-prefix)))
@@ -1699,6 +1986,30 @@
                        branch :shared-branch
                        :else :no-repo)
             resolved-grants (resolve-grants! ws order (:grant opts))
+            ;; Validate every item's grants and mode compatibility before checking :git-host
+            ;; or MR flags so mode/grant errors report directly even without :git-host configured.
+            _ (doseq [id order
+                      :let [{:keys [mode]} (get resolved id)
+                            final-mode (cond
+                                         (= :no-repo mode) :no-repo
+                                         branch-per-item? :own-branch
+                                         :else :shared-branch)]]
+                (check-item-grants! ws {:id id :mode final-mode :grants (get resolved-grants id)} no-mr?))
+            any-open-mr? (boolean (some #(contains? % :open-mr) (vals resolved-grants)))
+            _ (when (and has-any-mr-opt? (not any-open-mr?))
+                (u/fail! u/exit-error
+                         "--target, --mr-draft, --reviewer and --assignee require open-mr in --grant"))
+            host-info (when any-open-mr?
+                        (parse-git-host-config! (get-in ws [:config :git-host])))
+            ;; Validate reviewer and assignee syntax strictly offline in draft and start.
+            reviewers (if (seq raw-reviewers)
+                        (mr-write/validate-usernames! (:kind host-info) :reviewer raw-reviewers)
+                        [])
+            assignees (if (seq raw-assignees)
+                        (mr-write/validate-usernames! (:kind host-info) :assignee raw-assignees)
+                        [])
+            mr-opts {:target-opt target-opt :mr-draft? mr-draft?
+                     :reviewers reviewers :assignees assignees}
             ;; Resolve and offline-validate base refs for :own-branch items.
             own-bases (into {}
                             (keep (fn [id]
@@ -1718,19 +2029,21 @@
                                                       (= :no-repo mode) :no-repo
                                                       branch-per-item? :own-branch
                                                       :else :shared-branch)
+                                         grants (get resolved-grants id)
+                                         base (get own-bases id)
+                                         mr-cfg (when (contains? grants :open-mr)
+                                                  (resolve-mr-config! host-info id repo base mr-opts))
                                          facts (initial-item-facts ws it {:mode final-mode
                                                                           :checkout checkout
                                                                           :repo repo
                                                                           :branch (when (= :shared-branch final-mode) branch)
-                                                                          :base (get own-bases id)
-                                                                          :grants (get resolved-grants id)})]
-                                     (check-item-grants! ws facts no-mr?)
-                                     (when (contains? (:grants facts) :open-mr)
-                                       (u/fail! u/exit-error "open-mr is not implemented yet"))
+                                                                          :base base
+                                                                          :grants grants
+                                                                          :mr-config mr-cfg})]
                                      [id facts])))
                             order)
             own-branches (if branch-per-item?
-                           (resolve-own-branches! ws order raw-items pre-items branch-prefix)
+                           (resolve-own-branches! ws order raw-items pre-items branch-prefix (:kind host-info))
                            {})
             items (reduce-kv (fn [acc id b]
                                (assoc-in acc [id :branch] b))
@@ -1768,13 +2081,17 @@
                  :reasoning effort
                  :strategy strategy
                  :parallel parallel
-                 :mr false
+                 :mr any-open-mr?
                  :no-mr no-mr?
                  :order order
                  :items items
                  :shared-branches shared-branches
                  :warnings warnings}
-          branch-prefix (assoc :branch-prefix branch-prefix))))))
+          branch-prefix (assoc :branch-prefix branch-prefix)
+          any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
+                                            target-opt (assoc :target target-opt)
+                                            (seq reviewers) (assoc :reviewers reviewers)
+                                            (seq assignees) (assoc :assignees assignees))))))))
 
 (defn- mode-checkout-col [{:keys [mode checkout]}]
   (if checkout
@@ -1786,6 +2103,22 @@
     (str/join "," (sort (map name grants)))
     "none"))
 
+(defn- mr-col [{:keys [mr-config]}]
+  (if mr-config
+    (str (if (:draft? mr-config) "draft" "yes") "->" (:target mr-config))
+    "no"))
+
+(defn- draft-mr-header [{:keys [mr mr-options]}]
+  (if-not mr
+    "no MR"
+    (let [{:keys [draft? target reviewers assignees]} mr-options]
+      (str/join " "
+                (keep identity
+                      [(if draft? "MR(draft)" "MR")
+                       (when target (str "target=" target))
+                       (when (seq reviewers) (str "reviewers=" (str/join "," reviewers)))
+                       (when (seq assignees) (str "assignees=" (str/join "," assignees)))])))))
+
 (defn draft
   "Validate and display the planned run without claiming, launching or pushing."
   [ctx]
@@ -1795,7 +2128,7 @@
         _ (doseq [w warnings] (u/warn! w))
         _ (warn-done-at-policy! ws planned)
         header (str agent "  " (name strategy) "  parallel=" parallel
-                    "  no MR  " (or reasoning "default") "  " (count order) " items")
+                    "  " (draft-mr-header planned) "  " (or reasoning "default") "  " (count order) " items")
         cols "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  END-STATE  TITLE"
         rows (for [id order
                    :let [{:keys [locks grants branch base title] :as it} (get items id)
@@ -1806,17 +2139,19 @@
                                (grants-col grants)
                                (or branch "-")
                                (or base "-")
-                               "no"
+                               (mr-col it)
                                (name end-state)
                                title]))]
     {:data (-> planned
                (dissoc :warnings)
                (assoc :items (into {} (map (fn [[id it]]
-                                             [id (-> it
-                                                     (select-keys [:id :mode :checkout :repo :worktree
-                                                                   :branch :base :grants :locks :title])
-                                                     (update :grants #(vec (sort (map name %))))
-                                                     (assoc :mr false :end-state (target-completion-state done-at it)))])
+                                             [id (cond-> (-> it
+                                                             (select-keys [:id :mode :checkout :repo :worktree
+                                                                           :branch :base :grants :locks :title])
+                                                             (update :grants #(vec (sort (map name %))))
+                                                             (assoc :mr (boolean (:mr-config it))
+                                                                    :end-state (target-completion-state done-at it)))
+                                                   (:mr-config it) (assoc :mr-config (:mr-config it)))])
                                            items))
                       :shared-branches shared-branches))
      :text (str/join "\n" (concat [header cols] rows))}))
@@ -1984,11 +2319,12 @@
 
 (defn- sanitize-item-for-report
   "Strip :history (reported separately in :attempts) and free-form worker :ready :summary
-  so private prose never leaks into report or runs JSON."
+  and :publication :mr :fields so private prose never leaks into report or runs JSON."
   [item-facts]
   (-> item-facts
       (dissoc :history)
-      (update-in [:execution :ready] #(when % (dissoc % :summary)))))
+      (update-in [:execution :ready] #(when % (dissoc % :summary)))
+      (update-in [:publication :mr] #(when % (dissoc % :fields)))))
 
 (defn report
   "Read one workspace checkpoint without consulting Git, items or worker logs."
@@ -2684,7 +3020,13 @@
                             (assoc-in [:items id :execution :ready]
                                       (assoc result :work-digest verified-digest))))))))))
 
-(defn- publish! [run-atom save-lock id]
+(def ^:private pushed-or-beyond-stages
+  "Publication stages at which :pushed-sha has already been pushed and verified on origin."
+  #{:pushed :opening :open-failed :opened :linked :verified})
+
+(defn- publish-git!
+  "Verify local HEAD and push to origin's push URL if requested and not yet pushed at sha."
+  [run-atom save-lock id]
   (let [run @run-atom
         {:keys [mode repo branch grants execution publication]} (get-in run [:items id])]
     (case mode
@@ -2696,7 +3038,8 @@
             target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
         (check! (= sha (head target)) "local HEAD changed before completion")
         (when (and (:push? cursor)
-                   (not (and (= :pushed (:stage publication)) (= sha (:pushed-sha publication)))))
+                   (not (and (pushed-or-beyond-stages (:stage publication))
+                             (= sha (:pushed-sha publication)))))
           (let [current (remote target)]
             (when-not (= sha current)
               (check! (= current (:upstream cursor)) "remote branch changed before push")
@@ -2704,9 +3047,8 @@
             (check! (= sha (remote target)) "remote HEAD verification failed"))
           (swap-save! run-atom save-lock
                       (fn [r]
-                        (-> r
-                            (assoc-in [:items id :publication :stage] :pushed)
-                            (assoc-in [:items id :publication :pushed-sha] sha))))))
+                        (assoc-in r [:items id :publication]
+                                  {:stage :pushed :pushed-sha sha})))))
 
       :own-branch
       (let [push? (contains? grants :push)
@@ -2719,7 +3061,8 @@
           (check! (and (descends? repo base-sha sha) (not= sha base-sha))
                   "local HEAD no longer descends from base"))
         (when (and push?
-                   (not (and (= :pushed (:stage publication)) (= sha (:pushed-sha publication)))))
+                   (not (and (pushed-or-beyond-stages (:stage publication))
+                             (= sha (:pushed-sha publication)))))
           (let [current (remote target)
                 prior-pushed (:pushed-sha publication)]
             (when-not (= sha current)
@@ -2730,9 +3073,165 @@
             (check! (= sha (remote target)) "remote HEAD verification failed"))
           (swap-save! run-atom save-lock
                       (fn [r]
-                        (-> r
-                            (assoc-in [:items id :publication :stage] :pushed)
-                            (assoc-in [:items id :publication :pushed-sha] sha)))))))))
+                        (assoc-in r [:items id :publication]
+                                  {:stage :pushed :pushed-sha sha}))))))))
+
+(defn- publish-mr!
+  "Advance runner-owned MR publication through the linear crash-safe state machine:
+  :pushed | :open-failed -> :opening -> (:open-failed | :opened) -> :linked -> :verified."
+  [{:keys [ws]} run-atom save-lock id]
+  (let [item-facts (get-in @run-atom [:items id])]
+    (when (contains? (:grants item-facts) :open-mr)
+      (let [hcfg (get-in ws [:config :git-host])
+            host-delay (delay (host-adapter! ws))
+            {:keys [repo branch mr-config execution]} item-facts
+            {:keys [by base-sha ready]} execution
+            sha (:sha ready)
+            stage (get-in item-facts [:publication :stage])]
+        ;; Step 1: :pushed | :open-failed -> :opening -> :opened (or :open-failed on confirmed reject)
+        (when (#{:pushed :open-failed} stage)
+          (let [live-it (check-owner! ws item-facts)
+                _ (check-result! ready live-it)
+                host @host-delay
+                {:keys [title text]} (extract-mr-text repo base-sha sha (:title item-facts))
+                plan (mr-write/plan-open
+                      host
+                      (cond-> {:repo (:repo mr-config)
+                               :source branch
+                               :target (:target mr-config)
+                               :title title
+                               :draft (boolean (:draft? mr-config))
+                               :sha sha}
+                        (some? text) (assoc :text text)
+                        (seq (:assignees mr-config)) (assoc :assignees (:assignees mr-config))
+                        (seq (:reviewers mr-config)) (assoc :reviewers (:reviewers mr-config))))
+                mr-record {:repo (:repo plan)
+                           :source (:source plan)
+                           :target (:target plan)
+                           :sha sha
+                           :fields (:fields plan)}
+                check-gates (runner-mr-check-gates by)
+                checks (check-gates ws live-it)
+                approved "agent run --grant open-mr"
+                env {:ws ws :hcfg hcfg :host host :check-gates check-gates}]
+            ;; Checkpoint :opening immediately before sending the HTTP create request so a
+            ;; crash or timeout never causes a blind duplicate create on resume.
+            (swap-save! run-atom save-lock
+                        (fn [r]
+                          (-> r
+                              (assoc-in [:items id :publication :stage] :opening)
+                              (assoc-in [:items id :publication :pushed-sha] sha)
+                              (assoc-in [:items id :publication :mr] mr-record)
+                              (update-in [:items id :publication] dissoc :post-link-digest))))
+            (let [{:keys [ref url receipt]}
+                  (try
+                    (mr-write/create-mr! env by live-it approved checks plan)
+                    (catch Exception e
+                      (if (true? (:http/outcome-unknown? (ex-data e)))
+                        ;; Leave :publication :stage as :opening so resume runs reconcile-open!.
+                        (u/fail! u/exit-manual
+                                 (str "MR creation outcome uncertain for " id ": " (ex-message e)
+                                      ". Run agent resume to reconcile read-only against the host")
+                                 {::safe-reason "MR creation outcome uncertain"})
+                        (do
+                          ;; Confirmed rejection (:http/refused? or 4xx): safe for plain resume to retry.
+                          (swap-save! run-atom save-lock
+                                      assoc-in [:items id :publication :stage] :open-failed)
+                          (u/fail! u/exit-error (ex-message e)
+                                   {::safe-reason "MR creation failed"})))))]
+              (when-let [pe (:people-error receipt)]
+                (u/warn! (str ref " opened, but " pe)))
+              (swap-save! run-atom save-lock
+                          (fn [r]
+                            (cond-> (-> r
+                                        (assoc-in [:items id :publication :stage] :opened)
+                                        (assoc-in [:items id :publication :mr :ref] ref)
+                                        (assoc-in [:items id :publication :mr :url] url))
+                              (:people-error receipt)
+                              (assoc-in [:items id :publication :mr :people-error] (:people-error receipt))))))))
+
+        ;; Step 2: :opened -> :linked (crash-safe via :post-link-digest)
+        (let [cur-facts (get-in @run-atom [:items id])
+              pub (:publication cur-facts)]
+          (when (= :opened (:stage pub))
+            (let [cur-ready (get-in cur-facts [:execution :ready])
+                  ready-digest (:work-digest cur-ready)
+                  ref (get-in pub [:mr :ref])
+                  saved-post-link (:post-link-digest pub)
+                  current (check-owner! ws cur-facts)
+                  cur-digest (work-digest current)]
+              (cond
+                (and (some? saved-post-link) (= cur-digest saved-post-link))
+                ;; Linking already succeeded before a crash; advance ready digest & stage.
+                (swap-save! run-atom save-lock
+                            (fn [r]
+                              (-> r
+                                  (assoc-in [:items id :execution :ready :work-digest] saved-post-link)
+                                  (assoc-in [:items id :publication :stage] :linked)
+                                  (update-in [:items id :publication] dissoc :post-link-digest))))
+
+                (= cur-digest ready-digest)
+                (let [known-issues (mr-write/known-github-issues ws current)
+                      expected-doc (:doc (cmd/add-related (:doc current) [ref]
+                                                          {:ws ws :produced [ref]
+                                                           :opened? true :known-issues known-issues}))
+                      post-link-digest (work-digest {:doc expected-doc})]
+                  ;; Persist :post-link-digest before mutating the item file so a crash after
+                  ;; link-mr! is unambiguously distinguished from an unrelated concurrent edit.
+                  (swap-save! run-atom save-lock
+                              assoc-in [:items id :publication :post-link-digest] post-link-digest)
+                  (let [linked (try
+                                 (mr-write/link-mr! ws current ref
+                                                    {:known-issues known-issues
+                                                     :check (partial check-result! cur-ready)})
+                                 (catch Exception e
+                                   (u/fail! (or (u/exit-code e) u/exit-error)
+                                            (str "opened " ref ", but linking it to " id
+                                                 " failed: " (ex-message e))
+                                            {::safe-reason "MR linking failed"})))]
+                    (when-let [earlier (:unclassified linked)]
+                      (u/warn! (str id " already mentions " (str/join ", " earlier) ", so " ref
+                                    " was added only to Related. Record the MRs this item produced: taskdock link "
+                                    id " --produced-mr REF,REF")))
+                    (swap-save! run-atom save-lock
+                                (fn [r]
+                                  (-> r
+                                      (assoc-in [:items id :execution :ready :work-digest] post-link-digest)
+                                      (assoc-in [:items id :publication :stage] :linked)
+                                      (update-in [:items id :publication] dissoc :post-link-digest))))))
+
+                :else
+                (u/fail! u/exit-manual
+                         (str id " changed unexpectedly while linking MR " ref
+                              ". Inspect the item before resuming")
+                         {::safe-reason "item changed while linking MR"})))))
+
+        ;; Step 3: :linked -> :verified (read-back verification against host)
+        (let [cur-facts (get-in @run-atom [:items id])
+              pub (:publication cur-facts)]
+          (when (= :linked (:stage pub))
+            (let [mr (:mr pub)
+                  ref (:ref mr)
+                  url (:url mr)
+                  host @host-delay]
+              (try
+                (mr-write/verify-mr! host (assoc mr :op :open) {:ref ref :url url})
+                (catch Exception e
+                  (u/fail! u/exit-manual
+                           (str ref " verification failed: " (ex-message e)
+                                (when-let [pe (:people-error mr)] (str " (" pe ")")))
+                           {::safe-reason "MR verification failed"})))
+              (swap-save! run-atom save-lock
+                          (fn [r]
+                            (-> r
+                                (assoc-in [:items id :publication :stage] :verified)
+                                (update-in [:items id :publication :mr] dissoc :people-error)))))))))))
+
+(defn- publish!
+  "Push verified commits (when requested) and run runner-owned MR publication (when granted)."
+  [ctx run-atom save-lock id]
+  (publish-git! run-atom save-lock id)
+  (publish-mr! ctx run-atom save-lock id))
 
 (defn- advance-cursor-and-finish!
   "Mark item completion stage (:done | :blocked | :skipped), close its running attempt, and
@@ -2872,28 +3371,168 @@
                 (fn [r]
                   (assoc-in r [:items id :completion] {:stage stage :target-state (when (= :done stage) :done)})))))
 
-(defn- execute-finish-verified-closed!
-  "An item with a verified :ready result was closed (:done) by hand before completion finished.
-  Verify digest, finish any pending push, release session, clean scratch dir, and mark :done."
-  [ctx run-atom save-lock id live-item]
+(defn- execute-reconcile-opening!
+  "Strictly read-only host reconciliation when resuming an item in :publication :stage :opening.
+  Never auto-creates an MR:
+  - :match adopts :ref/:url, audits via audit-adopted-open! (idempotent), and advances to :opened.
+  - :none stops with exit 4 on plain resume, or transitions to :open-failed when --retry-item ID
+    was passed (preserving :execution :ready so the worker is NOT re-run).
+  - :conflict always stops with exit 4 naming the conflicting MR(s), even with --retry-item."
+  [{:keys [ws]} run-atom save-lock id live-item retry?]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [mode repo execution]} item-facts
+        {:keys [execution publication]} item-facts
+        {:keys [by ready]} execution
+        mr (:mr publication)
+        host (host-adapter! ws)
+        rec (mr-write/reconcile-open! host mr)]
+    (case (:status rec)
+      :match
+      (let [{:keys [ref url]} rec
+            check-gates (runner-mr-check-gates by)
+            checks (check-gates ws live-item)
+            approved "agent run --grant open-mr"]
+        (mr-write/audit-adopted-open! ws by live-item approved checks (assoc mr :op :open) ref)
+        (swap-save! run-atom save-lock
+                    (fn [r]
+                      (-> r
+                          (assoc-in [:items id :publication :stage] :opened)
+                          (assoc-in [:items id :publication :mr :ref] ref)
+                          (assoc-in [:items id :publication :mr :url] url)))))
+
+      :none
+      (if retry?
+        (do
+          (check-result! ready live-item)
+          (swap-save! run-atom save-lock
+                      assoc-in [:items id :publication :stage] :open-failed))
+        (u/fail! u/exit-manual
+                 (str id ": MR creation outcome was uncertain and no matching MR was found for "
+                      (:source mr) " -> " (:target mr) " in " (:repo mr)
+                      ". Re-run agent resume if the host is still creating it, or confirm on the host and run taskdock agent resume "
+                      (:id run) " --retry-item " id)
+                 {::safe-reason "MR reconciliation found no match"}))
+
+      :conflict
+      (u/fail! u/exit-manual
+               (str id ": MR reconciliation conflict: " (:details rec)
+                    ". Resolve manually before resuming or pass --skip-item " id)
+               {::safe-reason "MR reconciliation conflict"}))))
+
+(defn- execute-finish-verified-closed!
+  "An item with a verified :ready result was closed (:done) by hand before completion finished.
+  Applies the Section 5 manual-closure recovery table without bypassing writes.clj active-claim checks."
+  [{:keys [ws] :as ctx} run-atom save-lock id live-item]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [mode repo branch grants execution publication]} item-facts
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         ready (:ready execution)
         sha (:sha ready)
-        by (:by execution)]
+        by (:by execution)
+        open-mr? (contains? grants :open-mr)
+        push-needed? (and (or (contains? grants :push) (:push? cursor))
+                          (not (and (pushed-or-beyond-stages (:stage publication))
+                                    (= sha (:pushed-sha publication)))))]
     (swap-save! run-atom save-lock
                 (fn [r]
                   (append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
                                              :sha sha :verification "reused verified result"})))
-    (check-result! ready live-item)
-    (publish! run-atom save-lock id)
-    (release-item-session! ctx by)
-    (when (= :no-repo mode)
-      (cleanup-scratch-dir! (:id run) id))
-    (advance-cursor-and-finish! run-atom save-lock id
-                                {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done})))
+    ;; Finish any pending verified Git push first (Git does not need an active Taskdock claim).
+    (when (or (not open-mr?) push-needed?)
+      (check-result! ready live-item)
+      (when push-needed?
+        (publish-git! run-atom save-lock id)))
+    (if-not open-mr?
+      (do
+        (release-item-session! ctx by)
+        (when (= :no-repo mode)
+          (cleanup-scratch-dir! (:id run) id))
+        (advance-cursor-and-finish! run-atom save-lock id
+                                    {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done}))
+      (let [cur-facts (get-in @run-atom [:items id])
+            pub (:publication cur-facts)
+            stage (:stage pub)]
+        (cond
+          (#{:pending :pushed :open-failed} stage)
+          (u/fail! u/exit-manual
+                   (str id " is done, so the runner cannot open its MR. Pushed branch: "
+                        branch " (" sha "). Open and link the MR manually, or pass --skip-item " id)
+                   {::safe-reason "manual closure before MR open"})
+
+          (= :opening stage)
+          (let [host (host-adapter! ws)
+                mr (:mr pub)
+                rec (mr-write/reconcile-open! host mr)]
+            (case (:status rec)
+              :none
+              (u/fail! u/exit-manual
+                       (str id " is done and MR creation outcome was uncertain; no matching MR found on host for "
+                            branch " (" sha "). Open and link the MR manually, or pass --skip-item " id)
+                       {::safe-reason "manual closure with uncertain MR open"})
+
+              :conflict
+              (u/fail! u/exit-manual
+                       (str id " is done and MR reconciliation found a conflict: " (:details rec)
+                            ". Resolve manually or pass --skip-item " id)
+                       {::safe-reason "manual closure with MR conflict"})
+
+              :match
+              (let [{:keys [ref url]} rec
+                    adopted-mr (assoc mr :ref ref :url url)]
+                (swap-save! run-atom save-lock
+                            (fn [r]
+                              (-> r
+                                  (assoc-in [:items id :publication :stage] :opened)
+                                  (assoc-in [:items id :publication :mr :ref] ref)
+                                  (assoc-in [:items id :publication :mr :url] url))))
+                (try
+                  (mr-write/verify-mr! host (assoc adopted-mr :op :open) {:ref ref :url url})
+                  (catch Exception e
+                    (u/fail! u/exit-manual
+                             (str id " is done, but verification of " ref " failed: " (ex-message e))
+                             {::safe-reason "MR verification failed"})))
+                (if (mr-linked-on-item? host ref url live-item)
+                  (do
+                    (swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified)
+                    (release-item-session! ctx by)
+                    (advance-cursor-and-finish! run-atom save-lock id
+                                                {:stage :done :sha sha :upstream nil :outcome :done}))
+                  (u/fail! u/exit-manual
+                           (str id " is done, but MR " ref " is not linked on the item. Run: taskdock link "
+                                id " --mr " (u/shell-quote ref) " (then agent resume " (:id run)
+                                "), or pass --skip-item " id)
+                           {::safe-reason "MR not linked on closed item"})))))
+
+          (#{:opened :linked :verified} stage)
+          (let [host (host-adapter! ws)
+                mr (:mr pub)
+                ref (:ref mr)
+                url (:url mr)]
+            (when (not= :verified stage)
+              (try
+                (mr-write/verify-mr! host (assoc mr :op :open) {:ref ref :url url})
+                (catch Exception e
+                  (u/fail! u/exit-manual
+                           (str id " is done, but verification of " ref " failed: " (ex-message e))
+                           {::safe-reason "MR verification failed"}))))
+            (if (mr-linked-on-item? host ref url live-item)
+              (do
+                (when (not= :verified stage)
+                  (swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified))
+                (release-item-session! ctx by)
+                (advance-cursor-and-finish! run-atom save-lock id
+                                            {:stage :done :sha sha :upstream nil :outcome :done}))
+              (u/fail! u/exit-manual
+                       (str id " is done, but MR " ref " is not linked on the item. Run: taskdock link "
+                            id " --mr " (u/shell-quote ref) " (then agent resume " (:id run)
+                            "), or pass --skip-item " id)
+                       {::safe-reason "MR not linked on closed item"})))
+
+          :else
+          (u/fail! u/exit-manual
+                   (str id " is done with unexpected publication stage " (name (or stage :unknown)))
+                   {::safe-reason "manual closure unexpected publication stage"}))))))
 
 (defn- execute-finish-completing!
   "Resume an item whose :completion :stage was :completing when the runner stopped.
@@ -3170,10 +3809,15 @@
   [{:keys [ws] :as ctx} run-atom save-lock id owner claimed recover? retry-ctx]
   (let [run @run-atom
         after-acq (get-in run [:items id])
-        {:keys [mode repo branch]} after-acq
+        {:keys [mode repo branch publication]} after-acq
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        claimed-digest (work-digest claimed)
+        post-link-match? (and (= :opened (:stage publication))
+                              (some? (:post-link-digest publication))
+                              (= (:post-link-digest publication) claimed-digest))
         reuse? (and (ready-verified? after-acq)
-                    (= (get-in after-acq [:execution :ready :work-digest]) (work-digest claimed)))
+                    (or (= (get-in after-acq [:execution :ready :work-digest]) claimed-digest)
+                        post-link-match?))
         _ (if reuse?
             (do
               (when (= :own-branch mode)
@@ -3185,30 +3829,37 @@
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])
         {:keys [sha]} ready
-        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
-        done-at (live-done-at ws)
-        target-state (target-completion-state done-at verified-item)]
-    (check-result! ready (check-owner! ws verified-item))
-    (publish! run-atom save-lock id)
-    (when (not= :no-repo mode)
-      (check! (= sha (head target)) "local HEAD changed while publishing"))
-    ;; Checkpoint :completing before the item transition so any crash before move,
-    ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
-    (if (= :done target-state)
-      (let [result-text (done-result-text verified-item)]
-        (swap-save! run-atom save-lock assoc-in [:items id :completion]
-                    {:stage :completing :target-state :done})
-        ;; Recheck under the item write lock in case an edit raced the push.
-        (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
-                          (partial check-result! ready))]
-          (u/warn! (:text r))))
-      (let [reason-text (blocked-reason-text done-at verified-item)]
-        (swap-save! run-atom save-lock assoc-in [:items id :completion]
-                    {:stage :completing :target-state :blocked :reason reason-text})
-        (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
-                           (partial check-result! ready))]
-          (u/warn! (:text r)))))
-    (finish-completion-cleanup! ctx run-atom save-lock id target-state)))
+        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+    (if post-link-match?
+      (check-owner! ws verified-item)
+      (check-result! ready (check-owner! ws verified-item)))
+    (publish! ctx run-atom save-lock id)
+    ;; Re-read item facts after publication so :work-digest (advanced on MR link) and
+    ;; :publication :mr :ref are reflected in completion text and the write-lock digest check.
+    (let [published-item (get-in @run-atom [:items id])
+          published-ready (get-in published-item [:execution :ready])
+          done-at (live-done-at ws)
+          target-state (target-completion-state done-at published-item)]
+      (when (not= :no-repo mode)
+        (check! (= sha (head target)) "local HEAD changed while publishing"))
+      (check-result! published-ready (check-owner! ws published-item))
+      ;; Checkpoint :completing before the item transition so any crash before move,
+      ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
+      (if (= :done target-state)
+        (let [result-text (done-result-text published-item)]
+          (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                      {:stage :completing :target-state :done})
+          ;; Recheck under the item write lock in case an edit raced the push.
+          (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
+                            (partial check-result! published-ready))]
+            (u/warn! (:text r))))
+        (let [reason-text (blocked-reason-text done-at published-item)]
+          (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                      {:stage :completing :target-state :blocked :reason reason-text})
+          (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
+                             (partial check-result! published-ready))]
+            (u/warn! (:text r)))))
+      (finish-completion-cleanup! ctx run-atom save-lock id target-state))))
 
 ;; ------------------------------------------------------------- resume options & main execution loop
 
@@ -3626,9 +4277,12 @@
                      n)
           _ (worker/validate! loaded)
           _ (doseq [it (vals (:items loaded))]
-              (check-item-grants! ws it (:no-mr loaded))
-              (when (contains? (:grants it) :open-mr)
-                (u/fail! u/exit-error "open-mr is not implemented yet")))
+              (check-item-grants! ws it (:no-mr loaded)))
+          _ (when (some (fn [it]
+                          (and (contains? (:grants it) :open-mr)
+                               (not (run-finished-stages (get-in it [:completion :stage])))))
+                        (vals (:items loaded)))
+              (parse-git-host-config! (get-in ws [:config :git-host])))
           _ (check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
           _ (check-shared-branch-push-collisions! (:shared-branches loaded))
           initial-resume-opts (parse-resume-opts! ws loaded (:opts ctx))
@@ -3740,12 +4394,16 @@
                                 (not= :run-item action)
                                 (if conflicts?
                                   (recur more ro act fip al ad prog?)
-                                  (let [ro' (if (= :skip-item action) (update ro :skip-item disj item-id) ro)
+                                  (let [ro' (case action
+                                              :skip-item (update ro :skip-item disj item-id)
+                                              :reconcile-opening (update ro :retry-item disj item-id)
+                                              ro)
                                         err (try
                                               (case action
                                                 :skip-item (execute-skip-item! ctx run-atom save-lock item-id live-item)
                                                 :reconcile-external-finish (execute-reconcile-external! ctx run-atom save-lock item-id live-item)
                                                 :reconcile-blocked-finished (execute-reconcile-blocked-finished! ctx run-atom save-lock item-id live-item)
+                                                :reconcile-opening (execute-reconcile-opening! ctx run-atom save-lock item-id live-item (:retry? d))
                                                 :finish-verified-closed (execute-finish-verified-closed! ctx run-atom save-lock item-id live-item)
                                                 :finish-completing (execute-finish-completing! ctx run-atom save-lock item-id live-item))
                                               nil
