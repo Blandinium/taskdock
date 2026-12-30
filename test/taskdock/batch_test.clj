@@ -5084,8 +5084,13 @@
       (let [num (parse-long (last (str/split uri #"/")))
             mr (some #(when (= num (if gitlab? (:iid %) (:number %))) %) (:mrs @state))]
         (if mr
-          [200 (cond-> mr
-                 (:verify-fail? @state) (assoc :title "Tampered title on host"))]
+          (let [live-mr (if (fn? (:head-sha @state))
+                          (if gitlab?
+                            (assoc mr :sha (head-sha-for (:source_branch mr)))
+                            (assoc-in mr [:head :sha] (head-sha-for (get-in mr [:head :ref]))))
+                          mr)]
+            [200 (cond-> live-mr
+                   (:verify-fail? @state) (assoc :title "Tampered title on host"))])
           [404 {}]))
 
       :else [404 {}])))
@@ -6684,3 +6689,109 @@
                                                          :history [{:outcome :failed}]}}})]
           (is (= 0 (:failed counts)))
           (is (= 1 (:waiting counts))))))))
+
+(deftest retry-reopened-own-branch-preserves-publication-history
+  (when (fs/which "git")
+    (testing "retrying an unblocked :own-branch item preserves :pushed-sha and existing MR, pushes follow-up commit, and verifies existing MR without duplicating it"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              state (atom {:mrs [] :next-num 55
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-merged}})
+                  _ (add! root "reopened mr feature" "--checkout" "backend")
+                  attempt (atom 0)]
+              (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            worker/run (fn [{:keys [repo]} _]
+                                         (let [n (swap! attempt inc)]
+                                           (spit (str (fs/path repo (str "step-" n ".txt"))) (str "v" n "\n"))
+                                           (git-in repo "add" (str "step-" n ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Follow-up commit " n))
+                                           (ready-in repo)))]
+                ;; Run 1: pushes SHA-1, opens MR #55, blocks T1 under :done-at :mr-merged (exit 2 waiting).
+                (let [r1 (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                  "--grant" "commit,push,open-mr")
+                      run1 (newest root)
+                      branch (get-in run1 [:items :T1 :branch])
+                      sha1 (git-in remote "rev-parse" (str "refs/heads/" branch))]
+                  (is (= 2 (:exit r1)) r1)
+                  (is (= "blocked" (get-in run1 [:items :T1 :completion :stage])))
+                  (is (= 1 (count (:mrs @state))))
+                  ;; Reopen T1 (unblock) and retry it in the same run so the worker adds SHA-2.
+                  (is (zero? (:exit (run-cli "--root" root "--by" "alice" "unblock" "T1"))))
+                  ;; Update fake server's stored MR head SHA dynamically from remote on GET detail
+                  ;; (verify-mr! checks the live head SHA on the host).
+                  (let [r2 (command root "resume" (:id run1) "--retry-item" "T1")
+                        run2 (newest root)
+                        sha2 (git-in remote "rev-parse" (str "refs/heads/" branch))]
+                    (is (= 2 (:exit r2)) r2)
+                    (is (= 2 @attempt))
+                    (is (not= sha1 sha2) "follow-up commit pushed to existing remote branch")
+                    (is (= 1 (count (:mrs @state))) "existing MR reused without opening a duplicate")
+                    (is (= sha2 (get-in run2 [:items :T1 :publication :pushed-sha])))
+                    (is (= "verified" (get-in run2 [:items :T1 :publication :stage])))
+                    (is (= "owner/repo/pull/55" (get-in run2 [:items :T1 :publication :mr :ref])))))))))))
+
+    (testing "in-place --branch-per-item with --base HEAD resolves HEAD upfront so T2 does not branch from T1's commits"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              orig-head (git-in backend "rev-parse" "HEAD")
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first from head" "--checkout" "backend")
+              _ (add! root "second from head" "--checkout" "backend")]
+          ;; Draft resolves --base HEAD to the concrete commit SHA upfront.
+          (let [draft-j (json/parse-string
+                         (:out (command root "run" "draft" "codex" "--branch-per-item"
+                                        "--base" "HEAD" "--items" "T1,T2" "--grant" "commit" "--json"))
+                         true)]
+            (is (= orig-head (get-in draft-j [:items :T1 :base])))
+            (is (= orig-head (get-in draft-j [:items :T2 :base]))))
+          ;; Running T1 then T2 in-place starts BOTH branches from orig-head (T2 has no T1 files/commits).
+          (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                     (spit (str (fs/path repo (str item ".txt"))) (str item "\n"))
+                                     (git-in repo "add" (str item ".txt"))
+                                     (git-in repo "commit" "-qm" (str "Work for " item))
+                                     (ready-in repo))]
+            (let [r (command root "run" "codex" "--branch-per-item" "--base" "HEAD"
+                             "--items" "T1,T2" "--grant" "commit")
+                  run (newest root)
+                  b1 (get-in run [:items :T1 :branch])
+                  b2 (get-in run [:items :T2 :branch])]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status run)))
+              (is (= orig-head (git-in backend "rev-parse" (str b1 "^"))))
+              (is (= orig-head (git-in backend "rev-parse" (str b2 "^")))
+                  "T2 must branch from original HEAD, not from T1's commit")
+              (is (= "T2.txt" (git-in backend "diff" "--name-only" (str orig-head ".." b2))))))))
+
+      (testing "check-no-own-paths-committed! rejects a taskdock file committed and deleted in a subsequent commit"
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                           :gates {:grantable [:commit]}}})
+                _ (add! root "commit then delete taskdock file" "--checkout" "backend")]
+            (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                     ;; Commit 1: accidentally commit .taskdock.edn alongside code.
+                                       (spit (str (fs/path repo "app.txt")) "change\n")
+                                       (spit (str (fs/path repo ".taskdock.edn")) "{:root \"/tmp/ws\"}\n")
+                                       (git-in repo "add" "app.txt" ".taskdock.edn")
+                                       (git-in repo "commit" "-qm" "Add app and stray .taskdock.edn")
+                                     ;; Commit 2: delete .taskdock.edn so endpoint git diff is clean.
+                                       (git-in repo "rm" "-q" ".taskdock.edn")
+                                       (git-in repo "commit" "-qm" "Remove stray .taskdock.edn")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                               "--items" "T1" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "worker committed taskdock files") r)))))))))

@@ -402,6 +402,21 @@
                  "); pass --base REF, set Base: on the item, or run git remote set-head origin -a"))
     (str/replace sym #"^refs/remotes/" "")))
 
+(defn- checkout-relative-base?
+  "True when base depends on the checkout's current HEAD (e.g. HEAD, HEAD~1, HEAD^, @, @~1,
+  @{-1}, @{u}) and would silently shift once an earlier in-place --branch-per-item switches
+  branches."
+  [base]
+  (boolean (re-matches #"^(?:HEAD|@)(?:$|[\^~@].*)" (str/trim (str base)))))
+
+(defn- pin-checkout-relative-base
+  "Resolve a checkout-relative base ref (such as HEAD, HEAD~1, @, @{u}) to its concrete commit
+  SHA offline before any branch switches happen; leave all other refs unchanged."
+  [repo base]
+  (if (checkout-relative-base? base)
+    (git repo "rev-parse" "--verify" (str (str/trim (str base)) "^{commit}"))
+    base))
+
 (defn- validate-base-offline!
   "Validate a resolved base ref offline in draft and start (never runs git fetch).
   Remote-tracking refs are valid when their tracking ref resolves locally or names a configured
@@ -464,13 +479,15 @@
           own)))
 
 (defn- check-no-own-paths-committed!
-  "Refuse commits in ancestor..sha that modified any taskdock own-path."
+  "Refuse if any commit in ancestor..sha modified any taskdock own-path (checking every
+  commit in the range so adding and later deleting a taskdock file still fails)."
   [target ancestor sha]
   (when (and ancestor sha (not= ancestor sha))
     (let [own (own-paths target)
-          touched (nul-split (run-git (:repo target) nil nil "diff" "--name-only" "-z"
-                                      "--no-renames" "--ignore-submodules=none" ancestor sha))
-          bad (vec (filter #(path-under-own? own %) touched))]
+          touched (nul-split (run-git (:repo target) nil nil "log" "--format=" "--name-only" "-z"
+                                      "--no-renames" "--ignore-submodules=none" "-m"
+                                      (str ancestor ".." sha)))
+          bad (vec (distinct (filter #(path-under-own? own %) touched)))]
       (when (seq bad)
         (warn-paths! "taskdock files committed" bad)
         (u/fail! u/exit-error "worker committed taskdock files")))))
@@ -2172,6 +2189,8 @@
             mr-opts {:target-opt target-opt :mr-draft? mr-draft?
                      :reviewers reviewers :assignees assignees}
             ;; Resolve and offline-validate base refs for :own-branch items.
+            ;; Pin checkout-relative refs (HEAD, HEAD~1, @, etc.) to their concrete commit SHA
+            ;; upfront before any in-place branch switch moves HEAD.
             own-bases (into {}
                             (keep (fn [id]
                                     (let [{:keys [mode repo]} (get resolved id)]
@@ -2180,7 +2199,7 @@
                                                     (:base (get raw-items id))
                                                     (resolve-default-base! id repo))]
                                           (validate-base-offline! id repo b)
-                                          [id b])))))
+                                          [id (pin-checkout-relative-base repo b)])))))
                             order)
             pre-items (into {}
                             (map (fn [id]
@@ -3198,9 +3217,9 @@
                                   (assoc-in [:items id :execution :before-sha] before)
                                   (assoc-in [:items id :execution :ready] nil)
                                   ;; Preserve any prior :pushed-sha and :mr so publish! accepts pushes
-                                  ;; on top of this run's own earlier push after --retry-item.
-                                  (assoc-in [:items id :publication :stage]
-                                            (if (get-in r [:items id :publication :mr :ref]) :opened :pending)))))
+                                  ;; on top of this run's own earlier push and reuses any existing MR.
+                                  (assoc-in [:items id :publication :stage] :pending)
+                                  (update-in [:items id :publication] dissoc :post-link-digest))))
         updated-item (get-in updated [:items id])
         record-session! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
         record-start! #(swap-save! run-atom save-lock
@@ -3377,12 +3396,13 @@
              (check! (= sha (remote target)) "remote HEAD verification failed"))
            (swap-save! run-atom save-lock
                        (fn [r]
-                         (-> r
-                             (assoc-in [:items id :publication :pushed-sha] sha)
-                             (assoc-in [:items id :publication :stage]
-                                       (if (get-in r [:items id :publication :mr :ref])
-                                         :opened
-                                         :pushed)))))))))))
+                         (let [has-mr? (some? (get-in r [:items id :publication :mr :ref]))]
+                           (cond-> (-> r
+                                       (assoc-in [:items id :publication :pushed-sha] sha)
+                                       (assoc-in [:items id :publication :stage]
+                                                 (if has-mr? :opened :pushed)))
+                             has-mr?
+                             (assoc-in [:items id :publication :mr :sha] sha)))))))))))
 
 (defn- publish-mr!
   "Advance runner-owned MR publication through the linear crash-safe state machine:
@@ -3978,15 +3998,15 @@
                                         (when (and (not drifted?) prev-sha) {:sha prev-sha})))
                     clear-base?
                     (-> (assoc-in [:items id :execution :base-sha] nil)
-                        (assoc-in [:items id :execution :before-sha] nil))
+                        (assoc-in [:items id :execution :before-sha] nil)
+                        (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))
 
-                    (not drifted?)
-                    (assoc-in [:items id :publication :stage]
-                              (if (get-in r [:items id :publication :mr :ref]) :opened :pending))
+                    (not clear-base?)
+                    (-> (assoc-in [:items id :publication :stage] :pending)
+                        (update-in [:items id :publication] dissoc :post-link-digest))
 
                     drifted?
-                    (-> (update-in [:items id :execution] dissoc :first-writes-log-offset)
-                        (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})))))))
+                    (update-in [:items id :execution] dissoc :first-writes-log-offset))))))
 
 (defn- try-acquire-and-claim!
   "Non-blocking, lock-decoupled acquisition and claim for one :run-item candidate:
