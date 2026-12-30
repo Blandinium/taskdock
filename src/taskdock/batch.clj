@@ -403,11 +403,11 @@
     (str/replace sym #"^refs/remotes/" "")))
 
 (defn- checkout-relative-base?
-  "True when base depends on the checkout's current HEAD (e.g. HEAD, HEAD~1, HEAD^, @, @~1,
-  @{-1}, @{u}) and would silently shift once an earlier in-place --branch-per-item switches
-  branches."
+  "True when base depends on the checkout's current HEAD (e.g. HEAD, HEAD~1, HEAD^,
+  HEAD@{u}, @, @~1, @^, @{u}, @{upstream}, @{push}, @{-1}) and would silently shift once
+  an earlier in-place --branch-per-item switches branches."
   [base]
-  (boolean (re-matches #"^(?:HEAD|@)(?:$|[\^~@].*)" (str/trim (str base)))))
+  (boolean (re-matches #"^(?:HEAD(?:$|[\^~@].*)|@(?:$|[\^~@{].*))" (str/trim (str base)))))
 
 (defn- pin-checkout-relative-base
   "Resolve a checkout-relative base ref (such as HEAD, HEAD~1, @, @{u}) to its concrete commit
@@ -2805,11 +2805,17 @@
     (cmd/session-end (assoc ctx :by by :args [] :opts {}))))
 
 (defn- item-locks-for
-  "Resolved effective locks for item-facts, falling back to live derivation for legacy runs."
-  [ws item-facts live-item]
-  (vec (distinct (if (some? (:locks item-facts))
-                   (:locks item-facts)
-                   (derive-effective-locks! ws item-facts (:resources live-item))))))
+  "Resolved effective locks for item-facts. Re-derives live from (:resources live-item)
+  whenever live-item is still live (or for legacy runs with nil :locks) so resources added
+  while earlier items run are always locked before claiming."
+  [ws run item-facts live-item]
+  (let [worktrees? (boolean (:worktrees run))]
+    (vec (distinct
+          (if (and live-item
+                   (or (nil? (:locks item-facts))
+                       (not (#{:done :dropped} (:state live-item)))))
+            (derive-effective-locks! ws (assoc item-facts :worktrees? worktrees?) (:resources live-item))
+            (:locks item-facts))))))
 
 (defn- item-exec-dir
   "Execution working directory for in-process conflict avoidance: :worktree when set,
@@ -4037,7 +4043,7 @@
             (u/fail! u/exit-conflict (str id " is " (name (:state it)))))
         waiter (get @waiters-atom id)
         owner (or existing-owner (:by waiter) (str (:agent run) "-" (random-uuid)))
-        needed (item-locks-for ws item-facts it)
+        needed (item-locks-for ws run item-facts it)
         all-locks (lock/list-locks locks-dir)
         ;; Never wait on a lock held by another item in this same run.
         other-owners (into #{} (keep (fn [[other-id other-it]]
@@ -4122,44 +4128,77 @@
                     :open nil
                     :in-progress (check! (= existing-owner (:claimed-by cur)) (str id " claimed elsewhere"))
                     (u/fail! u/exit-conflict (str id " is " (name (:state cur)))))
-                _ (when fresh-owner?
-                    (check! (session/create! owner (:agent run))
-                            (str "session id already exists: " owner))
-                    (reset! created-session? true))
-                current-run (swap-save! run-atom save-lock
-                                        (fn [r]
-                                          (cond-> (-> r
-                                                      (assoc-in [:items id :execution :by] owner)
-                                                      (append-item-attempt id {:by owner :started (u/epoch-ms) :outcome :running}))
-                                            bad-marker?
-                                            (-> (assoc-in [:items id :execution :stage] :worker-started)
-                                                (update-in [:items id :execution :ready] dissoc :work-digest)))))
-                _ (u/warn! (describe-run current-run) id owner)
-                c (assoc ctx :by owner :args [id] :opts {})
-                _ (if (= :open (:state cur))
-                    (let [res (cmd/claim c)]
-                      (when (:exit res) (u/fail! (:exit res) (:text res)))
-                      (reset! claim-succeeded? true))
-                    (session/touch! owner ws))
-                _ (files/rewrite! ws id {:states #{:in-progress} :verb "set phase working"
-                                         :write-wait-ms 5000
-                                         :check (fn [current]
-                                                  (check! (= owner (:claimed-by current))
-                                                          (str "lost claim on " id)))
-                                         :update #(item/set-field % "Phase" (files/phase-value "working" nil)
-                                                                  {:after "Claimed"})})
-                grants-str (if (seq wgrants) (str/join "," (sort (map name wgrants))) "none")]
-            (when (u/no-value? (:granted (files/get-item! ws id)))
-              (cmd/grant (assoc c :args [id grants-str] :opts {:note (str "agent run --grant " grants-str)})))
-            (let [claimed (check-owner! ws (assoc-in item-facts [:execution :by] owner))]
-              (check-ready! claimed)
-              (when (= :pending (get-in @run-atom [:items id :execution :stage]))
-                (swap-save! run-atom save-lock assoc-in [:items id :execution :stage] :acquired))
-              {:status :acquired
-               :owner owner
-               :claimed claimed
-               :locks (set needed)
-               :exec-dir (item-exec-dir item-facts)}))
+                cur-needed (item-locks-for ws run item-facts cur)]
+            (if-not (every? needed-set cur-needed)
+              ;; A resource was added to this pending item between reading it and taking locks;
+              ;; release what we just took without claiming so the scheduler re-acquires the full set.
+              (do
+                (when (seq taken)
+                  (lock/release-taken! locks-dir taken take-id))
+                {:status :retry-acquire})
+              (let [_ (when fresh-owner?
+                        (check! (session/create! owner (:agent run))
+                                (str "session id already exists: " owner))
+                        (reset! created-session? true))
+                    current-run (swap-save! run-atom save-lock
+                                            (fn [r]
+                                              (cond-> (-> r
+                                                          (assoc-in [:items id :execution :by] owner)
+                                                          (assoc-in [:items id :locks] needed)
+                                                          (append-item-attempt id {:by owner :started (u/epoch-ms) :outcome :running}))
+                                                bad-marker?
+                                                (-> (assoc-in [:items id :execution :stage] :worker-started)
+                                                    (update-in [:items id :execution :ready] dissoc :work-digest)))))
+                    _ (u/warn! (describe-run current-run) id owner)
+                    c (assoc ctx :by owner :args [id] :opts {})
+                    _ (if (= :open (:state cur))
+                        (let [res (cmd/claim c)]
+                          (when (:exit res) (u/fail! (:exit res) (:text res)))
+                          (reset! claim-succeeded? true))
+                        (session/touch! owner ws))
+                    post-claim (files/get-item! ws id)
+                    post-needed (item-locks-for ws run item-facts post-claim)]
+                (if-not (every? needed-set post-needed)
+                  ;; Narrow race: a resource was added right before cmd/claim moved the item.
+                  ;; Roll back the fresh claim, locks, session, and speculative attempt cleanly.
+                  (do
+                    (when (and (= :open (:state cur)) @claim-succeeded?)
+                      (cmd/release c))
+                    (when (seq taken)
+                      (lock/release-taken! locks-dir taken take-id))
+                    (when @created-session?
+                      (try (fsx/delete! (session/session-path owner)) (catch Exception _ nil)))
+                    (swap-save! run-atom save-lock
+                                (fn [r]
+                                  (-> r
+                                      (assoc-in [:items id :execution :by] existing-owner)
+                                      (update-in [:items id :history]
+                                                 #(if (and (seq %) (= :running (:outcome (peek %))))
+                                                    (pop %)
+                                                    %)))))
+                    {:status :retry-acquire})
+                  (do
+                    (files/rewrite! ws id {:states #{:in-progress} :verb "set phase working"
+                                           :write-wait-ms 5000
+                                           :check (fn [current]
+                                                    (check! (= owner (:claimed-by current))
+                                                            (str "lost claim on " id)))
+                                           :update #(item/set-field % "Phase" (files/phase-value "working" nil)
+                                                                    {:after "Claimed"})})
+                    (let [grants-str (if (seq wgrants) (str/join "," (sort (map name wgrants))) "none")]
+                      (when (u/no-value? (:granted (files/get-item! ws id)))
+                        (cmd/grant (assoc c :args [id grants-str] :opts {:note (str "agent run --grant " grants-str)}))))
+                    (let [claimed (check-owner! ws (-> item-facts
+                                                       (assoc-in [:execution :by] owner)
+                                                       (assoc :locks needed)))]
+                      (check-ready! claimed)
+                      (when (= :pending (get-in @run-atom [:items id :execution :stage]))
+                        (swap-save! run-atom save-lock assoc-in [:items id :execution :stage] :acquired))
+                      {:status :acquired
+                       :owner owner
+                       :claimed claimed
+                       :locks needed-set
+                       :exec-dir (item-exec-dir item-facts)}))))))
           (catch Throwable e
             (when (seq taken)
               (lock/release-taken! locks-dir taken take-id))
@@ -4795,7 +4834,8 @@
                           (drop-waiter! waiters-atom wid)
 
                           (or (>= (count active) parallel)
-                              (some init-locks (item-locks-for ws it (:live-item d)))
+                              (some init-locks (try (item-locks-for ws run it (:live-item d))
+                                                    (catch Exception _ (:locks it))))
                               (contains? init-dirs (item-exec-dir it)))
                           (dequeue-waiter! waiters-atom wid)))
                     ;; Scan :order to execute reconciliation actions and launch up to parallel workers.
@@ -4821,7 +4861,8 @@
                           (if-not eligible?
                             (recur more ro act fip al ad prog?)
                             (let [{:keys [action recover? side-effect-retry? audit-entries live-item]} d
-                                  locks (item-locks-for ws it live-item)
+                                  locks (try (item-locks-for ws run it live-item)
+                                             (catch Exception _ (:locks it)))
                                   exec-dir (item-exec-dir it)
                                   conflicts? (or (boolean (some al locks))
                                                  (and exec-dir (contains? ad exec-dir)))]
@@ -4873,6 +4914,11 @@
                                     :stopped
                                     {:resume-opts ro :active act :failed-in-pass fip
                                      :active-locks al :active-dirs ad :progressed? true :stopped? true}
+
+                                    :retry-acquire
+                                    ;; Resources changed mid-acquire; loop immediately to re-derive full lock set.
+                                    {:resume-opts ro :active act :failed-in-pass fip
+                                     :active-locks al :active-dirs ad :progressed? true :stopped? false}
 
                                     :waiting
                                     ;; External lock contention: 0 locks, 0 slots consumed — keep scanning :order!

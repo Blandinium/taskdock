@@ -6794,4 +6794,93 @@
               (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
                                "--items" "T1" "--grant" "commit")]
                 (is (= 1 (:exit r)) r)
-                (is (str/includes? (:err r) "worker committed taskdock files") r)))))))))
+                (is (str/includes? (:err r) "worker committed taskdock files") r)))))))
+
+    (testing "resource added to pending T2 while T1 runs (or racing with cmd/claim) is locked before T2 starts"
+      (tu/with-isolated-config
+        (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}
+                                         :fairness :fifo
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first pending lock test" "--checkout" "none")
+              _ (add! root "second pending lock test" "--checkout" "none")
+              ws (config/load-workspace root {} nil)
+              ;; Alice holds staging-1 before the batch starts.
+              _ (is (:ok (lock/try-take! (:locks-dir ws) ["staging-1"]
+                                         (lock/render-body {:holder "alice-1" :item "EXT"}))))
+              t2-started (atom false)
+              t2-held-locks (atom #{})
+              orig-claim cmd/claim
+              race-injected? (atom false)
+              run-fut (future
+                        (with-redefs [cmd/claim
+                                      (fn [c]
+                                        ;; On T2's first claim attempt (after lock/take! already succeeded,
+                                        ;; while T2 is still :open), simulate a concurrent edit adding staging-2
+                                        ;; right before cmd/claim to exercise post-claim rollback and :retry-acquire.
+                                        (when (and (= "T2" (first (:args c)))
+                                                   (compare-and-set! race-injected? false true))
+                                          (let [p (fs/path root "open" "T2.md")]
+                                            (spit (str p)
+                                                  (str/replace (slurp (str p))
+                                                               "- **Resources:** staging-1"
+                                                               "- **Resources:** staging-1, staging-2"))))
+                                        (orig-claim c))
+                                      worker/run
+                                      (fn [{:keys [item by]} _]
+                                        (when (= "T1" item)
+                                          ;; While T1 runs, add staging-1 to pending item T2!
+                                          (is (zero? (:exit (run-cli "--root" root "--by" "alice-1"
+                                                                     "resource" "T2" "--add" "staging-1")))))
+                                        (when (= "T2" item)
+                                          (reset! t2-started true)
+                                          (reset! t2-held-locks
+                                                  (into #{} (keep #(when (= by (:holder %)) (:name %)))
+                                                        (lock/list-locks (:locks-dir ws)))))
+                                        (str "READY [tests=passed] done " item))]
+                          (command root "run" "codex" "--no-repo" "--items" "T1,T2" "--grant" "none")))]
+          ;; Wait until T1 finishes and T2 enters the wait queue for staging-1.
+          (is (tu/wait-until 10000 #(seq (queue/entries (:locks-dir ws))))
+              "T2 must wait on Alice's staging-1 lock rather than bypassing it")
+          (is (false? @t2-started) "T2 must not start while Alice holds staging-1")
+          ;; Release Alice's lock -> T2 acquires staging-1, hits the staging-2 post-claim race,
+          ;; rolls back cleanly, re-acquires both staging-1 and staging-2, and completes!
+          (is (zero? (:exit (run-cli "--root" root "--by" "alice-1" "lock" "release" "staging-1"))))
+          (let [r (deref run-fut 15000 :timeout)]
+            (is (not= :timeout r))
+            (is (zero? (:exit r)) r)
+            (is (true? @t2-started))
+            (is (true? @race-injected?))
+            (is (= #{"staging-1" "staging-2"} @t2-held-locks)
+                "T2 must hold both staging-1 and staging-2 while its worker runs")))))
+
+    (testing "checkout-relative-base? recognizes HEAD/@ expressions including @{u} and @{-1}, and --base @{u} works across multiple items"
+      (let [rel? #'batch/checkout-relative-base?]
+        (doseq [expr ["HEAD" "HEAD~1" "HEAD^" "HEAD^2" "HEAD@{0}" "HEAD@{u}" "HEAD@{upstream}"
+                      "@" "@~1" "@^" "@{u}" "@{upstream}" "@{push}" "@{-1}" "@{0}" "@{u}~1"]]
+          (is (true? (rel? expr)) (str "expected checkout-relative: " expr)))
+        (doseq [expr ["main" "origin/main" "origin/HEAD" "HEAD-fix" "release/v1" "abc1234"]]
+          (is (false? (rel? expr)) (str "expected non-relative: " expr))))
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              orig-upstream (git-in backend "rev-parse" "@{u}")
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first from upstream" "--checkout" "backend")
+              _ (add! root "second from upstream" "--checkout" "backend")]
+          (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                     (spit (str (fs/path repo (str item ".txt"))) (str item "\n"))
+                                     (git-in repo "add" (str item ".txt"))
+                                     (git-in repo "commit" "-qm" (str "Work for " item))
+                                     (ready-in repo))]
+            (let [r (command root "run" "codex" "--branch-per-item" "--base" "@{u}"
+                             "--items" "T1,T2" "--grant" "commit")
+                  run (newest root)
+                  b1 (get-in run [:items :T1 :branch])
+                  b2 (get-in run [:items :T2 :branch])]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status run)))
+              (is (= orig-upstream (git-in backend "rev-parse" (str b1 "^"))))
+              (is (= orig-upstream (git-in backend "rev-parse" (str b2 "^"))))
+              (is (= "T2.txt" (git-in backend "diff" "--name-only" (str orig-upstream ".." b2)))))))))))
