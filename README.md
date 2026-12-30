@@ -2078,15 +2078,17 @@ taskdock agent report RUN [--json]
 
 #### `agent resume`
 
-Continue a stopped batch from its saved progress.
+Continue a stopped, waiting or failed batch from its saved progress.
 
 ```text
-taskdock agent resume RUN [--recover-worktree]
+taskdock agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
 | Flag | What it does |
 |---|---|
-| `--recover-worktree` | let a new worker inspect and finish the uncommitted changes of the interrupted item; later items still need a clean checkout |
+| `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
+| `--retry-item` | item ids or ranges to re-run after inspecting stale results or state drift; comma list; repeatable |
+| `--skip-item` | item ids or ranges to drop from this run without changing workspace state; comma list; repeatable |
 
 #### `agent stop`
 

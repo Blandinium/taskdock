@@ -448,9 +448,12 @@
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
       :desc "show each item's attempts, sessions, timing, verification and outcome" :run batch/report :spec {}}
-     {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents" :usage "agent resume RUN [--recover-worktree]"
-      :desc "continue a stopped batch from its saved progress" :run batch/resume
-      :spec {:recover-worktree (b "let a new worker inspect and finish the uncommitted changes of the interrupted item; later items still need a clean checkout")}}
+     {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
+      :usage "agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
+      :desc "continue a stopped, waiting or failed batch from its saved progress" :run batch/resume
+      :spec {:recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
+             :retry-item (many "item ids or ranges to re-run after inspecting stale results or state drift; comma list; repeatable")
+             :skip-item (many "item ids or ranges to drop from this run without changing workspace state; comma list; repeatable")}}
      {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"
       :desc "request a pause before the next item" :run batch/stop :spec {}}
      {:cmd ["agent" "spawn"] :max-args 1 :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"

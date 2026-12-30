@@ -41,6 +41,12 @@
 (defn- latest [root]
   (first (json/parse-string (:out (command root "runs" "--json")) true)))
 
+(defn- finished-count [run]
+  (get-in run [:counts :finished]))
+
+(defn- item-by [run item-id]
+  (get-in run [:items (keyword item-id) :execution :by]))
+
 (defn- report [root id]
   (let [r (command root "report" id "--json" "-q")]
     (is (zero? (:exit r)) r)
@@ -54,9 +60,12 @@
     (tu/with-isolated-config
       (let [root (setup!)
             draft #(apply command root "run" "draft" "codex" "--branch" "feature" %&)
-            r (draft "--grant" "commit,push" "--where" "Batch=test" "--no-mr" "--reasoning" "high" "--json")]
+            r (draft "--grant" "commit,push" "--where" "Batch=test" "--no-mr" "--reasoning" "high" "--json")
+            text (:out (draft "--grant" "commit,push" "--where" "Batch=test" "--no-mr" "--reasoning" "high"))]
         (is (= 0 (:exit r)) r)
-        (is (= ["T1" "T2"] (:items (json/parse-string (:out r) true))))
+        (is (= ["T1" "T2"] (:order (json/parse-string (:out r) true))))
+        (is (str/includes? text "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  END-STATE  TITLE"))
+        (is (str/includes? text "T1  shared-branch  repo  commit,push  feature  -  no  done  first"))
         (is (nil? (latest root)))
         (is (= 1 (:exit (draft "--grant" "commit" "--items" "T2,T1"))))
         (is (= 1 (:exit (draft "--grant" "commit" "--items" "T1,T3"))))
@@ -71,7 +80,7 @@
       (let [root (setup!)
             draft #(apply command root "run" "draft" "codex" "--branch" "feature" "--grant" "commit" %&)
             priority #(is (zero? (:exit (run-cli "set" "--root" root %1 "priority" %2))))
-            items #(:items (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))
+            items #(:order (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))
             expected ["T3" "T10" "T1" "T4" "T2"]
             calls (atom [])]
         (priority "T2" "high")
@@ -87,10 +96,10 @@
         (is (zero? (:exit (run-cli "depend" "--root" root "T4" "--on" "T5"))))
         (is (str/includes? (:err (draft "--where" "Batch=test")) "T4 needs T5 earlier in the batch"))
         (is (zero? (:exit (run-cli "depend" "--root" root "T4" "--off" "T5"))))
-        (is (= ["T1" "T2" "T3"] (:items (json/parse-string (:out (draft "--items" "T1-T3" "--json")) true))))
-        (with-redefs [worker/run (fn [{:keys [id items index]} _]
-                                   (swap! calls conj (nth items index))
-                                   (when (zero? index)
+        (is (= ["T1" "T2" "T3"] (:order (json/parse-string (:out (draft "--items" "T1-T3" "--json")) true))))
+        (with-redefs [worker/run (fn [{:keys [id item]} _]
+                                   (swap! calls conj item)
+                                   (when (= 1 (count @calls))
                                      (is (zero? (:exit (command root "stop" id)))))
                                    (ready))]
           (is (zero? (:exit (command root "run" "codex" "--branch" "feature" "--grant" "commit" "--where" "Batch=test"))))
@@ -121,7 +130,7 @@
               (is (str/includes? (:err r) (str "T2 is not ready: not before " date))))
             (is (zero? @calls))
             (is (nil? (latest root)))
-            (is (= ["T1"] (:items (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))))
+            (is (= ["T1"] (:order (json/parse-string (:out (draft "--where" "Batch=test" "--json")) true))))
             (is (zero? (:exit (filtered))))
             (is (= 1 @calls))
             (is (fs/exists? (fs/path root "open" "T2.md")))))))))
@@ -136,8 +145,9 @@
                                      (is (zero? (:exit (run-cli "set" "--root" root "T2" "not-before" "2099-01-01")))))
                                    (ready))]
           (let [r (command root "run" "codex" "--branch" "feature" "--grant" "commit" "--where" "Batch=test")]
+            (is (= u/exit-unavailable (:exit r)))
             (is (str/includes? (:err r) "T2 is not ready: not before 2099-01-01"))
-            (is (= [1 1] [@calls (:index (latest root))]))
+            (is (= [1 "waiting" 1] [@calls (:status (latest root)) (finished-count (latest root))]))
             (is (fs/exists? (fs/path root "open" "T2.md")))))))))
 
 (deftest copilot-preview
@@ -148,8 +158,8 @@
                           "--grant" "commit" "--items" "T1-T2" %&)
             result (draft "--json")]
         (is (zero? (:exit result)) result)
-        (is (= {:agent "copilot" :items ["T1" "T2"]}
-               (select-keys (json/parse-string (:out result) true) [:agent :items])))
+        (is (= {:agent "copilot" :order ["T1" "T2"]}
+               (select-keys (json/parse-string (:out result) true) [:agent :order])))
         (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
           (doseq [r [(draft "--reasoning" "high")
                      (start root "copilot" "--grant" "commit" "--reasoning" "high")]]
@@ -166,8 +176,8 @@
                           "--grant" "commit" "--items" "T1-T2" %&)
             result (draft "--json")]
         (is (zero? (:exit result)) result)
-        (is (= {:agent "opencode" :items ["T1" "T2"]}
-               (select-keys (json/parse-string (:out result) true) [:agent :items])))
+        (is (= {:agent "opencode" :order ["T1" "T2"]}
+               (select-keys (json/parse-string (:out result) true) [:agent :order])))
         (is (str/includes? (:err (draft "--reasoning" "high")) "--reasoning"))
         (is (str/includes? (:err (start root "opencode" "--grant" "commit" "--reasoning" "high")) "--reasoning"))
         (is (= 1 (:exit (start root "unknown" "--grant" "commit"))))
@@ -182,8 +192,8 @@
                             "--items" "T1-T2" "--json" "--reasoning" %2)
             result (draft "claude" "max")]
         (is (zero? (:exit result)) result)
-        (is (= {:agent "claude" :items ["T1" "T2"] :reasoning "max"}
-               (select-keys (json/parse-string (:out result) true) [:agent :items :reasoning])))
+        (is (= {:agent "claude" :order ["T1" "T2"] :reasoning "max"}
+               (select-keys (json/parse-string (:out result) true) [:agent :order :reasoning])))
         (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
           (doseq [r [(draft "codex" "max")
                      (draft "claude" "extreme")
@@ -201,8 +211,8 @@
                             "--items" "T1-T2" "--json" "--reasoning" %)
             result (draft "max")]
         (is (zero? (:exit result)) result)
-        (is (= {:agent "antigravity" :items ["T1" "T2"] :reasoning "max"}
-               (select-keys (json/parse-string (:out result) true) [:agent :items :reasoning])))
+        (is (= {:agent "antigravity" :order ["T1" "T2"] :reasoning "max"}
+               (select-keys (json/parse-string (:out result) true) [:agent :order :reasoning])))
         (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
           (doseq [r [(draft "extreme")
                      (start root "antigravity" "--grant" "commit" "--reasoning" "extreme")]]
@@ -238,10 +248,11 @@
                             (is (zero? (:exit (command root "stop" id)))))
                           (ready))]
             (let [r (start root agent "--grant" "commit")
-                  {:keys [status id index]} (latest root)]
+                  run (latest root)
+                  {:keys [status id]} run]
               (is (zero? (:exit r)) r)
-              (is (= agent (:agent (latest root))))
-              (is (= ["paused" 1] [status index]))
+              (is (= agent (:agent run)))
+              (is (= ["paused" 1] [status (finished-count run)]))
               (is (= ["done" "pending"] (mapv :outcome (:attempts (report root id)))))
               (is (= 1 (count @workers)))
               (git "checkout" "-qb" "wrong")
@@ -256,7 +267,7 @@
                 (is (= ["T1" "T2" "T2"] (mapv :item attempts)))
                 (is (= ["done" "failed" "done"] (mapv :outcome attempts)))
                 (is (= [0 0 1] (mapv :retry attempts)))
-                (is (= @workers (distinct (map :by attempts))))
+                (is (= @workers (distinct (keep :by attempts))))
                 (doseq [by @workers]
                   (let [owner (session/read-session by)]
                     (is (= [agent :ended] [(:agent owner) (:state owner)]))
@@ -374,8 +385,10 @@
           (is (= 1 (:exit (start root "codex" "--grant" "commit"))))
           (let [resume #(command root "resume" (:id (latest root)))]
             (is (zero? (:exit (run-cli "set" "--root" root "T1" "not-before" "2099-01-01"))))
-            (is (str/includes? (:err (resume)) "not before 2099-01-01"))
-            (is (= [1 0] [@calls (:index (latest root))]))
+            (let [r (resume)]
+              (is (= u/exit-unavailable (:exit r)))
+              (is (str/includes? (:err r) "not before 2099-01-01")))
+            (is (= [1 "waiting" 0] [@calls (:status (latest root)) (finished-count (latest root))]))
             (is (zero? (:exit (run-cli "unset" "--root" root "T1" "not-before"))))
             (is (zero? (:exit (resume))))
             (is (= 3 @calls))))))))
@@ -511,7 +524,9 @@
                                      (ready))]
             (is (str/includes? (:err (command root "run" "codex" "--branch" "feature"
                                               "--items" "T1" "--grant" "commit,push")) "git push failed"))
-            (let [{:keys [id by]} (latest root)]
+            (let [run (latest root)
+                  id (:id run)
+                  by (item-by run "T1")]
               (if (= :answer change)
                 (is (zero? (:exit (run-cli "answer" "--root" root "--by" by "T1" "--text" "Use v2"))))
                 (do
@@ -519,7 +534,13 @@
                   (when (= :edit change)
                     (is (zero? (:exit (run-cli "edit" "--root" root "T1" "--done" "Use v2")))))))
               (git "config" "--unset" "remote.origin.receivepack")
-              (let [r (command root "resume" id)]
+              ;; Plain resume stops with exit 4 on stale :ready digest mismatch.
+              (let [plain (command root "resume" id)]
+                (is (= u/exit-manual (:exit plain)) (pr-str [change plain]))
+                (is (str/includes? (:err plain) "changed since verification"))
+                (is (str/includes? (:err plain) "--retry-item T1"))
+                (is (= 1 (count @prompts)) change))
+              (let [r (command root "resume" id "--retry-item" "T1")]
                 (is (zero? (:exit r)) r)
                 (is (= 2 (count @prompts)) change)
                 (when (not= :reclaim change)
@@ -544,7 +565,12 @@
             (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit,push")]
               (is (str/includes? (:err r) "changed since verification") r)
               (is (fs/exists? (fs/path root "in-progress" "T1.md")))))
-          (let [r (command root "resume" (:id (latest root)))]
+          (let [id (:id (latest root))
+                plain (command root "resume" id)]
+            (is (= u/exit-manual (:exit plain)) plain)
+            (is (str/includes? (:err plain) "--retry-item T1"))
+            (is (= 1 @calls)))
+          (let [r (command root "resume" (:id (latest root)) "--retry-item" "T1")]
             (is (zero? (:exit r)) r)
             (is (= 2 @calls))
             (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature")))))))))
@@ -558,10 +584,12 @@
                                    (git "commit" "-qm" "change" "--allow-empty")
                                    (ready))]
           (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit,push")))))
-        (let [{:keys [id by]} (latest root)]
+        (let [run (latest root)
+              id (:id run)
+              by (item-by run "T1")]
           (is (zero? (:exit (run-cli "done" "--root" root "--by" by "T1" "--result" "closed by hand"))))
           (is (str/includes? (:err (command root "resume" id)) "git push failed"))
-          (is (= 0 (:index (latest root))))
+          (is (= 0 (finished-count (latest root))))
           (git "config" "--unset" "remote.origin.receivepack")
           (let [r (command root "resume" id)]
             (is (zero? (:exit r)) r)
@@ -578,7 +606,9 @@
                                      (git "commit" "--allow-empty" "-qm" "partial")
                                      "BLOCKED needs a decision")]
             (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
-          (let [{:keys [id by]} (latest root)
+          (let [run (latest root)
+                id (:id run)
+                by (item-by run "T1")
                 r (apply run-cli (concat finish ["--root" root "--by" by]))]
             (is (zero? (:exit r)) r)
             (with-redefs [worker/run (fn [_ prompt] (swap! prompts conj prompt) (ready))]
@@ -588,7 +618,8 @@
               (let [r (command root "resume" id)]
                 (is (zero? (:exit r)) r)
                 (is (str/includes? (:err r) "skipped"))))
-            (is (= ["done" 2] ((juxt :status :index) (latest root))))
+            (let [done-run (latest root)]
+              (is (= ["done" 2] [(:status done-run) (finished-count done-run)])))
             (is (= 1 (count @prompts)))
             (is (str/starts-with? (first @prompts) "Handle only T2"))
             (is (not (str/includes? (first @prompts) "left commits after")))))))))
@@ -604,11 +635,13 @@
                                    (git "commit" "--allow-empty" "-qm" "partial")
                                    "BLOCKED needs a decision")]
           (is (= 1 (:exit (start root "codex" "--grant" "commit,push")))))
-        (let [{:keys [id by]} (latest root)]
+        (let [run (latest root)
+              id (:id run)
+              by (item-by run "T1")]
           (is (zero? (:exit (run-cli "done" "--root" root "--by" by "T1" "--result" "closed by hand"))))
           (with-redefs [worker/run (fn [_ _] (git "commit" "--allow-empty" "-qm" "change") (ready))]
             (is (str/includes? (:err (command root "resume" id)) "Push its commits or remove them"))
-            (is (= 0 (:index (latest root))))
+            (is (= 0 (finished-count (latest root))))
             (is (empty? (git "ls-remote" "origin" "refs/heads/feature")) "never pushes unverified work")
             (git "push" "-q" "origin" "feature")
             (let [r (command root "resume" id)]
@@ -632,7 +665,7 @@
             (let [r (start root agent "--grant" "commit" "--grant" "push")]
               (is (str/includes? (:err r) "git push failed") r)
               (is (= 1 @sessions))
-              (is (= 0 (:index (latest root)))))
+              (is (= 0 (finished-count (latest root)))))
             (git "config" "--unset" "remote.origin.receivepack")
             (let [r (command root "resume" (:id (latest root)))]
               (is (zero? (:exit r)) r)
@@ -653,12 +686,13 @@
           (is (str/includes? (:err (start root "codex" "--grant" "commit,push")) "git push failed")))
         (let [id (:id (latest root))
               path (fs/path (config/state-dir) "runs" (str id ".edn"))
-              old (assoc-in (config/read-edn-file path) [:ready :summary] "[ tests=failed ] private")]
+              old (assoc-in (config/read-edn-file path) [:items "T1" :execution :ready :summary]
+                            "[ tests=failed ] private")]
           (spit (str path) (pr-str old))
           (git "config" "--unset" "remote.origin.receivepack")
           (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
             (is (str/includes? (:err (command root "resume" id)) "BLOCKED: tests failed"))
-            (is (zero? (:index (latest root))))
+            (is (zero? (finished-count (latest root))))
             (is (empty? (git "ls-remote" "origin")))))))))
 
 (deftest resume-after-push-rechecks-old-test-markers
@@ -679,7 +713,8 @@
               path (fs/path (config/state-dir) "runs" (str id ".edn"))
               calls (atom 0)]
           (is (= sha (pushed)))
-          (spit (str path) (pr-str (assoc-in (config/read-edn-file path) [:ready :summary]
+          (spit (str path) (pr-str (assoc-in (config/read-edn-file path)
+                                             [:items "T1" :execution :ready :summary]
                                              "[tests=unknown] private")))
           (with-redefs [worker/run (fn [_ _] (swap! calls inc) (ready))]
             (let [r (command root "resume" id)]
@@ -1304,13 +1339,14 @@
           (git "remote" "add" "origin" remote)
           (with-redefs [p/process (fake-opencode reply)]
             (let [r (start root "opencode" "--grant" "commit,push")
-                  {:keys [id failure status index]} (latest root)
+                  run (latest root)
+                  {:keys [id failure status]} run
                   state (slurp (str (fs/path (config/state-dir) "runs" (str id ".edn"))))
                   listing (:out (command root "runs"))
                   detail (report root id)]
-              (is (= [1 "failed" 0 1] [(:exit r) status index @calls]))
-              (is (str/includes? (:err r) (str "T1: " failure)))
-              (is (str/includes? listing (str "T1  " failure)))
+              (is (= [1 "failed" 0 1] [(:exit r) status (finished-count run) @calls]))
+              (is (str/includes? (:err r) failure))
+              (is (str/includes? listing (str "0/2  feature  0/1/1  " failure)))
               (is (str/includes? failure expected))
               (is (str/includes? failure (str "agent resume " id)))
               (is (str/includes? (-> detail :attempts first :failure) expected))
@@ -1341,7 +1377,7 @@
               (is (= 1 (:exit r)))
               (is (str/includes? (:err r) reason))
               (is (not (str/includes? (:err r) "private")))
-              (is (zero? (:index (latest root))))
+              (is (zero? (finished-count (latest root))))
               (is (empty? (git "ls-remote" "origin"))))))))))
 
 (deftest test-markers-allow-prose-about-tests
@@ -1364,10 +1400,10 @@
   (when (fs/which "git")
     (tu/with-isolated-config
       (let [root (setup!)]
-        (with-redefs [worker/run (fn [{:keys [index]} prompt]
+        (with-redefs [worker/run (fn [{:keys [item]} prompt]
                                    (is (str/includes? prompt "[tests=passed]"))
                                    (is (str/includes? prompt "[tests=not-run]"))
-                                   (if (zero? index)
+                                   (if (= "T1" item)
                                      (str (ready) ", only 2 of 8 tests passed")
                                      (str "READY " (git "rev-parse" "HEAD") " [tests=not-run] reviewed docs")))]
           (is (zero? (:exit (start root "codex" "--grant" "commit"))))
@@ -1389,7 +1425,9 @@
                                                  " [tests=passed] private")) "stop")) 0])]
         (with-redefs [p/process (fake-opencode reply)]
           (is (= 1 (:exit (start root "opencode" "--grant" "commit"))))
-          (let [{:keys [id by status]} (latest root)]
+          (let [run (latest root)
+                {:keys [id status]} run
+                by (item-by run "T1")]
             (is (= "failed" status))
             (is (str/includes? (:out (run-cli "lock" "list" "--root" root)) by))
             (is (fs/exists? (fs/path root "open" "T2.md")))
@@ -1424,7 +1462,7 @@
                                    (ready))]
           (let [r (start root "codex" "--grant" "commit")]
             (is (str/includes? (:err r) "working tree has changes") r)
-            (is (= 0 (:index (latest root))))
+            (is (= 0 (finished-count (latest root))))
             (is (fs/exists? (fs/path root "open" "T2.md")))))))))
 
 (defn- write! [file text]
@@ -1480,9 +1518,9 @@
             id (interrupt! root "commit,push" partial-work!)
             before (git "status" "--porcelain")
             prompts (atom [])]
-        (with-redefs [worker/run (fn [{:keys [items index]} prompt]
-                                   (swap! prompts conj [(items index) prompt])
-                                   (when (zero? index)
+        (with-redefs [worker/run (fn [{:keys [item]} prompt]
+                                   (swap! prompts conj [item prompt])
+                                   (when (= "T1" item)
                                      (apply git "add" partial-paths)
                                      (git "commit" "-qm" "finished"))
                                    (ready))]
@@ -1491,10 +1529,10 @@
             (let [r (command root "resume" id)]
               (is (= 1 (:exit r)))
               (is (str/includes? (:err r) "working tree has changes"))
-              (is (str/includes? (:err r) (str "agent resume " id " --recover-worktree")))))
+              (is (str/includes? (:err r) (str "agent resume " id " --recover-worktree T1")))))
           (is (empty? @prompts))
           (is (= before (git "status" "--porcelain")))
-          (let [r (command root "resume" id "--recover-worktree")]
+          (let [r (command root "resume" id "--recover-worktree" "T1")]
             (is (zero? (:exit r)) r)))
         (is (= ["T1" "T2"] (map first @prompts)))
         (let [[[_ recovery] [_ later]] @prompts]
@@ -1515,7 +1553,7 @@
             _ (tracked-files!)
             _ (bare-origin!)
             id (interrupt! root "commit,push" #(do (partial-work!) (write! "notes.txt" "mine")))
-            recover #(command root "resume" id "--recover-worktree")
+            recover #(command root "resume" id "--recover-worktree" "T1")
             before (git "status" "--porcelain")
             unpushed? #(empty? (git "ls-remote" "origin"))]
         (with-redefs [worker/run (fn [_ prompt]
@@ -1525,7 +1563,7 @@
             (is (= 1 (:exit r)))
             (is (str/includes? (:err r) "BLOCKED: unrelated change"))
             (is (str/includes? (:err r) "Move out what does not belong to T1"))
-            (is (str/includes? (:err r) (str id " --recover-worktree")))))
+            (is (str/includes? (:err r) (str id " --recover-worktree T1")))))
         (is (= before (git "status" "--porcelain")))
         (is (= "mine" (content "notes.txt")))
         ;; A worker that commits its part but leaves a change behind is not done.
@@ -1544,7 +1582,7 @@
             (is (str/includes? (:err r) "\"notes.txt\""))
             (is (not (str/includes? (str (report root id)) "notes.txt")))))
         (is (unpushed?))
-        (is (zero? (:index (latest root))))))))
+        (is (zero? (finished-count (latest root))))))))
 
 (deftest recovery-keeps-other-checks
   (when (fs/which "git")
@@ -1556,7 +1594,7 @@
             id (interrupt! root "commit,push" partial-work!)
             before (git "status" "--porcelain")
             refused (fn [message]
-                      (let [r (command root "resume" id "--recover-worktree")]
+                      (let [r (command root "resume" id "--recover-worktree" "T1")]
                         (is (= 1 (:exit r)))
                         (is (str/includes? (:err r) message) r)))]
         (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
@@ -1579,28 +1617,28 @@
             _ (tracked-files!)
             id (interrupt! root "commit" partial-work!)
             workers (atom [])
-            refused #(let [r (command root "resume" id "--recover-worktree")]
+            refused #(let [r (command root "resume" id "--recover-worktree" "T2")]
                        (is (= 1 (:exit r)))
                        (is (str/includes? (:err r) "No worker was interrupted on T2") r))]
         ;; Changes that appear between the items are nobody's interrupted work.
         (with-redefs [cmd/session-end (let [end cmd/session-end]
                                         (fn [ctx] (write! "late.txt" "mine") (end ctx)))
-                      worker/run (fn [{:keys [items index]} _]
-                                   (swap! workers conj (items index))
+                      worker/run (fn [{:keys [item]} _]
+                                   (swap! workers conj item)
                                    (apply git "add" partial-paths)
                                    (git "commit" "-qm" "finished")
                                    (ready))]
-          (let [r (command root "resume" id "--recover-worktree")]
+          (let [r (command root "resume" id "--recover-worktree" "T1")]
             (is (= 1 (:exit r)))
             (is (str/includes? (:err r) "working tree has changes"))))
-        (is (= [["T1"] 1] [@workers (:index (latest root))]))
+        (is (= [["T1"] 1] [@workers (finished-count (latest root))]))
         (with-redefs [worker/run (fn [& _] (is false "no worker may start"))]
           (refused)
           (refused))
         (is (= "mine" (content "late.txt")))
         (fs/delete (fs/path config/*cwd* "late.txt"))
-        (with-redefs [worker/run (fn [{:keys [items index]} _]
-                                   (swap! workers conj (items index))
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (swap! workers conj item)
                                    (ready))]
           (is (zero? (:exit (command root "resume" id)))))
         (is (= ["T1" "T2"] @workers))))))
@@ -1633,11 +1671,11 @@
 
 (defn- commit-work!
   "A worker that edits one code file and commits it by name."
-  [{:keys [items index]} _]
-  (let [file (str "src/" (items index) ".txt")]
+  [{:keys [item]} _]
+  (let [file (str "src/" item ".txt")]
     (write! file "work")
     (git "add" file)
-    (git "commit" "-qm" (items index))
+    (git "commit" "-qm" item)
     (ready)))
 
 (defn- both-done? [root]
@@ -1706,7 +1744,7 @@
           (clean!)
           (with-redefs [worker/run (fn [_ _] (write! file "changed") (ready))]
             (stopped (start root "codex" "--grant" "commit")))
-          (is (= 0 (:index (latest root))))
+          (is (= 0 (finished-count (latest root))))
           (let [text (:out (command root "report" (:id (latest root))))]
             (is (str/includes? text "working tree has changes"))
             (is (not (str/includes? text file)))))))))
@@ -1760,3 +1798,380 @@
               (let [r (start root "codex" "--grant" "commit")]
                 (is (zero? (:exit r)) r)))
             (is (both-done? root))))))))
+
+;; ------------------------------------------------- Phase 2a: DAG checkpoint, pure derivation & recovery
+
+(deftest derive-item-status-and-shared-branch-head-gating
+  (let [repo "/tmp/repo"
+        base-item (fn [id & [overrides]]
+                    (merge {:id id
+                            :mode :shared-branch
+                            :checkout "app"
+                            :repo repo
+                            :branch "feature"
+                            :grants #{:commit}
+                            :locks ["app"]
+                            :execution {:stage :pending :by nil :ready nil}
+                            :publication {:stage :pending :pushed-sha nil}
+                            :completion {:stage :pending :target-state nil}
+                            :history []}
+                           overrides))
+        items {"T1" (base-item "T1")
+               "T2" (base-item "T2")
+               "T3" (base-item "T3")}
+        cursor {:repo repo :branch "feature" :push? false :order ["T1" "T2" "T3"]
+                :head "aaa111" :upstream nil}
+        sbs {repo cursor}
+        now (java.time.LocalDateTime/of 2026 12 29 12 0)
+        derive (fn [m]
+                 (batch/derive-item-status
+                  (merge {:run-id "run-1"
+                          :items items
+                          :shared-branches sbs
+                          :unmet-waits []
+                          :now now
+                          :git-state {:branch "feature" :head "aaa111" :dirty? false :descends-cursor? true}
+                          :resume-opts {:recover-worktree #{} :retry-item #{} :skip-item #{}}}
+                         m)))]
+    (testing "shared-branch cursor head advances past :done, :blocked and :skipped"
+      (is (= "T1" (batch/shared-branch-head-id items cursor)))
+      (is (= "T2" (batch/shared-branch-head-id
+                   (assoc-in items ["T1" :completion :stage] :done) cursor)))
+      (is (= "T3" (batch/shared-branch-head-id
+                   (-> items
+                       (assoc-in ["T1" :completion :stage] :blocked)
+                       (assoc-in ["T2" :completion :stage] :skipped))
+                   cursor)))
+      (is (nil? (batch/shared-branch-head-id
+                 (-> items
+                     (assoc-in ["T1" :completion :stage] :done)
+                     (assoc-in ["T2" :completion :stage] :skipped)
+                     (assoc-in ["T3" :completion :stage] :done))
+                 cursor))))
+
+    (testing "shared-branch-paused? is derived from whether cursor head is :failed"
+      (is (true? (batch/shared-branch-paused? items cursor {"T1" {:status :failed} "T2" {:status :waiting}})))
+      (is (false? (batch/shared-branch-paused? items cursor {"T1" {:status :runnable} "T2" {:status :waiting}})))
+      (is (false? (batch/shared-branch-paused? items cursor {"T1" {:status :waiting} "T2" {:status :waiting}})))
+      ;; State drift on an earlier :done item keeps it as cursor head and pauses the branch.
+      (let [done-items (assoc-in items ["T1" :completion :stage] :done)
+            live-map {"T1" {:id "T1" :state :open} "T2" {:id "T2" :state :open}}]
+        (is (= "T1" (batch/shared-branch-head-id done-items cursor live-map)))
+        (is (= {:status :waiting :reason :waiting-branch}
+               (select-keys (derive {:items done-items
+                                     :item-facts (done-items "T2")
+                                     :live-item (live-map "T2")
+                                     :live-items live-map})
+                            [:status :reason])))
+        (is (true? (batch/shared-branch-paused? done-items cursor
+                                                {"T1" {:status :failed} "T2" {:status :waiting}}
+                                                live-map)))))
+
+    (testing "active item derives :running"
+      (is (= :running (:status (derive {:item-facts (items "T1")
+                                        :live-item {:id "T1" :state :in-progress}
+                                        :active? true})))))
+
+    (testing "cursor head item is :runnable; later items on the shared branch are :waiting (:waiting-branch)"
+      (is (= {:status :runnable :action :run-item}
+             (select-keys (derive {:item-facts (items "T1")
+                                   :live-item {:id "T1" :state :open}})
+                          [:status :action])))
+      (is (= {:status :waiting :reason :waiting-branch}
+             (select-keys (derive {:item-facts (items "T2")
+                                   :live-item {:id "T2" :state :open}
+                                   ;; Even when the shared checkout is dirty, T2 waits behind T1.
+                                   :git-state {:branch "feature" :head "aaa111" :dirty? true
+                                               :dirty-paths [[" M" "a.txt"]] :descends-cursor? true}})
+                          [:status :reason]))))
+
+    (testing "waiting sub-reasons: :blocked, :waiting-on-dep, :waiting-external"
+      (is (= {:status :waiting :reason :blocked}
+             (select-keys (derive {:item-facts (items "T1")
+                                   :live-item {:id "T1" :state :blocked}})
+                          [:status :reason])))
+      (is (= {:status :waiting :reason :waiting-on-dep}
+             (select-keys (derive {:item-facts (items "T1")
+                                   :live-item {:id "T1" :state :open}
+                                   :unmet-waits [{:id "T9" :state :open}]})
+                          [:status :reason])))
+      (is (= {:status :waiting :reason :waiting-external}
+             (select-keys (derive {:item-facts (items "T1")
+                                   :live-item {:id "T1" :state :open :not-before "2099-01-01"}})
+                          [:status :reason]))))
+
+    (testing "recovery obligations: dirty tree, claimed-by-other, Needs from the user, stale :ready, state drift"
+      (let [interrupted-t1 (assoc-in (items "T1") [:execution :stage] :worker-started)
+            dirty-git {:branch "feature" :head "aaa111" :dirty? true
+                       :dirty-paths [[" M" "x.clj"]] :descends-cursor? true}
+            d-fail (derive {:item-facts interrupted-t1 :live-item {:id "T1" :state :in-progress :claimed-by nil}
+                            :git-state dirty-git})
+            d-ok (derive {:item-facts interrupted-t1 :live-item {:id "T1" :state :in-progress :claimed-by nil}
+                          :git-state dirty-git :resume-opts {:recover-worktree #{"T1"} :retry-item #{} :skip-item #{}}})]
+        (is (= [:failed :dirty-worktree u/exit-error] [(:status d-fail) (:reason d-fail) (:exit d-fail)]))
+        (is (= [:runnable :run-item true] [(:status d-ok) (:action d-ok) (:recover? d-ok)])))
+
+      (let [claimed (derive {:item-facts (assoc-in (items "T1") [:execution :by] "codex-1")
+                             :live-item {:id "T1" :state :in-progress :claimed-by "other-session"}})]
+        (is (= [:failed :claimed-by-other] [(:status claimed) (:reason claimed)])))
+
+      (let [needs (derive {:item-facts (items "T1")
+                           :live-item {:id "T1" :state :open :needs "Which API?" :path "/tmp/T1.md"}})]
+        (is (= [:failed :needs-from-user] [(:status needs) (:reason needs)])))
+
+      (let [verified-t1 (assoc (items "T1") :execution {:stage :verified :by "codex-1"
+                                                        :ready {:sha "bbb222" :summary "ok" :work-digest "d1"}})
+            stale (derive {:item-facts verified-t1
+                           :live-item {:id "T1" :state :in-progress :claimed-by "codex-1"}
+                           :live-work-digest "d2"})
+            retried (derive {:item-facts verified-t1
+                             :live-item {:id "T1" :state :in-progress :claimed-by "codex-1"}
+                             :live-work-digest "d2"
+                             :resume-opts {:recover-worktree #{} :retry-item #{"T1"} :skip-item #{}}})]
+        (is (= [:failed :stale-ready u/exit-manual] [(:status stale) (:reason stale) (:exit stale)]))
+        (is (= [:runnable :retry-item] [(:status retried) (:action retried)])))
+
+      (doseq [stage [:done :skipped :blocked]]
+        (let [drifted-t1 (assoc-in (items "T1") [:completion :stage] stage)
+              d (derive {:item-facts drifted-t1 :live-item {:id "T1" :state :open}})
+              d-skip (derive {:item-facts drifted-t1 :live-item {:id "T1" :state :open}
+                              :resume-opts {:recover-worktree #{} :retry-item #{} :skip-item #{"T1"}}})
+              d-retry (derive {:item-facts drifted-t1 :live-item {:id "T1" :state :open}
+                               :resume-opts {:recover-worktree #{} :retry-item #{"T1"} :skip-item #{}}})]
+          (is (= [:failed :state-drift u/exit-manual] [(:status d) (:reason d) (:exit d)]) stage)
+          (is (= [:runnable :skip-item] [(:status d-skip) (:action d-skip)]) stage)
+          (is (= [:runnable :retry-item] [(:status d-retry) (:action d-retry)]) stage))))
+
+    (testing "derive-terminal-status covers :done, :paused, :waiting, :failed (exit 1 & exit 4)"
+      (is (= {:status :done :exit u/exit-ok}
+             (batch/derive-terminal-status ["T1" "T2"]
+                                           {"T1" {:status :finished} "T2" {:status :finished}} false)))
+      (is (= {:status :paused :exit u/exit-ok}
+             (batch/derive-terminal-status ["T1" "T2"]
+                                           {"T1" {:status :finished} "T2" {:status :runnable}} true)))
+      (is (= {:status :waiting :exit u/exit-unavailable}
+             (batch/derive-terminal-status ["T1" "T2"]
+                                           {"T1" {:status :finished} "T2" {:status :waiting}} false)))
+      (is (= {:status :failed :exit u/exit-error}
+             (batch/derive-terminal-status ["T1" "T2"]
+                                           {"T1" {:status :failed :exit u/exit-error} "T2" {:status :waiting}} true)))
+      (is (= {:status :failed :exit u/exit-manual}
+             (batch/derive-terminal-status ["T1" "T2"]
+                                           {"T1" {:status :failed :exit u/exit-manual} "T2" {:status :waiting}} false))))))
+
+(deftest externally-blocked-then-unblocked-preserves-obligations
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (tracked-files!)
+            id (interrupt! root "commit" partial-work!)
+            by (item-by (latest root) "T1")
+            ckpt-path (fs/path (config/state-dir) "runs" (str id ".edn"))]
+        ;; Externally block the interrupted dirty item.
+        (is (zero? (:exit (run-cli "block" "--root" root "--by" by "T1" "--reason" "waiting on infra"))))
+        ;; Resume sees T1 is blocked -> :waiting (exit 2), preserving :execution facts intact!
+        (let [r (command root "resume" id)]
+          (is (= u/exit-unavailable (:exit r)) r)
+          (is (= "waiting" (:status (latest root)))))
+        (let [saved (config/read-edn-file ckpt-path)]
+          (is (= :worker-started (get-in saved [:items "T1" :execution :stage])))
+          (is (= by (get-in saved [:items "T1" :execution :by]))))
+        ;; Unblock T1 -> plain resume automatically re-derives dirty-worktree obligation!
+        (is (zero? (:exit (run-cli "unblock" "--root" root "T1"))))
+        (with-redefs [worker/run (fn [& _] (is false "must not start worker without --recover-worktree"))]
+          (let [r (command root "resume" id)]
+            (is (= u/exit-error (:exit r)) r)
+            (is (str/includes? (:err r) "working tree has changes"))
+            (is (str/includes? (:err r) "--recover-worktree T1"))))
+        ;; Passing --recover-worktree T1 recovers the dirty files and completes the run.
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (when (= "T1" item)
+                                     (apply git "add" partial-paths)
+                                     (git "commit" "-qm" "recovered"))
+                                   (ready))]
+          (let [r (command root "resume" id "--recover-worktree" "T1")]
+            (is (zero? (:exit r)) r)
+            (is (= "done" (:status (latest root))))))))))
+
+(deftest state-drift-recovery
+  (when (fs/which "git")
+    (testing "reopening a completed item fails with exit 4 and clears on restore, --skip-item, or --retry-item"
+      (doseq [resolution [:restore :skip :retry]]
+        (tu/with-isolated-config
+          (git-init!)
+          (let [root (tu/make-ws {:config {:resources {:static ["repo"]}}})
+                _ (add! root "first" "--resources" "repo")
+                _ (add! root "second" "--resources" "repo")
+                calls (atom [])]
+            (with-redefs [worker/run (fn [{:keys [id item]} _]
+                                       (swap! calls conj item)
+                                       (when (= "T1" item)
+                                         (git "commit" "--allow-empty" "-qm" "t1")
+                                         (is (zero? (:exit (command root "stop" id)))))
+                                       (ready))]
+              (is (zero? (:exit (command root "run" "codex" "--branch" "feature"
+                                         "--items" "T1,T2" "--grant" "commit")))))
+            (let [id (:id (latest root))
+                  done-file (first (fs/glob (fs/path root "done") "**/T1.md"))
+                  open-file (fs/path root "open" "T1.md")]
+              (is (some? done-file))
+              ;; Simulate reopening T1 back to open/ (state drift).
+              (fs/move done-file open-file)
+              (with-redefs [worker/run (fn [& _] (is false "no worker on state drift"))]
+                (let [r (command root "resume" id)]
+                  (is (= u/exit-manual (:exit r)) (pr-str [resolution r]))
+                  (is (str/includes? (:err r) "was done in this run but is now open"))))
+              (case resolution
+                :restore
+                (do
+                  (fs/move open-file done-file)
+                  (with-redefs [worker/run (fn [{:keys [item]} _] (swap! calls conj item) (ready))]
+                    (let [r (command root "resume" id)]
+                      (is (zero? (:exit r)) r)
+                      (is (= ["T1" "T2"] @calls))
+                      (is (= "done" (:status (latest root)))))))
+
+                :skip
+                ;; Pause on T2 once to verify a subsequent plain resume does NOT re-trigger
+                ;; state drift on the explicitly skipped T1.
+                (with-redefs [worker/run (fn [{:keys [item]} _]
+                                           (swap! calls conj item)
+                                           (if (= 2 (count @calls)) "BLOCKED needs a decision" (ready)))]
+                  (let [r (command root "resume" id "--skip-item" "T1")]
+                    (is (= 1 (:exit r)) r)
+                    (is (fs/exists? open-file) "T1 stays open in workspace"))
+                  (let [r (command root "resume" id)]
+                    (is (zero? (:exit r)) r)
+                    (is (fs/exists? open-file) "T1 still open in workspace")
+                    (is (= "done" (:status (latest root))))
+                    (is (= 2 (finished-count (latest root))))))
+
+                :retry
+                (with-redefs [worker/run (fn [{:keys [item]} _] (swap! calls conj item) (ready))]
+                  (let [r (command root "resume" id "--retry-item" "T1")]
+                    (is (zero? (:exit r)) r)
+                    (is (= ["T1" "T1" "T2"] @calls))
+                    (is (= "done" (:status (latest root))))))))))))))
+
+(deftest waiting-on-external-dependency-then-resume
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom [])]
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (swap! calls conj item)
+                                   (when (= "T1" item)
+                                     (add! root "external blocker")
+                                     (is (zero? (:exit (run-cli "depend" "--root" root "T2" "--on" "T3")))))
+                                   (ready))]
+          (let [r (start root "codex" "--grant" "commit")
+                run (latest root)]
+            (is (= u/exit-unavailable (:exit r)) r)
+            (is (str/includes? (:err r) "T2 waits on T3"))
+            (is (= "waiting" (:status run)))
+            (is (= 1 (finished-count run)))
+            (is (= ["T1"] @calls))
+            ;; Plain resume while T3 is still open remains :waiting (exit 2).
+            (let [r2 (command root "resume" (:id run))]
+              (is (= u/exit-unavailable (:exit r2)) r2)
+              (is (= ["T1"] @calls)))
+            ;; Finish T3 externally, then resume completes T2.
+            (is (zero? (:exit (run-cli "claim" "--root" root "--by" "alice-1" "T3"))))
+            (is (zero? (:exit (run-cli "done" "--root" root "--by" "alice-1" "T3" "--result" "done"))))
+            (let [r3 (command root "resume" (:id run))]
+              (is (zero? (:exit r3)) r3)
+              (is (= "done" (:status (latest root))))
+              (is (= ["T1" "T2"] @calls)))))))))
+
+(deftest resume-flags-and-skip-item
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (git-init!)
+      (let [root (tu/make-ws {:config {:resources {:static ["repo"]}}})
+            _ (add! root "first" "--resources" "repo")
+            _ (add! root "second" "--resources" "repo")
+            base (git "rev-parse" "HEAD")
+            calls (atom [])]
+        (with-redefs [worker/run (fn [_ _]
+                                   (git "commit" "--allow-empty" "-qm" "unverified")
+                                   "BLOCKED needs a decision")]
+          (is (= 1 (:exit (command root "run" "codex" "--branch" "feature"
+                                   "--items" "T1,T2" "--grant" "commit")))))
+        (let [id (:id (latest root))]
+          (testing "unknown IDs and conflicting flag combinations are refused"
+            (doseq [args [["resume" id "--skip-item" "T99"]
+                          ["resume" id "--retry-item" "T99"]
+                          ["resume" id "--recover-worktree" "T99"]]]
+              (let [r (apply command root args)]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "not in run"))))
+            (let [r (command root "resume" id "--skip-item" "T1" "--retry-item" "T1")]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "cannot combine --skip-item with --retry-item")))
+            (let [r (command root "resume" id "--skip-item" "T1" "--recover-worktree" "T1")]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "cannot combine --skip-item with --recover-worktree"))))
+
+          (testing "--skip-item on :shared-branch refuses unverified commits ahead of cursor :head"
+            (let [r (command root "resume" id "--skip-item" "T1")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "unverified commits ahead of checkpoint"))))
+
+          (testing "after resetting HEAD to cursor, --skip-item releases locks without changing T1's state and runs T2"
+            (git "reset" "-q" "--hard" base)
+            (with-redefs [worker/run (fn [{:keys [item]} _] (swap! calls conj item) (ready))]
+              (let [r (command root "resume" id "--skip-item" "T1")]
+                (is (zero? (:exit r)) r)
+                (is (= ["T2"] @calls))
+                (is (= "done" (:status (latest root))))
+                (is (= 2 (finished-count (latest root))))
+                ;; T1 remains in-progress in the workspace, and its lock was released.
+                (is (fs/exists? (fs/path root "in-progress" "T1.md")))
+                (is (empty? (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)))))))))))
+
+(deftest draft-runs-report-and-exclusive-lock
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            entered (promise)
+            release (promise)]
+        ;; Verify exclusive OS .lock refuses a concurrent resume while a run is active.
+        (with-redefs [worker/run (fn [{:keys [id item]} _]
+                                   (when (= "T1" item)
+                                     (deliver entered id)
+                                     @release)
+                                   (ready))]
+          (let [fut (future (start root "codex" "--grant" "commit"))
+                id (deref entered 10000 nil)]
+            (is (some? id))
+            (try
+              (let [r (command root "resume" id)]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "run already active")))
+              (finally
+                (deliver release true)))
+            (is (zero? (:exit (deref fut 15000 nil))))))
+
+        (let [id (:id (latest root))
+              runs-text (:out (command root "runs"))
+              report-text (:out (command root "report" id))
+              ckpt-path (fs/path (config/state-dir) "runs" (str id ".edn"))]
+          ;; agent runs format: RUN-ID  STATUS  FINISHED/TOTAL  TARGET-SUMMARY  ACTIVE/WAITING/FAILED
+          (is (str/includes? runs-text (str id "  done  2/2  feature  0/0/0")))
+          ;; agent report columns without worktrees.
+          (is (str/includes? report-text
+                             "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+          ;; agent report works strictly offline even if items and git repo are gone.
+          (fs/delete-tree (fs/path root "done"))
+          (let [r (command root "report" id "--json" "-q")]
+            (is (zero? (:exit r)) r)
+            (let [data (json/parse-string (:out r) true)]
+              (is (= "done" (:status data)))
+              (is (= ["feature" "feature"] (mapv :branch (:attempts data))))))
+          ;; When any item has :worktree, report includes the WORKTREE column.
+          (let [saved (config/read-edn-file ckpt-path)]
+            (spit (str ckpt-path) (pr-str (assoc-in saved [:items "T1" :worktree] "/tmp/wt/T1")))
+            (let [wt-report (:out (command root "report" id))]
+              (is (str/includes? wt-report
+                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+              (is (str/includes? wt-report "/tmp/wt/T1")))))))))
