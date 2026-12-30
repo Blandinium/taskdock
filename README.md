@@ -2031,7 +2031,7 @@ taskdock agent docs AGENT
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2052,13 +2052,15 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item) |
 | `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
+| `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally opening MRs), or without a repository.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2079,6 +2081,8 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item) |
 | `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
+| `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent runs`
 

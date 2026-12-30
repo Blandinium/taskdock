@@ -57,6 +57,8 @@
    :branch-per-item (b "create and work on a dedicated Git branch per repo item")
    :branch-prefix (s "prefix for generated branch names (requires --branch-per-item)")
    :base (s "base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD)")
+   :worktrees (b "run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item)")
+   :worktree-dir (s "base directory for private Git worktrees (requires --worktrees; default <state-dir>/worktrees)")
    :target (s "MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch)")
    :mr-draft (b "open merge requests as draft (requires --branch-per-item)")
    :reviewer (many "MR reviewer username(s), comma list; repeatable (requires --branch-per-item)")
@@ -449,11 +451,11 @@
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
+      :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
       :desc "preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs" :run batch/draft :spec batch-spec}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
-      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally opening MRs), or without a repository" :run batch/start :spec batch-spec}
+      :usage "agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
+      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"

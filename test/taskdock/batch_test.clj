@@ -5704,3 +5704,472 @@
                     (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
                         "manual closure recovery must be strictly read-only on host")
                     (is (empty? (lock/list-locks (:locks-dir ws))))))))))))))
+
+;; ------------------------------------------------- Phase 7: Optional --branch-per-item --worktrees
+
+(deftest worktrees-flags-effective-locks-and-legacy-warning
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            _ (init-git-repo! (fs/path repos-parent "backend") "main")
+            _ (init-git-repo! (fs/path repos-parent "shared-lib") "main")
+            outside (tu/temp-dir)
+            custom-wt-dir (fs/path (tu/temp-dir) "my-worktrees")
+            plain-file (fs/path (tu/temp-dir) "not-a-dir")
+            _ (spit (str plain-file) "file")
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                   :git-repos-under [repos-parent]}}})
+            ;; T1: Checkout: backend + Resources: staging-1 -> locks ONLY staging-1
+            _ (add! root "checkout plus static" "--checkout" "backend" "--resources" "staging-1")
+            ;; T2: Checkout: backend + Resources: shared-lib, staging-1 -> locks shared-lib, staging-1
+            _ (add! root "checkout plus shared repo" "--checkout" "backend" "--resources" "shared-lib,staging-1")
+            ;; T3: Legacy item (no Checkout:, Resources: backend, staging-1) -> keeps backend locked & warns
+            _ (add! root "legacy repo in resources" "--resources" "backend,staging-1")
+            ;; T4: :no-repo item in mixed run
+            _ (add! root "no repo mixed" "--checkout" "none" "--resources" "staging-1")
+            draft (fn [& args] (apply command root "run" "draft" "codex" args))
+            start-cmd (fn [& args] (apply command root "run" "codex" args))]
+        (binding [config/*cwd* outside]
+          (testing "flag validation in draft and start"
+            (doseq [[args expected]
+                    [[["--worktrees" "--items" "T1" "--grant" "commit"]
+                      "--worktrees requires --branch-per-item"]
+                     [["--branch" "main" "--worktrees" "--items" "T1" "--grant" "commit"]
+                      "--worktrees requires --branch-per-item"]
+                     [["--no-repo" "--worktrees" "--items" "T4" "--grant" "none"]
+                      "cannot combine --no-repo"]
+                     [["--no-repo" "--worktree-dir" (str custom-wt-dir) "--items" "T4" "--grant" "none"]
+                      "cannot combine --no-repo"]
+                     [["--branch-per-item" "--base" "main" "--worktree-dir" (str custom-wt-dir)
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir requires --worktrees"]
+                     [["--branch" "main" "--worktree-dir" (str custom-wt-dir)
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir requires --worktrees"]
+                     [["--branch-per-item" "--base" "main" "--worktrees" "--worktree-dir" "bad\nline"
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir must be a single line"]
+                     [["--branch-per-item" "--base" "main" "--worktrees" "--worktree-dir" (str plain-file)
+                       "--items" "T1" "--grant" "commit"]
+                      "--worktree-dir is not a directory"]]]
+              (doseq [f [draft start-cmd]]
+                (let [r (apply f args)]
+                  (is (= 1 (:exit r)) (pr-str [args r]))
+                  (is (str/includes? (:err r) expected) (pr-str [args r]))))))
+
+          (testing "effective locks omit Checkout: while preserving Resources:, and legacy Resources: warns in draft"
+            (let [r (draft "--branch-per-item" "--base" "main" "--worktrees"
+                           "--items" "T1,T2,T3,T4"
+                           "--grant" "T1,T2,T3=commit" "--grant" "T4=none")
+                  rj (draft "--branch-per-item" "--base" "main" "--worktrees"
+                            "--items" "T1,T2,T3,T4"
+                            "--grant" "T1,T2,T3=commit" "--grant" "T4=none" "--json")
+                  j (json/parse-string (:out rj) true)]
+              (is (zero? (:exit r)) r)
+              (is (zero? (:exit rj)) rj)
+              (is (true? (:worktrees j)))
+              (is (= (str (fs/canonicalize (config/state-dir)) "/worktrees")
+                     (str/replace (:worktree-dir j) "\\" "/")))
+              ;; Draft header shows worktrees.
+              (is (str/includes? (:out r) "worktrees="))
+              ;; Effective locks match Section 4 table verbatim.
+              (is (= ["staging-1"] (get-in j [:items :T1 :locks])))
+              (is (= ["shared-lib" "staging-1"] (get-in j [:items :T2 :locks])))
+              (is (= ["backend" "staging-1"] (get-in j [:items :T3 :locks])))
+              (is (= ["staging-1"] (get-in j [:items :T4 :locks])))
+              (is (nil? (get-in j [:items :T4 :worktree])))
+              ;; Legacy warning emitted ONLY for T3, naming backend and suggesting Checkout:.
+              (is (str/includes? (:err r) "T3 uses --worktrees, but backend is in Resources"))
+              (is (str/includes? (:err r) "Checkout: backend"))
+              (is (not (str/includes? (:err r) "T1 uses --worktrees")))
+              (is (not (str/includes? (:err r) "T2 uses --worktrees")))))
+
+          (testing "custom --worktree-dir places worktrees at <worktree-dir>/<run-id>/<item-id> without collision across runs"
+            (let [seen-dirs (atom [])]
+              (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                         (swap! seen-dirs conj [item repo])
+                                         (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                         (git-in repo "add" (str item ".txt"))
+                                         (git-in repo "commit" "-qm" (str "work " item))
+                                         (ready-in repo))]
+                ;; Run 1 with T1
+                (let [r1 (command root "run" "codex" "--branch-per-item" "--base" "main"
+                                  "--worktrees" "--worktree-dir" (str custom-wt-dir)
+                                  "--items" "T1" "--grant" "commit")
+                      run1 (newest root)]
+                  (is (zero? (:exit r1)) r1)
+                  (is (= "done" (:status run1)))
+                  (is (= (str (fs/path (fs/canonicalize custom-wt-dir) (:id run1) "T1"))
+                         (second (first @seen-dirs)))))
+                ;; Run 2 with T2 sharing the exact same custom --worktree-dir
+                (let [r2 (command root "run" "codex" "--branch-per-item" "--base" "main"
+                                  "--worktrees" "--worktree-dir" (str custom-wt-dir)
+                                  "--items" "T2" "--grant" "commit")
+                      run2 (newest root)]
+                  (is (zero? (:exit r2)) r2)
+                  (is (= "done" (:status run2)))
+                  (is (= (str (fs/path (fs/canonicalize custom-wt-dir) (:id run2) "T2"))
+                         (second (second @seen-dirs))))
+                  ;; Distinct run-id folders never collided, and clean runs removed both run-id dirs.
+                  (is (not= (fs/parent (second (first @seen-dirs)))
+                            (fs/parent (second (second @seen-dirs)))))
+                  (is (not (fs/exists? (fs/path custom-wt-dir (:id run2))))))))))))))
+
+(deftest worktrees-parallel-concurrency-and-resource-serialization
+  (when (fs/which "git")
+    (testing "two private worktrees in the same repo execute truly concurrently under --parallel 2 even while main checkout is dirty on another branch"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-base")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "parallel worktree one" "--checkout" "backend")
+              _ (add! root "parallel worktree two" "--checkout" "backend")
+              ;; Put main checkout on a DIFFERENT branch with UNCOMMITTED dirty changes!
+              _ (git-in backend "checkout" "-qb" "human-wip")
+              _ (spit (str (fs/path backend "human-dirty.txt")) "untouched dirty work\n")
+              t1-in (promise)
+              t2-in (promise)
+              release (promise)
+              worker-dirs (atom {})]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo branch]} _]
+                                       (swap! worker-dirs assoc item repo)
+                                       ;; Neither worker runs in the main checkout!
+                                       (is (not= backend (str (fs/canonicalize repo))))
+                                       ;; Verify no backend lock is held!
+                                       (is (empty? (lock/list-locks (:locks-dir ws))))
+                                       (case item
+                                         "T1" (do (deliver t1-in true)
+                                                  (is (true? (deref t2-in 8000 :timeout))
+                                                      "T2 must enter concurrently with T1 in the same repo!")
+                                                  (deliver release true))
+                                         "T2" (do (deliver t2-in true)
+                                                  (is (true? (deref t1-in 8000 :timeout))
+                                                      "T1 must enter concurrently with T2 in the same repo!")
+                                                  (is (true? (deref release 8000 :timeout)))))
+                                       (spit (str (fs/path repo (str item ".txt"))) (str "from " branch "\n"))
+                                       (git-in repo "add" (str item ".txt"))
+                                       (git-in repo "commit" "-qm" (str "Implement " item))
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--parallel" "2"
+                               "--items" "T1,T2" "--grant" "commit,push")
+                    run (newest root)]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= 2 (finished-count run)))
+                (is (not= (get @worker-dirs "T1") (get @worker-dirs "T2")))
+                ;; Both branches pushed to remote!
+                (is (zero? (:exit (p/sh {:dir remote} "git" "show-ref" "--verify" "--quiet"
+                                        "refs/heads/parallel-worktree-one"))))
+                (is (zero? (:exit (p/sh {:dir remote} "git" "show-ref" "--verify" "--quiet"
+                                        "refs/heads/parallel-worktree-two"))))
+                ;; Both worktrees and their <run-id> parent folder removed cleanly!
+                (is (not (fs/exists? (get @worker-dirs "T1"))))
+                (is (not (fs/exists? (get @worker-dirs "T2"))))
+                (is (not (fs/exists? (fs/path wt-base (:id run)))))
+                ;; Main checkout completely untouched: still on human-wip with human-dirty.txt!
+                (is (= "human-wip" (git-in backend "branch" "--show-current")))
+                (is (= "untouched dirty work\n" (slurp (str (fs/path backend "human-dirty.txt")))))))))))
+
+    (testing "two worktrees sharing a declared Resources: lock still serialize under --parallel 2"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              _ (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "shared static one" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "shared static two" "--checkout" "backend" "--resources" "staging-1")
+              active (atom 0)
+              max-active (atom 0)
+              seen-locks (atom [])]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (let [cur (swap! active inc)]
+                                         (swap! max-active max cur)
+                                         (swap! seen-locks conj (mapv :name (lock/list-locks (:locks-dir ws))))
+                                         (try
+                                           (Thread/sleep 80)
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Finish " item))
+                                           (ready-in repo)
+                                           (finally
+                                             (swap! active dec)))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--parallel" "2" "--items" "T1,T2" "--grant" "commit")
+                    run (newest root)]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= 1 @max-active) "shared staging-1 lock must serialize both worktrees")
+                (is (= [["staging-1"] ["staging-1"]] @seen-locks)
+                    "only staging-1 is locked, never backend")))))))))
+
+(deftest worktrees-concurrent-with-original-checkout-lock
+  (when (fs/which "git")
+    (testing "private worktree runs without waiting while an external session holds the original checkout's repo lock"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "worktree while checkout held" "--checkout" "backend" "--resources" "staging-1")
+              ;; External interactive session holds the backend repo lock!
+              _ (is (zero? (:exit (run-cli "lock" "take" "backend" "--root" root "--by" "ext-1"))))]
+          (binding [config/*cwd* outside]
+            ;; Stub watch/waiter to nil to prove ZERO waiting occurs on backend lock!
+            (with-redefs [watch/waiter (constantly nil)
+                          worker/run (fn [{:keys [repo]} _]
+                                       (is (not= backend (str (fs/canonicalize repo))))
+                                       (spit (str (fs/path repo "wt.txt")) "isolated\n")
+                                       (git-in repo "add" "wt.txt")
+                                       (git-in repo "commit" "-qm" "work in private worktree")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--items" "T1" "--grant" "commit")
+                    run (newest root)
+                    remaining-locks (lock/list-locks (:locks-dir ws))]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= :done (:state (files/get-item! ws "T1"))))
+                ;; External session's backend lock is completely untouched!
+                (is (= [{:name "backend" :holder "ext-1"}]
+                       (mapv #(select-keys % [:name :holder]) remaining-locks)))))))))))
+
+(deftest worktrees-lifecycle-dirty-isolation-reporting-and-recovery
+  (when (fs/which "git")
+    (testing "dirty worktree is preserved, releases all held locks so same-repo sibling continues, reports WORKTREE column & JSON, and recovers cleanly via --recover-worktree"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-recover")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "dirty worktree fail" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "same repo sibling" "--checkout" "backend" "--resources" "staging-1")
+              ran (atom [])]
+          (binding [config/*cwd* outside]
+            ;; T1 leaves uncommitted wip.txt and fails; T1 releases staging-1 so T2 runs immediately in its own worktree!
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (swap! ran conj item)
+                                       (if (= "T1" item)
+                                         (do
+                                           (spit (str (fs/path repo "wip.txt")) "unfinished work\n")
+                                           "BLOCKED tests failed")
+                                         (do
+                                           (spit (str (fs/path repo "t2.txt")) "done\n")
+                                           (git-in repo "add" "t2.txt")
+                                           (git-in repo "commit" "-qm" "finish T2")
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--items" "T1,T2" "--grant" "commit")
+                    run (newest root)
+                    run-id (:id run)
+                    wt1 (get-in run [:items :T1 :worktree])
+                    wt2 (get-in run [:items :T2 :worktree])
+                    rep-text (:out (command root "report" run-id "-q"))
+                    rep-json (report root run-id)]
+                (is (= 1 (:exit r)) r)
+                (is (= "failed" (:status run)))
+                (is (= ["T1" "T2"] @ran) "sibling T2 continued immediately after dirty T1 released staging-1")
+                (is (= :in-progress (:state (files/get-item! ws "T1"))))
+                (is (= :done (:state (files/get-item! ws "T2"))))
+                (is (empty? (lock/list-locks (:locks-dir ws))) "dirty worktree released ALL held locks")
+                ;; T1's dirty worktree is preserved; T2's clean worktree was removed!
+                (is (fs/exists? wt1))
+                (is (not (fs/exists? wt2)))
+                ;; Failure stderr names T1's exact worktree path and recovery command.
+                (is (str/includes? (:err r) wt1))
+                (is (str/includes? (:err r) "--recover-worktree T1"))
+                ;; agent report shows WORKTREE column and :worktree JSON field!
+                (is (str/includes? rep-text "WORKTREE"))
+                (is (str/includes? rep-text wt1))
+                (is (true? (:worktrees rep-json)))
+                (is (= wt1 (get-in rep-json [:items :T1 :worktree])))
+                (is (= wt1 (:worktree (first (:attempts rep-json)))))
+                ;; Plain resume refuses dirty worktree and prints worktree path.
+                (let [plain (command root "resume" run-id)]
+                  (is (= 1 (:exit plain)) plain)
+                  (is (str/includes? (:err plain) wt1))
+                  (is (str/includes? (:err plain) "--recover-worktree T1")))
+                ;; Resume with --recover-worktree T1 finishes in preserved worktree and removes it cleanly!
+                (with-redefs [worker/run (fn [{:keys [item repo]} prompt]
+                                           (is (= "T1" item))
+                                           (is (= wt1 (str (fs/canonicalize repo))))
+                                           (is (str/includes? prompt "wip.txt"))
+                                           (is (= "unfinished work\n" (slurp (str (fs/path repo "wip.txt")))))
+                                           (git-in repo "add" "wip.txt")
+                                           (git-in repo "commit" "-qm" "recover T1")
+                                           (ready-in repo))]
+                  (let [res (command root "resume" run-id "--recover-worktree" "T1")
+                        final-run (newest root)]
+                    (is (zero? (:exit res)) res)
+                    (is (= "done" (:status final-run)))
+                    (is (= :done (:state (files/get-item! ws "T1"))))
+                    (is (not (fs/exists? wt1)) "clean worktree removed after recovery completion")
+                    (is (not (fs/exists? (fs/path wt-base run-id))) "empty run worktree dir removed")
+                    (is (some? backend))))))))))
+
+    (testing ":done-at :mr-merged removes clean worktree on :blocked, deleted worktree recreates on resume, and --skip-item never uses --force on dirty worktree"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _ (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-life")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :done-at :mr-merged}})
+              ws (config/load-workspace root {} nil)
+              _ (add! root "blocks awaiting merge" "--checkout" "backend")
+              _ (add! root "recreated worktree on resume" "--checkout" "backend")
+              _ (add! root "skip dirty worktree" "--checkout" "backend")
+              _ (add! root "skip clean worktree" "--checkout" "backend")]
+          (binding [config/*cwd* outside]
+            ;; 1. :blocked under :done-at :mr-merged removes clean worktree!
+            (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                       (spit (str (fs/path repo "b.txt")) "blocked\n")
+                                       (git-in repo "add" "b.txt")
+                                       (git-in repo "commit" "-qm" "ready for merge")
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--items" "T1" "--grant" "commit,push")
+                    run (newest root)
+                    wt1 (get-in run [:items :T1 :worktree])]
+                (is (= u/exit-unavailable (:exit r)) r)
+                (is (= "waiting" (:status run)))
+                (is (= :blocked (:state (files/get-item! ws "T1"))))
+                (is (not (fs/exists? wt1)) "clean worktree must be removed when item moves to :blocked")))
+
+            ;; 2. Manually deleted worktree (while local branch exists) is recreated cleanly on resume!
+            (set-done-at! root :commit)
+            (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
+              (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                                       "--worktree-dir" (str wt-base) "--items" "T2" "--grant" "commit")))))
+            (let [run2 (newest root)
+                  wt2 (get-in run2 [:items :T2 :worktree])]
+              (is (fs/exists? wt2))
+              (fs/delete-tree wt2)
+              (is (not (fs/exists? wt2)))
+              (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                         (is (fs/exists? repo))
+                                         (spit (str (fs/path repo "recreated.txt")) "back\n")
+                                         (git-in repo "add" "recreated.txt")
+                                         (git-in repo "commit" "-qm" "commit in recreated worktree")
+                                         (ready-in repo))]
+                (let [r (command root "resume" (:id run2))]
+                  (is (zero? (:exit r)) r)
+                  (is (= "done" (:status (newest root))))
+                  (is (not (fs/exists? wt2))))))
+
+            ;; 3. --skip-item leaves a dirty worktree on disk (with stderr warning) and removes a clean one!
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (when (= "T3" item)
+                                         (spit (str (fs/path repo "dirty-skip.txt")) "keep me\n"))
+                                       "BLOCKED tests failed")]
+              (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                                       "--worktree-dir" (str wt-base) "--items" "T3,T4" "--grant" "commit")))))
+            (let [run3 (newest root)
+                  wt3 (get-in run3 [:items :T3 :worktree])
+                  wt4 (get-in run3 [:items :T4 :worktree])]
+              (is (fs/exists? wt3))
+              (is (fs/exists? wt4))
+              (let [r (command root "resume" (:id run3) "--skip-item" "T3,T4")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (newest root))))
+                (is (fs/exists? wt3) "dirty worktree must NEVER be force-removed on --skip-item")
+                (is (str/includes? (:err r) wt3))
+                (is (not (fs/exists? wt4)) "clean worktree must be removed on --skip-item")))))))
+
+    (testing "mixed --branch-per-item --worktrees + :no-repo run works cleanly"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend") "main")
+              wt-base (fs/path (tu/temp-dir) "wt-mixed")
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (add! root "repo in worktree" "--checkout" "backend")
+              _ (add! root "no-repo in scratch" "--checkout" "none")
+              seen (atom {})]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo no-repo?]} _]
+                                       (swap! seen assoc item {:repo repo :no-repo? no-repo?})
+                                       (if no-repo?
+                                         "READY [tests=not-run] scratch done"
+                                         (do
+                                           (spit (str (fs/path repo "mixed.txt")) "ok\n")
+                                           (git-in repo "add" "mixed.txt")
+                                           (git-in repo "commit" "-qm" "mixed worktree commit")
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--parallel" "2"
+                               "--items" "T1,T2" "--grant" "T1=commit" "--grant" "T2=none")
+                    run (newest root)
+                    rep (report root (:id run))]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= 2 (finished-count run)))
+                (is (not= backend (str (fs/canonicalize (get-in @seen ["T1" :repo])))))
+                (is (true? (get-in @seen ["T2" :no-repo?])))
+                (is (some? (get-in rep [:items :T1 :worktree])))
+                (is (nil? (get-in rep [:items :T2 :worktree])))
+                (is (not (fs/exists? (get-in rep [:items :T1 :worktree])))))))))
+
+      (testing "relative and ~ --worktree-dir resolve to absolute paths, and --worktrees + open-mr extracts MR text from worktree and cleans up"
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                outside (tu/temp-dir)
+                state (atom {:mrs [] :next-num 20
+                             :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+            (git-in backend "checkout" "-qb" "dirty-main")
+            (spit (str (fs/path backend "local-wip.txt")) "untouched\n")
+            (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+              (let [fake-url (fake-remote-url-for :github srv)
+                    root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                               :gates {:grantable [:commit :push :open-mr]}
+                                               :git-host (host-cfg-for :github srv)
+                                               :done-at :mr-open}})
+                    _ (add! root "worktree mr feature" "--checkout" "backend")]
+                (binding [config/*cwd* outside]
+                ;; Relative --worktree-dir resolves against cwd; ~ expands to home.
+                  (let [rel-j (json/parse-string
+                               (:out (command root "run" "draft" "codex" "--branch-per-item" "--worktrees"
+                                              "--worktree-dir" "rel-wt" "--items" "T1" "--grant" "commit" "--json"))
+                               true)
+                        tilde-j (json/parse-string
+                                 (:out (command root "run" "draft" "codex" "--branch-per-item" "--worktrees"
+                                                "--worktree-dir" "~/wt-check" "--items" "T1" "--grant" "commit" "--json"))
+                                 true)]
+                    (is (= (str (fs/path (fs/canonicalize outside) "rel-wt")) (:worktree-dir rel-j)))
+                    (is (fs/absolute? (:worktree-dir tilde-j)))
+                    (is (not (str/starts-with? (:worktree-dir tilde-j) "~"))))
+                ;; End-to-end --worktrees + open-mr extracts commit message from worktree and removes clean worktree!
+                  (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                                worker/run (fn [{:keys [repo]} _]
+                                             (is (not= backend (str (fs/canonicalize repo))))
+                                             (spit (str (fs/path repo "feat.txt")) "mr work\n")
+                                             (git-in repo "add" "feat.txt")
+                                             (git-in repo "commit" "-qm" "Worktree MR subject\n\nWorktree MR body.")
+                                             (ready-in repo))]
+                    (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                                     "--worktree-dir" "rel-wt" "--items" "T1" "--grant" "commit,push,open-mr")
+                          run (newest root)
+                          wt (get-in run [:items :T1 :worktree])
+                          mr (first (:mrs @state))]
+                      (is (zero? (:exit r)) r)
+                      (is (= "done" (:status run)))
+                      (is (= "Worktree MR subject" (:title mr)))
+                      (is (= "Worktree MR body." (:body mr)))
+                      (is (not (fs/exists? wt)))
+                      (is (= "dirty-main" (git-in backend "branch" "--show-current"))))))))))))))
