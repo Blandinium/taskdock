@@ -8,8 +8,10 @@
             [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.fsx :as fsx]
             [taskdock.item :as item]
             [taskdock.session :as session]
+            [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]
             [taskdock.worker :as worker]))
@@ -2175,3 +2177,527 @@
               (is (str/includes? wt-report
                                  "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
               (is (str/includes? wt-report "/tmp/wt/T1")))))))))
+
+;; ------------------------------------------------- Phase 2b: 3-state :completing & :done-at enforcement
+
+(defn- path-in-dir? [p dir-name]
+  (boolean (some #{dir-name} (map str (fs/components p)))))
+
+(defn- set-done-at! [root done-at]
+  (let [cfile (str (fs/path root "config.edn"))]
+    (spit cfile (pr-str (assoc (config/read-edn-file cfile) :done-at done-at)))))
+
+(deftest done-at-policy-helpers-and-classify-completing
+  (testing "target-completion-state matches all 5 policies across commit, push, open-mr, and :no-repo"
+    (let [code-commit {:mode :shared-branch :grants #{:commit}}
+          code-push {:mode :shared-branch :grants #{:commit :push}}
+          code-mr {:mode :own-branch :grants #{:commit :push :open-mr}}
+          no-repo {:mode :no-repo :grants #{}}]
+      (doseq [[policy expected]
+              [[:commit [:done :done :done :done]]
+               [:push [:blocked :done :done :done]]
+               [:mr-open [:blocked :blocked :done :done]]
+               [:mr-merged [:blocked :blocked :blocked :done]]
+               [:manual [:blocked :blocked :blocked :blocked]]]]
+        (is (= expected
+               (mapv #(batch/target-completion-state policy %) [code-commit code-push code-mr no-repo]))
+            policy))))
+
+  (testing "blocked-reason-text matches Section 5 table verbatim and never leaks worker summary"
+    (let [mk (fn [mode grants]
+               {:mode mode :branch "feature" :grants grants
+                :execution {:ready {:sha "abc123" :summary "private worker prose"}}
+                :publication {:mr {:ref "org/repo!7"}}})]
+      (is (= "abc123 on feature; push manually"
+             (batch/blocked-reason-text :push (mk :shared-branch #{:commit}))))
+      (is (= "abc123 on feature; push and open MR manually"
+             (batch/blocked-reason-text :mr-open (mk :shared-branch #{:commit}))))
+      (is (= "abc123 on feature; open MR manually"
+             (batch/blocked-reason-text :mr-open (mk :shared-branch #{:commit :push}))))
+      (is (= "abc123 on feature; push, open MR and wait for merge"
+             (batch/blocked-reason-text :mr-merged (mk :shared-branch #{:commit}))))
+      (is (= "abc123 on feature; open MR and wait for merge"
+             (batch/blocked-reason-text :mr-merged (mk :shared-branch #{:commit :push}))))
+      (is (= "waiting for merge of org/repo!7 (abc123)"
+             (batch/blocked-reason-text :mr-merged (mk :own-branch #{:commit :push :open-mr}))))
+      (is (= "abc123 on feature; confirm Done when and close manually"
+             (batch/blocked-reason-text :manual (mk :shared-branch #{:commit}))))
+      (is (= "abc123 on feature; confirm Done when and close manually"
+             (batch/blocked-reason-text :manual (mk :shared-branch #{:commit :push}))))
+      (is (= "MR opened (org/repo!7, abc123); confirm Done when and close manually"
+             (batch/blocked-reason-text :manual (mk :own-branch #{:commit :push :open-mr}))))
+      (is (= "completed; confirm Done when and close manually"
+             (batch/blocked-reason-text :manual (mk :no-repo #{}))))
+      (is (not (str/includes? (batch/blocked-reason-text :manual (mk :shared-branch #{:commit})) "private")))))
+
+  (testing "done-at-warning covers all 5 policies with exact blocked and transitive dependent counts"
+    (let [mk-items (fn [grants]
+                     {"T1" {:id "T1" :mode :shared-branch :grants grants}
+                      "T2" {:id "T2" :mode :shared-branch :grants grants}
+                      "T3" {:id "T3" :mode :shared-branch :grants grants}
+                      "T4" {:id "T4" :mode :shared-branch :grants grants}
+                      "T5" {:id "T5" :mode :shared-branch :grants grants}})
+          order ["T1" "T2" "T3" "T4" "T5"]
+          live {"T1" {:id "T1" :waits []}
+                "T2" {:id "T2" :waits []}
+                "T3" {:id "T3" :waits []}
+                "T4" {:id "T4" :waits ["T1"]}
+                "T5" {:id "T5" :waits ["T4"]}}
+          no-deps (into {} (map (fn [id] [id {:id id :waits []}])) order)]
+      (is (nil? (batch/done-at-warning :commit order (mk-items #{:commit}) live)))
+      (is (nil? (batch/done-at-warning :push order (mk-items #{:commit :push}) live)))
+      (is (= "warning: done-at is push, but this run does not push.\n3 items will be blocked after committing. 2 dependent items will wait for manual completion."
+             (batch/done-at-warning :push order (mk-items #{:commit}) live)))
+      (is (= "warning: done-at is mr-open, but this run cannot open MRs.\n3 items will be blocked after committing. 2 dependent items will wait for manual completion."
+             (batch/done-at-warning :mr-open order (mk-items #{:commit}) live)))
+      (is (= "warning: done-at is mr-open, but this run cannot open MRs.\n3 items will be blocked after pushing. 2 dependent items will wait for manual completion."
+             (batch/done-at-warning :mr-open order (mk-items #{:commit :push}) live)))
+      (is (= "warning: done-at is mr-merged, but this run cannot open MRs.\n3 items will be blocked after pushing. 2 dependent items will wait for manual completion."
+             (batch/done-at-warning :mr-merged order (mk-items #{:commit :push}) live)))
+      ;; :mr-merged with open-mr and :manual: no warning without dependents, warning with dependents.
+      (let [mr-items (into {} (map (fn [id] [id {:id id :mode :own-branch :grants #{:commit :push :open-mr}}])) order)]
+        (is (nil? (batch/done-at-warning :mr-merged order mr-items no-deps)))
+        (is (str/includes? (batch/done-at-warning :mr-merged order mr-items live)
+                           "3 items will be blocked waiting for merge. 2 dependent items will wait for manual completion.")))
+      (is (nil? (batch/done-at-warning :manual order (mk-items #{:commit :push}) no-deps)))
+      (is (str/includes? (batch/done-at-warning :manual order (mk-items #{:commit :push}) live)
+                         "3 items will be blocked for manual confirmation. 2 dependent items will wait for manual completion."))))
+
+  (testing "classify-completing distinguishes all 3 states, external finish, external block, and digest drift"
+    (let [mk-facts (fn [target-state]
+                     {:id "T1"
+                      :execution {:stage :verified :by "codex-1"
+                                  :ready {:sha "aaa111" :summary "ok" :work-digest "d1"}}
+                      :completion {:stage :completing :target-state target-state}})]
+      ;; State 1
+      (is (= :state-1-ready (batch/classify-completing (mk-facts :done) {:state :in-progress :claimed-by "codex-1"} "d1")))
+      (is (= :state-1-stale (batch/classify-completing (mk-facts :done) {:state :in-progress :claimed-by "codex-1"} "d2")))
+      (is (= :manual-reconciliation (batch/classify-completing (mk-facts :done) {:state :in-progress :claimed-by "other"} "d1")))
+      ;; :done State 2 & State 3 & errors
+      (is (= :state-2-rewrite (batch/classify-completing (mk-facts :done) {:state :done :claimed-by "codex-1" :result nil :phase "working"} "d1")))
+      (is (= :manual-reconciliation (batch/classify-completing (mk-facts :done) {:state :done :claimed-by "codex-1" :result nil :phase "working"} "d2")))
+      (is (= :state-3-cleanup (batch/classify-completing (mk-facts :done) {:state :done :claimed-by "codex-1" :result "2026-12-30: ok" :phase nil} "d1")))
+      (is (= :manual-reconciliation (batch/classify-completing (mk-facts :done) {:state :blocked :claimed-by nil} "d1")))
+      ;; :blocked State 2 (even with historical Blocked by from prior unblock) & State 3 & external finish
+      (is (= :state-2-rewrite (batch/classify-completing (mk-facts :blocked) {:state :blocked :claimed-by "codex-1" :blocked-by "2026-12-28: old (unblocked 2026-12-29)"} "d1")))
+      (is (= :manual-reconciliation (batch/classify-completing (mk-facts :blocked) {:state :blocked :claimed-by "codex-1" :blocked-by "old"} "d2")))
+      (is (= :state-3-cleanup (batch/classify-completing (mk-facts :blocked) {:state :blocked :claimed-by nil :blocked-by "2026-12-30: new"} "d2")))
+      (is (= :external-after-block (batch/classify-completing (mk-facts :blocked) {:state :done :result "2026-12-30: manual"} "d2")))
+      (is (= :external-after-block (batch/classify-completing (mk-facts :blocked) {:state :dropped :result "2026-12-30: dropped"} "d2")))
+      (is (= :manual-reconciliation (batch/classify-completing (mk-facts :blocked) {:state :open} "d1"))))))
+
+(deftest completing-3-state-crash-recovery-done
+  (when (fs/which "git")
+    (testing "State 1 (before move), State 2 (after move before rewrite), and State 3 (after rewrite before cleanup) for cmd/done"
+      (doseq [boundary [:state-1 :state-2 :state-3]]
+        (tu/with-isolated-config
+          (let [root (setup!)
+                calls (atom [])
+                orig-move fsx/move!
+                orig-rewrite @#'files/rewrite-path!
+                orig-end cmd/session-end
+                worker-fn (fn [{:keys [item]} _]
+                            (swap! calls conj item)
+                            (git "commit" "--allow-empty" "-qm" item)
+                            (ready))]
+            (with-redefs [worker/run worker-fn
+                          fsx/move! (if (= :state-1 boundary)
+                                      (fn [src dst]
+                                        (if (path-in-dir? dst "done")
+                                          (u/fail! 1 "crash before move")
+                                          (orig-move src dst)))
+                                      orig-move)
+                          files/rewrite-path! (if (= :state-2 boundary)
+                                                (fn [p f]
+                                                  (if (path-in-dir? p "done")
+                                                    (u/fail! 1 "crash before rewrite")
+                                                    (orig-rewrite p f)))
+                                                orig-rewrite)
+                          cmd/session-end (if (= :state-3 boundary)
+                                            (fn [_]
+                                              (u/fail! 1 "crash before cleanup"))
+                                            orig-end)]
+              (let [r (start root "codex" "--grant" "commit")]
+                (is (= 1 (:exit r)) (pr-str [boundary r]))))
+            (let [run (latest root)
+                  id (:id run)
+                  by (item-by run "T1")
+                  ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
+                  ws (config/load-workspace root {} nil)
+                  t1-before (files/get-item! ws "T1")]
+              (is (= {:stage :completing :target-state :done} (get-in ckpt [:items "T1" :completion])) boundary)
+              (case boundary
+                :state-1
+                (do
+                  (is (= :in-progress (:state t1-before)))
+                  (is (= by (:claimed-by t1-before)))
+                  (is (seq (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))))
+
+                :state-2
+                (do
+                  (is (= :done (:state t1-before)))
+                  (is (= by (:claimed-by t1-before)))
+                  (is (nil? (:result t1-before)))
+                  (is (some? (:phase t1-before)))
+                  (is (seq (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))))
+
+                :state-3
+                (do
+                  (is (= :done (:state t1-before)))
+                  (is (some? (:result t1-before)))
+                  (is (nil? (:phase t1-before)))
+                  (is (= :live (:state (session/read-session by))))))
+              ;; Resume without injected crash: recovers T1 cleanly without re-running T1's worker, then finishes T2.
+              (with-redefs [worker/run worker-fn]
+                (let [r (command root "resume" id)]
+                  (is (zero? (:exit r)) (pr-str [boundary r]))))
+              (let [t1-after (files/get-item! ws "T1")
+                    done-run (latest root)]
+                (is (= ["T1" "T2"] @calls) (str boundary ": T1 worker must not re-run"))
+                (is (= :done (:state t1-after)) boundary)
+                (is (some? (:result t1-after)) boundary)
+                (is (nil? (:phase t1-after)) boundary)
+                (is (= :ended (:state (session/read-session by))) boundary)
+                (is (empty? (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)) boundary)
+                (is (= "done" (:status done-run)) boundary)
+                (is (= 2 (finished-count done-run)) boundary)))))))
+
+    (testing "external block during :done completion fails with exit 4 (distinct from runner block)"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              orig-move fsx/move!]
+          (with-redefs [worker/run (fn [_ _] (git "commit" "--allow-empty" "-qm" "t1") (ready))
+                        fsx/move! (fn [src dst]
+                                    (if (path-in-dir? dst "done")
+                                      (u/fail! 1 "crash before move")
+                                      (orig-move src dst)))]
+            (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+          (let [run (latest root)
+                id (:id run)
+                by (item-by run "T1")]
+            (is (zero? (:exit (run-cli "block" "--root" root "--by" by "T1" "--reason" "blocked by human"))))
+            (with-redefs [worker/run (fn [& _] (is false "no worker on manual reconciliation"))]
+              (let [r (command root "resume" id)]
+                (is (= u/exit-manual (:exit r)) r)
+                (is (str/includes? (:err r) "completing as done"))))))))
+
+    (testing "concurrent edit in State 2 for :done fails with exit 4"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              orig-rewrite @#'files/rewrite-path!]
+          (with-redefs [worker/run (fn [_ _] (git "commit" "--allow-empty" "-qm" "t1") (ready))
+                        files/rewrite-path! (fn [p f]
+                                              (if (path-in-dir? p "done")
+                                                (u/fail! 1 "crash before rewrite")
+                                                (orig-rewrite p f)))]
+            (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+          (let [id (:id (latest root))
+                done-file (first (fs/glob (fs/path root "done") "**/T1.md"))]
+            (is (some? done-file))
+            (spit (str done-file) (str (slurp (str done-file)) "\nConcurrent edit\n"))
+            (let [r (command root "resume" id)]
+              (is (= u/exit-manual (:exit r)) r)
+              (is (str/includes? (:err r) "completing as done")))))))))
+
+(deftest completing-3-state-crash-recovery-block-including-previously-unblocked
+  (when (fs/which "git")
+    (testing "State 1, State 2, and State 3 for cmd/block on a previously unblocked item"
+      (doseq [boundary [:state-1 :state-2 :state-3]]
+        (tu/with-isolated-config
+          (git-init!)
+          (let [root (tu/make-ws {:config {:resources {:static ["repo"]} :done-at :push}})
+                _ (add! root "first" "--resources" "repo")
+                _ (add! root "second" "--resources" "repo")
+                ;; Block and unblock T1 so it carries a historical `Blocked by: ... (unblocked YYYY-MM-DD)` line.
+                _ (is (zero? (:exit (run-cli "block" "--root" root "T1" "--reason" "earlier blocker"))))
+                _ (is (zero? (:exit (run-cli "unblock" "--root" root "T1"))))
+                calls (atom [])
+                t1-sha (atom nil)
+                orig-move fsx/move!
+                orig-rewrite @#'files/rewrite-path!
+                orig-end cmd/session-end
+                worker-fn (fn [{:keys [item]} _]
+                            (swap! calls conj item)
+                            (git "commit" "--allow-empty" "-qm" item)
+                            (when (= "T1" item) (reset! t1-sha (git "rev-parse" "HEAD")))
+                            (ready))]
+            (with-redefs [worker/run worker-fn
+                          fsx/move! (if (= :state-1 boundary)
+                                      (fn [src dst]
+                                        (if (path-in-dir? dst "blocked")
+                                          (u/fail! 1 "crash before move")
+                                          (orig-move src dst)))
+                                      orig-move)
+                          files/rewrite-path! (if (= :state-2 boundary)
+                                                (fn [p f]
+                                                  (if (path-in-dir? p "blocked")
+                                                    (u/fail! 1 "crash before rewrite")
+                                                    (orig-rewrite p f)))
+                                                orig-rewrite)
+                          cmd/session-end (if (= :state-3 boundary)
+                                            (fn [_] (u/fail! 1 "crash before cleanup"))
+                                            orig-end)]
+              (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1,T2" "--grant" "commit")]
+                (is (= 1 (:exit r)) (pr-str [boundary r]))))
+            (let [run (latest root)
+                  id (:id run)
+                  by (item-by run "T1")
+                  ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
+                  ws (config/load-workspace root {} nil)
+                  t1-before (files/get-item! ws "T1")]
+              (is (= :completing (get-in ckpt [:items "T1" :completion :stage])) boundary)
+              (is (= :blocked (get-in ckpt [:items "T1" :completion :target-state])) boundary)
+              (case boundary
+                :state-1
+                (do
+                  (is (= :in-progress (:state t1-before)))
+                  (is (= by (:claimed-by t1-before))))
+
+                :state-2
+                ;; Key invariant: T1 ALREADY has a non-nil historical Blocked by line!
+                (do
+                  (is (= :blocked (:state t1-before)))
+                  (is (= by (:claimed-by t1-before)))
+                  (is (str/includes? (:blocked-by t1-before) "earlier blocker (unblocked "))
+                  (is (some? (:phase t1-before)))
+                  (is (some? (:granted t1-before))))
+
+                :state-3
+                (do
+                  (is (= :blocked (:state t1-before)))
+                  (is (nil? (:claimed-by t1-before)))
+                  (is (str/includes? (:blocked-by t1-before) (str @t1-sha " on feature; push manually")))
+                  (is (= :live (:state (session/read-session by))))))
+              ;; Resume recovers T1 cleanly, advances cursor so independent T2 runs and stacks, and exits 2 (:waiting).
+              (with-redefs [worker/run worker-fn]
+                (let [r (command root "resume" id)]
+                  (is (= u/exit-unavailable (:exit r)) (pr-str [boundary r]))))
+              (let [t1-after (files/get-item! ws "T1")
+                    t2-after (files/get-item! ws "T2")
+                    waiting-run (latest root)]
+                (is (= ["T1" "T2"] @calls) (str boundary ": T1 worker must not re-run; T2 runs after cursor advance"))
+                (is (= :blocked (:state t1-after)) boundary)
+                (is (nil? (:claimed-by t1-after)) boundary)
+                (is (nil? (:phase t1-after)) boundary)
+                (is (nil? (:granted t1-after)) boundary)
+                (is (str/includes? (:blocked-by t1-after) (str @t1-sha " on feature; push manually")) boundary)
+                (is (not (str/includes? (:blocked-by t1-after) "earlier blocker")) boundary)
+                (is (= :blocked (:state t2-after)) boundary)
+                (is (= :ended (:state (session/read-session by))) boundary)
+                (is (empty? (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)) boundary)
+                (is (= "waiting" (:status waiting-run)) boundary)))))))
+
+    (testing "external :done and :dropped after runner :blocked during :completing"
+      (doseq [[ext-cmd expected-stage] [[["done" "T1" "--result" "pushed manually"] :done]
+                                        [["drop" "T1" "--result" "dropped manually"] :skipped]]]
+        (tu/with-isolated-config
+          (let [root (setup!)
+                _ (set-done-at! root :push)
+                calls (atom [])
+                worker-fn (fn [{:keys [item]} _]
+                            (swap! calls conj item)
+                            (git "commit" "--allow-empty" "-qm" item)
+                            (ready))]
+            (with-redefs [worker/run worker-fn
+                          cmd/session-end (fn [_] (u/fail! 1 "crash before cleanup"))]
+              (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+            (let [run (latest root)
+                  id (:id run)
+                  by (item-by run "T1")]
+              (is (zero? (:exit (apply run-cli (concat ext-cmd ["--root" root])))))
+              (set-done-at! root :commit)
+              (with-redefs [worker/run worker-fn]
+                (let [r (command root "resume" id)]
+                  (is (zero? (:exit r)) (pr-str [ext-cmd r]))))
+              (let [ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))]
+                (is (= expected-stage (get-in ckpt [:items "T1" :completion :stage])) ext-cmd)
+                (is (= :ended (:state (session/read-session by))) ext-cmd)
+                (is (= ["T1" "T2"] @calls) ext-cmd)
+                (is (= "done" (:status (latest root))) ext-cmd)))))))
+
+    (testing "concurrent edit in State 2 for :blocked fails with exit 4"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (set-done-at! root :push)
+              orig-rewrite @#'files/rewrite-path!]
+          (with-redefs [worker/run (fn [_ _] (git "commit" "--allow-empty" "-qm" "t1") (ready))
+                        files/rewrite-path! (fn [p f]
+                                              (if (path-in-dir? p "blocked")
+                                                (u/fail! 1 "crash before rewrite")
+                                                (orig-rewrite p f)))]
+            (is (= 1 (:exit (start root "codex" "--grant" "commit")))))
+          (let [id (:id (latest root))
+                blocked-file (fs/path root "blocked" "T1.md")]
+            (is (fs/exists? blocked-file))
+            (spit (str blocked-file) (str (slurp (str blocked-file)) "\nConcurrent edit\n"))
+            (let [r (command root "resume" id)]
+              (is (= u/exit-manual (:exit r)) r)
+              (is (str/includes? (:err r) "completing as blocked")))))))
+
+    (testing "concurrent edit in State 1 for :blocked fails with exit 4 (:stale-ready) and resolves with --retry-item"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (set-done-at! root :push)
+              orig-move fsx/move!
+              calls (atom 0)]
+          (with-redefs [worker/run (fn [_ _] (swap! calls inc) (git "commit" "--allow-empty" "-qm" "work") (ready))
+                        fsx/move! (fn [src dst]
+                                    (if (path-in-dir? dst "blocked")
+                                      (u/fail! 1 "crash before move")
+                                      (orig-move src dst)))]
+            (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
+          (let [run (latest root)
+                id (:id run)
+                by (item-by run "T1")]
+            (is (zero? (:exit (run-cli "answer" "--root" root "--by" by "T1" "--text" "extra detail"))))
+            (let [plain (command root "resume" id)]
+              (is (= u/exit-manual (:exit plain)) plain)
+              (is (str/includes? (:err plain) "--retry-item T1"))
+              (is (= 1 @calls)))
+            (with-redefs [worker/run (fn [_ _] (swap! calls inc) (ready))]
+              (let [retried (command root "resume" id "--retry-item" "T1")]
+                (is (= u/exit-unavailable (:exit retried)) retried)
+                (is (= 2 @calls))
+                (is (fs/exists? (fs/path root "blocked" "T1.md")))))))))))
+
+(deftest done-at-policies-end-to-end
+  (when (fs/which "git")
+    (testing "draft END-STATE and mismatch warnings across all 5 policies with commit and commit,push"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (add! root "third" "--resources" "repo")
+              draft (fn [done-at grants]
+                      (set-done-at! root done-at)
+                      (command root "run" "draft" "codex" "--branch" "feature"
+                               "--items" "T1,T3,T2" "--grant" grants))]
+          ;; :commit -> done, no warning
+          (let [r (draft :commit "commit")]
+            (is (zero? (:exit r)) r)
+            (is (str/blank? (:err r)))
+            (is (str/includes? (:out r) "no  done  first")))
+          ;; :push + commit -> blocked + warning naming 2 blocked items and 1 dependent item
+          (let [r (draft :push "commit")]
+            (is (zero? (:exit r)) r)
+            (is (str/includes? (:out r) "no  blocked  first"))
+            (is (str/includes? (:err r) "done-at is push, but this run does not push"))
+            (is (str/includes? (:err r) "2 items will be blocked after committing. 1 dependent item will wait for manual completion.")))
+          ;; :push + commit,push -> done, no warning
+          (let [r (draft :push "commit,push")]
+            (is (zero? (:exit r)) r)
+            (is (str/blank? (:err r)))
+            (is (str/includes? (:out r) "no  done  first")))
+          ;; :mr-open + commit,push -> blocked + warning
+          (let [r (draft :mr-open "commit,push")]
+            (is (zero? (:exit r)) r)
+            (is (str/includes? (:out r) "no  blocked  first"))
+            (is (str/includes? (:err r) "done-at is mr-open, but this run cannot open MRs"))
+            (is (str/includes? (:err r) "2 items will be blocked after pushing. 1 dependent item will wait for manual completion.")))
+          ;; :mr-merged + commit,push -> blocked + warning
+          (let [r (draft :mr-merged "commit,push")]
+            (is (zero? (:exit r)) r)
+            (is (str/includes? (:out r) "no  blocked  first"))
+            (is (str/includes? (:err r) "done-at is mr-merged, but this run cannot open MRs")))
+          ;; :manual + commit,push -> blocked + warning because T2 waits on T1
+          (let [r (draft :manual "commit,push")]
+            (is (zero? (:exit r)) r)
+            (is (str/includes? (:out r) "no  blocked  first"))
+            (is (str/includes? (:err r) "done-at is manual"))
+            (is (str/includes? (:err r) "1 dependent item will wait for manual completion."))))))
+
+    (testing "lower :done-at (:commit) with commit,push still pushes and verifies before closing done"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              remote (bare-origin!)]
+          (set-done-at! root :commit)
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (git "commit" "--allow-empty" "-qm" item)
+                                     (ready))]
+            (let [r (start root "codex" "--grant" "commit,push")]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status (latest root))))
+              (is (= (git "rev-parse" "HEAD")
+                     (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))
+
+    (testing "higher :done-at blocks with exact reason, pushes when granted, advances shared-branch cursor for independent item, holds dependent waiting, then resumes after manual close"
+      (doseq [[policy grants push? expected-fragment]
+              [[:push "commit" false "; push manually"]
+               [:mr-open "commit" false "; push and open MR manually"]
+               [:mr-open "commit,push" true "; open MR manually"]
+               [:mr-merged "commit,push" true "; open MR and wait for merge"]
+               [:manual "commit,push" true "; confirm Done when and close manually"]]]
+        (tu/with-isolated-config
+          (git-init!)
+          (let [root (tu/make-ws {:config {:resources {:static ["repo"]} :done-at policy}})
+                _ (add! root "first" "--resources" "repo")
+                _ (add! root "second" "--resources" "repo" "--waits-on" "T1")
+                _ (add! root "third" "--resources" "repo")
+                remote (when push? (bare-origin!))
+                calls (atom [])
+                shas (atom {})]
+            (with-redefs [worker/run (fn [{:keys [item]} _]
+                                       (swap! calls conj item)
+                                       (git "commit" "--allow-empty" "-qm" item)
+                                       (let [s (git "rev-parse" "HEAD")]
+                                         (swap! shas assoc item s)
+                                         (str "READY " s " verified")))]
+              ;; Order: T1 (independent), T3 (independent), T2 (waits on T1).
+              (let [r (command root "run" "codex" "--branch" "feature"
+                               "--items" "T1,T3,T2" "--grant" grants)
+                    run (latest root)
+                    id (:id run)
+                    ws (config/load-workspace root {} nil)]
+                (is (= u/exit-unavailable (:exit r)) (pr-str [policy grants r]))
+                ;; T1 and independent T3 both ran and stacked; dependent T2 waited.
+                (is (= ["T1" "T3"] @calls) (pr-str [policy grants]))
+                (is (= "waiting" (:status run)) (pr-str [policy grants]))
+                (is (= 0 (finished-count run)) (pr-str [policy grants]))
+                (is (= 3 (get-in run [:counts :waiting])) (pr-str [policy grants]))
+                (is (str/includes? (:out (command root "runs")) (str id "  waiting  0/3  feature  0/3/0")))
+                ;; Locks released and both T1 and T3 are in blocked/ with expected reason text.
+                (is (empty? (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)))
+                (doseq [item-id ["T1" "T3"]]
+                  (let [it (files/get-item! ws item-id)]
+                    (is (= :blocked (:state it)) (pr-str [policy item-id]))
+                    (is (nil? (:claimed-by it)) (pr-str [policy item-id]))
+                    (is (str/includes? (:blocked-by it) (str (@shas item-id) " on feature" expected-fragment)) (pr-str [policy item-id]))))
+                (is (= :open (:state (files/get-item! ws "T2"))))
+                ;; If push was granted, commits were pushed and verified before blocking.
+                (when push?
+                  (is (= (@shas "T3") (git "--git-dir" remote "rev-parse" "refs/heads/feature")) (pr-str [policy grants])))
+                ;; Report shows :blocked outcomes for T1 and T3, :pending for T2.
+                (let [rep (report root id)]
+                  (is (= ["blocked" "blocked" "pending"] (mapv :outcome (:attempts rep))) (pr-str [policy grants])))
+                ;; Manually close T1 and T3, switch :done-at to :commit -> live config takes effect on resume!
+                (is (zero? (:exit (run-cli "done" "--root" root "T1" "--result" "manually closed"))))
+                (is (zero? (:exit (run-cli "done" "--root" root "T3" "--result" "manually closed"))))
+                (set-done-at! root :commit)
+                (let [r2 (command root "resume" id)
+                      final-run (latest root)
+                      ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))]
+                  (is (zero? (:exit r2)) (pr-str [policy grants r2]))
+                  (is (= ["T1" "T3" "T2"] @calls) (pr-str [policy grants]))
+                  (is (= "done" (:status final-run)) (pr-str [policy grants]))
+                  (is (= 3 (finished-count final-run)) (pr-str [policy grants]))
+                  (is (= :done (get-in ckpt [:items "T1" :completion :stage])))
+                  (is (= :done (get-in ckpt [:items "T3" :completion :stage])))
+                  (is (= :done (get-in ckpt [:items "T2" :completion :stage])))
+                  (is (= :done (:state (files/get-item! ws "T2")))))))))))
+
+    (testing "state drift when a runner-blocked item is externally unblocked back to open"
+      (tu/with-isolated-config
+        (let [root (setup!)]
+          (set-done-at! root :push)
+          (with-redefs [worker/run (fn [_ _] (git "commit" "--allow-empty" "-qm" "t1") (ready))]
+            (is (= u/exit-unavailable (:exit (start root "codex" "--grant" "commit")))))
+          (let [id (:id (latest root))]
+            (is (zero? (:exit (run-cli "unblock" "--root" root "T1"))))
+            (with-redefs [worker/run (fn [& _] (is false "must not run worker on state drift"))]
+              (let [r (command root "resume" id)]
+                (is (= u/exit-manual (:exit r)) r)
+                (is (str/includes? (:err r) "T1 was blocked in this run but is now open"))))
+            ;; Changing :done-at to :commit and retrying T1 completes the whole run cleanly.
+            (set-done-at! root :commit)
+            (with-redefs [worker/run (fn [_ _] (ready))]
+              (let [r (command root "resume" id "--retry-item" "T1")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))))))))))

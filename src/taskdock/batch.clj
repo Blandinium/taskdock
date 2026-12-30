@@ -265,6 +265,230 @@
   ([reason exit obligation]
    {:status :failed :reason reason :action nil :exit exit :obligations [obligation]}))
 
+;; ------------------------------------------------------------- :done-at policy & completion classification
+
+(def ^:private done-at-rank
+  "Completion thresholds for code items in ascending order. :no-repo items complete under
+  all code thresholds and block only under :manual."
+  {:commit 1 :push 2 :mr-open 3 :mr-merged 4 :manual 5})
+
+(defn- live-done-at
+  "Read live :done-at from the workspace config (default :commit). Never frozen in checkpoints."
+  [ws]
+  (or (get-in ws [:config :done-at]) :commit))
+
+(defn- achieved-level
+  "The highest code publication level an item's resolved grants reach (:commit, :push or
+  :mr-open), or nil for :no-repo items."
+  [{:keys [mode grants]}]
+  (when (not= :no-repo mode)
+    (cond
+      (contains? grants :open-mr) :mr-open
+      (contains? grants :push) :push
+      :else :commit)))
+
+(defn target-completion-state
+  "Determine whether an item completes as :done or :blocked under the live :done-at policy.
+  Requested publish stages always run first; this governs only the final item state."
+  [done-at {:keys [mode] :as item-facts}]
+  (let [policy (or done-at :commit)]
+    (if (= :no-repo mode)
+      (if (= :manual policy) :blocked :done)
+      (let [achieved (achieved-level item-facts)]
+        (if (>= (get done-at-rank achieved 0) (get done-at-rank policy 99))
+          :done
+          :blocked)))))
+
+(defn done-result-text
+  "Build the one-line Result text for a verified item closing as :done."
+  [item-facts]
+  (let [mode (:mode item-facts)
+        {:keys [sha summary]} (get-in item-facts [:execution :ready])
+        mr-ref (get-in item-facts [:publication :mr :ref])]
+    (cond
+      (= :no-repo mode) summary
+      mr-ref (str sha " " mr-ref " " summary)
+      :else (str sha " " summary))))
+
+(defn blocked-reason-text
+  "Build the standardized, non-sensitive Blocked by reason text for an item that stops below
+  the live :done-at threshold."
+  [done-at item-facts]
+  (let [policy (or done-at :commit)
+        mode (:mode item-facts)
+        branch (:branch item-facts)
+        sha (get-in item-facts [:execution :ready :sha])
+        mr-ref (get-in item-facts [:publication :mr :ref])
+        achieved (achieved-level item-facts)]
+    (if (= :no-repo mode)
+      "completed; confirm Done when and close manually"
+      (case policy
+        :push
+        (str sha " on " branch "; push manually")
+
+        :mr-open
+        (case achieved
+          :commit (str sha " on " branch "; push and open MR manually")
+          (str sha " on " branch "; open MR manually"))
+
+        :mr-merged
+        (case achieved
+          :commit (str sha " on " branch "; push, open MR and wait for merge")
+          :push (str sha " on " branch "; open MR and wait for merge")
+          (str "waiting for merge of " mr-ref " (" sha ")"))
+
+        :manual
+        (case achieved
+          :mr-open (str "MR opened (" mr-ref ", " sha "); confirm Done when and close manually")
+          (str sha " on " branch "; confirm Done when and close manually"))
+
+        (str sha " on " branch "; complete manually")))))
+
+(defn- plural [n word]
+  (str n " " word (when (not= 1 n) "s")))
+
+(defn done-at-impact
+  "Compute {:predicted-blocked :blocked-now :waiting-deps} for a planned run under done-at.
+  :waiting-deps holds items in order that directly or transitively wait on a predicted-blocked
+  item; :blocked-now holds predicted-blocked items that will actually execute and block first."
+  [done-at order items live-items]
+  (let [order-set (set order)
+        predicted-blocked (into #{} (filter #(= :blocked (target-completion-state done-at (get items %)))) order)
+        ;; order is topologically valid (prerequisites precede dependents), so one forward pass
+        ;; finds every direct and transitive dependent of a predicted-blocked item.
+        [_ waiting-deps]
+        (reduce (fn [[tainted waiting] id]
+                  (let [waits (filter order-set (:waits (live-items id)))
+                        waits-on-blocked? (boolean (some tainted waits))
+                        self-blocked? (contains? predicted-blocked id)]
+                    [(if (or waits-on-blocked? self-blocked?) (conj tainted id) tainted)
+                     (if waits-on-blocked? (conj waiting id) waiting)]))
+                [#{} #{}]
+                order)]
+    {:predicted-blocked predicted-blocked
+     :waiting-deps waiting-deps
+     :blocked-now (set/difference predicted-blocked waiting-deps)}))
+
+(defn done-at-warning
+  "Return the stderr mismatch warning when live :done-at conflicts with the planned grants
+  or leaves downstream dependents waiting, or nil when no warning is needed."
+  [done-at order items live-items]
+  (let [policy (or done-at :commit)
+        {:keys [blocked-now waiting-deps]} (done-at-impact policy order items live-items)
+        n-blocked (count blocked-now)
+        n-waiting (count waiting-deps)
+        dep-sentence (when (pos? n-waiting)
+                       (str " " (plural n-waiting "dependent item")
+                            " will wait for manual completion."))
+        blocked-items (map items blocked-now)
+        all-push? (and (seq blocked-items) (every? #(contains? (:grants %) :push) blocked-items))
+        none-push? (every? #(not (contains? (:grants %) :push)) blocked-items)
+        after-stage (cond
+                      all-push? "pushing"
+                      none-push? "committing"
+                      :else "committing/pushing")]
+    (when (pos? n-blocked)
+      (case policy
+        :commit nil
+
+        :push
+        (str "warning: done-at is push, but this run does not push.\n"
+             (plural n-blocked "item") " will be blocked after committing."
+             dep-sentence)
+
+        :mr-open
+        (str "warning: done-at is mr-open, but this run cannot open MRs.\n"
+             (plural n-blocked "item") " will be blocked after " after-stage "."
+             dep-sentence)
+
+        :mr-merged
+        (let [lacks-mr? (some #(and (not= :no-repo (:mode %))
+                                    (not (contains? (:grants %) :open-mr)))
+                              blocked-items)]
+          (cond
+            lacks-mr?
+            (str "warning: done-at is mr-merged, but this run cannot open MRs.\n"
+                 (plural n-blocked "item") " will be blocked after " after-stage "."
+                 dep-sentence)
+
+            (pos? n-waiting)
+            (str "warning: done-at is mr-merged.\n"
+                 (plural n-blocked "item") " will be blocked waiting for merge."
+                 dep-sentence)
+
+            :else nil))
+
+        :manual
+        (when (pos? n-waiting)
+          (str "warning: done-at is manual.\n"
+               (plural n-blocked "item") " will be blocked for manual confirmation."
+               dep-sentence))
+
+        nil))))
+
+(defn- warn-done-at-policy!
+  "Print any :done-at policy mismatch warning to stderr."
+  [ws {:keys [order items]}]
+  (let [live-items (cmd/lookup-fn (files/load-all ws))]
+    (when-let [w (done-at-warning (live-done-at ws) order items live-items)]
+      (u/warn! w))))
+
+(defn classify-completing
+  "Classify live item state for 3-state crash recovery when :completion :stage is :completing.
+  Distinguishes State 2 (moved, not yet rewritten) from State 3 (moved and rewritten):
+  - For :done: State 2 has Result nil, Claimed == by and matching work-digest; State 3 has
+    Result present and Phase removed.
+  - For :blocked: State 2 has Claimed == by and matching work-digest (not nil? :blocked-by,
+    because a previously unblocked item carries a historical Blocked by line); State 3 has
+    Claimed removed.
+  Returns :state-1-ready, :state-1-stale, :state-2-rewrite, :state-3-cleanup,
+  :external-after-block, or :manual-reconciliation."
+  [item-facts live-item live-digest]
+  (let [target-state (or (get-in item-facts [:completion :target-state]) :done)
+        by (get-in item-facts [:execution :by])
+        ready-digest (get-in item-facts [:execution :ready :work-digest])
+        live-state (:state live-item)]
+    (cond
+      (nil? live-item)
+      :manual-reconciliation
+
+      (= :in-progress live-state)
+      (cond
+        (not= by (:claimed-by live-item)) :manual-reconciliation
+        (= ready-digest live-digest) :state-1-ready
+        :else :state-1-stale)
+
+      (and (= :done target-state) (= :done live-state))
+      (cond
+        (and (some? (:result live-item)) (nil? (:phase live-item)))
+        :state-3-cleanup
+
+        (and (= by (:claimed-by live-item))
+             (= ready-digest live-digest)
+             (nil? (:result live-item)))
+        :state-2-rewrite
+
+        :else
+        :manual-reconciliation)
+
+      (and (= :blocked target-state) (= :blocked live-state))
+      (cond
+        (nil? (:claimed-by live-item))
+        :state-3-cleanup
+
+        (and (= by (:claimed-by live-item))
+             (= ready-digest live-digest))
+        :state-2-rewrite
+
+        :else
+        :manual-reconciliation)
+
+      (and (= :blocked target-state) (#{:done :dropped} live-state))
+      :external-after-block
+
+      :else
+      :manual-reconciliation)))
+
 (defn derive-item-status
   "Purely derive one item's scheduling status and recovery obligations from persistent
   checkpoint facts, shared-branch cursors, live item state, live unmet waits, git state,
@@ -315,33 +539,27 @@
 
         ;; In-flight completion crash recovery takes precedence.
         (= :completing comp-stage)
-        (cond
-          skip?
-          {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
+        (let [target-state (or (:target-state completion) :done)]
+          (if skip?
+            {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
+            (case (classify-completing item-facts live-item live-digest)
+              (:state-1-ready :state-2-rewrite :state-3-cleanup :external-after-block)
+              {:status :runnable :reason nil :action :finish-completing :obligations [] :exit nil}
 
-          (= :done live-state)
-          {:status :runnable :reason nil :action :finish-completing :obligations [] :exit nil}
+              :state-1-stale
+              (if retry?
+                {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
+                (fail-result :stale-ready u/exit-manual
+                             {:type :stale-ready
+                              :message (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
+                                            run-id " --retry-item " id " (or --skip-item " id ")")}))
 
-          (and (= :in-progress live-state)
-               (= (:by execution) (:claimed-by live-item)))
-          (cond
-            (= (:work-digest ready) live-digest)
-            {:status :runnable :reason nil :action :finish-completing :obligations [] :exit nil}
-
-            retry?
-            {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
-
-            :else
-            (fail-result :stale-ready u/exit-manual
-                         {:type :stale-ready
-                          :message (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
-                                        run-id " --retry-item " id " (or --skip-item " id ")")}))
-
-          :else
-          (fail-result :manual-reconciliation u/exit-manual
-                       {:type :manual-reconciliation
-                        :message (str id " was completing but is now " (name live-state)
-                                      ". Inspect before resuming or pass --skip-item " id)}))
+              :manual-reconciliation
+              (fail-result :manual-reconciliation u/exit-manual
+                           {:type :manual-reconciliation
+                            :message (str id " was completing as " (name target-state)
+                                          " but is now " (name live-state)
+                                          " in an unexpected state. Inspect before resuming or pass --skip-item " id)}))))
 
         ;; An item explicitly dropped from this run via --skip-item stays skipped regardless
         ;; of its live workspace state unless the user explicitly asks to --retry-item it.
@@ -651,12 +869,16 @@
 (defn draft
   "Validate and display the planned run without claiming, launching or pushing."
   [ctx]
-  (let [{:keys [agent strategy parallel reasoning order items shared-branches] :as planned} (plan ctx)
+  (let [ws (cmd/ws! ctx)
+        done-at (live-done-at ws)
+        {:keys [agent strategy parallel reasoning order items shared-branches] :as planned} (plan ctx)
+        _ (warn-done-at-policy! ws planned)
         header (str agent "  " (name strategy) "  parallel=" parallel
                     "  no MR  " (or reasoning "default") "  " (count order) " items")
         cols "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  END-STATE  TITLE"
         rows (for [id order
-                   :let [{:keys [locks grants branch base title] :as it} (get items id)]]
+                   :let [{:keys [locks grants branch base title] :as it} (get items id)
+                         end-state (target-completion-state done-at it)]]
                (str/join "  " [id
                                (mode-checkout-col it)
                                (if (seq locks) (str/join "," locks) "-")
@@ -664,7 +886,7 @@
                                (or branch "-")
                                (or base "-")
                                "no"
-                               "done"
+                               (name end-state)
                                title]))]
     {:data (assoc planned
                   :items (into {} (map (fn [[id it]]
@@ -672,7 +894,7 @@
                                                  (select-keys [:id :mode :checkout :repo :worktree
                                                                :branch :base :grants :locks :title])
                                                  (update :grants #(vec (sort (map name %))))
-                                                 (assoc :mr false :end-state :done))])
+                                                 (assoc :mr false :end-state (target-completion-state done-at it)))])
                                        items))
                   :shared-branches shared-branches)
      :text (str/join "\n" (concat [header cols] rows))}))
@@ -1184,9 +1406,9 @@
                         (assoc-in [:items id :publication :pushed-sha] sha)))))))
 
 (defn- advance-cursor-and-finish!
-  "Mark item completion stage (:done | :skipped), close its running attempt, and advance its
-  shared-branch cursor when applicable."
-  [run-atom save-lock id {:keys [stage explicit-skip? sha upstream outcome]}]
+  "Mark item completion stage (:done | :blocked | :skipped), close its running attempt, and
+  advance its shared-branch cursor when applicable."
+  [run-atom save-lock id {:keys [stage target-state explicit-skip? sha upstream outcome]}]
   (swap-save! run-atom save-lock
               (fn [r]
                 (let [repo (get-in r [:items id :repo])
@@ -1195,11 +1417,31 @@
                               (update-item-attempt id {:outcome outcome :ended (u/epoch-ms)})
                               (assoc-in [:items id :completion]
                                         (cond-> {:stage stage
-                                                 :target-state (when (= :done stage) :done)}
+                                                 :target-state (if (some? target-state)
+                                                                 target-state
+                                                                 (when (#{:done :blocked} stage) stage))}
                                           explicit-skip? (assoc :explicit-skip? true))))
                     (and (= :shared-branch mode) (some? sha))
                     (-> (assoc-in [:shared-branches repo :head] sha)
                         (assoc-in [:shared-branches repo :upstream] upstream)))))))
+
+(defn- finish-completion-cleanup!
+  "Idempotent post-transition cleanup: release remaining locks and end the item's session,
+  advance the shared-branch cursor (for both :done and :blocked), and record final completion."
+  [ctx run-atom save-lock id final-stage]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [repo execution]} item-facts
+        cursor (get-in run [:shared-branches repo])
+        by (:by execution)
+        sha (get-in execution [:ready :sha])]
+    (release-item-session! ctx by)
+    (advance-cursor-and-finish! run-atom save-lock id
+                                {:stage final-stage
+                                 :target-state (when (#{:done :blocked} final-stage) final-stage)
+                                 :sha sha
+                                 :upstream (when (:push? cursor) sha)
+                                 :outcome final-stage})))
 
 (defn- execute-skip-item!
   "Drop an item from the run via --skip-item without changing its workspace state.
@@ -1309,24 +1551,79 @@
                                 {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done})))
 
 (defn- execute-finish-completing!
-  "Resume an item whose :completion :stage was :completing when the runner stopped."
-  [{:keys [ws] :as ctx} run-atom save-lock id live-item]
+  "Resume an item whose :completion :stage was :completing when the runner stopped.
+  Inspects and recovers all three files/transition! states under files/with-item-write, then
+  runs idempotent session cleanup and cursor advancement."
+  [{:keys [ws] :as ctx} run-atom save-lock id _live-item]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [repo branch execution]} item-facts
-        cursor (get-in run [:shared-branches repo])
+        {:keys [mode repo branch execution completion]} item-facts
+        target-state (or (:target-state completion) :done)
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         {:keys [by ready]} execution
-        {:keys [sha summary]} ready
+        {:keys [sha]} ready
         target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
-    (when (= :in-progress (:state live-item))
-      (check-result! ready (check-owner! ws item-facts))
-      (check! (= sha (head target)) "local HEAD changed while completing")
-      (let [r (cmd/done (assoc ctx :by by :args [id] :opts {:result (str sha " " summary)})
-                        (partial check-result! ready))]
-        (u/warn! (:text r))))
-    (release-item-session! ctx by)
-    (advance-cursor-and-finish! run-atom save-lock id
-                                {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done})))
+    ;; Record a recovery attempt so report and runs reflect completion cleanly after an interrupt.
+    (when (not= :running (:outcome (peek (:history item-facts))))
+      (swap-save! run-atom save-lock
+                  (fn [r]
+                    (append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
+                                               :sha sha :verification "resumed completion"}))))
+    (let [final-stage
+          (files/with-item-write ws id nil
+            (fn []
+              (let [live (files/find-item ws id)
+                    live-digest (when (:doc live) (work-digest live))]
+                (case (classify-completing item-facts live live-digest)
+                  :state-1-ready
+                  (do
+                    (check-result! ready (check-owner! ws item-facts))
+                    (when (not= :no-repo mode)
+                      (check! (= sha (head target)) "local HEAD changed while completing"))
+                    (let [r (if (= :done target-state)
+                              (cmd/done (assoc ctx :by by :args [id] :opts {:result (done-result-text item-facts)})
+                                        (partial check-result! ready))
+                              (let [reason (or (:reason completion)
+                                               (blocked-reason-text (live-done-at ws) item-facts))]
+                                (cmd/block (assoc ctx :by by :args [id] :opts {:reason reason})
+                                           (partial check-result! ready))))]
+                      (u/warn! (:text r)))
+                    target-state)
+
+                  :state-2-rewrite
+                  ;; Crash between fsx/move! and rewrite-path!: apply only the metadata rewrite
+                  ;; under the held item write lock, verifying work-digest first.
+                  (do
+                    (if (= :done target-state)
+                      (files/rewrite! ws id {:states #{:done}
+                                             :verb "close"
+                                             :check (partial check-result! ready)
+                                             :update (cmd/done-update (done-result-text item-facts))})
+                      (let [reason (or (:reason completion)
+                                       (blocked-reason-text (live-done-at ws) item-facts))]
+                        (files/rewrite! ws id {:states #{:blocked}
+                                               :verb "block"
+                                               :check (partial check-result! ready)
+                                               :update (cmd/block-update reason)})))
+                    target-state)
+
+                  :state-3-cleanup
+                  target-state
+
+                  :external-after-block
+                  (if (= :done (:state live)) :done :skipped)
+
+                  :state-1-stale
+                  (u/fail! u/exit-manual
+                           (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
+                                (:id run) " --retry-item " id " (or --skip-item " id ")"))
+
+                  :manual-reconciliation
+                  (u/fail! u/exit-manual
+                           (str id " was completing as " (name target-state)
+                                " but is now " (if live (name (:state live)) "missing")
+                                " in an unexpected state. Inspect before resuming or pass --skip-item " id))))))]
+      (finish-completion-cleanup! ctx run-atom save-lock id final-stage))))
 
 (defn- apply-retry-reset!
   "Clear stale :ready or state-drift obligations on an item when --retry-item ID was given,
@@ -1387,19 +1684,30 @@
             (work! run-atom save-lock id claimed recover?))
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])
-        {:keys [sha summary]} ready
-        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+        {:keys [sha]} ready
+        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
+        done-at (live-done-at ws)
+        target-state (target-completion-state done-at verified-item)]
     (check-result! ready (check-owner! ws verified-item))
     (publish! run-atom save-lock id)
     (check! (= sha (head target)) "local HEAD changed while publishing")
-    (swap-save! run-atom save-lock assoc-in [:items id :completion] {:stage :completing :target-state :done})
-    ;; Recheck under the item write lock in case an edit raced the push.
-    (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result (str sha " " summary)})
-                      (partial check-result! ready))]
-      (u/warn! (:text r)))
-    (release-item-session! ctx owner)
-    (advance-cursor-and-finish! run-atom save-lock id
-                                {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done})))
+    ;; Checkpoint :completing before the item transition so any crash before move,
+    ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
+    (if (= :done target-state)
+      (let [result-text (done-result-text verified-item)]
+        (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                    {:stage :completing :target-state :done})
+        ;; Recheck under the item write lock in case an edit raced the push.
+        (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
+                          (partial check-result! ready))]
+          (u/warn! (:text r))))
+      (let [reason-text (blocked-reason-text done-at verified-item)]
+        (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                    {:stage :completing :target-state :blocked :reason reason-text})
+        (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
+                           (partial check-result! ready))]
+          (u/warn! (:text r)))))
+    (finish-completion-cleanup! ctx run-atom save-lock id target-state)))
 
 ;; ------------------------------------------------------------- resume options & main execution loop
 
@@ -1670,7 +1978,8 @@
   "Record a planned run and execute it in the foreground."
   [ctx]
   (check! (not (get-in ctx [:opts :q])) "agent execution requires network access")
-  (let [{:keys [workspace shared-branches] :as planned} (plan ctx)
+  (let [ws (cmd/ws! ctx)
+        {:keys [workspace shared-branches] :as planned} (plan ctx)
         ;; Verify clean working tree and remote consistency on every shared branch before
         ;; creating a checkpoint file.
         checked-branches
@@ -1683,6 +1992,7 @@
                          (check! (= sha upstream) "local and remote branch heads differ"))
                        [checkout-id (assoc cursor :head sha :upstream upstream)])))
               shared-branches)
+        _ (warn-done-at-policy! ws planned)
         id (str (random-uuid))
         now (u/epoch-ms)]
     (fsx/ensure-dir! (folder))

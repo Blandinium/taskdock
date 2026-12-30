@@ -199,6 +199,11 @@
 ;; are process-wide. The monitor is normally uncontended: the CLI runs one command per process.
 (def ^:private write-monitor (Object.))
 
+;; Items whose write lock this thread already holds: [root id]. Allows callers that inspect
+;; and then transition or rewrite atomically under `with-item-write` to re-enter without
+;; opening a second OS lock on the same file (OverlappingFileLockException).
+(def ^:private ^:dynamic *held-write-locks* #{})
+
 (defn- acquire-write-lock
   "Try immediately, then wait in the OS up to wait-ms (nil: do not wait). Returns the lock, or
   nil when the wait ran out. A timed-out wait is interrupted."
@@ -212,34 +217,39 @@
             (deref pending wait-ms nil)
             (finally (future-cancel pending)))))))
 
-(defn- with-item-write
-  "Run f with exclusive write access to this item. Exit 3 if the lock is still held after
-  wait-ms (ms, or nil to not wait); the error's data then has :write-lock :busy. Exit 3 also
-  when taking the lock fails, with the reason on one line."
+(defn with-item-write
+  "Run f with exclusive write access to this item. Re-entrant on the same thread for the same
+  item. Exit 3 if the lock is still held after wait-ms (ms, or nil to not wait); the error's
+  data then has :write-lock :busy. Exit 3 also when taking the lock fails, with the reason on
+  one line."
   [ws id wait-ms f]
-  (locking write-monitor
-    (let [dir (fsx/ensure-dir! (ids-dir ws))
-          path (fs/path dir (str "." id ".write-lock"))]
-      ;; Keep the file so all writers lock the same inode, even across renames. The OS
-      ;; drops the lock on process exit; it never needs manual cleanup after a crash.
-      (with-open [file (RandomAccessFile. (str path) "rw")]
-        ;; Closing the file also closes its channel and releases the lock.
-        (let [lock (try
-                     (acquire-write-lock (.getChannel file) wait-ms)
-                     ;; Anything here (EDEADLK, an interrupt, an overlapping lock) is a Java
-                     ;; exception without an exit code, which the CLI would print as a stack
-                     ;; trace. The item is untouched, so it is a conflict to try again.
-                     (catch Exception e
-                       (let [cause (if (instance? java.util.concurrent.ExecutionException e)
-                                     (or (ex-cause e) e)
-                                     e)]
-                         (u/fail! u/exit-conflict
-                                  (str id ": cannot take its write lock: "
-                                       (or (ex-message cause) (.getSimpleName (class cause))))))))]
-          (when-not lock
-            (u/fail! u/exit-conflict (str id " is being changed by another session; try again")
-                     {:write-lock :busy}))
-          (f))))))
+  (let [k [(str (:root ws)) id]]
+    (if (*held-write-locks* k)
+      (f)
+      (locking write-monitor
+        (let [dir (fsx/ensure-dir! (ids-dir ws))
+              path (fs/path dir (str "." id ".write-lock"))]
+          ;; Keep the file so all writers lock the same inode, even across renames. The OS
+          ;; drops the lock on process exit; it never needs manual cleanup after a crash.
+          (with-open [file (RandomAccessFile. (str path) "rw")]
+            ;; Closing the file also closes its channel and releases the lock.
+            (let [lock (try
+                         (acquire-write-lock (.getChannel file) wait-ms)
+                         ;; Anything here (EDEADLK, an interrupt, an overlapping lock) is a Java
+                         ;; exception without an exit code, which the CLI would print as a stack
+                         ;; trace. The item is untouched, so it is a conflict to try again.
+                         (catch Exception e
+                           (let [cause (if (instance? java.util.concurrent.ExecutionException e)
+                                         (or (ex-cause e) e)
+                                         e)]
+                             (u/fail! u/exit-conflict
+                                      (str id ": cannot take its write lock: "
+                                           (or (ex-message cause) (.getSimpleName (class cause))))))))]
+              (when-not lock
+                (u/fail! u/exit-conflict (str id " is being changed by another session; try again")
+                         {:write-lock :busy}))
+              (binding [*held-write-locks* (conj *held-write-locks* k)]
+                (f)))))))))
 
 (defn- rewrite-path!
   "Read path, apply f to its doc, write it back atomically. Exit 3 if the file is gone.

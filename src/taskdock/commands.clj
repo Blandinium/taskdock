@@ -891,6 +891,14 @@
       {:text (released-text (:path it') released)
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
 
+(defn done-update
+  "Pure doc transform for `done`: write `Result: YYYY-MM-DD: result` and remove `Phase`."
+  [result]
+  (fn [doc]
+    (-> doc
+        (item/set-field "Result" (str (u/date-str) ": " result))
+        (item/remove-field "Phase"))))
+
 (defn done
   "Move an item to done/ with `Result: date: text`. A batch can check the verified
   item under the write lock immediately before the move."
@@ -898,18 +906,27 @@
   ([ctx check]
    (let [text (one-line-source! ctx :result)]
      (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text :check check
-                   :update (fn [r]
-                             #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                                  (item/remove-field "Phase")))}))))
+                   :update done-update}))))
 
 (defn drop-item
   "Move an item to dropped/ with `Result: date: text`. (`drop` is taken in clojure.core.)"
   [ctx]
   (let [text (one-line-source! ctx :result)]
     (finish! ctx {:from #{:open :in-progress :blocked} :to :dropped :verb "drop" :text text
-                  :update (fn [r]
-                            #(-> % (item/set-field "Result" (str (u/date-str) ": " r))
-                                 (item/remove-field "Phase")))})))
+                  :update done-update})))
+
+(defn block-update
+  "Pure doc transform for `block`: write `Blocked by: YYYY-MM-DD: reason` and remove `Phase`,
+  `Claimed` and `Granted`."
+  [reason]
+  (fn [doc]
+    (-> doc
+        (item/set-field "Blocked by" (str (u/date-str) ": " reason))
+        (item/remove-field "Phase")
+        (item/remove-field "Claimed")
+        ;; Grants were given to the session that held the item; whoever
+        ;; unblocks it asks again.
+        (item/remove-field "Granted"))))
 
 (defn block
   "Move an item to blocked/ with `Blocked by: date: reason`. The claim is removed: whoever
@@ -919,13 +936,7 @@
   ([ctx check]
    (let [text (one-line-source! ctx :reason)]
      (finish! ctx {:from #{:open :in-progress} :to :blocked :verb "block" :text text :check check
-                   :update (fn [r]
-                             #(-> % (item/set-field "Blocked by" (str (u/date-str) ": " r))
-                                  (item/remove-field "Phase")
-                                  (item/remove-field "Claimed")
-                                  ;; Grants were given to the session that held the item; whoever
-                                  ;; unblocks it asks again.
-                                  (item/remove-field "Granted")))}))))
+                   :update block-update}))))
 
 (defn unblock
   "Move a blocked item back to open/. `Blocked by:` stays as history, marked
