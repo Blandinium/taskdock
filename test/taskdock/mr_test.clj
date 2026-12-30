@@ -5,6 +5,8 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.config :as config]
+            [taskdock.githost.core :as githost]
             [taskdock.githost.diff :as diff]
             [taskdock.githost.gitlab :as gitlab]
             [taskdock.githost.read :as mr-read]
@@ -12,7 +14,9 @@
             [taskdock.http :as http]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
-            [taskdock.test-util :as tu :refer [run-approved run-cli]]))
+            [taskdock.test-util :as tu :refer [run-approved run-cli]]
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (def ^:private date "2026-12-11T12:00:00Z")
 
@@ -2905,3 +2909,412 @@
                 (is (str/includes? (:err (wait [] "--interval" "5")) "at least 10s"))
                 (is (= 1 (:exit (wait [] "-q"))))
                 (is (= before (count @(:requests srv))))))))))))
+
+(deftest validate-usernames-offline
+  (testing "GitHub username syntax"
+    (doseq [good ["a" "alice" "alice-1" "alice_corp" "A9"]]
+      (is (true? (mr-write/valid-username? :github good)) good))
+    (doseq [bad ["" " " "@alice" "org/team" "alice bob" "-alice" "alice-"
+                 "alice--bob" "alice.bob" (apply str (repeat 40 "a"))]]
+      (is (false? (mr-write/valid-username? :github bad)) (pr-str bad))))
+  (testing "GitLab username syntax"
+    (doseq [good ["a" "alice" "alice.smith" "_bot" "alice-1" "alice--bob"]]
+      (is (true? (mr-write/valid-username? :gitlab good)) good))
+    (doseq [bad ["" " " "@alice" "group/user" "alice bob" "-alice" ".alice"
+                 "alice." "alice..bob"]]
+      (is (false? (mr-write/valid-username? :gitlab bad)) (pr-str bad))))
+  (testing "validate-usernames! trims, deduplicates, and fails offline with exit 1"
+    (is (= ["alice" "bob"] (mr-write/validate-usernames! :github :reviewer [" alice " "bob" "alice"])))
+    (let [ex (try (mr-write/validate-usernames! :github :reviewer ["@alice"])
+                  nil
+                  (catch clojure.lang.ExceptionInfo e e))]
+      (is (= 1 (u/exit-code ex)))
+      (is (str/includes? (ex-message ex) "--reviewer"))
+      (is (str/includes? (ex-message ex) "@alice")))))
+
+(deftest composable-mr-open-pipeline
+  (doseq [[kind repo ref] [[:gitlab "project" "group/project!12"]
+                           [:github "owner/repo" "owner/repo/pull/12"]]]
+    (testing (name kind)
+      (tu/with-isolated-config
+        (let [state (atom nil)
+              head-sha (atom merge-head)
+              drop-reviewer? (atom false)
+              gitlab? (= kind :gitlab)
+              handler (fn [{:keys [method uri] :as req}]
+                        (let [[status body headers] (field-server kind state req)
+                              body (cond-> body
+                                     (and (= status 201) gitlab?)
+                                     (assoc :sha @head-sha)
+                                     (and (= status 201) (not gitlab?))
+                                     (assoc-in [:head :sha] @head-sha)
+                                     (and (= status 200) (= method :get)
+                                          (str/ends-with? uri "/12") gitlab?
+                                          (:use-diff-refs-sha @state))
+                                     (-> (dissoc :sha) (assoc :diff_refs {:head_sha @head-sha}))
+                                     (and (= status 200) (= method :get)
+                                          (str/ends-with? uri "/12") gitlab?
+                                          (not (:use-diff-refs-sha @state)))
+                                     (assoc :sha @head-sha)
+                                     (and (= status 200) (= method :get)
+                                          (str/ends-with? uri "/12") (not gitlab?))
+                                     (assoc-in [:head :sha] @head-sha))]
+                          (when (and (= status 201) gitlab? @drop-reviewer?)
+                            (swap! state update :reviewers #(vec (take 1 %))))
+                          (if headers [status body headers] [status body])))]
+          (tu/with-fake-server [srv handler]
+            (let [hcfg (if gitlab?
+                         {:adapter :gitlab :base-url (:url srv)
+                          :project-aliases {"project" "group/project"}}
+                         {:adapter :github :base-url (str (:url srv) "/api/v3")
+                          :token-env "PATH"})
+                  root (tu/make-ws {:config {:git-host hcfg :gates {:grantable [:open-mr]}}})
+                  id (tu/add! root "Export pipeline")
+                  _ (is (zero? (:exit (run-cli "--root" root "--by" "alice" "claim" id))))
+                  ws (config/load-workspace root {} nil)
+                  it (files/get-item! ws id)
+                  host (githost/adapter hcfg)
+                  plan (mr-write/plan-open host {:repo repo
+                                                 :source "export"
+                                                 :target "main"
+                                                 :title "Export"
+                                                 :text "Line one\nLine two"
+                                                 :draft true
+                                                 :assignees ["alice" "Bob"]
+                                                 :reviewers ["carol" "dana"]
+                                                 :sha merge-head})
+                  gate-calls (atom 0)
+                  check-gates (fn [w current]
+                                (swap! gate-calls inc)
+                                (is (= id (:id current)))
+                                (is (some #{:open-mr} (get-in w [:config :gates :grantable])))
+                                [{:gate :open-mr :granted true :basis :approval :forbidden false}])
+                  checks (check-gates ws it)
+                  env {:ws ws :hcfg hcfg :host host :check-gates check-gates}]
+              (is (= :open (:op plan)))
+              (is (= (if gitlab? "group/project" "owner/repo") (:repo plan)))
+              (is (= "main" (:target plan)))
+              (is (= merge-head (:sha plan)))
+              (is (= {:title "Export" :text "Line one\nLine two" :draft true
+                      :assignees ["alice" "bob"] :reviewers ["carol" "dana"]}
+                     (:fields plan)))
+              (reset! gate-calls 0)
+              (let [{actual-ref :ref :keys [url receipt verified-plan]}
+                    (mr-write/create-mr! env "alice" it "agent run --grant open-mr" checks plan)]
+                (is (= ref actual-ref))
+                (is (str/starts-with? url "https://example.com/"))
+                (is (= plan verified-plan))
+                ;; Initial recheck + at least one http/*before-write* recheck.
+                (is (>= @gate-calls 2))
+                ;; create-mr! must not link the item yet, but must record the audit entry.
+                (is (= "-" (:related (files/get-item! ws id))))
+                (let [entries (writes/read-audit-since ws 0)]
+                  (is (= 1 (count entries)))
+                  (is (= ref (:ref (first entries))))
+                  (is (= merge-head (get-in (first entries) [:change :sha])))
+                  (is (= "approval" (:basis (first entries)))))
+                ;; link-mr! runs the optional :check callback under the item write lock.
+                (let [rejected (try
+                                 (mr-write/link-mr! ws it ref
+                                                    {:check (fn [_] (u/fail! u/exit-manual "digest mismatch"))
+                                                     :known-issues (mr-write/known-github-issues ws it)})
+                                 nil
+                                 (catch clojure.lang.ExceptionInfo e e))]
+                  (is (= 4 (u/exit-code rejected)))
+                  (is (str/includes? (ex-message rejected) "digest mismatch"))
+                  (is (= "-" (:related (files/get-item! ws id)))))
+                (let [checked (atom nil)
+                      linked (mr-write/link-mr! ws it ref
+                                                {:check #(reset! checked (:id %))
+                                                 :known-issues (mr-write/known-github-issues ws it)})]
+                  (is (= id @checked))
+                  (is (fs/exists? (:path linked)))
+                  (is (= ref (:related (files/get-item! ws id)))))
+                ;; verify-mr! succeeds when SHA and all fields match.
+                (is (true? (mr-write/verify-mr! host plan receipt)))
+                ;; GitLab :mr-fields falls back to :diff_refs :head_sha when :sha is absent.
+                (when gitlab?
+                  (swap! state assoc :use-diff-refs-sha true)
+                  (is (= merge-head (:sha ((:mr-fields host) ref))))
+                  (is (true? (mr-write/verify-mr! host plan receipt)))
+                  (swap! state dissoc :use-diff-refs-sha))
+                ;; verify-mr! fails with exit 4 when head SHA mismatches.
+                (reset! head-sha "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+                (let [bad-sha (try (mr-write/verify-mr! host plan receipt)
+                                   nil
+                                   (catch clojure.lang.ExceptionInfo e e))]
+                  (is (= 4 (u/exit-code bad-sha)))
+                  (is (str/includes? (ex-message bad-sha) "read-back did not show")))
+                (reset! head-sha merge-head)
+                ;; GitLab reviewer read-back check applies on :open too (not only :edit).
+                (when gitlab?
+                  (swap! state update :reviewers #(vec (take 1 %)))
+                  (let [missing-rev (try (mr-write/verify-mr! host plan receipt)
+                                         nil
+                                         (catch clojure.lang.ExceptionInfo e e))]
+                    (is (= 4 (u/exit-code missing-rev)))
+                    (is (str/includes? (ex-message missing-rev)
+                                       "read-back did not show dana in the GitLab reviewer list"))
+                    (is (str/includes? (ex-message missing-rev) "GitLab Community Edition")))
+                  ;; Also verify CLI `mr open` reports the GitLab CE reviewer message on open.
+                  (reset! state nil)
+                  (reset! drop-reviewer? true)
+                  (let [r (run-approved "--root" root "--by" "alice" "mr" "open"
+                                        "--repo" repo "--source" "export" "--title" "Export"
+                                        "--reviewer" "carol,dana" "--approved" "Open with reviewers")]
+                    (is (= 4 (:exit r)))
+                    (is (str/includes? (:err r) "read-back did not show dana in the GitLab reviewer list"))
+                    (is (str/includes? (:err r) "GitLab Community Edition"))))))))))))
+
+(deftest reconcile-open-candidates
+  (doseq [kind [:gitlab :github]]
+    (testing (name kind)
+      (tu/with-isolated-config
+        (let [gitlab? (= kind :gitlab)
+              candidates (atom [])
+              mk-mr (fn [num {:keys [state source target sha title text draft assignees reviewers
+                                     source-project-id target-project-id head-repo use-diff-refs-sha]
+                              :or {state :opened source "export" target "main" sha merge-head
+                                   title "Export" text "Description\n" draft false
+                                   assignees ["alice"] reviewers ["bob" "carol"]
+                                   source-project-id 6 target-project-id 6
+                                   head-repo "Owner/Repo"}}]
+                      (if gitlab?
+                        (cond-> {:iid num
+                                 :state (name state)
+                                 :title (str (when draft "Draft: ") title)
+                                 :description (str/trimr text)
+                                 :draft draft
+                                 :source_branch source
+                                 :target_branch target
+                                 :source_project_id source-project-id
+                                 :target_project_id target-project-id
+                                 :web_url (str "https://example.com/group/project/-/merge_requests/" num)
+                                 :assignees (mapv #(hash-map :id 1 :username %) assignees)
+                                 :reviewers (mapv #(hash-map :id 2 :username %) reviewers)}
+                          use-diff-refs-sha (assoc :diff_refs {:head_sha sha})
+                          (not use-diff-refs-sha) (assoc :sha sha))
+                        {:number num
+                         :state (if (= state :opened) "open" "closed")
+                         :merged_at (when (= state :merged) date)
+                         :title title
+                         :body (str/replace text "\n" "\r\n")
+                         :draft draft
+                         :html_url (str "https://example.com/owner/repo/pull/" num)
+                         :head (cond-> {:ref source :sha sha}
+                                 (some? head-repo) (assoc :repo {:full_name head-repo}))
+                         :base {:ref target :repo {:full_name "owner/repo"}}
+                         :assignees (mapv #(hash-map :login %) assignees)
+                         :requested_reviewers (mapv #(hash-map :login %) reviewers)}))
+              handler (fn [{:keys [method uri query]}]
+                        (if (not= :get method)
+                          [405 {}]
+                          (let [params (tu/query-params query)
+                                page (parse-long (get params "page" "1"))]
+                            (cond
+                              (= uri "/api/v4/projects/group%2Fproject")
+                              [200 {:id 6 :default_branch "main"}]
+
+                              (or (= uri "/api/v4/projects/group%2Fproject/merge_requests")
+                                  (= uri "/api/v3/repos/owner/repo/pulls"))
+                              (do
+                                (is (= "all" (get params "state")))
+                                (if gitlab?
+                                  (do (is (= "all" (get params "scope")))
+                                      (is (= "export" (get params "source_branch")))
+                                      (is (= "main" (get params "target_branch"))))
+                                  (do (is (= "owner:export" (get params "head")))
+                                      (is (= "main" (get params "base")))))
+                                (let [rows @candidates]
+                                  (if (> (count rows) 1)
+                                    (if (= 1 page)
+                                      [200 [(first rows)]
+                                       (if gitlab?
+                                         {"X-Next-Page" "2"}
+                                         {"Link" "<https://example.com/next?page=2>; rel=\"next\""})]
+                                      [200 (vec (rest rows))])
+                                    [200 rows])))
+
+                              :else [404 {}]))))]
+          (tu/with-fake-server [srv handler]
+            (let [hcfg (if gitlab?
+                         {:adapter :gitlab :base-url (:url srv)
+                          :project-aliases {"project" "group/project"}}
+                         {:adapter :github :base-url (str (:url srv) "/api/v3")
+                          :token-env "PATH"})
+                  host (githost/adapter hcfg)
+                  repo (if gitlab? "project" "owner/repo")
+                  ref-of #(if gitlab? (str "group/project!" %) (str "owner/repo/pull/" %))
+                  planned {:repo repo :source "export" :target "main" :sha merge-head
+                           :fields {:title "Export" :text "Description\n" :draft false
+                                    :assignees ["Alice"] :reviewers ["CAROL" "bob"]}}]
+              (testing "0 candidates"
+                (reset! candidates [])
+                (is (= {:status :none :candidates []}
+                       (mr-write/reconcile-open! host planned))))
+              (testing "1 exact open match (case/order-insensitive people, normalized text)"
+                (reset! candidates [(mk-mr 12 (when gitlab? {:use-diff-refs-sha true}))])
+                (let [res (mr-write/reconcile-open! host planned)]
+                  (is (= :match (:status res)))
+                  (is (= (ref-of 12) (:ref res)))
+                  (is (str/starts-with? (:url res) "https://example.com/"))
+                  (is (= merge-head (get-in res [:mr :sha])))))
+              (testing "1 draft match strips GitLab Draft: prefix and matches :draft true"
+                (reset! candidates [(mk-mr 12 {:draft true})])
+                (let [res (mr-write/reconcile-open! host (assoc-in planned [:fields :draft] true))]
+                  (is (= :match (:status res)))
+                  (is (= "Export" (get-in res [:mr :title])))
+                  (is (true? (get-in res [:mr :draft])))))
+              (testing "1 closed or merged match"
+                (doseq [st [:closed :merged]]
+                  (reset! candidates [(mk-mr 12 {:state st})])
+                  (let [res (mr-write/reconcile-open! host planned)]
+                    (is (= :conflict (:status res)))
+                    (is (= :not-open (:reason res)))
+                    (is (str/includes? (:details res) (name st)))
+                    (is (= 1 (count (:candidates res)))))))
+              (testing "1 open match with head SHA mismatch"
+                (reset! candidates [(mk-mr 12 {:sha "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"})])
+                (let [res (mr-write/reconcile-open! host planned)]
+                  (is (= :conflict (:status res)))
+                  (is (= :sha-mismatch (:reason res)))
+                  (is (str/includes? (:details res) "head SHA"))))
+              (testing "1 open match with partial/mismatched fields"
+                (doseq [[label overrides expected-substr]
+                        [["missing reviewer" {:reviewers ["bob"]} "reviewers"]
+                         ["missing assignee" {:assignees []} "assignees"]
+                         ["wrong draft flag" {:draft true} "draft"]
+                         ["wrong title" {:title "Other title"} "title"]
+                         ["wrong description" {:text "Different body"} "description"]]]
+                  (testing label
+                    (reset! candidates [(mk-mr 12 overrides)])
+                    (let [res (mr-write/reconcile-open! host planned)]
+                      (is (= :conflict (:status res)))
+                      (is (= :fields-mismatch (:reason res)))
+                      (is (str/includes? (:details res) expected-substr) (:details res))))))
+              (testing ">1 candidates across pages names all refs"
+                (reset! candidates [(mk-mr 11 {:state :closed}) (mk-mr 12 {:state :opened})])
+                (let [res (mr-write/reconcile-open! host planned)]
+                  (is (= :conflict (:status res)))
+                  (is (= :multiple-matches (:reason res)))
+                  (is (= 2 (count (:candidates res))))
+                  (is (str/includes? (:details res) (ref-of 11)))
+                  (is (str/includes? (:details res) (ref-of 12)))))
+              (if gitlab?
+                (testing "GitLab ignores cross-project MRs (source_project_id != target_project_id)"
+                  (reset! candidates [(mk-mr 99 {:source-project-id 99 :target-project-id 6})])
+                  (is (= {:status :none :candidates []}
+                         (mr-write/reconcile-open! host planned)))
+                  (reset! candidates [(mk-mr 99 {:source-project-id 99 :target-project-id 6})
+                                      (mk-mr 12 {})])
+                  (let [res (mr-write/reconcile-open! host planned)]
+                    (is (= :match (:status res)))
+                    (is (= "group/project!12" (:ref res)))))
+                (testing "GitHub ignores fork PRs but surfaces PRs with nil head.repo"
+                  (reset! candidates [(mk-mr 99 {:head-repo "forker/repo"})])
+                  (is (= {:status :none :candidates []}
+                         (mr-write/reconcile-open! host planned)))
+                  (reset! candidates [(mk-mr 15 {:head-repo nil :state :closed})])
+                  (let [res (mr-write/reconcile-open! host planned)]
+                    (is (= :conflict (:status res)))
+                    (is (= :not-open (:reason res)))
+                    (is (= ["owner/repo/pull/15"] (mapv :ref (:candidates res)))))))
+              (is (every? #(= :get (:method %)) @(:requests srv))
+                  "reconcile-open! must remain strictly read-only"))))))))
+
+(deftest create-mr-check-gates-and-error-classification
+  (doseq [[kind repo ref] [[:gitlab "group/project" "group/project!12"]
+                           [:github "owner/repo" "owner/repo/pull/12"]]]
+    (testing (name kind)
+      (tu/with-isolated-config
+        (let [gitlab? (= kind :gitlab)
+              post-mode (atom :422)
+              handler (fn [{:keys [method uri] :as req}]
+                        (cond
+                          (and (= :post method)
+                               (or (str/ends-with? uri "/merge_requests")
+                                   (str/ends-with? uri "/pulls")))
+                          (case @post-mode
+                            :422 [422 {:message "Validation failed"}]
+                            :503 [503 {:message "Service unavailable"}]
+                            :timeout (do (try (Thread/sleep 400) (catch InterruptedException _))
+                                         [201 {}]))
+                          :else (field-server kind (atom nil) req)))]
+          (tu/with-fake-server [srv handler]
+            (let [hcfg (if gitlab?
+                         {:adapter :gitlab :base-url (:url srv)}
+                         {:adapter :github :base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                  root (tu/make-ws {:config {:git-host hcfg :gates {:grantable [:open-mr]}}})
+                  id (tu/add! root "Error classification")
+                  _ (is (zero? (:exit (run-cli "--root" root "--by" "alice" "claim" id))))
+                  ws (config/load-workspace root {} nil)
+                  it (files/get-item! ws id)
+                  host (githost/adapter hcfg)
+                  plan (mr-write/plan-open host {:repo repo :source "export" :target "main"
+                                                 :title "Export" :sha merge-head})
+                  ok-checks [{:gate :open-mr :granted true :basis :approval :forbidden false}]]
+              (testing "custom :check-gates refusal on http/*before-write* sets :http/refused? and writes no audit"
+                (let [calls (atom 0)
+                      check-gates (fn [_ _]
+                                    ;; First call (pre-flight) passes; second call (inside http/*before-write*)
+                                    ;; revokes authorization before the POST is sent.
+                                    (if (= 1 (swap! calls inc))
+                                      ok-checks
+                                      [{:gate :open-mr :granted false :basis nil :forbidden true}]))
+                      env {:ws ws :hcfg hcfg :host host :check-gates check-gates}
+                      posts-before (count (filter remote-write? @(:requests srv)))
+                      ex (try (mr-write/create-mr! env "alice" it "agent run" ok-checks plan)
+                              nil
+                              (catch clojure.lang.ExceptionInfo e e))]
+                  (is (some? ex))
+                  (is (= 3 (u/exit-code ex)))
+                  (is (true? (:http/refused? (ex-data ex))))
+                  (is (not (:http/outcome-unknown? (ex-data ex))))
+                  (is (= posts-before (count (filter remote-write? @(:requests srv)))))
+                  (is (empty? (writes/read-audit-since ws 0)))))
+              (let [env {:ws ws :hcfg hcfg :host host :check-gates (constantly ok-checks)}]
+                (testing "confirmed 4xx rejection leaves :http/outcome-unknown? false/absent and writes no audit"
+                  (reset! post-mode :422)
+                  (let [ex (try (mr-write/create-mr! env "alice" it "agent run" ok-checks plan)
+                                nil
+                                (catch clojure.lang.ExceptionInfo e e))]
+                    (is (= 422 (http/status-of ex)))
+                    (is (not (:http/outcome-unknown? (ex-data ex))))
+                    (is (empty? (writes/read-audit-since ws 0)))))
+                (testing "503 on POST sets :http/outcome-unknown? true and appends :unconfirmed audit entry"
+                  (reset! post-mode :503)
+                  (let [ex (try (mr-write/create-mr! env "alice" it "agent run" ok-checks plan)
+                                nil
+                                (catch clojure.lang.ExceptionInfo e e))
+                        entries (writes/read-audit-since ws 0)]
+                    (is (= 503 (http/status-of ex)))
+                    (is (true? (:http/outcome-unknown? (ex-data ex))))
+                    (is (= 1 (count entries)))
+                    (is (true? (get-in (first entries) [:change :unconfirmed])))))
+                (testing "timeout on POST sets :http/outcome-unknown? true and appends :unconfirmed audit entry"
+                  (reset! post-mode :timeout)
+                  (let [orig-request http/request!
+                        ex (with-redefs [http/request!
+                                         (fn [c opts]
+                                           (orig-request c (if (= :post (:method opts))
+                                                             (assoc opts :timeout-ms 80)
+                                                             opts)))]
+                             (try (mr-write/create-mr! env "alice" it "agent run" ok-checks plan)
+                                  nil
+                                  (catch clojure.lang.ExceptionInfo e e)))
+                        entries (writes/read-audit-since ws 0)]
+                    (is (= :unreachable (http/status-of ex)))
+                    (is (true? (:http/timeout? (ex-data ex))))
+                    (is (true? (:http/outcome-unknown? (ex-data ex))))
+                    (is (= 2 (count entries)))
+                    (is (true? (get-in (second entries) [:change :unconfirmed])))))
+                (testing "audit-adopted-open! appends once when only unconfirmed entries exist, then is idempotent"
+                  (is (true? (mr-write/audit-adopted-open! ws "alice" it "agent run" ok-checks plan ref)))
+                  (is (false? (mr-write/audit-adopted-open! ws "alice" it "agent run" ok-checks plan ref)))
+                  (let [entries (writes/read-audit-since ws 0)
+                        adopted (last entries)]
+                    (is (= 3 (count entries)))
+                    (is (= ref (:ref adopted)))
+                    (is (= "open" (get-in adopted [:change :op])))
+                    (is (true? (get-in adopted [:change :adopted])))
+                    (is (not (get-in adopted [:change :unconfirmed])))))))))))))

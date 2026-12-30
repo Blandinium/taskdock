@@ -431,6 +431,45 @@
       {:repo repo :target target
        :existing (when existing (str repo "/pull/" (:number existing)))})))
 
+(defn- same-project-pr?
+  "True when a PR originates from the same repository (ignoring case), or when GitHub
+  omits head.repo (e.g. after a branch was deleted) so potential conflicts stay visible."
+  [repo pr]
+  (let [head-repo (get-in pr [:head :repo :full_name])
+        base-repo (get-in pr [:base :repo :full_name] repo)]
+    (or (nil? head-repo)
+        (= (str/lower-case repo) (str/lower-case head-repo))
+        (= (str/lower-case base-repo) (str/lower-case head-repo)))))
+
+(defn- find-open-candidates
+  "List all same-project PRs across all states for exact source and target branches,
+  reading raw API fields (including head SHA) for read-only reconciliation."
+  [c repo source target]
+  (when-not (re-matches #"[\w.-]+/[\w.-]+" repo)
+    (u/fail! u/exit-error "give --repo as owner/repo"))
+  (when (str/includes? source ":")
+    (u/fail! u/exit-error "GitHub mr open does not support owner:branch sources; use a branch in --repo"))
+  (let [owner (first (str/split repo #"/"))]
+    (into []
+          (comp
+           (filter #(same-project-pr? repo %))
+           (map (fn [pr]
+                  {:ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
+                   :url (:html_url pr)
+                   :state (cond (:merged_at pr) :merged
+                                (= "closed" (:state pr)) :closed
+                                :else :opened)
+                   :source (get-in pr [:head :ref])
+                   :target (get-in pr [:base :ref])
+                   :sha (get-in pr [:head :sha])
+                   :title (:title pr)
+                   :text (:body pr)
+                   :draft (boolean (:draft pr))
+                   :assignees (mapv :login (:assignees pr))
+                   :reviewers (mapv :login (:requested_reviewers pr))})))
+          (tg/paged c (pull-path repo nil)
+                    {:state "all" :head (str owner ":" source) :base target}))))
+
 (defn- lookup-user
   "Look up an exact GitHub login and distinguish a missing user from other request errors."
   [c username]
@@ -935,12 +974,14 @@
      :mr-fields (fn [ref]
                   (fetch ref #(when-let [pr (rest-pull @c %)]
                                 (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
+                                       :sha (get-in pr [:head :sha])
                                        :source (get-in pr [:head :ref])
                                        :target (get-in pr [:base :ref])
                                        :assignees (mapv :login (:assignees pr))
                                        :reviewers (mapv :login (:requested_reviewers pr))))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c repo source target))
+     :find-open-candidates (fn [repo source target] (find-open-candidates @c repo source target))
      :mr-find (fn [repo source state search] (find-mrs @c repo source state search))
      :mr-list (fn [repo state] (list-mrs @c repo state))
      :mr-detail (fn [ref & [_purpose]] (fetch ref #(detail @c %)))

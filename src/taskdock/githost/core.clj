@@ -28,12 +28,15 @@
   `(:mr-threads a) ref` returns a vector of {:id :resolved :file :line :notes}.
   GitLab notes carry a :system boolean. A plain note has nil :resolved.
   Both lookups use the same error and missing maps as
-  :mr-info. `:mr-fields` reads editable fields for planning and verification,
+  :mr-info. `:mr-fields` reads editable fields (plus head `:sha`) for planning and verification,
   on GitLab with the account ids of :assignees and :reviewers under :people-ids.
   `:lookup-user` takes a username and returns `{:username :id}` or nil if unknown.
   On GitLab, `(:viewer a)` returns the token owner's :id and :username for comparison
   with the :reviewers in the metadata of :mr-info.
   `:open-target` resolves a repository and base branch and reports any duplicate.
+  `:find-open-candidates` takes `(repo source target)` and lists all same-project MRs across
+  all states matching those exact branches, normalized with `:ref`, `:url`, `:state`,
+  `:source`, `:target`, `:sha`, `:title`, `:text`, `:draft`, `:assignees`, and `:reviewers`.
   `:apply-write` sends a validated plan and returns a receipt identifying the write.
   `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.
   `:checks-at-head?` (optional) takes the MR ref and its `:mr-detail` and says whether the

@@ -56,20 +56,87 @@
     (:assignees :reviewers) (= (username-set a) (username-set b))
     (= a b)))
 
+(def ^:private github-user-re #"^[A-Za-z0-9](?:[A-Za-z0-9_-]{0,37}[A-Za-z0-9])?$")
+(def ^:private gitlab-user-re #"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
+
+(defn valid-username?
+  "True when username is syntactically valid for host kind (:github, :gitlab, or nil)."
+  [kind username]
+  (and (string? username)
+       (not (str/blank? username))
+       (case kind
+         :github (and (boolean (re-matches github-user-re username))
+                      (not (str/includes? username "--")))
+         (and (boolean (re-matches gitlab-user-re username))
+              (not (str/ends-with? username "."))
+              (not (str/includes? username ".."))))))
+
+(defn validate-usernames!
+  "Validate reviewer or assignee usernames strictly offline without contacting the host.
+  `flag` names the option in error messages (e.g. :reviewer or \"--reviewer\").
+  Returns a vector of distinct trimmed usernames, or fails with exit 1 on invalid syntax."
+  [kind flag names]
+  (let [flag-str (if (keyword? flag) (str "--" (name flag)) (str flag))
+        cleaned (mapv #(str/trim (str %)) names)]
+    (doseq [u cleaned]
+      (when-not (valid-username? kind u)
+        (u/fail! u/exit-error
+                 (str "invalid " (when kind (str (name kind) " "))
+                      "username for " flag-str ": " (pr-str u)))))
+    (vec (distinct cleaned))))
+
+(defn- resolve-people
+  "Validate username syntax offline and resolve every requested username via the host
+  adapter, sharing lookups across both roles."
+  [adapter roles]
+  (let [kind (:kind adapter)
+        lookup (memoize (fn [username]
+                          (or ((:lookup-user adapter) username)
+                              (u/fail! u/exit-error (str "unknown " (name kind)
+                                                         " user: " username)))))]
+    (into {}
+          (for [[flag field names] roles
+                :when (seq names)]
+            (let [valid (validate-usernames! kind flag names)]
+              [field (vec (distinct (map lookup valid)))])))))
+
 (defn- people-plan
   "Resolve every requested username before applying any write, sharing lookups across both roles."
   [adapter opts]
-  (let [lookup (memoize (fn [username]
-                          (or ((:lookup-user adapter) username)
-                              (u/fail! u/exit-error (str "unknown " (name (:kind adapter))
-                                                         " user: " username)))))]
-    (into {}
-          (for [[flag field] [[:assignee :assignees] [:reviewer :reviewers]]
-                :when (contains? opts flag)]
-            (let [names (u/split-lists (get opts flag))]
-              (when (empty? names)
-                (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
-              [field (vec (distinct (map lookup names)))])))))
+  (let [roles (for [[flag field] [[:assignee :assignees] [:reviewer :reviewers]]
+                    :when (contains? opts flag)]
+                (let [names (u/split-lists (get opts flag))]
+                  (when (empty? names)
+                    (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
+                  [flag field names]))]
+    (resolve-people adapter roles)))
+
+(defn plan-open
+  "Validate fields, resolve users and target branch, and check for an existing open MR
+  for `source` -> `target` in `repo`. Returns the open plan map:
+  `{:op :open :repo ... :source ... :target ... :fields ... :people ...}` (plus `:sha`
+  when supplied). Fails with exit 1 if validation fails or an open MR already exists."
+  [host {:keys [repo source target title text draft assignees reviewers sha]}]
+  (when (or (not (string? repo)) (str/blank? repo))
+    (u/fail! u/exit-error "--repo is required"))
+  (when (or (not (string? source)) (str/blank? source))
+    (u/fail! u/exit-error "--source is required"))
+  (when (or (not (string? title)) (str/blank? title))
+    (u/fail! u/exit-error "--title is required"))
+  (when (and (some? sha) (or (not (string? sha)) (str/blank? sha)))
+    (u/fail! u/exit-error "invalid head SHA for MR open plan"))
+  (when-let [validate (:validate-title host)] (validate title))
+  (when (and (some? text) (:validate-text host)) ((:validate-text host) text))
+  (let [people (resolve-people host [[:assignee :assignees assignees]
+                                     [:reviewer :reviewers reviewers]])
+        fields (cond-> (update-vals people #(mapv :username %))
+                 true (assoc :title title :draft (boolean draft))
+                 (some? text) (assoc :text text))
+        {:keys [repo target existing]} ((:open-target host) repo source target)]
+    (when existing
+      (u/fail! u/exit-error (str "an open merge request already exists for these branches: " existing)))
+    (cond-> {:op :open :repo repo :source source :target target :fields fields :people people}
+      sha (assoc :sha sha))))
 
 (defn- target-ref!
   "Resolve once so the draft, item grant, write, audit and read-back use the same project."
@@ -82,23 +149,36 @@
   (let [opening? (= :open op)
         {:keys [draft ready]} opts
         _ (when (and draft ready)
-            (u/fail! u/exit-error "give either --draft or --ready"))
-        title (when (or opening? (contains? opts :title)) (cmd/opt! ctx :title))
-        _ (when-let [validate (and title (:validate-title adapter))] (validate title))
-        people (people-plan adapter opts)
-        fields (cond-> (update-vals people #(mapv :username %))
-                 title (assoc :title title)
-                 (or (contains? opts :text) (contains? opts :text-file))
-                 (assoc :text (writes/text-input! ctx))
-                 (or opening? draft ready) (assoc :draft (boolean draft)))]
+            (u/fail! u/exit-error "give either --draft or --ready"))]
     (if opening?
-      (let [source (cmd/opt! ctx :source)
-            target (when (contains? opts :target) (cmd/opt! ctx :target))
-            {:keys [repo target existing]} ((:open-target adapter) (cmd/opt! ctx :repo) source target)]
-        (when existing
-          (u/fail! u/exit-error (str "an open merge request already exists for these branches: " existing)))
-        {:op op :repo repo :source source :target target :fields fields :people people})
-      (let [ref (target-ref! adapter ctx)
+      (let [title (cmd/opt! ctx :title)
+            text (when (or (contains? opts :text) (contains? opts :text-file))
+                   (writes/text-input! ctx))
+            read-people (fn [flag]
+                          (when (contains? opts flag)
+                            (let [names (u/split-lists (get opts flag))]
+                              (when (empty? names)
+                                (u/fail! u/exit-error (str "--" (name flag) " needs at least one username")))
+                              names)))
+            assignees (read-people :assignee)
+            reviewers (read-people :reviewer)
+            repo (cmd/opt! ctx :repo)
+            source (cmd/opt! ctx :source)
+            target (when (contains? opts :target) (cmd/opt! ctx :target))]
+        (plan-open adapter (cond-> {:repo repo :source source :target target
+                                    :title title :draft (boolean draft)}
+                             (some? text) (assoc :text text)
+                             assignees (assoc :assignees assignees)
+                             reviewers (assoc :reviewers reviewers))))
+      (let [title (when (contains? opts :title) (cmd/opt! ctx :title))
+            _ (when-let [validate (and title (:validate-title adapter))] (validate title))
+            people (people-plan adapter opts)
+            fields (cond-> (update-vals people #(mapv :username %))
+                     title (assoc :title title)
+                     (or (contains? opts :text) (contains? opts :text-file))
+                     (assoc :text (writes/text-input! ctx))
+                     (or draft ready) (assoc :draft (boolean draft)))
+            ref (target-ref! adapter ctx)
             current (live! adapter :mr-fields ref)
             fields (into {} (remove (fn [[k v]] (same-field? adapter k v (get current k)))) fields)]
         (when-not (same-host? ref (:url current))
@@ -487,16 +567,19 @@
 
 (defn- verified?
   "Read back the requested fields, exact note, or resolution of the original thread."
-  [adapter {:keys [op ref thread text after fields source target comments] :as plan}
+  [adapter {:keys [op ref thread text after fields source target sha comments] :as plan}
    {:keys [id] result-ref :ref :as receipt}]
   (case op
-    (:open :edit) (let [actual (live! adapter :mr-fields (or result-ref ref))]
-                    (when (and (= :edit op) (= :gitlab (:kind adapter)) (:reviewers fields))
-                      (check-gitlab-reviewers! ref (:reviewers fields) (:reviewers actual)))
+    (:open :edit) (let [target-ref (or result-ref ref)
+                        actual (live! adapter :mr-fields target-ref)]
+                    (when (and (= :gitlab (:kind adapter)) (:reviewers fields))
+                      (check-gitlab-reviewers! target-ref (:reviewers fields) (:reviewers actual)))
                     (and (every? (fn [[k v]] (same-field? adapter k v (get actual k))) fields)
                          (or (= :edit op)
                              (and (= :opened (:state actual))
-                                  (= source (:source actual)) (= target (:target actual))))))
+                                  (= source (:source actual))
+                                  (= target (:target actual))
+                                  (or (nil? sha) (= sha (:sha actual)))))))
     :note (verified-comment? adapter plan receipt)
     :review (and (or (and (not (seq comments)) (not= :gitlab (:kind adapter)))
                      (verified-comment? adapter plan receipt))
@@ -508,9 +591,10 @@
                (some #(matching-note? adapter id text %) (:notes target))))
     :resolve (= after (:resolved (find-thread (live! adapter :mr-threads ref) thread)))))
 
-(defn- known-github-issues [ws it]
-  ;; GitHub issue numbers can also refer to pull requests. Resolve them before
-  ;; taking the item write lock. New or unreadable refs stay unclassified.
+(defn known-github-issues
+  "Resolve GitHub issue numbers mentioned in item `it` that are confirmed not to be pull
+  requests, before taking the item write lock. Unreadable or new refs stay unclassified."
+  [ws it]
   (if (and (= :github (get-in ws [:config :tickets :adapter]))
            (nil? (item/produced-mrs (:doc it))))
     (let [env (lookups/env ws false)
@@ -534,22 +618,59 @@
      :gate gate :basis basis
      :approval (when (= basis :approval) approved)}))
 
-(defn- apply-plan!
-  "Apply, invalidate the old cache and audit the accepted write before verification. A write
-  with an unknown outcome is audited as :unconfirmed."
-  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
-  (let [{:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
-         :as receipt} (writes/apply-checked!
-                       ws it checks check-gates #((:apply-write host) plan)
-                       (fn []
-                         (lookups/forget-mr! env (:ref plan))
-                         (writes/append-audit! ws (audit-entry by it approved checks plan (:ref plan) fields
-                                                               {:unconfirmed true}))))
+(defn- write-refused?
+  "True when a failed write certainly changed nothing on the host: taskdock refused it
+  before sending (:http/refused? or a local exit-code failure with no HTTP status) or the
+  host answered with a 3xx/4xx status. Timeouts, dropped connections, 5xx responses and
+  unreadable answers leave the remote outcome unknown."
+  [e]
+  (let [data (ex-data e)
+        status (:http/status data)]
+    (and (not (:http/outcome-unknown? data))
+         (or (true? (:http/refused? data))
+             (boolean (and (u/exit-code e)
+                           (or (nil? status)
+                               (and (number? status) (< status 500)))))))))
+
+(defn create-mr!
+  "Execute an `:open` plan through `writes/apply-checked!`, invalidate lookup caches, and
+  append the audit entry to `writes.log`, without linking the item or running read-back
+  verification yet.
+
+  `env` is `{:ws ws :host adapter :check-gates (fn [ws it] checks)}` (with optional `:hcfg`).
+  On uncertain remote outcomes (timeouts, connection drops, 5xx responses, or
+  `:http/outcome-unknown?` from HTTP retries), records an `:unconfirmed` audit entry and
+  rethrows with `:http/outcome-unknown? true` in `ex-data`. Confirmed rejections (e.g.
+  `:http/refused?` or 4xx responses) rethrow with their original `ex-data` and write no
+  audit entry.
+
+  Returns `{:ref ref :url url :receipt receipt :verified-plan verified-plan}`."
+  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [fields] :as plan}]
+  (let [write! (fn []
+                 (try
+                   ((:apply-write host) plan)
+                   (catch clojure.lang.ExceptionInfo e
+                     (if (or (:http/outcome-unknown? (ex-data e))
+                             (write-refused? e))
+                       (throw e)
+                       (throw (ex-info (ex-message e)
+                                       (assoc (ex-data e) :http/outcome-unknown? true)
+                                       e))))
+                   (catch Exception e
+                     (throw (ex-info (or (ex-message e) (.getName (class e)))
+                                     {:taskdock/exit u/exit-error :http/outcome-unknown? true}
+                                     e)))))
+        {:keys [url people-error incomplete-fields] :as receipt}
+        (writes/apply-checked!
+         ws it checks check-gates write!
+         (fn []
+           (lookups/forget-mr! env (:ref plan))
+           (writes/append-audit! ws (audit-entry by it approved checks plan (:ref plan) fields
+                                                 {:unconfirmed true}))))
         ref (or (:ref receipt) (:ref plan))
-        thread-label (when (and as-thread discussion) (str "; thread " discussion))
         changed (reduce dissoc fields incomplete-fields)
         verified-plan (cond-> plan (seq incomplete-fields) (assoc :fields changed))
-        partial? (or review-error branch-error people-error (and status-error (seq (:people plan))))]
+        partial? (boolean people-error)]
     (lookups/forget-mr! env ref)
     (try
       (writes/append-audit! ws (audit-entry by it approved checks plan ref changed
@@ -558,65 +679,218 @@
       (catch Exception e
         (u/fail! u/exit-error (str "MR write was made, but writes.log could not be updated: "
                                    (ex-message e)))))
-    (when status-error
-      (writes/verify! (partial verified? host) verified-plan receipt ref)
-      (let [skipped (filter (:people plan) [:assignees :reviewers])]
-        (u/fail! u/exit-error
-                 (str ref " fields updated, but draft status change failed: " status-error
-                      (when (seq skipped)
-                        (str "; skipped " (str/join " and " (map name skipped))))))))
-    (when (and review-error (= :approve op))
-      (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
-    ;; The create response identifies the new MR even if the follow-up read fails.
-    (let [linked (when (and it (= :open op))
-                   (try (cmd/add-related! ws (:id it) [ref] {:claim it :produced [ref] :opened? true
-                                                             :known-issues (known-github-issues ws it)})
-                        (catch Exception e
-                          (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
-                                                     (:id it) " failed: " (ex-message e))))))
-          _ (when-let [earlier (:unclassified linked)]
-              (u/warn! (str (:id it) " already mentions " (str/join ", " earlier) ", so " ref
-                            " was added only to Related. Record the MRs this item produced: taskdock link "
-                            (:id it) " --produced-mr REF,REF")))
-          read-back (try
-                      (writes/verify! (partial verified? host) verified-plan receipt ref)
+    {:ref ref
+     :url url
+     :receipt receipt
+     :verified-plan verified-plan}))
+
+(defn audit-adopted-open!
+  "Append a confirmed `:open` audit entry to `writes.log` when adopting an already-opened
+  MR discovered by `reconcile-open!`, unless `writes.log` already contains a confirmed
+  `:open` entry for `ref` and `it`. Returns true if an entry was appended, false if
+  already recorded."
+  ([ws by it approved checks plan ref]
+   (audit-adopted-open! ws by it approved checks plan ref nil))
+  ([ws by it approved checks {:keys [fields] :as plan} ref {:keys [since-offset]}]
+   (let [entries (writes/read-audit-since ws (or since-offset 0))
+         item-id (:id it)
+         confirmed? (some (fn [entry]
+                            (and (= item-id (:item entry))
+                                 (= ref (:ref entry))
+                                 (= "open" (get-in entry [:change :op]))
+                                 (not (get-in entry [:change :unconfirmed]))))
+                          entries)]
+     (if confirmed?
+       false
+       (do
+         (writes/append-audit! ws (audit-entry by it approved checks (assoc plan :op :open)
+                                               ref fields {:adopted true}))
+         true)))))
+
+(defn link-mr!
+  "Link a newly opened MR `ref` to in-progress item `it` via `cmd/add-related!`.
+  Uses `:known-issues` when supplied (e.g. precomputed for `:post-link-digest`), otherwise
+  resolves GitHub issues via `known-github-issues`. Optional `:check` runs under the item
+  write lock alongside the claim check. Returns the rewritten item map including `:path`,
+  `:skipped`, and `:unclassified`."
+  [ws it ref & [{:keys [check known-issues]}]]
+  (cmd/add-related! ws (:id it) [ref]
+                    (cond-> {:claim it
+                             :produced [ref]
+                             :opened? true
+                             :known-issues (if (some? known-issues)
+                                             known-issues
+                                             (known-github-issues ws it))}
+                      check (assoc :check check))))
+
+(defn verify-mr!
+  "Read back an opened MR from `host` and verify that it is `:opened`, matches `:source`,
+  `:target`, head `:sha` (when `(:sha plan)` is non-nil), and all requested `:fields`
+  (including GitLab reviewer read-back). Fails with exit 4 (`u/exit-manual`) on mismatch."
+  [host plan receipt]
+  (let [plan (assoc plan :op :open)
+        ref (or (:ref receipt) (:ref plan))]
+    (writes/verify! (partial verified? host) plan receipt ref)))
+
+(defn- format-people [names]
+  (if (seq names) (str/join ", " names) "none"))
+
+(defn- describe-field-mismatch [field expected actual]
+  (case field
+    :title (str "title differs (got " (pr-str actual) ", expected " (pr-str expected) ")")
+    :text "description differs"
+    :draft (str "draft is " (boolean actual) " (expected " (boolean expected) ")")
+    :assignees (str "assignees are " (format-people actual) " (expected " (format-people expected) ")")
+    :reviewers (str "reviewers are " (format-people actual) " (expected " (format-people expected) ")")
+    (str (name field) " differs")))
+
+(defn reconcile-open!
+  "Read-only host reconciliation after an uncertain MR create attempt (`:opening`).
+  Queries exact branch-filter list endpoints across all states via `(:find-open-candidates host)`
+  and never modifies host state.
+
+  Returns one of:
+  - `{:status :none :candidates []}`
+  - `{:status :match :ref ref :url url :mr candidate}`
+  - `{:status :conflict :reason kw :details msg :candidates [...]}` where `:reason` is
+    one of `:multiple-matches`, `:not-open`, `:branch-mismatch`, `:sha-mismatch`, or
+    `:fields-mismatch`."
+  [host {:keys [repo source target sha fields]}]
+  (when (some #(or (not (string? %)) (str/blank? %)) [repo source target])
+    (u/fail! u/exit-error "reconcile-open! requires nonblank :repo, :source, and :target"))
+  (let [candidates (vec ((:find-open-candidates host) repo source target))]
+    (case (count candidates)
+      0 {:status :none :candidates []}
+      1 (let [c (first candidates)
+              state-ok? (= :opened (:state c))
+              branch-ok? (and (= source (:source c)) (= target (:target c)))
+              sha-ok? (or (nil? sha) (= sha (:sha c)))
+              field-mismatches (into []
+                                     (keep (fn [[k v]]
+                                             (when-not (same-field? host k v (get c k))
+                                               (describe-field-mismatch k v (get c k)))))
+                                     (sort-by key fields))
+              mismatches (cond-> []
+                           (not state-ok?)
+                           (conj (str "state is " (name (or (:state c) :unknown)) " (expected opened)"))
+                           (not branch-ok?)
+                           (conj (str "branches are " (:source c) " -> " (:target c)
+                                      " (expected " source " -> " target ")"))
+                           (not sha-ok?)
+                           (conj (str "head SHA is " (or (:sha c) "missing") " (expected " sha ")"))
+                           (seq field-mismatches)
+                           (into field-mismatches))]
+          (if (empty? mismatches)
+            {:status :match :ref (:ref c) :url (:url c) :mr c}
+            {:status :conflict
+             :reason (cond
+                       (not state-ok?) :not-open
+                       (not branch-ok?) :branch-mismatch
+                       (not sha-ok?) :sha-mismatch
+                       :else :fields-mismatch)
+             :details (str (:ref c) ": " (str/join "; " mismatches))
+             :candidates [c]}))
+      {:status :conflict
+       :reason :multiple-matches
+       :details (str "multiple merge requests match " source " -> " target " in " repo ": "
+                     (str/join ", " (map (fn [{:keys [ref state]}]
+                                           (str ref " (" (name (or state :unknown)) ")"))
+                                         candidates)))
+       :candidates candidates})))
+
+(defn- apply-open-plan!
+  "CLI execution of an `:open` plan: create and audit, link to the claimed item, verify on
+  the host, and report any partial people-assignment failure."
+  [{:keys [ws host] :as env} by it approved checks plan]
+  (let [{:keys [ref url receipt verified-plan]} (create-mr! env by it approved checks plan)
+        ;; The create response identifies the new MR even if the follow-up read fails.
+        linked (when it
+                 (try (link-mr! ws it ref)
                       (catch Exception e
-                        (if (= :open op)
-                          (u/fail! u/exit-manual
-                                   (str "opened " ref " " url
-                                        (if linked (str " and linked it to " (:id it)) "; no item was linked")
-                                        ", but verification failed: " (ex-message e)))
-                          (throw e))))]
-      (when branch-error
-        (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
-      (when review-error
-        (u/fail! u/exit-error (str ref (if (seq comments) " review" (str " comment " id))
-                                   " posted" thread-label ", but requesting changes failed: " review-error)))
-      (when people-error
-        (u/fail! u/exit-error
-                 (str ref (if (= :open op) " opened, but " ": ") people-error
-                      ". Read the current fields and retry with mr edit.")))
-      {:text (str (case op
-                    :open (str ref " " url)
-                    :edit (str ref " edited: " url)
-                    :note (str ref " comment " id)
-                    :review (cond
-                              (seq comments) (str ref " review" (when id (str " " id))
-                                                  ": " (count comments) " line comments"
-                                                  (when note-only " (request changes unavailable)"))
-                              note-only (str ref " comment " id " posted as a " (if as-thread "thread" "note")
-                                             " (request changes unavailable)")
-                              :else (str ref " review " id " " (:event plan)))
-                    :approve (str ref (if unapprove " approval withdrawn" " approved"))
-                    :merge (str ref " merged")
-                    :reply (str ref " " thread " reply " id)
-                    :resolve (str ref " " thread " " (resolution after)))
-                  thread-label
-                  (when (= :unavailable read-back) " (change request read-back unavailable)")
-                  (when linked (str "\n" (:path linked))))
-       :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
-               (= :unavailable read-back) (assoc :read-back read-back)
-               linked (assoc :path (:path linked)))})))
+                        (u/fail! u/exit-error (str "opened " ref " " url ", but linking it to "
+                                                   (:id it) " failed: " (ex-message e))))))
+        _ (when-let [earlier (:unclassified linked)]
+            (u/warn! (str (:id it) " already mentions " (str/join ", " earlier) ", so " ref
+                          " was added only to Related. Record the MRs this item produced: taskdock link "
+                          (:id it) " --produced-mr REF,REF")))
+        _ (try
+            (verify-mr! host verified-plan receipt)
+            (catch Exception e
+              (u/fail! u/exit-manual
+                       (str "opened " ref " " url
+                            (if linked (str " and linked it to " (:id it)) "; no item was linked")
+                            ", but verification failed: " (ex-message e)))))]
+    (when-let [people-error (:people-error receipt)]
+      (u/fail! u/exit-error
+               (str ref " opened, but " people-error
+                    ". Read the current fields and retry with mr edit.")))
+    {:text (str ref " " url (when linked (str "\n" (:path linked))))
+     :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
+             linked (assoc :path (:path linked)))}))
+
+(defn- apply-plan!
+  "Apply, invalidate the old cache and audit the accepted write before verification. A write
+  with an unknown outcome is audited as :unconfirmed."
+  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [op thread after fields unapprove comments as-thread] :as plan}]
+  (if (= :open op)
+    (apply-open-plan! env by it approved checks plan)
+    (let [{:keys [id url discussion status-error people-error incomplete-fields review-error branch-error note-only]
+           :as receipt} (writes/apply-checked!
+                         ws it checks check-gates #((:apply-write host) plan)
+                         (fn []
+                           (lookups/forget-mr! env (:ref plan))
+                           (writes/append-audit! ws (audit-entry by it approved checks plan (:ref plan) fields
+                                                                 {:unconfirmed true}))))
+          ref (or (:ref receipt) (:ref plan))
+          thread-label (when (and as-thread discussion) (str "; thread " discussion))
+          changed (reduce dissoc fields incomplete-fields)
+          verified-plan (cond-> plan (seq incomplete-fields) (assoc :fields changed))
+          partial? (or review-error branch-error people-error (and status-error (seq (:people plan))))]
+      (lookups/forget-mr! env ref)
+      (try
+        (writes/append-audit! ws (audit-entry by it approved checks plan ref changed
+                                              (cond-> (select-keys receipt [:note-only :dismissed])
+                                                partial? (assoc :partial true))))
+        (catch Exception e
+          (u/fail! u/exit-error (str "MR write was made, but writes.log could not be updated: "
+                                     (ex-message e)))))
+      (when status-error
+        (writes/verify! (partial verified? host) verified-plan receipt ref)
+        (let [skipped (filter (:people plan) [:assignees :reviewers])]
+          (u/fail! u/exit-error
+                   (str ref " fields updated, but draft status change failed: " status-error
+                        (when (seq skipped)
+                          (str "; skipped " (str/join " and " (map name skipped))))))))
+      (when (and review-error (= :approve op))
+        (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
+      (let [read-back (writes/verify! (partial verified? host) verified-plan receipt ref)]
+        (when branch-error
+          (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
+        (when review-error
+          (u/fail! u/exit-error (str ref (if (seq comments) " review" (str " comment " id))
+                                     " posted" thread-label ", but requesting changes failed: " review-error)))
+        (when people-error
+          (u/fail! u/exit-error
+                   (str ref ": " people-error
+                        ". Read the current fields and retry with mr edit.")))
+        {:text (str (case op
+                      :edit (str ref " edited: " url)
+                      :note (str ref " comment " id)
+                      :review (cond
+                                (seq comments) (str ref " review" (when id (str " " id))
+                                                    ": " (count comments) " line comments"
+                                                    (when note-only " (request changes unavailable)"))
+                                note-only (str ref " comment " id " posted as a " (if as-thread "thread" "note")
+                                               " (request changes unavailable)")
+                                :else (str ref " review " id " " (:event plan)))
+                      :approve (str ref (if unapprove " approval withdrawn" " approved"))
+                      :merge (str ref " merged")
+                      :reply (str ref " " thread " reply " id)
+                      :resolve (str ref " " thread " " (resolution after)))
+                    thread-label
+                    (when (= :unavailable read-back) " (change request read-back unavailable)"))
+         :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
+                 (= :unavailable read-back) (assoc :read-back read-back))}))))
 
 (defn- approve-and-resolve!
   "Apply and verify approval first, then attempt each planned thread and report partial results."

@@ -385,14 +385,24 @@
   (-> text (str/replace "\r" "") (str/replace #"[ \t\n\f\x0B\x00]+\z" "")))
 
 (defn- mr-fields
-  "Read editable fields, treating GitLab's title prefix as draft state."
+  "Read editable fields and head SHA, treating GitLab's title prefix as draft state."
   [c mr]
-  (assoc (->mr mr c) :title (str/replace-first (:title mr) draft-prefix "")
-         :text (:description mr) :source (:source_branch mr) :target (:target_branch mr)
-         :assignees (assignees mr)
-         :reviewers (mapv :username (:reviewers mr))
-         :people-ids {:assignees (mapv :id (or (:assignees mr) (some-> (:assignee mr) vector)))
-                      :reviewers (mapv :id (:reviewers mr))}))
+  (let [raw-title (or (:title mr) "")
+        base (->mr mr c)
+        draft? (if (and (nil? (:draft mr)) (nil? (:work_in_progress mr)))
+                 (boolean (re-find draft-prefix raw-title))
+                 (:draft base))]
+    (assoc base
+           :title (str/replace-first raw-title draft-prefix "")
+           :draft draft?
+           :sha (or (:sha mr) (get-in mr [:diff_refs :head_sha]))
+           :text (:description mr)
+           :source (:source_branch mr)
+           :target (:target_branch mr)
+           :assignees (assignees mr)
+           :reviewers (mapv :username (:reviewers mr))
+           :people-ids {:assignees (mapv :id (or (:assignees mr) (some-> (:assignee mr) vector)))
+                        :reviewers (mapv :id (:reviewers mr))})))
 
 (defn- lookup-user
   "Match a single exact GitLab username and keep the ID needed for writes."
@@ -423,6 +433,32 @@
                         (or (get-in % [:references :full]) (str project "!" (:iid %))))
                      (tg/paged c (str path "/merge_requests")
                                {:scope "all" :state "opened" :source_branch source :target_branch target}))}))
+
+(defn- find-open-candidates
+  "List all same-project MRs across all states matching exact source and target branches,
+  normalized with editable fields and head SHA for read-only reconciliation."
+  [c cfg repo source target]
+  (let [project (or (project-path cfg repo)
+                    (u/fail! u/exit-error "give --repo as a GitLab project path or configured alias"))
+        path (str "/projects/" (http/enc project))
+        info (http/json! c {:path path})
+        project-id (:id info)]
+    (when-not project-id
+      (u/fail! u/exit-error (str "GitLab did not return a project ID for " project)))
+    (into []
+          (comp
+           (filter #(= project-id (:source_project_id %) (:target_project_id %)))
+           (map (fn [mr]
+                  (let [fields (mr-fields c mr)
+                        ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
+                        state (case (:state mr)
+                                "merged" :merged
+                                "closed" :closed
+                                "locked" :locked
+                                :opened)]
+                    (assoc fields :ref ref :state state)))))
+          (tg/paged c (str path "/merge_requests")
+                    {:scope "all" :state "all" :source_branch source :target_branch target}))))
 
 (defn- list-mrs
   "Read all merge request pages for a GitLab project, with optional filters."
@@ -920,6 +956,7 @@
      :mr-fields (fn [ref] (read-ref ref #(mr-fields @c (http/json! @c {:path %}))))
      :lookup-user (fn [username] (lookup-user @c username))
      :open-target (fn [repo source target] (open-target @c cfg repo source target))
+     :find-open-candidates (fn [repo source target] (find-open-candidates @c cfg repo source target))
      :mr-find (fn [repo source state search] (find-mrs @c cfg repo source state search))
      :mr-list (fn [repo state] (list-mrs @c cfg repo {:state (name state)}))
      :validate-title (fn [title]
