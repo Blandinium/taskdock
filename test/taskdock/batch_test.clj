@@ -3283,3 +3283,574 @@
               (is (= :runnable (:status d)))
               (is (false? (:side-effect-retry? d))))
             (is (some? remote))))))))
+
+;; ------------------------------------------------- Phase 4a: Multi-checkout, :no-repo & decoupled effective locks
+
+(defn- init-git-repo!
+  "Initialize a fresh Git repository at dir on branch (default \"feature\") with one commit."
+  ([dir] (init-git-repo! dir "feature"))
+  ([dir branch]
+   (fs/create-dirs dir)
+   (let [g (fn [& args]
+             (str/trim (:out (apply p/shell {:dir (str dir) :out :string} "git" args))))]
+     (g "init" "-q")
+     (g "config" "user.name" "alice")
+     (g "config" "user.email" "alice@example.com")
+     (g "config" "commit.gpgsign" "false")
+     (g "checkout" "-q" "-b" branch)
+     (g "commit" "--allow-empty" "-qm" "initial")
+     (str (fs/canonicalize dir)))))
+
+(defn- git-in [dir & args]
+  (str/trim (:out (apply p/shell {:dir (str dir) :out :string} "git" args))))
+
+(defn- ready-in [dir]
+  (str "READY " (git-in dir "rev-parse" "HEAD") " verified"))
+
+(deftest checkout-resolution-and-validation
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            backend (init-git-repo! (fs/path repos-parent "backend"))
+            backend-other (init-git-repo! (fs/path repos-parent "backend-other"))
+            frontend (init-git-repo! (fs/path repos-parent "frontend"))
+            unregistered (init-git-repo! (tu/temp-dir))
+            outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]
+                                                   :git-repos-under [repos-parent]}}})
+            ;; T1: explicit Checkout: backend + Resources: staging-1
+            _ (add! root "api work" "--checkout" "backend" "--resources" "staging-1")
+            ;; T2: legacy unique repo resource in Resources: frontend (no Checkout:)
+            _ (add! root "ui work" "--resources" "frontend")
+            ;; T3: explicit Checkout: none
+            _ (add! root "docs audit" "--checkout" "none" "--resources" "staging-1")
+            ;; T4: ambiguous 2 repo resources in Resources: (no Checkout:)
+            _ (add! root "ambiguous" "--resources" "backend,frontend")
+            ;; T5: Resources: none, no Checkout:
+            _ (add! root "plain item")
+            ;; T6: Checkout: backend with Branch: set
+            _ (add! root "has branch" "--checkout" "backend" "--branch" "feat/x")
+            ;; T7: Checkout: none with Base: set
+            _ (add! root "no-repo base" "--checkout" "none" "--base" "origin/main")
+            draft (fn [& args] (apply command root "run" "draft" "codex" args))
+            start-cmd (fn [& args] (apply command root "run" "codex" args))]
+
+        (testing "directory-independent resolution: same invocation from different cwds produces identical checkouts"
+          (let [plan-from (fn [cwd]
+                            (binding [config/*cwd* (str cwd)]
+                              (let [r (draft "--branch" "feature" "--items" "T1,T2" "--grant" "commit" "--json")]
+                                (is (zero? (:exit r)) (pr-str [cwd r]))
+                                (json/parse-string (:out r) true))))
+                from-outside (plan-from outside)
+                from-backend (plan-from backend)
+                from-frontend (plan-from frontend)]
+            (is (= (:items from-outside) (:items from-backend) (:items from-frontend)))
+            (is (= backend (get-in from-outside [:items :T1 :repo])))
+            (is (= "backend" (get-in from-outside [:items :T1 :checkout])))
+            (is (= frontend (get-in from-outside [:items :T2 :repo])))
+            (is (= "frontend" (get-in from-outside [:items :T2 :checkout])))))
+
+        (testing "Layer 1 --checkout overrides: ranges, case-insensitivity, none, and fast-fail validation"
+          (binding [config/*cwd* outside]
+            (let [r (draft "--branch" "feature" "--items" "T1-T2,T5"
+                           "--checkout" "T1-T2=BACKEND-OTHER" "--checkout" "T5=none"
+                           "--grant" "T1-T2=commit" "--grant" "T5=none" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= backend-other (get-in j [:items :T1 :repo])))
+              (is (= "backend-other" (get-in j [:items :T1 :checkout])))
+              (is (= backend-other (get-in j [:items :T2 :repo])))
+              (is (= "no-repo" (get-in j [:items :T5 :mode])))
+              (is (nil? (get-in j [:items :T5 :repo]))))
+            ;; Error cases fail fast in both draft and start.
+            (doseq [[args expected]
+                    [[["--branch" "feature" "--items" "T1" "--checkout" "T1" "--grant" "commit"]
+                      "bad --checkout"]
+                     [["--branch" "feature" "--items" "T1" "--checkout" "T2=backend" "--grant" "commit"]
+                      "not in batch"]
+                     [["--branch" "feature" "--items" "T1" "--checkout" "T99=backend" "--grant" "commit"]
+                      "not in batch"]
+                     [["--branch" "feature" "--items" "T1" "--checkout" "T1=backend" "--checkout" "T1=frontend" "--grant" "commit"]
+                      "conflicting --checkout"]
+                     [["--branch" "feature" "--items" "T1" "--checkout" (str "T1=" unregistered) "--grant" "commit"]
+                      "unknown checkout"]
+                     [["--branch" "feature" "--items" "T1" "--checkout" "T1=nosuchrepo" "--grant" "commit"]
+                      "unknown checkout"]]]
+              (doseq [f [draft start-cmd]]
+                (let [r (apply f args)]
+                  (is (= 1 (:exit r)) (pr-str [args r]))
+                  (is (str/includes? (:err r) expected) (pr-str [args r])))))))
+
+        (testing "--no-repo conflict checks"
+          (binding [config/*cwd* outside]
+            (doseq [args [["--no-repo" "--branch" "feature" "--items" "T3" "--grant" "none"]
+                          ["--no-repo" "--items" "T3" "--checkout" "T3=backend" "--grant" "none"]]]
+              (doseq [f [draft start-cmd]]
+                (let [r (apply f args)]
+                  (is (= 1 (:exit r)) (pr-str [args r]))
+                  (is (str/includes? (:err r) "--no-repo") (pr-str [args r])))))
+            ;; --no-repo combined with --checkout ID=none is allowed.
+            (let [r (draft "--no-repo" "--items" "T3" "--checkout" "T3=none" "--grant" "none" "--json")]
+              (is (zero? (:exit r)) r)
+              (is (= "no-repo" (:strategy (json/parse-string (:out r) true)))))))
+
+        (testing "Layer 3 ambiguous 2+ repo resources refused for repo items, exempt for :no-repo"
+          (binding [config/*cwd* outside]
+            (doseq [f [draft start-cmd]]
+              (let [r (f "--branch" "feature" "--items" "T4" "--grant" "commit")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "multiple repo resources") r)))
+            ;; Disambiguated via --checkout -> succeeds.
+            (let [r (draft "--branch" "feature" "--items" "T4" "--checkout" "T4=backend" "--grant" "commit" "--json")]
+              (is (zero? (:exit r)) r)
+              (is (= ["backend" "frontend"] (get-in (json/parse-string (:out r) true) [:items :T4 :locks]))))
+            ;; Exempt when --no-repo or --checkout T4=none, and keeps BOTH repo resources locked!
+            (doseq [args [["--no-repo" "--items" "T4" "--grant" "none" "--json"]
+                          ["--items" "T4" "--checkout" "T4=none" "--grant" "none" "--json"]]]
+              (let [r (apply draft args)
+                    j (json/parse-string (:out r) true)]
+                (is (zero? (:exit r)) (pr-str [args r]))
+                (is (= "no-repo" (get-in j [:items :T4 :mode])))
+                (is (= ["backend" "frontend"] (get-in j [:items :T4 :locks])))))))
+
+        (testing "Layer 4 cwd fallback and never silently assuming :no-repo"
+          ;; Standing in configured repo `backend` -> resolves to backend and locks `backend`!
+          (binding [config/*cwd* backend]
+            (let [r (draft "--branch" "feature" "--items" "T5" "--grant" "commit" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= backend (get-in j [:items :T5 :repo])))
+              (is (= "backend" (get-in j [:items :T5 :checkout])))
+              (is (= ["backend"] (get-in j [:items :T5 :locks])))))
+          ;; Standing in an unregistered Git repo -> resolves to unregistered, :checkout nil, :locks [].
+          (binding [config/*cwd* unregistered]
+            (let [r (draft "--branch" "feature" "--items" "T5" "--grant" "commit" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= unregistered (get-in j [:items :T5 :repo])))
+              (is (nil? (get-in j [:items :T5 :checkout])))
+              (is (= [] (get-in j [:items :T5 :locks])))))
+          ;; Standing in a non-Git dir with --branch -> fails fast.
+          (binding [config/*cwd* outside]
+            (let [r (draft "--branch" "feature" "--items" "T5" "--grant" "commit")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "not a Git repository") r)))
+          ;; Without --branch on T5 (Resources: none, no Checkout:) -> NEVER assumes :no-repo!
+          (binding [config/*cwd* outside]
+            (doseq [f [draft start-cmd]]
+              (let [r (f "--items" "T5" "--grant" "none")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "require --branch NAME") r)))))
+
+        (testing "missing --branch refused for repo items; Branch:/Base: refused on :shared-branch and :no-repo"
+          (binding [config/*cwd* outside]
+            (doseq [[args expected]
+                    [[["--items" "T1" "--grant" "commit"] "require --branch NAME"]
+                     [["--items" "T1,T3" "--grant" "T1=commit" "--grant" "T3=none"] "require --branch NAME"]
+                     [["--branch" "feature" "--items" "T6" "--grant" "commit"] "cannot be used with --branch"]
+                     [["--items" "T7" "--grant" "none"] "repo-free and cannot set Base"]
+                     [["--branch" "feature" "--items" "T7" "--grant" "none"] "repo-free and cannot set Base"]
+                     [["--no-repo" "--items" "T6" "--grant" "none"] "repo-free and cannot set Branch"]]]
+              (doseq [f [draft start-cmd]]
+                (let [r (apply f args)]
+                  (is (= 1 (:exit r)) (pr-str [args r]))
+                  (is (str/includes? (:err r) expected) (pr-str [args r])))))))))))
+
+(deftest effective-locks-and-checkout-substitution
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos-parent (tu/temp-dir)
+            backend (init-git-repo! (fs/path repos-parent "backend"))
+            backend-other (init-git-repo! (fs/path repos-parent "backend-other"))
+            outside (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                   :git-repos-under [repos-parent]}}})
+            ;; T1: modern item with Checkout: backend + Resources: staging-1
+            _ (add! root "modern" "--checkout" "backend" "--resources" "staging-1")
+            ;; T2: legacy item with Resources: backend, staging-1 (no Checkout:)
+            _ (add! root "legacy" "--resources" "backend,staging-1")]
+        (binding [config/*cwd* outside]
+          (testing "modern Checkout: substitution locks backend-other + staging-1 (NOT backend) with no warning"
+            (let [r (command root "run" "draft" "codex" "--branch" "feature"
+                             "--items" "T1" "--checkout" "T1=backend-other" "--grant" "commit")
+                  j (json/parse-string
+                     (:out (command root "run" "draft" "codex" "--branch" "feature"
+                                    "--items" "T1" "--checkout" "T1=backend-other" "--grant" "commit" "--json"))
+                     true)]
+              (is (zero? (:exit r)) r)
+              (is (str/blank? (:err r)) "no legacy warning when substituting Checkout:")
+              (is (= ["staging-1" "backend-other"] (get-in j [:items :T1 :locks])))
+              (is (= backend-other (get-in j [:items :T1 :repo]))))
+            ;; Verify at runtime: hold `backend` externally while T1 runs on `backend-other`!
+            (is (zero? (:exit (run-cli "lock" "take" "backend" "--root" root "--by" "external-1"))))
+            (let [seen-locks (atom nil)]
+              (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                         (is (= backend-other repo))
+                                         (reset! seen-locks
+                                                 (set (map :name (json/parse-string
+                                                                  (:out (run-cli "lock" "list" "--root" root "--json"))
+                                                                  true))))
+                                         (ready-in backend-other))]
+                (let [r (command root "run" "codex" "--branch" "feature"
+                                 "--items" "T1" "--checkout" "T1=backend-other" "--grant" "commit")]
+                  (is (zero? (:exit r)) r)
+                  (is (= #{"backend" "backend-other" "staging-1"} @seen-locks)))))
+            (is (zero? (:exit (run-cli "lock" "release" "backend" "--root" root "--by" "external-1")))))
+
+          (testing "legacy Resources: substitution keeps backend locked alongside backend-other and warns in draft"
+            (let [r (command root "run" "draft" "codex" "--branch" "feature"
+                             "--items" "T2" "--checkout" "T2=backend-other" "--grant" "commit")
+                  j (json/parse-string
+                     (:out (command root "run" "draft" "codex" "--branch" "feature"
+                                    "--items" "T2" "--checkout" "T2=backend-other" "--grant" "commit" "--json"))
+                     true)]
+              (is (zero? (:exit r)) r)
+              (is (str/includes? (:err r) "backend") r)
+              (is (str/includes? (:err r) "move it to Checkout:") r)
+              (is (= ["backend" "staging-1" "backend-other"] (get-in j [:items :T2 :locks])))
+              (is (= backend-other (get-in j [:items :T2 :repo])))
+              (is (some? backend)))))))))
+
+(deftest multi-checkout-shared-branch-and-push-collisions
+  (when (fs/which "git")
+    (testing "multi-checkout shared-branch run: failure on repo A pauses repo A (and items sharing retained locks) while repo B continues"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend"))
+              frontend (init-git-repo! (fs/path repos-parent "frontend"))
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              _ (add! root "backend 1" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "backend 2" "--checkout" "backend")
+              _ (add! root "frontend free" "--checkout" "frontend")
+              _ (add! root "frontend needs staging" "--checkout" "frontend" "--resources" "staging-1")
+              calls (atom [])
+              fail-t1? (atom true)]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (swap! calls conj [item repo])
+                                       (if (and (= "T1" item) @fail-t1?)
+                                         "BLOCKED tests failed"
+                                         (do
+                                           (git-in repo "commit" "--allow-empty" "-qm" item)
+                                           (ready-in repo))))]
+              ;; T1 fails on backend (retaining backend + staging-1) -> T2 paused on backend,
+              ;; T3 on frontend (disjoint locks) succeeds, T4 on frontend (needs retained staging-1) stays pending!
+              (let [r (command root "run" "codex" "--branch" "feature"
+                               "--items" "T1,T2,T3,T4" "--grant" "commit")
+                    run (latest root)
+                    id (:id run)
+                    ws (config/load-workspace root {} nil)]
+                (is (= 1 (:exit r)) r)
+                (is (= [["T1" backend] ["T3" frontend]] @calls))
+                (is (= "failed" (:status run)))
+                (is (= "feature" (:target run)))
+                (is (= 1 (finished-count run)))
+                (is (= :in-progress (:state (files/get-item! ws "T1"))))
+                (is (= :open (:state (files/get-item! ws "T2"))))
+                (is (= :done (:state (files/get-item! ws "T3"))))
+                (is (= :open (:state (files/get-item! ws "T4"))))
+                ;; T1 still holds both backend and staging-1.
+                (let [held (set (map :name (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true)))]
+                  (is (= #{"backend" "staging-1"} held)))
+                ;; Fix T1 and resume -> T1 reuses its already-held locks, then T2 and T4 complete!
+                (reset! fail-t1? false)
+                (let [r2 (command root "resume" id)]
+                  (is (zero? (:exit r2)) r2)
+                  (is (= "done" (:status (latest root))))
+                  (is (= 4 (finished-count (latest root))))
+                  (is (= [["T1" backend] ["T3" frontend] ["T1" backend] ["T2" backend] ["T4" frontend]] @calls)))))))))
+
+    (testing "multi-clone :shared-branch push collision check"
+      (testing "normalize-push-url unifies equivalent remote URLs and distinguishes different repos"
+        (let [tmp (tu/temp-dir)
+              bare (fs/path tmp "origin.git")
+              _ (git-in tmp "init" "--bare" "-q" (str bare))]
+          (is (= (batch/normalize-push-url tmp "https://github.com/org/repo.git")
+                 (batch/normalize-push-url tmp "git@github.com:org/repo.git")
+                 (batch/normalize-push-url tmp "ssh://git@github.com:22/org/repo/")
+                 (batch/normalize-push-url tmp "https://user:secret@GITHUB.COM:443/org/repo")))
+          (is (not= (batch/normalize-push-url tmp "https://github.com/alice/repo.git")
+                    (batch/normalize-push-url tmp "https://github.com/bob/repo.git")))
+          (is (= (batch/normalize-push-url tmp (str bare))
+                 (batch/normalize-push-url tmp (str bare "/"))
+                 (batch/normalize-push-url tmp (str "file://" bare))))))
+
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              clone-a (init-git-repo! (fs/path repos-parent "clone-a"))
+              clone-b (init-git-repo! (fs/path repos-parent "clone-b"))
+              remote-shared (tu/temp-dir)
+              remote-other (tu/temp-dir)
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}}})
+              _ (git-in remote-shared "init" "--bare" "-q")
+              _ (git-in remote-other "init" "--bare" "-q")
+              _ (git-in clone-a "remote" "add" "origin" remote-shared)
+              _ (git-in clone-b "remote" "add" "origin" (str remote-shared "/"))
+              _ (add! root "a work" "--checkout" "clone-a")
+              _ (add! root "b work" "--checkout" "clone-b")]
+          (binding [config/*cwd* outside]
+            ;; Same push URL -> rejected in both draft and start!
+            (doseq [args [["run" "draft" "codex" "--branch" "feature" "--items" "T1,T2" "--grant" "commit,push"]
+                          ["run" "codex" "--branch" "feature" "--items" "T1,T2" "--grant" "commit,push"]]]
+              (let [r (apply command root args)]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "same remote branch feature") r)))
+            ;; Pushing only one clone is allowed.
+            (let [r (command root "run" "draft" "codex" "--branch" "feature"
+                             "--items" "T1,T2" "--grant" "T1=commit,push" "--grant" "T2=commit")]
+              (is (zero? (:exit r)) r))
+            ;; Distinct remotes -> allowed and pushes each clone to its own remote!
+            (git-in clone-b "remote" "set-url" "origin" remote-other)
+            (is (zero? (:exit (command root "run" "draft" "codex" "--branch" "feature"
+                                       "--items" "T1,T2" "--grant" "commit,push"))))
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (git-in repo "commit" "--allow-empty" "-qm" item)
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch" "feature"
+                               "--items" "T1,T2" "--grant" "commit,push")]
+                (is (zero? (:exit r)) r)
+                (is (= (git-in clone-a "rev-parse" "HEAD")
+                       (git-in remote-shared "rev-parse" "refs/heads/feature")))
+                (is (= (git-in clone-b "rev-parse" "HEAD")
+                       (git-in remote-other "rev-parse" "refs/heads/feature")))))))))))
+
+(deftest no-repo-and-mixed-runs
+  (when (fs/which "git")
+    (testing "codex CLI passes --skip-git-repo-check when :no-repo? is true"
+      (tu/with-isolated-config
+        (let [process p/process
+              captured-args (atom nil)
+              scratch (tu/temp-dir)]
+          (with-redefs [p/process
+                        (fn [opts & args]
+                          (reset! captured-args (vec args))
+                          (let [out-idx (.indexOf (vec args) "-o")]
+                            (process opts "bb" "-e" "(spit (first *command-line-args*) \"READY done\")"
+                                     (nth args (inc out-idx)))))]
+            (is (= "READY done" (worker/run {:agent "codex" :repo scratch :no-repo? true} "do task")))
+            (is (some #{"--skip-git-repo-check"} @captured-args))))))
+
+    (testing "pure :no-repo run from a non-Git dir: scratch dir lifecycle, prompt, no-SHA READY, failure isolation & runs target=no-repo"
+      (tu/with-isolated-config
+        (let [outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]}
+                                         :gates {:grantable [:commit :push :open-mr :deploy :ticket-create]}}})
+              _ (add! root "audit 1" "--checkout" "none" "--resources" "staging-1")
+              _ (add! root "audit 2" "--checkout" "none" "--resources" "staging-1")
+              _ (add! root "audit 3" "--checkout" "none" "--waits-on" "T1")
+              ws (config/load-workspace root {} nil)
+              seen (atom [])
+              fail-t1? (atom true)]
+          (binding [config/*cwd* outside]
+            ;; Repo-only gates are refused on :no-repo items without silent dropping.
+            (doseq [g ["commit" "push" "open-mr"]]
+              (let [r (command root "run" "draft" "codex" "--items" "T1" "--grant" g)]
+                (is (= 1 (:exit r)) (pr-str [g r]))
+                (is (str/includes? (:err r) "repo-only gate") (pr-str [g r]))))
+            ;; Draft succeeds without --branch when every item is :no-repo.
+            (let [d (command root "run" "draft" "codex" "--items" "T1,T2,T3" "--grant" "none")]
+              (is (zero? (:exit d)) d)
+              (is (str/includes? (:out d) "T1  no-repo  staging-1  none  -  -  no  done  audit 1")))
+            ;; Run: T1 fails leaving a file in its scratch dir -> keeps claim, RELEASES staging-1!
+            ;; Independent T2 immediately takes staging-1 and finishes :done; T3 waits on T1.
+            (with-redefs [worker/run (fn [{:keys [item repo no-repo?]} prompt]
+                                       (swap! seen conj {:item item :repo repo :no-repo? no-repo?
+                                                         :prompt prompt :existing (vec (map #(str (fs/file-name %)) (fs/list-dir repo)))})
+                                       (spit (str (fs/path repo "artifact.txt")) "tmp")
+                                       (cond
+                                         (and (= "T1" item) @fail-t1?) "BLOCKED service unavailable"
+                                         (= "T1" item) "READY [tests=passed] audited T1 cleanly"
+                                         :else "READY finished without sha"))]
+              (let [r (command root "run" "codex" "--items" "T1,T2,T3" "--grant" "none")
+                    run (latest root)
+                    id (:id run)]
+                (is (= 1 (:exit r)) r)
+                (is (= ["T1" "T2"] (mapv :item @seen)))
+                (is (every? :no-repo? @seen))
+                ;; Scratch dir for completed T2 was removed; T1's claim stays, but staging-1 is FREE!
+                (is (not (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T2"))))
+                (is (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1" "artifact.txt")))
+                (is (= :in-progress (:state (files/get-item! ws "T1"))))
+                (is (= :done (:state (files/get-item! ws "T2"))))
+                (is (= :open (:state (files/get-item! ws "T3"))))
+                (is (empty? (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))
+                    "locks must be released on :no-repo failure")
+                ;; Prompt checks.
+                (let [p1 (:prompt (first @seen))]
+                  (is (str/includes? p1 "isolated scratch directory (not a Git checkout)"))
+                  (is (str/includes? p1 (str (fs/path root "AGENTS.md"))))
+                  (is (str/includes? p1 "No write gates are authorized"))
+                  (is (str/includes? p1 "READY <summary>")))
+                ;; `agent runs` TARGET-SUMMARY is `no-repo`.
+                (is (= "no-repo" (:target run)))
+                (is (str/includes? (:out (command root "runs")) (str id "  failed  1/3  no-repo")))
+                ;; Resume: T1's scratch dir is cleaned fresh before retry, T1 & T3 finish :done!
+                (reset! fail-t1? false)
+                (let [r2 (command root "resume" id)]
+                  (is (zero? (:exit r2)) r2)
+                  (is (str/includes? (:err r2) "retrying no-repo item in a fresh scratch directory"))
+                  (is (= [] (:existing (nth @seen 2))) "scratch dir must be wiped fresh before retry")
+                  (is (= "done" (:status (latest root))))
+                  (is (= 3 (finished-count (latest root))))
+                  (is (not (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1"))))
+                  (is (not (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T3"))))
+                  (is (str/includes? (:result (files/get-item! ws "T1")) "[tests=passed] audited T1 cleanly")))))))))
+
+    (testing ":no-repo rejects blank/malformed READY and [tests=failed], cleans scratch dir on --skip-item, and blocks under :done-at :manual"
+      (tu/with-isolated-config
+        (let [outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+              _ (add! root "bad reply" "--checkout" "none" "--resources" "staging-1")
+              _ (add! root "manual check" "--checkout" "none")
+              ws (config/load-workspace root {} nil)]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                       (spit (str (fs/path repo "leftover.txt")) "x")
+                                       "READY   ")]
+              (let [r (command root "run" "codex" "--items" "T1" "--grant" "none")]
+                (is (= 1 (:exit r)) r)
+                (is (str/includes? (:err r) "malformed worker reply") r)))
+            (let [id (:id (latest root))]
+              (is (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1" "leftover.txt")))
+              ;; --skip-item cleans up scratch dir and finishes run :done.
+              (let [r (command root "resume" id "--skip-item" "T1")]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status (latest root))))
+                (is (not (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1"))))))
+            ;; :done-at :manual moves :no-repo item to blocked with standardized reason.
+            (set-done-at! root :manual)
+            (with-redefs [worker/run (fn [_ _] "READY [tests=not-run] checked manually")]
+              (let [r (command root "run" "codex" "--items" "T2" "--grant" "none")]
+                (is (= u/exit-unavailable (:exit r)) r)
+                (is (= :blocked (:state (files/get-item! ws "T2"))))
+                (is (str/includes? (:blocked-by (files/get-item! ws "T2"))
+                                   "completed; confirm Done when and close manually"))))))))
+
+    (testing "mixed repo + :no-repo run (--grant commit,push --grant T2=none) with TARGET-SUMMARY=mixed"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend"))
+              remote (tu/temp-dir)
+              outside (tu/temp-dir)
+              _ (git-in remote "init" "--bare" "-q")
+              _ (git-in backend "remote" "add" "origin" remote)
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :done-at :push}})
+              _ (add! root "code change" "--checkout" "backend")
+              _ (add! root "release checklist" "--checkout" "none" "--waits-on" "T1")]
+          (binding [config/*cwd* outside]
+            ;; Without per-item override for T2, repo gates on :no-repo item fail fast!
+            (let [bad (command root "run" "draft" "codex" "--branch" "feature"
+                               "--items" "T1,T2" "--grant" "commit,push")]
+              (is (= 1 (:exit bad)) bad)
+              (is (str/includes? (:err bad) "T2: repo-only gate") bad))
+            ;; With --grant commit,push --grant T2=none: both succeed; T2 closes :done even under :done-at :push!
+            (with-redefs [worker/run (fn [{:keys [item repo no-repo?]} _]
+                                       (if no-repo?
+                                         "READY checklist verified"
+                                         (do
+                                           (git-in repo "commit" "--allow-empty" "-qm" item)
+                                           (ready-in repo))))]
+              (let [r (command root "run" "codex" "--branch" "feature"
+                               "--items" "T1,T2" "--grant" "commit,push" "--grant" "T2=none")
+                    run (latest root)
+                    id (:id run)]
+                (is (zero? (:exit r)) r)
+                (is (= "done" (:status run)))
+                (is (= "mixed" (:target run)))
+                (is (str/includes? (:out (command root "runs")) (str id "  done  2/2  mixed  0/0/0")))
+                (is (= (git-in backend "rev-parse" "HEAD")
+                       (git-in remote "rev-parse" "refs/heads/feature")))))))))))
+
+(deftest resume-live-pending-locks-and-decoupled-acquire
+  (when (fs/which "git")
+    (testing "live :pending lock re-derivation on resume preserves planned checkout override and updates Resources"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend"))
+              backend-other (init-git-repo! (fs/path repos-parent "backend-other"))
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]
+                                                     :git-repos-under [repos-parent]}}})
+              _ (add! root "first" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "second" "--checkout" "backend" "--resources" "staging-1")
+              locks-during-t2 (atom nil)]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [{:keys [id item repo]} _]
+                                       (when (= "T1" item)
+                                         (is (zero? (:exit (command root "stop" id)))))
+                                       (when (= "T2" item)
+                                         (is (= backend-other repo))
+                                         (reset! locks-during-t2
+                                                 (set (map :name (json/parse-string
+                                                                  (:out (run-cli "lock" "list" "--root" root "--json"))
+                                                                  true)))))
+                                       (ready-in repo))]
+              (is (zero? (:exit (command root "run" "codex" "--branch" "feature"
+                                         "--items" "T1,T2" "--checkout" "T2=backend-other" "--grant" "commit"))))
+              (let [id (:id (latest root))]
+                (is (= "paused" (:status (latest root))))
+                ;; Edit T2's live Resources while paused!
+                (is (zero? (:exit (run-cli "resource" "T2" "--root" root "--add" "staging-2" "--remove" "staging-1"))))
+                (let [r (command root "resume" id)
+                      ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))]
+                  (is (zero? (:exit r)) r)
+                  (is (= "done" (:status (latest root))))
+                  (is (= ["staging-2" "backend-other"] (get-in ckpt [:items "T2" :locks])))
+                  (is (= #{"staging-2" "backend-other"} @locks-during-t2))
+                  (is (some? backend)))))))))
+
+    (testing "already-held lock detection on resume: partial holds refused (exit 1), full or empty holds succeed"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              backend (init-git-repo! (fs/path repos-parent "backend"))
+              outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]
+                                                     :git-repos-under [repos-parent]}}})
+              _ (add! root "first" "--checkout" "backend" "--resources" "staging-1")]
+          (binding [config/*cwd* outside]
+            (with-redefs [worker/run (fn [_ _] "BLOCKED tests failed")]
+              (is (= 1 (:exit (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
+            (let [run (latest root)
+                  id (:id run)
+                  by (item-by run "T1")]
+              ;; Release only staging-1 -> by holds backend but not staging-1 -> partial hold refused!
+              (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" by))))
+              (with-redefs [worker/run (fn [& _] (is false "must not start worker on partial lock hold"))]
+                (let [r (command root "resume" id)]
+                  (is (= 1 (:exit r)) r)
+                  (is (str/includes? (:err r) "holds backend but not staging-1") r)))
+              ;; Release backend too -> by holds 0 locks -> resume takes both all-or-nothing and succeeds!
+              (is (zero? (:exit (run-cli "lock" "release" "backend" "--root" root "--by" by))))
+              (with-redefs [worker/run (fn [{:keys [repo]} _] (ready-in repo))]
+                (let [r (command root "resume" id)]
+                  (is (zero? (:exit r)) r)
+                  (is (= "done" (:status (latest root))))
+                  (is (some? backend)))))))))
+
+    (testing "stop-vs-acquire race releases just-taken locks and pauses without claiming"
+      (tu/with-isolated-config
+        (let [outside (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+              _ (add! root "first" "--checkout" "none" "--resources" "staging-1")
+              orig-take cmd/take-locks!
+              ws (config/load-workspace root {} nil)]
+          (binding [config/*cwd* outside]
+            (with-redefs [cmd/take-locks!
+                          (fn [w by names body opts]
+                            (let [res (orig-take w by names body opts)]
+                              ;; Simulate `agent stop` arriving right as locks are acquired.
+                              (when-let [run (latest root)]
+                                (fsx/create-exclusive! (fs/path (config/state-dir) "runs" (str (:id run) ".stop")) ""))
+                              res))
+                          worker/run (fn [& _] (is false "must not start worker after stop"))]
+              (let [r (command root "run" "codex" "--items" "T1" "--grant" "none")
+                    run (latest root)]
+                (is (zero? (:exit r)) r)
+                (is (= "paused" (:status run)))
+                (is (= :open (:state (files/get-item! ws "T1"))) "item must not be claimed when stopped")
+                (is (empty? (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))
+                    "locks must be released immediately on stop")))))))))

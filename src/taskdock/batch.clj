@@ -110,11 +110,101 @@
       (u/fail! u/exit-error dirty))
     sha))
 
+(defn- git-toplevel!
+  "Resolve dir to its canonical Git repository top-level path, or fail with exit 1 if dir
+  is not a valid Git repository."
+  [dir label]
+  (let [d (str dir)]
+    (check! (fs/directory? d) (str label " is not a directory: " d))
+    (let [r (p/sh {:dir d :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                  "git" "rev-parse" "--show-toplevel")]
+      (check! (and (zero? (:exit r)) (not (str/blank? (:out r))))
+              (str label " is not a Git repository: " d))
+      (str (fs/canonicalize (str/trim (:out r)))))))
+
+(defn- single-push-url!
+  "Read origin's single push URL in repo, failing if origin has 0 or 2+ push URLs."
+  [repo]
+  ;; Git pushes to every push URL, but a checkpoint tracks a single upstream.
+  (let [[url & others] (remove str/blank?
+                               (str/split-lines (git repo "remote" "get-url" "--push" "--all" "origin")))]
+    (check! (and (seq url) (empty? others)) "origin must have exactly one push URL")
+    url))
+
+(defn normalize-push-url
+  "Normalize a Git remote push URL or local repository path for publication-identity
+  collision checks. Local paths are resolved relative to repo and canonicalized; network
+  URLs normalize scheme, userinfo, default port, trailing slash and .git suffix."
+  [repo raw-url]
+  (let [s (str/trim (str raw-url))
+        local-from-file (when (re-find #"(?i)^file://" s)
+                          (let [rest-url (str/replace s #"(?i)^file://(localhost)?" "")]
+                            ;; On Windows, file:///C:/foo -> C:/foo.
+                            (if (re-find #"^/[A-Za-z]:" rest-url)
+                              (subs rest-url 1)
+                              rest-url)))
+        url-match (when-not local-from-file
+                    (re-matches #"(?i)^([a-z][a-z0-9+.-]*)://(?:[^/@]+@)?([^/]+?)(/.*)$" s))
+        ;; SCP-style: [user@]host:path (host > 1 char so Windows drive C:\ is not matched).
+        scp-match (when-not (or local-from-file url-match)
+                    (re-matches #"^(?:[^/@]+@)?([^/\\:]{2,}):(.+)$" s))]
+    (cond
+      url-match
+      (let [[_ scheme host-port raw-path] url-match
+            scheme-lc (str/lower-case scheme)
+            host-lc (str/lower-case host-port)
+            host (case scheme-lc
+                   "ssh" (str/replace host-lc #":22$" "")
+                   "https" (str/replace host-lc #":443$" "")
+                   "http" (str/replace host-lc #":80$" "")
+                   host-lc)
+            clean-path (-> raw-path
+                           (str/replace #"^/+" "")
+                           (str/replace #"/+$" "")
+                           (str/replace #"\.git$" ""))]
+        (str "net:" host "/" clean-path))
+
+      scp-match
+      (let [[_ host raw-path] scp-match
+            clean-path (-> raw-path
+                           (str/replace #"^/+" "")
+                           (str/replace #"/+$" "")
+                           (str/replace #"\.git$" ""))]
+        (str "net:" (str/lower-case host) "/" clean-path))
+
+      :else
+      (let [raw-local (or local-from-file s)
+            resolved (fsx/resolve-path repo raw-local)
+            canon (cond
+                    (fs/exists? resolved) (fs/canonicalize resolved)
+                    (fs/exists? (str resolved ".git")) (fs/canonicalize (str resolved ".git"))
+                    :else (fs/normalize resolved))
+            ;; Non-bare repo pointed at /path/to/repo/.git matches /path/to/repo.
+            canon (if (and (= ".git" (str (fs/file-name canon))) (fs/directory? canon))
+                    (fs/parent canon)
+                    canon)]
+        (str "local:" canon)))))
+
+(defn check-shared-branch-push-collisions!
+  "Reject a run when two distinct :shared-branch checkouts with :push? true push to the
+  same (normalized-push-url, branch) publication identity. Never echoes remote URLs."
+  [shared-branches]
+  (let [push-cursors (filter (comp :push? val) shared-branches)]
+    (when (> (count push-cursors) 1)
+      (let [by-pub (group-by (fn [[_ {:keys [repo branch]}]]
+                               [(normalize-push-url repo (single-push-url! repo)) branch])
+                             push-cursors)]
+        (doseq [[[_ branch] entries] by-pub
+                :when (> (count entries) 1)]
+          (let [repos (sort (map (comp :repo val) entries))]
+            (u/fail! u/exit-error
+                     (str "multiple checkouts push to the same remote branch " branch
+                          ": " (str/join ", " repos)
+                          "; use distinct remotes or omit push on one"))))))))
+
 (defn- remote [{:keys [repo branch push?]}]
   (when push?
-    ;; Git pushes to every push URL, but a checkpoint tracks a single upstream.
-    (let [[url & others] (str/split-lines (git repo "remote" "get-url" "--push" "--all" "origin"))
-          _ (check! (and (seq url) (empty? others)) "origin must have exactly one push URL")
+    (let [url (single-push-url! repo)
           ref (str "refs/heads/" branch)
           ;; ls-remote origin reads the fetch URL. When it differs, give Git a
           ;; temporary remote via the environment so credentials stay out of argv.
@@ -133,7 +223,7 @@
   (try
     (let [current-branch (git repo "branch" "--show-current")]
       (if (not= branch current-branch)
-        {:error (str "expected checked-out branch " branch)}
+        {:error (str "expected checked-out branch " branch " in " repo)}
         (let [sha (git repo "rev-parse" "HEAD")
               found (vec (changes {:repo repo :workspace workspace}))]
           {:branch current-branch
@@ -940,7 +1030,7 @@
               (let [it (local id)]
                 (check! (= :open (:state it)) (str id " is not open in this workspace"))
                 (check-ready! it)
-                (cmd/effective-locks! ws it)
+                (config/check-resources! ws (:resources it))
                 (doseq [wait (deps/unmet-waits it lookup)]
                   (check! (earlier (:id wait)) (str id " needs " (:id wait) " earlier in the batch")))
                 (conj earlier id))) #{} selected)
@@ -1045,85 +1135,235 @@
         shared-branches))
 
 (defn- matching-repo-name
-  "The configured repo resource name in config/repo-dirs whose canonical path equals
+  "The configured repo resource name in repo-dirs whose canonical path equals
   canonical-repo, or nil."
-  [ws canonical-repo]
+  [repos canonical-repo]
   (some (fn [[n p]]
-          (when (= canonical-repo (str (fs/canonicalize p))) n))
-        (config/repo-dirs ws)))
+          (when (and (fs/exists? p) (= canonical-repo (str (fs/canonicalize p)))) n))
+        repos))
+
+(defn resolve-checkout-overrides!
+  "Parse repeatable --checkout SPEC flags (IDS=REPO or IDS=none) and return {id target}
+  where target is \"none\" or a validated repo resource name in config/repo-dirs."
+  [ws order raw-specs]
+  (let [order-set (set order)]
+    (reduce (fn [acc spec]
+              (let [s (str spec)]
+                (check! (str/includes? s "=")
+                        (str "bad --checkout " spec ": use IDS=REPO or IDS=none"))
+                (let [[raw-ids raw-target] (str/split s #"=" 2)
+                      _ (check! (not (str/blank? raw-ids))
+                                (str "bad --checkout " spec ": use IDS=REPO or IDS=none"))
+                      ids (cmd/id-list ws (u/split-lists raw-ids))
+                      _ (check! (seq ids) (str "bad --checkout " spec ": use IDS=REPO or IDS=none"))
+                      unknown (sort (remove order-set ids))
+                      _ (check! (empty? unknown)
+                                (str "--checkout names item not in batch: " (str/join ", " unknown)))
+                      target (config/check-checkout! ws raw-target)]
+                  (reduce (fn [m id]
+                            (when (and (contains? m id) (not= (get m id) target))
+                              (u/fail! u/exit-error (str "conflicting --checkout overrides for " id)))
+                            (assoc m id target))
+                          acc ids))))
+            {} raw-specs)))
+
+(defn derive-effective-locks!
+  "Compute validated effective resource locks for an item from its planned :mode and
+  :checkout plus its live :resources. Never strips declared Resources."
+  [ws {:keys [mode checkout]} live-resources]
+  (let [resources (config/check-resources! ws live-resources)]
+    (if (= :no-repo mode)
+      (vec (distinct resources))
+      (let [co (when (and checkout (not= "none" checkout))
+                 (config/check-checkout! ws checkout))]
+        (vec (distinct (concat resources (when co [co]))))))))
+
+(defn- resolve-item-target!
+  "Run the 4-layer directory-independent checkout & mode resolution for one item:
+  1. CLI override (--no-repo or --checkout IDS=REPO|none)
+  2. Built-in Checkout: item field
+  3. Unique repo resource fallback in Resources: ∩ config/repo-dirs
+  4. Invoking cwd fallback (only when --branch is given; never silently assumes :no-repo)
+  Returns {:mode (:repo | :no-repo) :checkout name-or-nil :repo canonical-path-or-nil
+           :warning string-or-nil}."
+  [ws repos it {:keys [no-repo? override branch cwd-repo-delay]}]
+  (let [id (:id it)
+        resources (config/check-resources! ws (:resources it))
+        item-checkout (:checkout it)]
+    (cond
+      ;; Layer 1: --no-repo or --checkout ID=none
+      (or no-repo? (= "none" override))
+      {:mode :no-repo :checkout nil :repo nil :warning nil}
+
+      ;; Layer 1: --checkout ID=REPO
+      override
+      (let [repo-path (git-toplevel! (get repos override) (str "checkout " override))
+            ;; Legacy warning: item had no Checkout: field and still lists another repo in Resources:.
+            legacy-repos (when (nil? item-checkout)
+                           (vec (distinct (filter #(and (contains? repos %) (not= % override))
+                                                  resources))))
+            warning (when (seq legacy-repos)
+                      (str "warning: " id " overrides checkout to " override ", but "
+                           (str/join ", " legacy-repos)
+                           " is in Resources and stays locked; move it to Checkout: if it should be substituted"))]
+        {:mode :repo :checkout override :repo repo-path :warning warning})
+
+      ;; Layer 2: Built-in Checkout: field
+      (some? item-checkout)
+      (let [co (config/check-checkout! ws item-checkout)]
+        (if (= "none" co)
+          {:mode :no-repo :checkout nil :repo nil :warning nil}
+          {:mode :repo :checkout co
+           :repo (git-toplevel! (get repos co) (str "checkout " co))
+           :warning nil}))
+
+      ;; Layer 3: Unique repo resource in Resources: ∩ config/repo-dirs
+      :else
+      (let [repo-res (vec (distinct (filter #(contains? repos %) resources)))]
+        (cond
+          (= 1 (count repo-res))
+          (let [rname (first repo-res)]
+            {:mode :repo :checkout rname
+             :repo (git-toplevel! (get repos rname) (str "checkout " rname))
+             :warning nil})
+
+          (> (count repo-res) 1)
+          (u/fail! u/exit-error
+                   (str id " lists multiple repo resources (" (str/join ", " repo-res)
+                        "); set Checkout: or pass --checkout " id "=REPO (or " id "=none)"))
+
+          ;; Layer 4: Invoking checkout (cwd) fallback when --branch is given.
+          ;; Never silently assume :no-repo when Resources is none.
+          branch
+          (let [repo-path @cwd-repo-delay
+                co (matching-repo-name repos repo-path)]
+            {:mode :repo :checkout co :repo repo-path :warning nil})
+
+          :else
+          {:mode :repo-unassigned :checkout nil :repo nil :warning nil})))))
 
 (defn- initial-item-facts
   "Construct the initial persistent fact map for one selected item."
-  [ws it {:keys [repo branch grants checkout-name]}]
-  {:id (:id it)
-   :mode :shared-branch
-   :checkout (or (when (and (:checkout it) (not= "none" (:checkout it))) (:checkout it))
-                 checkout-name)
-   :repo repo
-   :worktree nil
-   :branch branch
-   :base nil
-   :grants grants
-   :locks (cmd/effective-locks! ws it)
-   :title (:title it)
-   :execution {:stage :pending
-               :by nil
-               :worker-proc nil
-               :worker-exited? nil
-               :writes-log-offset nil
-               :base-sha nil
-               :before-sha nil
-               :ready nil}
-   :publication {:stage :pending
-                 :pushed-sha nil}
-   :completion {:stage :pending
-                :target-state nil}
-   :history []})
+  [ws it {:keys [mode checkout repo branch grants]}]
+  (let [facts {:id (:id it)
+               :mode mode
+               :checkout checkout
+               :repo repo
+               :worktree nil
+               :branch (when (not= :no-repo mode) branch)
+               :base nil
+               :grants grants
+               :title (:title it)
+               :execution {:stage :pending
+                           :by nil
+                           :worker-proc nil
+                           :worker-exited? nil
+                           :writes-log-offset nil
+                           :base-sha nil
+                           :before-sha nil
+                           :ready nil}
+               :publication {:stage :pending
+                             :pushed-sha nil}
+               :completion {:stage :pending
+                            :target-state nil}
+               :history []}]
+    (assoc facts :locks (derive-effective-locks! ws facts (:resources it)))))
 
 (defn- plan [{:keys [opts] :as ctx}]
   (let [ws (cmd/ws! ctx)
         agent (cmd/arg! ctx 0 "AGENT")
         effort (:reasoning opts)
         no-mr? (boolean (:no-mr opts))
-        raw-repo (git (str (or config/*cwd* (fs/cwd))) "rev-parse" "--show-toplevel")
-        repo (str (fs/canonicalize raw-repo))
-        branch (cmd/opt! ctx :branch)]
+        no-repo? (boolean (:no-repo opts))
+        branch (when (contains? opts :branch) (cmd/opt! ctx :branch))]
     (worker/validate! {:agent agent :reasoning effort})
-    (check! (= branch (git repo "branch" "--show-current")) (str "expected checked-out branch " branch))
+    (when no-repo?
+      (check! (not (some opts [:branch :branch-prefix :base :worktrees :worktree-dir :branch-per-item]))
+              "cannot combine --no-repo with Git branch or worktree flags"))
     (let [order (select-items ctx)
+          checkout-overrides (resolve-checkout-overrides! ws order (:checkout opts))
+          _ (when (and no-repo? (some #(not= "none" %) (vals checkout-overrides)))
+              (u/fail! u/exit-error "cannot combine --no-repo with --checkout targeting a repo"))
+          repos (config/repo-dirs ws)
+          cwd-repo-delay (delay (git-toplevel! (str (or config/*cwd* (fs/cwd))) "working directory"))
+          raw-items (into {} (map (fn [id] [id (files/get-item! ws id)])) order)
+          resolved (into {}
+                         (map (fn [id]
+                                [id (resolve-item-target! ws repos (get raw-items id)
+                                                          {:no-repo? no-repo?
+                                                           :override (get checkout-overrides id)
+                                                           :branch branch
+                                                           :cwd-repo-delay cwd-repo-delay})]))
+                         order)
+          ;; Explicit branch strategy validation: no --branch is valid ONLY when every item
+          ;; resolves to :no-repo.
+          repo-ids (vec (filter #(not= :no-repo (:mode (get resolved %))) order))
+          _ (when (and (nil? branch) (seq repo-ids))
+              (u/fail! u/exit-error
+                       (str "repository items (" (str/join ", " repo-ids)
+                            ") require --branch NAME (or pass --no-repo / --checkout ID=none / set Checkout: none for repo-free execution)")))
+          ;; Refuse item-level Branch: or Base: fields on :shared-branch and :no-repo items.
+          _ (doseq [id order
+                    :let [it (get raw-items id)
+                          mode (:mode (get resolved id))]]
+              (when (or (:branch it) (:base it))
+                (let [field (if (:branch it) "Branch" "Base")]
+                  (if (= :no-repo mode)
+                    (u/fail! u/exit-error (str id " is repo-free and cannot set " field))
+                    (u/fail! u/exit-error (str id " sets " field " which cannot be used with --branch " branch))))))
+          strategy (if branch :shared-branch :no-repo)
           resolved-grants (resolve-grants! ws order (:grant opts))
-          checkout-name (matching-repo-name ws repo)
           items (into {}
                       (map (fn [id]
-                             (let [it (files/get-item! ws id)
-                                   facts (initial-item-facts ws it {:repo repo
+                             (let [it (get raw-items id)
+                                   {:keys [mode checkout repo]} (get resolved id)
+                                   final-mode (if (= :no-repo mode) :no-repo :shared-branch)
+                                   facts (initial-item-facts ws it {:mode final-mode
+                                                                    :checkout checkout
+                                                                    :repo repo
                                                                     :branch branch
-                                                                    :grants (get resolved-grants id)
-                                                                    :checkout-name checkout-name})]
+                                                                    :grants (get resolved-grants id)})]
                                (check-item-grants! ws facts no-mr?)
                                [id facts])))
                       order)
-          raw-branches {repo {:repo repo
-                              :branch branch
-                              :push? false
-                              :order order
-                              :head nil
-                              :upstream nil}}
+          ;; Build one :shared-branches cursor per distinct canonical checkout in batch order.
+          raw-branches (reduce (fn [acc id]
+                                 (let [{:keys [mode repo]} (get items id)]
+                                   (if (= :shared-branch mode)
+                                     (update acc repo
+                                             (fn [cur]
+                                               (if cur
+                                                 (update cur :order conj id)
+                                                 {:repo repo
+                                                  :branch branch
+                                                  :push? false
+                                                  :order [id]
+                                                  :head nil
+                                                  :upstream nil})))
+                                     acc)))
+                               (array-map) order)
+          ;; Verify every distinct checkout in :shared-branch mode is on the required branch.
+          _ (doseq [[repo {:keys [branch]}] raw-branches]
+              (check! (= branch (git repo "branch" "--show-current"))
+                      (str "expected checked-out branch " branch " in " repo)))
           push-by-branch (check-shared-branch-push-policy! items raw-branches)
           shared-branches (into {}
                                 (map (fn [[k cursor]]
                                        [k (assoc cursor :push? (get push-by-branch k false))]))
-                                raw-branches)]
+                                raw-branches)
+          _ (check-shared-branch-push-collisions! shared-branches)
+          warnings (vec (keep #(:warning (get resolved %)) order))]
       {:workspace (str (:root ws))
        :agent agent
        :reasoning effort
-       :strategy :shared-branch
+       :strategy strategy
        :parallel 1
        :mr false
        :no-mr no-mr?
        :order order
        :items items
-       :shared-branches shared-branches})))
+       :shared-branches shared-branches
+       :warnings warnings})))
 
 (defn- mode-checkout-col [{:keys [mode checkout]}]
   (if checkout
@@ -1140,7 +1380,8 @@
   [ctx]
   (let [ws (cmd/ws! ctx)
         done-at (live-done-at ws)
-        {:keys [agent strategy parallel reasoning order items shared-branches] :as planned} (plan ctx)
+        {:keys [agent strategy parallel reasoning order items shared-branches warnings] :as planned} (plan ctx)
+        _ (doseq [w warnings] (u/warn! w))
         _ (warn-done-at-policy! ws planned)
         header (str agent "  " (name strategy) "  parallel=" parallel
                     "  no MR  " (or reasoning "default") "  " (count order) " items")
@@ -1157,21 +1398,43 @@
                                "no"
                                (name end-state)
                                title]))]
-    {:data (assoc planned
-                  :items (into {} (map (fn [[id it]]
-                                         [id (-> it
-                                                 (select-keys [:id :mode :checkout :repo :worktree
-                                                               :branch :base :grants :locks :title])
-                                                 (update :grants #(vec (sort (map name %))))
-                                                 (assoc :mr false :end-state (target-completion-state done-at it)))])
-                                       items))
-                  :shared-branches shared-branches)
+    {:data (-> planned
+               (dissoc :warnings)
+               (assoc :items (into {} (map (fn [[id it]]
+                                             [id (-> it
+                                                     (select-keys [:id :mode :checkout :repo :worktree
+                                                                   :branch :base :grants :locks :title])
+                                                     (update :grants #(vec (sort (map name %))))
+                                                     (assoc :mr false :end-state (target-completion-state done-at it)))])
+                                           items))
+                      :shared-branches shared-branches))
      :text (str/join "\n" (concat [header cols] rows))}))
 
 ;; ------------------------------------------------------------- checkpoint storage & normalization
 
 (defn- folder [] (fs/path (config/state-dir) "runs"))
 (defn- path [id suffix] (fs/path (folder) (str id suffix)))
+
+(defn- scratch-dir
+  "Private per-attempt scratch directory for a :no-repo item."
+  [run-id item-id]
+  (fs/path (folder) run-id "work" item-id))
+
+(defn- reset-scratch-dir!
+  "Clean and recreate a :no-repo item's private scratch directory fresh before a worker starts."
+  [run-id item-id]
+  (let [d (scratch-dir run-id item-id)]
+    (when (fs/exists? d)
+      (fs/delete-tree d))
+    (fsx/ensure-dir! d)
+    (str d)))
+
+(defn- cleanup-scratch-dir!
+  "Idempotently remove a :no-repo item's private scratch directory on completion or skip."
+  [run-id item-id]
+  (let [d (scratch-dir run-id item-id)]
+    (when (fs/exists? d)
+      (fs/delete-tree d))))
 
 (defn- save! [run]
   (let [run (assoc run :updated (u/epoch-ms))]
@@ -1207,7 +1470,7 @@
                                   :branch branch
                                   :base nil
                                   :grants grants
-                                  :locks []
+                                  :locks nil
                                   :title nil
                                   :execution {:stage (cond
                                                        (and current? ready-v2) :verified
@@ -1355,18 +1618,20 @@
                                   lines))}))
 
 (defn- target-summary [{:keys [strategy shared-branches items legacy-branch]}]
-  (case strategy
-    :shared-branch (let [branches (distinct (keep :branch (vals shared-branches)))]
-                     (or (when (seq branches) (str/join "," branches))
-                         legacy-branch
-                         "-"))
-    :own-branch "own-branch"
-    :no-repo "no-repo"
-    (let [modes (set (map :mode (vals items)))]
-      (cond
-        (> (count modes) 1) "mixed"
-        (= modes #{:no-repo}) "no-repo"
-        :else (or legacy-branch "-")))))
+  (let [modes (set (map :mode (vals items)))
+        has-no-repo? (contains? modes :no-repo)
+        has-repo? (boolean (some #(not= :no-repo %) modes))]
+    (cond
+      (and has-no-repo? has-repo?) "mixed"
+      (and has-no-repo? (not has-repo?)) "no-repo"
+      (= :own-branch strategy) "own-branch"
+      (= :shared-branch strategy)
+      (let [branches (distinct (keep :branch (vals shared-branches)))]
+        (or (when (seq branches) (str/join "," branches))
+            legacy-branch
+            "-"))
+      (= :no-repo strategy) "no-repo"
+      :else (or legacy-branch "-"))))
 
 (defn- item-counts
   "Compute {:finished :total :active :waiting :failed} offline from checkpoint facts."
@@ -1523,7 +1788,7 @@
          (when (not= :no-repo mode) ", plus the repository instructions")
          ".\n"
          (if (= :no-repo mode)
-           (str "The user chose unattended repo-free execution. No questions. "
+           (str "The user chose unattended repo-free execution in an isolated scratch directory (not a Git checkout). No questions. "
                 (worker-grants-prompt item-facts)
                 "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
                 "On success reply on one line READY [tests=passed] <summary and verification> "
@@ -1557,13 +1822,16 @@
   (check! (= (:work-digest ready) (work-digest it))
           (str (:id it) " changed since verification. Inspect the item and commits before resuming.")))
 
-(defn- check-owner! [ws {:keys [id grants locks execution]}]
+(defn- check-owner! [ws {:keys [id grants locks execution] :as item-facts}]
   (let [by (:by execution)
         it (files/get-item! ws id)
         held (into #{} (keep #(when (= by (:holder %)) (:name %)))
-                   (lock/item-locks (:locks-dir ws) (:name ws) id))]
+                   (lock/list-locks (:locks-dir ws)))
+        expected-locks (if (some? locks)
+                         locks
+                         (derive-effective-locks! ws item-facts (:resources it)))]
     (check! (and (= :in-progress (:state it)) (= by (:claimed-by it))) (str "lost claim on " id))
-    (check! (every? held (or (seq locks) (cmd/effective-locks! ws it))) (str "lost resource lock for " id))
+    (check! (every? held expected-locks) (str "lost resource lock for " id))
     (check! (= (worker-grants grants) (writes/item-grants it)) (str "unexpected grants on " id))
     it))
 
@@ -1575,36 +1843,92 @@
     (cmd/lock-release (assoc ctx :by by :args [] :opts {:all true}))
     (cmd/session-end (assoc ctx :by by :args [] :opts {}))))
 
-(defn- acquire! [{:keys [ws] :as ctx} run item-facts owner]
+(defn- acquire!
+  "Decoupled effective-lock acquisition and item claim:
+  1. Check locks already held by owner (reuse if all held, refuse if partial).
+  2. Otherwise take all effective :locks sorted all-or-nothing via take-locks!.
+  3. Immediately recheck the .stop file; if stopped, release taken locks and return {:stopped true}.
+  4. Invoke on-before-claim!, claim (:open) or verify (:in-progress), set Phase: working,
+     write worker-only Granted:, and verify ownership/readiness. Releases just-taken locks if
+     claiming or validation fails."
+  [{:keys [ws] :as ctx} run item-facts owner on-before-claim!]
   (let [id (:id item-facts)
         wgrants (worker-grants (:grants item-facts))
         it (files/get-item! ws id)
         ;; Check before waiting for locks, including on an already claimed retry.
         _ (check-ready! it)
+        _ (case (:state it)
+            :open nil
+            :in-progress (check! (= owner (:claimed-by it)) (str id " claimed elsewhere"))
+            (u/fail! u/exit-conflict (str id " is " (name (:state it)))))
+        needed (vec (distinct (if (some? (:locks item-facts))
+                                (:locks item-facts)
+                                (derive-effective-locks! ws item-facts (:resources it)))))
         ;; Never block forever waiting on a lock held by another item in this same run.
         other-owners (into #{} (keep (fn [[other-id other-it]]
                                        (when (not= other-id id)
                                          (get-in other-it [:execution :by]))))
                            (:items run))
-        needed (set (cmd/effective-locks! ws it))
-        self-held (some #(when (and (needed (:name %)) (other-owners (:holder %))) %)
+        needed-set (set needed)
+        self-held (some #(when (and (needed-set (:name %)) (other-owners (:holder %))) %)
                         (lock/list-locks (:locks-dir ws)))
         _ (check! (nil? self-held)
                   (str "resource " (:name self-held) " is held by " (:item self-held) " in this run"))
-        c (assoc ctx :by owner :args [id] :opts {:start true :wait true})
-        result (case (:state it)
-                 :open (cmd/claim c)
-                 :in-progress (do (check! (= owner (:claimed-by it)) (str id " claimed elsewhere"))
-                                  (cmd/start c))
-                 (u/fail! u/exit-conflict (str id " is " (name (:state it)))))
-        grants-str (if (seq wgrants) (str/join "," (sort (map name wgrants))) "none")]
-    (when (:exit result) (u/fail! (:exit result) (:text result)))
-    (when (u/no-value? (:granted (files/get-item! ws id)))
-      (cmd/grant (assoc c :args [id grants-str] :opts {:note (str "agent run --grant " grants-str)})))
-    (let [claimed (check-owner! ws (assoc-in item-facts [:execution :by] owner))]
-      ;; The item may have changed during a long wait.
-      (check-ready! claimed)
-      claimed)))
+        held (into #{} (keep #(when (= owner (:holder %)) (:name %)))
+                   (lock/list-locks (:locks-dir ws)))
+        missing (vec (remove held needed))
+        _ (when (and (seq missing) (some held needed))
+            (u/fail! u/exit-error
+                     (str id ": session " owner " holds "
+                          (str/join ", " (filter held needed)) " but not "
+                          (str/join ", " missing)
+                          ": release them and resume so no session holds partial locks")))
+        take-id (str (random-uuid))
+        taken (if (empty? missing)
+                []
+                (let [r (cmd/take-locks! ws owner missing
+                                         {:holder owner :item id :workspace (:name ws)
+                                          :why (:title it) :take take-id}
+                                         {:wait true :key (str (:name ws) "/" id)})]
+                  (when-not (:ok r)
+                    (u/fail! u/exit-unavailable (str "held: " (lock/wait-line r))))
+                  (:taken r)))]
+    (if (fs/exists? (path (:id run) ".stop"))
+      (do
+        (when (seq taken)
+          (lock/release-taken! (:locks-dir ws) taken take-id))
+        {:stopped true})
+      (try
+        (let [cur (files/get-item! ws id)
+              _ (check-ready! cur)
+              _ (case (:state cur)
+                  :open nil
+                  :in-progress (check! (= owner (:claimed-by cur)) (str id " claimed elsewhere"))
+                  (u/fail! u/exit-conflict (str id " is " (name (:state cur)))))
+              _ (when on-before-claim! (on-before-claim!))
+              c (assoc ctx :by owner :args [id] :opts {})
+              _ (if (= :open (:state cur))
+                  (let [res (cmd/claim c)]
+                    (when (:exit res) (u/fail! (:exit res) (:text res))))
+                  (session/touch! owner ws))
+              _ (files/rewrite! ws id {:states #{:in-progress} :verb "set phase working"
+                                       :write-wait-ms 5000
+                                       :check (fn [current]
+                                                (check! (= owner (:claimed-by current))
+                                                        (str "lost claim on " id)))
+                                       :update #(item/set-field % "Phase" (files/phase-value "working" nil)
+                                                                {:after "Claimed"})})
+              grants-str (if (seq wgrants) (str/join "," (sort (map name wgrants))) "none")]
+          (when (u/no-value? (:granted (files/get-item! ws id)))
+            (cmd/grant (assoc c :args [id grants-str] :opts {:note (str "agent run --grant " grants-str)})))
+          (let [claimed (check-owner! ws (assoc-in item-facts [:execution :by] owner))]
+            ;; The item may have changed during a long wait.
+            (check-ready! claimed)
+            {:item claimed}))
+        (catch Exception e
+          (when (seq taken)
+            (lock/release-taken! (:locks-dir ws) taken take-id))
+          (throw e))))))
 
 (defn- ticket-create-entry? [by id entry]
   (and (= by (:by entry))
@@ -1700,7 +2024,8 @@
         (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
 
 (defn- worker-result [worker-ctx target prompt before found on-exit!]
-  (let [answer (try
+  (let [no-repo? (= :no-repo (:mode target))
+        answer (try
                  (worker/run worker-ctx prompt)
                  (catch Exception e
                    (stop-worker! (str "worker process failed: "
@@ -1708,7 +2033,10 @@
                                  "Check the worker CLI and its access"))
                  (finally
                    (on-exit!)))
-        [_ sha summary] (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer ""))
+        [_ sha summary] (if no-repo?
+                          (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
+                            [answer nil (str/trim s)])
+                          (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer "")))
         tests (test-outcome summary)]
     (when-let [[_ reason] (re-matches #"BLOCKED (.+)" (or answer ""))]
       (stop-worker! (str "BLOCKED: " (or (some #{reason} blockers) "other blocker"))
@@ -1717,21 +2045,30 @@
       (stop-worker! "BLOCKED: tests failed" "Review the item and resolve the blocker"))
     (when (= :malformed tests)
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
-    (try
-      (check! (= sha (head target)) "reported SHA differs from HEAD")
-      (check! (descends? (:repo target) before sha) "worker rewrote earlier commits")
-      (check-recovered! (:repo target) before sha found)
-      (catch Exception e
-        (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
-                      "Inspect the branch, commits and working tree")))
-    ;; Keep free-form prose out of history.
-    {:sha sha
-     :summary summary
-     :verification (str "clean HEAD"
-                        (case tests
-                          :passed "; worker: tests passed"
-                          :not-run "; worker: tests not run"
-                          nil))}))
+    (if no-repo?
+      {:sha nil
+       :summary summary
+       :verification (str "verified"
+                          (case tests
+                            :passed "; worker: tests passed"
+                            :not-run "; worker: tests not run"
+                            nil))}
+      (do
+        (try
+          (check! (= sha (head target)) "reported SHA differs from HEAD")
+          (check! (descends? (:repo target) before sha) "worker rewrote earlier commits")
+          (check-recovered! (:repo target) before sha found)
+          (catch Exception e
+            (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
+                          "Inspect the branch, commits and working tree")))
+        ;; Keep free-form prose out of history.
+        {:sha sha
+         :summary summary
+         :verification (str "clean HEAD"
+                            (case tests
+                              :passed "; worker: tests passed"
+                              :not-run "; worker: tests not run"
+                              nil))}))))
 
 (defn- found-changes!
   "The uncommitted changes to hand to the next worker. Refuse them unless the user asked to
@@ -1758,91 +2095,147 @@
   (locking save-lock
     (save! (apply swap! run-atom f args))))
 
-(defn- work! [{:keys [ws] :as ctx} run-atom save-lock id it recover? retry-ctx]
+(defn- work-no-repo! [{:keys [ws] :as ctx} run-atom save-lock id it retry-ctx]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [repo branch grants]} item-facts
-        cursor (get-in run [:shared-branches repo])
-        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
-        before (branch-head target)
-        found (found-changes! (:id run) item-facts target recover?)]
-    ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
-    ;; continues from those commits. Before the first attempt nobody may have added any.
-    (check! (or (= before (:head cursor))
-                (and (has-prior-attempt? item-facts) (descends? repo (:head cursor) before)))
-            "local HEAD changed since checkpoint")
-    ;; An edit can invalidate a result after the push but before closing the item.
-    ;; In that case the verified commit is the starting point for the new work.
-    (let [current (remote target)
-          prior-pushed (or (get-in item-facts [:publication :pushed-sha])
-                           (get-in item-facts [:execution :ready :sha]))
-          _ (check! (or (= (:upstream cursor) current) (= current before prior-pushed))
-                    "remote branch changed since checkpoint")
-          log-offset (writes/audit-offset ws)
-          updated (swap-save! run-atom save-lock
-                              (fn [r]
-                                (-> r
-                                    (assoc-in [:items id :execution :stage] :worker-started)
-                                    (assoc-in [:items id :execution :worker-exited?] false)
-                                    (assoc-in [:items id :execution :worker-proc] nil)
-                                    (assoc-in [:items id :execution :writes-log-offset] log-offset)
-                                    (assoc-in [:items id :execution :before-sha] before)
-                                    (assoc-in [:items id :execution :ready] nil)
-                                    (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})
-                                    (assoc-in [:shared-branches repo :upstream] current))))
-          updated-item (get-in updated [:items id])
-          record-session! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
-          record-start! #(swap-save! run-atom save-lock
-                                     assoc-in [:items id :execution :worker-proc] %)
-          record-exit! #(swap-save! run-atom save-lock
-                                    (fn [r]
-                                      (-> r
-                                          (assoc-in [:items id :execution :worker-proc] nil)
-                                          (assoc-in [:items id :execution :worker-exited?] true))))
-          worker-ctx {:id (:id updated)
-                      :agent (:agent updated)
-                      :reasoning (:reasoning updated)
-                      :workspace (:workspace updated)
-                      :workspace-name (registered-workspace-name ctx ws)
-                      :grants grants
-                      :repo repo
-                      :branch branch
-                      :by (get-in updated-item [:execution :by])
-                      :item id
-                      :on-start record-start!
-                      :on-session record-session!}
-          p (prompt updated updated-item (:execution updated-item) (:head cursor) it before found retry-ctx)
-          result (worker-result worker-ctx target p before found record-exit!)
-          verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
-      (check-owner! ws updated-item)
-      ;; On retry we can distinguish an interrupted push from an unfinished worker.
-      (swap-save! run-atom save-lock
-                  (fn [r]
-                    (-> r
-                        (update-item-attempt id (select-keys result [:sha :verification]))
-                        (assoc-in [:items id :execution :stage] :verified)
-                        (assoc-in [:items id :execution :ready]
-                                  (assoc result :work-digest verified-digest))))))))
+        {:keys [grants]} item-facts
+        _ (when (interrupted? item-facts)
+            (u/warn! (str id ": retrying no-repo item in a fresh scratch directory")))
+        scratch (reset-scratch-dir! (:id run) id)
+        log-offset (writes/audit-offset ws)
+        updated (swap-save! run-atom save-lock
+                            (fn [r]
+                              (-> r
+                                  (assoc-in [:items id :execution :stage] :worker-started)
+                                  (assoc-in [:items id :execution :worker-exited?] false)
+                                  (assoc-in [:items id :execution :worker-proc] nil)
+                                  (assoc-in [:items id :execution :writes-log-offset] log-offset)
+                                  (assoc-in [:items id :execution :before-sha] nil)
+                                  (assoc-in [:items id :execution :ready] nil)
+                                  (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))))
+        updated-item (get-in updated [:items id])
+        record-session! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
+        record-start! #(swap-save! run-atom save-lock
+                                   assoc-in [:items id :execution :worker-proc] %)
+        record-exit! #(swap-save! run-atom save-lock
+                                  (fn [r]
+                                    (-> r
+                                        (assoc-in [:items id :execution :worker-proc] nil)
+                                        (assoc-in [:items id :execution :worker-exited?] true))))
+        worker-ctx {:id (:id updated)
+                    :agent (:agent updated)
+                    :reasoning (:reasoning updated)
+                    :workspace (:workspace updated)
+                    :workspace-name (registered-workspace-name ctx ws)
+                    :grants grants
+                    :repo scratch
+                    :no-repo? true
+                    :branch nil
+                    :by (get-in updated-item [:execution :by])
+                    :item id
+                    :on-start record-start!
+                    :on-session record-session!}
+        target {:mode :no-repo :repo scratch :workspace (:workspace updated)}
+        p (prompt updated updated-item (:execution updated-item) nil it nil nil retry-ctx)
+        result (worker-result worker-ctx target p nil nil record-exit!)
+        verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
+    (check-owner! ws updated-item)
+    (swap-save! run-atom save-lock
+                (fn [r]
+                  (-> r
+                      (update-item-attempt id (select-keys result [:sha :verification]))
+                      (assoc-in [:items id :execution :stage] :verified)
+                      (assoc-in [:items id :execution :ready]
+                                (assoc result :work-digest verified-digest)))))))
+
+(defn- work! [{:keys [ws] :as ctx} run-atom save-lock id it recover? retry-ctx]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])]
+    (if (= :no-repo (:mode item-facts))
+      (work-no-repo! ctx run-atom save-lock id it retry-ctx)
+      (let [{:keys [repo branch grants]} item-facts
+            cursor (get-in run [:shared-branches repo])
+            target {:mode :shared-branch :repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
+            before (branch-head target)
+            found (found-changes! (:id run) item-facts target recover?)]
+        ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
+        ;; continues from those commits. Before the first attempt nobody may have added any.
+        (check! (or (= before (:head cursor))
+                    (and (has-prior-attempt? item-facts) (descends? repo (:head cursor) before)))
+                "local HEAD changed since checkpoint")
+        ;; An edit can invalidate a result after the push but before closing the item.
+        ;; In that case the verified commit is the starting point for the new work.
+        (let [current (remote target)
+              prior-pushed (or (get-in item-facts [:publication :pushed-sha])
+                               (get-in item-facts [:execution :ready :sha]))
+              _ (check! (or (= (:upstream cursor) current) (= current before prior-pushed))
+                        "remote branch changed since checkpoint")
+              log-offset (writes/audit-offset ws)
+              updated (swap-save! run-atom save-lock
+                                  (fn [r]
+                                    (-> r
+                                        (assoc-in [:items id :execution :stage] :worker-started)
+                                        (assoc-in [:items id :execution :worker-exited?] false)
+                                        (assoc-in [:items id :execution :worker-proc] nil)
+                                        (assoc-in [:items id :execution :writes-log-offset] log-offset)
+                                        (assoc-in [:items id :execution :before-sha] before)
+                                        (assoc-in [:items id :execution :ready] nil)
+                                        (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})
+                                        (assoc-in [:shared-branches repo :upstream] current))))
+              updated-item (get-in updated [:items id])
+              record-session! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
+              record-start! #(swap-save! run-atom save-lock
+                                         assoc-in [:items id :execution :worker-proc] %)
+              record-exit! #(swap-save! run-atom save-lock
+                                        (fn [r]
+                                          (-> r
+                                              (assoc-in [:items id :execution :worker-proc] nil)
+                                              (assoc-in [:items id :execution :worker-exited?] true))))
+              worker-ctx {:id (:id updated)
+                          :agent (:agent updated)
+                          :reasoning (:reasoning updated)
+                          :workspace (:workspace updated)
+                          :workspace-name (registered-workspace-name ctx ws)
+                          :grants grants
+                          :repo repo
+                          :branch branch
+                          :by (get-in updated-item [:execution :by])
+                          :item id
+                          :on-start record-start!
+                          :on-session record-session!}
+              p (prompt updated updated-item (:execution updated-item) (:head cursor) it before found retry-ctx)
+              result (worker-result worker-ctx target p before found record-exit!)
+              verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
+          (check-owner! ws updated-item)
+          ;; On retry we can distinguish an interrupted push from an unfinished worker.
+          (swap-save! run-atom save-lock
+                      (fn [r]
+                        (-> r
+                            (update-item-attempt id (select-keys result [:sha :verification]))
+                            (assoc-in [:items id :execution :stage] :verified)
+                            (assoc-in [:items id :execution :ready]
+                                      (assoc result :work-digest verified-digest))))))))))
 
 (defn- publish! [run-atom save-lock id]
   (let [run @run-atom
-        {:keys [repo branch execution publication]} (get-in run [:items id])
-        cursor (get-in run [:shared-branches repo])
-        sha (get-in execution [:ready :sha])
-        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
-    (check! (= sha (head target)) "local HEAD changed before completion")
-    (when (and (:push? cursor)
-               (not (and (= :pushed (:stage publication)) (= sha (:pushed-sha publication)))))
-      (let [current (remote target)]
-        (when-not (= sha current)
-          (check! (= current (:upstream cursor)) "remote branch changed before push")
-          (git repo "push" "--no-follow-tags" "origin" (str sha ":refs/heads/" branch)))
-        (check! (= sha (remote target)) "remote HEAD verification failed"))
-      (swap-save! run-atom save-lock
-                  (fn [r]
-                    (-> r
-                        (assoc-in [:items id :publication :stage] :pushed)
-                        (assoc-in [:items id :publication :pushed-sha] sha)))))))
+        {:keys [mode repo branch execution publication]} (get-in run [:items id])]
+    (when (not= :no-repo mode)
+      (let [cursor (get-in run [:shared-branches repo])
+            sha (get-in execution [:ready :sha])
+            target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+        (check! (= sha (head target)) "local HEAD changed before completion")
+        (when (and (:push? cursor)
+                   (not (and (= :pushed (:stage publication)) (= sha (:pushed-sha publication)))))
+          (let [current (remote target)]
+            (when-not (= sha current)
+              (check! (= current (:upstream cursor)) "remote branch changed before push")
+              (git repo "push" "--no-follow-tags" "origin" (str sha ":refs/heads/" branch)))
+            (check! (= sha (remote target)) "remote HEAD verification failed"))
+          (swap-save! run-atom save-lock
+                      (fn [r]
+                        (-> r
+                            (assoc-in [:items id :publication :stage] :pushed)
+                            (assoc-in [:items id :publication :pushed-sha] sha)))))))))
 
 (defn- advance-cursor-and-finish!
   "Mark item completion stage (:done | :blocked | :skipped), close its running attempt, and
@@ -1866,15 +2259,18 @@
 
 (defn- finish-completion-cleanup!
   "Idempotent post-transition cleanup: release remaining locks and end the item's session,
-  advance the shared-branch cursor (for both :done and :blocked), and record final completion."
+  remove any :no-repo scratch dir, advance the shared-branch cursor (for both :done and
+  :blocked), and record final completion."
   [ctx run-atom save-lock id final-stage]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [repo execution]} item-facts
-        cursor (get-in run [:shared-branches repo])
+        {:keys [mode repo execution]} item-facts
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         by (:by execution)
         sha (get-in execution [:ready :sha])]
     (release-item-session! ctx by)
+    (when (= :no-repo mode)
+      (cleanup-scratch-dir! (:id run) id))
     (advance-cursor-and-finish! run-atom save-lock id
                                 {:stage final-stage
                                  :target-state (when (#{:done :blocked} final-stage) final-stage)
@@ -1884,8 +2280,8 @@
 
 (defn- execute-skip-item!
   "Drop an item from the run via --skip-item without changing its workspace state.
-  Releases locks held by the item's session and, on :shared-branch, verifies clean tree
-  and cursor HEAD consistency."
+  Releases locks held by the item's session, removes any :no-repo scratch dir, and on
+  :shared-branch verifies clean tree and cursor HEAD consistency."
   [ctx run-atom save-lock id live-item]
   (let [run @run-atom
         item-facts (get-in run [:items id])
@@ -1920,6 +2316,8 @@
                   (check! (= current (:upstream cursor)) "remote branch changed since checkpoint"))
                 [sha current]))))]
     (release-item-session! ctx (:by execution))
+    (when (= :no-repo mode)
+      (cleanup-scratch-dir! (:id run) id))
     (u/warn! (str id " skipped"))
     (let [now (u/epoch-ms)]
       (swap-save! run-atom save-lock
@@ -1936,46 +2334,55 @@
   Its commits were never verified here, so the runner does not push them."
   [ctx run-atom save-lock id live-item]
   (let [run @run-atom
-        {:keys [repo branch execution]} (get-in run [:items id])
-        cursor (get-in run [:shared-branches repo])
-        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
-        sha (head target)
-        current (remote target)]
-    (check! (descends? repo (:head cursor) sha) "local HEAD changed since checkpoint")
-    (when (:push? cursor)
-      (check! (or (= sha current) (and (= sha (:head cursor)) (= (:upstream cursor) current)))
-              (str id " is " (name (:state live-item)) ", but local and remote branch heads differ. "
-                   "Push its commits or remove them before resuming")))
+        {:keys [mode repo branch execution]} (get-in run [:items id])
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        [sha current]
+        (when (and (= :shared-branch mode) cursor)
+          (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
+                s (head target)
+                c (remote target)]
+            (check! (descends? repo (:head cursor) s) "local HEAD changed since checkpoint")
+            (when (:push? cursor)
+              (check! (or (= s c) (and (= s (:head cursor)) (= (:upstream cursor) c)))
+                      (str id " is " (name (:state live-item)) ", but local and remote branch heads differ. "
+                           "Push its commits or remove them before resuming")))
+            [s c]))]
     (release-item-session! ctx (:by execution))
+    (when (= :no-repo mode)
+      (cleanup-scratch-dir! (:id run) id))
     (u/warn! (str id " is already " (name (:state live-item)) ", skipped"))
     (let [now (u/epoch-ms)]
       (swap-save! run-atom save-lock
                   (fn [r]
-                    (-> r
-                        (append-item-attempt id {:by (:by execution) :started now :ended now :outcome :skipped})
-                        (assoc-in [:items id :completion] {:stage :skipped :target-state nil})
-                        (assoc-in [:shared-branches repo :head] sha)
-                        (assoc-in [:shared-branches repo :upstream] current)))))))
+                    (cond-> (-> r
+                                (append-item-attempt id {:by (:by execution) :started now :ended now :outcome :skipped})
+                                (assoc-in [:items id :completion] {:stage :skipped :target-state nil}))
+                      (some? sha)
+                      (-> (assoc-in [:shared-branches repo :head] sha)
+                          (assoc-in [:shared-branches repo :upstream] current))))))))
 
 (defn- execute-reconcile-blocked-finished!
   "An item previously moved to :blocked by the runner is now live :done or :dropped."
   [ctx run-atom save-lock id live-item]
   (let [run @run-atom
-        by (get-in run [:items id :execution :by])
+        {:keys [mode execution]} (get-in run [:items id])
+        by (:by execution)
         stage (if (= :done (:state live-item)) :done :skipped)]
     (release-item-session! ctx by)
+    (when (= :no-repo mode)
+      (cleanup-scratch-dir! (:id run) id))
     (swap-save! run-atom save-lock
                 (fn [r]
                   (assoc-in r [:items id :completion] {:stage stage :target-state (when (= :done stage) :done)})))))
 
 (defn- execute-finish-verified-closed!
   "An item with a verified :ready result was closed (:done) by hand before completion finished.
-  Verify digest, finish any pending push, release session, and mark :done."
+  Verify digest, finish any pending push, release session, clean scratch dir, and mark :done."
   [ctx run-atom save-lock id live-item]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [repo execution]} item-facts
-        cursor (get-in run [:shared-branches repo])
+        {:keys [mode repo execution]} item-facts
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         ready (:ready execution)
         sha (:sha ready)
         by (:by execution)]
@@ -1986,6 +2393,8 @@
     (check-result! ready live-item)
     (publish! run-atom save-lock id)
     (release-item-session! ctx by)
+    (when (= :no-repo mode)
+      (cleanup-scratch-dir! (:id run) id))
     (advance-cursor-and-finish! run-atom save-lock id
                                 {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done})))
 
@@ -2089,64 +2498,72 @@
                         (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})))))))
 
 (defn- execute-run-item!
-  "Acquire claim/locks, run worker (or reuse verified result), publish, and complete one item."
+  "Acquire effective locks and claim, run worker (or reuse verified result), publish, and
+  complete one item."
   [{:keys [ws] :as ctx} run-atom save-lock id recover? retry-ctx]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [repo branch execution]} item-facts
-        cursor (get-in run [:shared-branches repo])
+        {:keys [mode repo branch execution]} item-facts
+        cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
+        fresh-owner? (nil? (:by execution))
         owner (or (:by execution) (new-owner! (:agent run)))
         ;; Clear legacy bad test markers before reusing a verified result (keep :sha so work!
         ;; still recognizes this run's own push).
         bad-marker? (and (:ready execution)
                          (#{:failed :malformed} (test-outcome (get-in execution [:ready :summary]))))
-        current-run (swap-save! run-atom save-lock
-                                (fn [r]
-                                  (cond-> (-> r
-                                              (assoc-in [:items id :execution :by] owner)
-                                              (append-item-attempt id {:by owner :started (u/epoch-ms) :outcome :running}))
-                                    bad-marker?
-                                    (-> (assoc-in [:items id :execution :stage] :worker-started)
-                                        (update-in [:items id :execution :ready] dissoc :work-digest)))))
-        current-item (get-in current-run [:items id])
-        _ (u/warn! (describe-run current-run) id owner)
-        claimed (acquire! ctx current-run current-item owner)
-        _ (when (= :pending (get-in current-item [:execution :stage]))
-            (swap-save! run-atom save-lock assoc-in [:items id :execution :stage] :acquired))
-        after-acq (get-in @run-atom [:items id])
-        reuse? (and (ready-verified? after-acq)
-                    (= (get-in after-acq [:execution :ready :work-digest]) (work-digest claimed)))
-        _ (if reuse?
-            (swap-save! run-atom save-lock update-item-attempt id
-                        {:sha (get-in after-acq [:execution :ready :sha])
-                         :verification "reused verified result"})
-            (work! ctx run-atom save-lock id claimed recover? retry-ctx))
-        verified-item (get-in @run-atom [:items id])
-        ready (get-in verified-item [:execution :ready])
-        {:keys [sha]} ready
-        target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
-        done-at (live-done-at ws)
-        target-state (target-completion-state done-at verified-item)]
-    (check-result! ready (check-owner! ws verified-item))
-    (publish! run-atom save-lock id)
-    (check! (= sha (head target)) "local HEAD changed while publishing")
-    ;; Checkpoint :completing before the item transition so any crash before move,
-    ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
-    (if (= :done target-state)
-      (let [result-text (done-result-text verified-item)]
-        (swap-save! run-atom save-lock assoc-in [:items id :completion]
-                    {:stage :completing :target-state :done})
-        ;; Recheck under the item write lock in case an edit raced the push.
-        (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
-                          (partial check-result! ready))]
-          (u/warn! (:text r))))
-      (let [reason-text (blocked-reason-text done-at verified-item)]
-        (swap-save! run-atom save-lock assoc-in [:items id :completion]
-                    {:stage :completing :target-state :blocked :reason reason-text})
-        (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
-                           (partial check-result! ready))]
-          (u/warn! (:text r)))))
-    (finish-completion-cleanup! ctx run-atom save-lock id target-state)))
+        record-claim-attempt!
+        (fn []
+          (let [current-run (swap-save! run-atom save-lock
+                                        (fn [r]
+                                          (cond-> (-> r
+                                                      (assoc-in [:items id :execution :by] owner)
+                                                      (append-item-attempt id {:by owner :started (u/epoch-ms) :outcome :running}))
+                                            bad-marker?
+                                            (-> (assoc-in [:items id :execution :stage] :worker-started)
+                                                (update-in [:items id :execution :ready] dissoc :work-digest)))))]
+            (u/warn! (describe-run current-run) id owner)))
+        {:keys [stopped item]} (acquire! ctx run item-facts owner record-claim-attempt!)]
+    (if stopped
+      (when fresh-owner?
+        (session/end! owner))
+      (let [claimed item
+            _ (when (= :pending (get-in @run-atom [:items id :execution :stage]))
+                (swap-save! run-atom save-lock assoc-in [:items id :execution :stage] :acquired))
+            after-acq (get-in @run-atom [:items id])
+            reuse? (and (ready-verified? after-acq)
+                        (= (get-in after-acq [:execution :ready :work-digest]) (work-digest claimed)))
+            _ (if reuse?
+                (swap-save! run-atom save-lock update-item-attempt id
+                            {:sha (get-in after-acq [:execution :ready :sha])
+                             :verification "reused verified result"})
+                (work! ctx run-atom save-lock id claimed recover? retry-ctx))
+            verified-item (get-in @run-atom [:items id])
+            ready (get-in verified-item [:execution :ready])
+            {:keys [sha]} ready
+            target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
+            done-at (live-done-at ws)
+            target-state (target-completion-state done-at verified-item)]
+        (check-result! ready (check-owner! ws verified-item))
+        (publish! run-atom save-lock id)
+        (when (not= :no-repo mode)
+          (check! (= sha (head target)) "local HEAD changed while publishing"))
+        ;; Checkpoint :completing before the item transition so any crash before move,
+        ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
+        (if (= :done target-state)
+          (let [result-text (done-result-text verified-item)]
+            (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                        {:stage :completing :target-state :done})
+            ;; Recheck under the item write lock in case an edit raced the push.
+            (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
+                              (partial check-result! ready))]
+              (u/warn! (:text r))))
+          (let [reason-text (blocked-reason-text done-at verified-item)]
+            (swap-save! run-atom save-lock assoc-in [:items id :completion]
+                        {:stage :completing :target-state :blocked :reason reason-text})
+            (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
+                               (partial check-result! ready))]
+              (u/warn! (:text r)))))
+        (finish-completion-cleanup! ctx run-atom save-lock id target-state)))))
 
 ;; ------------------------------------------------------------- resume options & main execution loop
 
@@ -2182,7 +2599,8 @@
                                (boolean (or (seq (class-2-worker-grants (:grants item-facts)))
                                             (seq (class-3-worker-grants (:grants item-facts))))))
         ;; This runs while another failure is reported, so a Git error must not replace it.
-        dirty? (and (interrupted? item-facts)
+        dirty? (and (not= :no-repo (:mode item-facts))
+                    (interrupted? item-facts)
                     (boolean (try (seq (changes {:repo (:repo item-facts) :workspace (:workspace run)}))
                                   (catch Exception _ nil))))]
     (cond
@@ -2298,6 +2716,61 @@
         nil
         (throw e)))))
 
+(defn- rederive-pending-locks!
+  "On resume, re-derive and validate effective :locks from live item :resources for every
+  item still in :execution :stage :pending (preserving planned :mode and :checkout)."
+  [ws run]
+  (let [live-by-id (cmd/lookup-fn (files/load-all ws))]
+    (reduce (fn [r id]
+              (let [item-facts (get-in r [:items id])
+                    live-it (live-by-id id)]
+                (if (and (= :pending (get-in item-facts [:execution :stage]))
+                         live-it
+                         (not (#{:done :dropped} (:state live-it))))
+                  (assoc-in r [:items id :locks]
+                            (derive-effective-locks! ws item-facts (:resources live-it)))
+                  r)))
+            run
+            (:order run))))
+
+(defn- failed-retained-locks
+  "Locks currently held by items in this run whose derived status is :failed."
+  [ws run derived]
+  (let [failed-owners (into #{}
+                            (keep (fn [[oid d]]
+                                    (when (= :failed (:status d))
+                                      (get-in run [:items oid :execution :by]))))
+                            derived)]
+    (if (seq failed-owners)
+      (into #{} (keep #(when (failed-owners (:holder %)) (:name %)))
+            (lock/list-locks (:locks-dir ws)))
+      #{})))
+
+(defn- overlay-failed-in-pass
+  "Overlay per-item exceptions caught during this execute! pass onto derived statuses so
+  failed items are never retried within the same pass and paused cursors are derived."
+  [derived failed-in-pass]
+  (reduce-kv (fn [acc fid {:keys [exception reason exit]}]
+               (assoc acc fid {:status :failed
+                               :reason :execution-failed
+                               :exit exit
+                               :obligations [{:type :execution-failed
+                                              :message (ex-message exception)
+                                              :reason reason}]}))
+             derived
+             failed-in-pass))
+
+(defn- apply-failure-isolation!
+  "Apply per-mode lock isolation after an item fails:
+  - :no-repo keeps its :in-progress claim and releases ALL locks so independent items continue.
+  - :shared-branch keeps claim and ALL locks (pausing that checkout's cursor)."
+  [ctx item-facts]
+  (when (= :no-repo (:mode item-facts))
+    (when-let [by (get-in item-facts [:execution :by])]
+      (try
+        (cmd/lock-release (assoc ctx :by by :args [] :opts {:all true}))
+        (catch Exception _ nil)))))
+
 (defn- execute! [ctx id]
   ;; An OS lock also releases on a crash. Re-read inside it so concurrent resumes
   ;; cannot replay a stale checkpoint with the same claim owner.
@@ -2317,30 +2790,36 @@
           _ (doseq [it (vals (:items loaded))]
               (check-item-grants! ws it (:no-mr loaded)))
           _ (check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
+          _ (check-shared-branch-push-collisions! (:shared-branches loaded))
           initial-resume-opts (parse-resume-opts! ws loaded (:opts ctx))
+          ;; Re-derive live :pending locks from disk and persist immediately.
+          refreshed (rederive-pending-locks! ws loaded)
           _ (fsx/delete! (path id ".stop"))
           save-lock (Object.)
-          run-atom (atom (save! (-> loaded
+          run-atom (atom (save! (-> refreshed
                                     interrupt-running-attempts
                                     (dissoc :failure)
                                     (assoc :status :running :pid (u/pid)))))]
       (loop [resume-opts initial-resume-opts
-             last-error nil]
+             failed-in-pass {}]
         (let [stop-requested? (fs/exists? (path id ".stop"))
               run @run-atom
-              derived (derive-all ctx ws run resume-opts)
+              raw-derived (derive-all ctx ws run resume-opts)
+              derived (overlay-failed-in-pass raw-derived failed-in-pass)
               ;; Surface warnings from finished items once if any.
-              _ (doseq [id (:order run)
-                        :let [w (:warning (get derived id))]
+              _ (doseq [item-id (:order run)
+                        :let [w (:warning (get derived item-id))]
                         :when w]
                   (u/warn! w))
-              next-id (when (and (not stop-requested?) (nil? last-error))
+              retained (failed-retained-locks ws run derived)
+              next-id (when-not stop-requested?
                         (first (filter (fn [item-id]
                                          (let [d (get derived item-id)
                                                it (get-in run [:items item-id])
                                                cursor (when (= :shared-branch (:mode it))
                                                         (get-in run [:shared-branches (:repo it)]))]
                                            (and (= :runnable (:status d))
+                                                (not-any? retained (:locks it))
                                                 (or (nil? cursor)
                                                     (not (shared-branch-paused? (:items run) cursor derived))))))
                                        (:order run))))]
@@ -2369,6 +2848,7 @@
                           (let [saved @run-atom
                                 item-facts (get-in saved [:items next-id])
                                 reason (safe-failure-reason e item-facts)]
+                            (apply-failure-isolation! ctx item-facts)
                             (swap-save! run-atom save-lock
                                         (fn [r]
                                           (let [attempts (get-in r [:items next-id :history])]
@@ -2382,19 +2862,14 @@
                                                                                 :ended now
                                                                                 :outcome :failed
                                                                                 :failure reason}))))))
-                            {:item-id next-id :exception e :reason reason})))]
-              (recur next-opts err))
-            ;; No runnable items remain (or stop requested, or an item threw).
+                            {:item-id next-id
+                             :exception e
+                             :reason reason
+                             :exit (or (u/exit-code e) u/exit-error)})))]
+              (recur next-opts (if err (assoc failed-in-pass next-id err) failed-in-pass)))
+            ;; No runnable items remain (or stop requested).
             (let [run @run-atom
-                  final-derived (if last-error
-                                  (assoc derived (:item-id last-error)
-                                         {:status :failed
-                                          :reason :execution-failed
-                                          :exit (or (u/exit-code (:exception last-error)) u/exit-error)
-                                          :obligations [{:type :execution-failed
-                                                         :message (ex-message (:exception last-error))}]})
-                                  derived)
-                  {:keys [status exit]} (derive-terminal-status (:order run) final-derived stop-requested?)]
+                  {:keys [status exit]} (derive-terminal-status (:order run) derived stop-requested?)]
               (case status
                 (:done :paused)
                 (let [final (swap-save! run-atom save-lock
@@ -2405,15 +2880,40 @@
                 (let [final (swap-save! run-atom save-lock
                                         #(-> % (assoc :status :waiting) (dissoc :pid :failure)))]
                   (doseq [item-id (:order final)
-                          :let [d (get final-derived item-id)]
+                          :let [d (get derived item-id)]
                           :when (and (= :waiting (:status d)) (:detail d))]
                     (u/warn! (:detail d)))
                   {:text (describe-run final) :data (run-summary final) :exit exit})
 
                 :failed
-                (if last-error
-                  (let [{:keys [item-id exception]} last-error
-                        saved @run-atom]
+                (let [failed-ids (vec (filter #(= :failed (:status (get derived %))) (:order run)))
+                      derived-only-ids (vec (remove #(contains? failed-in-pass %) failed-ids))
+                      ;; Print dirty paths and append history for derived-only failures.
+                      _ (doseq [fid derived-only-ids
+                                ob (:obligations (get derived fid))
+                                :when (seq (:dirty-paths ob))]
+                          (warn-paths! "uncommitted changes" (map second (:dirty-paths ob))))
+                      now (u/epoch-ms)
+                      _ (when (seq derived-only-ids)
+                          (swap-save! run-atom save-lock
+                                      (fn [r]
+                                        (reduce (fn [acc fid]
+                                                  (let [ob (first (:obligations (get derived fid)))
+                                                        by (get-in acc [:items fid :execution :by])]
+                                                    (append-item-attempt acc fid
+                                                                         {:by by :started now :ended now
+                                                                          :outcome :failed
+                                                                          :failure (safe-obligation-reason ob)})))
+                                                r derived-only-ids))))
+                      ;; Surface any secondary failures on stderr before failing with the primary one.
+                      first-id (first failed-ids)
+                      _ (doseq [fid (rest failed-ids)
+                                :let [msg (if-let [{:keys [exception]} (get failed-in-pass fid)]
+                                            (or (::failure (ex-data exception)) (ex-message exception))
+                                            (:message (first (:obligations (get derived fid)))))]]
+                          (u/warn! (str fid ": " msg)))
+                      saved @run-atom]
+                  (if-let [{:keys [item-id exception]} (get failed-in-pass first-id)]
                     (if-let [worker-reason (::failure (ex-data exception))]
                       (let [failure (str worker-reason ". " (next-step saved item-id))
                             full-failure (str item-id ": " failure)]
@@ -2424,36 +2924,17 @@
                         (swap-save! run-atom save-lock
                                     #(-> % (assoc :status :failed) (dissoc :pid)))
                         (u/warn! "Stopped. Inspect before agent resume" id)
-                        (throw exception))))
-                  ;; Derived failure (dirty tree, state drift, stale ready, Needs from the user,
-                  ;; wrong branch, claimed elsewhere). Record failed attempt and fail with message.
-                  (let [failed-ids (filter #(= :failed (:status (get final-derived %))) (:order run))
-                        first-id (first failed-ids)
-                        first-d (get final-derived first-id)
-                        first-ob (first (:obligations first-d))
-                        ;; Print dirty paths to stderr without storing them in checkpoint history.
-                        _ (doseq [fid failed-ids
-                                  ob (:obligations (get final-derived fid))
-                                  :when (seq (:dirty-paths ob))]
-                            (warn-paths! "uncommitted changes" (map second (:dirty-paths ob))))
-                        now (u/epoch-ms)
-                        _ (swap-save! run-atom save-lock
-                                      (fn [r]
-                                        (let [r2 (reduce (fn [acc fid]
-                                                           (let [ob (first (:obligations (get final-derived fid)))
-                                                                 by (get-in acc [:items fid :execution :by])]
-                                                             (append-item-attempt acc fid
-                                                                                  {:by by :started now :ended now
-                                                                                   :outcome :failed
-                                                                                   :failure (safe-obligation-reason ob)})))
-                                                         r failed-ids)]
-                                          (-> r2
-                                              (assoc :status :failed
-                                                     :failure (str first-id ": " (safe-obligation-reason first-ob)))
-                                              (dissoc :pid)))))
-                        msg (str first-id ": " (:message first-ob))]
-                    (u/warn! "Stopped. Inspect before agent resume" id)
-                    (u/fail! exit msg)))))))))))
+                        (if (= exit (u/exit-code exception))
+                          (throw exception)
+                          (u/fail! exit (ex-message exception)))))
+                    (let [first-ob (first (:obligations (get derived first-id)))
+                          msg (str first-id ": " (:message first-ob))]
+                      (swap-save! run-atom save-lock
+                                  #(-> % (assoc :status :failed
+                                                :failure (str first-id ": " (safe-obligation-reason first-ob)))
+                                       (dissoc :pid)))
+                      (u/warn! "Stopped. Inspect before agent resume" id)
+                      (u/fail! exit msg))))))))))))
 
 (defn start
   "Record a planned run and execute it in the foreground."
@@ -2478,7 +2959,7 @@
         now (u/epoch-ms)]
     (fsx/ensure-dir! (folder))
     (save! (-> planned
-               (dissoc :parallel :mr)
+               (dissoc :parallel :mr :warnings)
                (assoc :id id
                       :status :new
                       :started now

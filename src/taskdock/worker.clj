@@ -144,10 +144,11 @@
         (failure! "could not record worker process")))
     proc))
 
-(defn- codex [{:keys [repo reasoning] :as batch} prompt]
+(defn- codex [{:keys [repo reasoning no-repo?] :as batch} prompt]
   (let [out (fs/create-temp-file)]
     (try
       (let [args (concat ["codex" "exec" "--approve-for-me"]
+                         (when no-repo? ["--skip-git-repo-check"])
                          (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                          ["-o" (str out) "--json" "-"])
             proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} batch args)
