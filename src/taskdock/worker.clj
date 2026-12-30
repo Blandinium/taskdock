@@ -9,7 +9,8 @@
             [taskdock.fsx :as fsx]
             [taskdock.util :as u])
   (:import [java.io InputStreamReader]
-           [java.nio.charset StandardCharsets]))
+           [java.nio.charset StandardCharsets]
+           [java.util.concurrent TimeUnit]))
 
 (def ^:private reasoning-levels
   ;; Claude only warns about an unknown level and runs at its default, so check here.
@@ -116,9 +117,24 @@
          cleaned (into {} (remove (comp strip? key)) base-env)
          expose-by? (and (seq by) (boolean (some taskdock-write-gates grants)))]
      (cond-> cleaned
-       (seq workspace-name) (assoc "TASKDOCK_WORKSPACE" (str workspace-name))
-       (and (not (seq workspace-name)) (seq workspace)) (assoc "TASKDOCK_ROOT" (str workspace))
+       (some-> workspace-name str not-empty) (assoc "TASKDOCK_WORKSPACE" (str workspace-name))
+       (and (not (some-> workspace-name str not-empty))
+            (some-> workspace str not-empty)) (assoc "TASKDOCK_ROOT" (str workspace))
        expose-by? (assoc "TASKDOCK_BY" (str by))))))
+
+(defn- destroy-and-wait!
+  "Terminate a worker process tree and wait briefly for it to exit (escalating to
+  destroyForcibly if needed) before returning so callers never clear :worker-proc while
+  the child is still running."
+  [proc]
+  (try (p/destroy-tree proc) (catch Exception _ nil))
+  (when-let [^Process p (:proc proc)]
+    (when (instance? Process p)
+      (try
+        (when-not (.waitFor p 2000 TimeUnit/MILLISECONDS)
+          (.destroyForcibly p)
+          (.waitFor p 1000 TimeUnit/MILLISECONDS))
+        (catch Exception _ nil)))))
 
 (defn- record-start!
   "Report the spawned child's process identity via :on-start before reading stdout/events.
@@ -140,7 +156,7 @@
     (try
       (record-start! proc batch)
       (catch Exception _
-        (p/destroy-tree proc)
+        (destroy-and-wait! proc)
         (failure! "could not record worker process")))
     proc))
 
@@ -156,7 +172,7 @@
                    ;; Without a reader or a checkpoint the run cannot continue. Do not
                    ;; leave Codex running behind it.
                    (catch Exception _
-                     (p/destroy-tree proc)
+                     (destroy-and-wait! proc)
                      (failure! "could not read codex output or save its session")))
             exit (:exit @proc)]
         (when-not (zero? exit) (failure! (str "codex exec failed with exit " exit)))

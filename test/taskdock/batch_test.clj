@@ -1706,8 +1706,8 @@
           (write! ".taskdock.edn" "{:root \"todo\"}")
           (with-redefs [worker/run (fn [batch prompt] (swap! prompts conj prompt) (commit-work! batch prompt))]
             (let [r (start root "codex" "--grant" "commit")]
-              (is (zero? (:exit r)) [how r])))
-          (is (both-done? root) how)
+              (is (zero? (:exit r)) (pr-str [how r]))))
+          (is (both-done? root) (str how))
           (is (= 2 (count @prompts)))
           (doseq [p @prompts]
             (is (str/includes? p "\"todo\", \".taskdock.edn\""))
@@ -2918,16 +2918,24 @@
                           (if (= "git" (first args))
                             (apply process opts args)
                             (let [item-id (second (re-find #"^Handle only (T\d+) as " (:in opts)))
+                                  gate (fs/create-temp-file)
+                                  _ (fs/delete-if-exists gate)
                                   proc (process opts "bb" "-e"
-                                                (str "(Thread/sleep 80) "
+                                                (str "(while (not (babashka.fs/exists? " (pr-str (str gate)) ")) (Thread/sleep 10)) "
                                                      (copilot-output (copilot-message answer) copilot-success)))]
                               (swap! captured conj {:item item-id :env (:env opts)})
-                              ;; Wait briefly so :on-start writes :worker-proc to checkpoint.
+                              ;; Wait deterministically until :on-start writes :worker-proc, then release the worker.
                               (future
-                                (Thread/sleep 30)
-                                (when-let [run (latest root)]
-                                  (let [ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str (:id run) ".edn")))]
-                                    (swap! ckpt-during assoc item-id (get-in ckpt [:items item-id :execution])))))
+                                (try
+                                  (tu/wait-until 5000
+                                                 #(when-let [run (latest root)]
+                                                    (let [ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str (:id run) ".edn")))
+                                                          exec (get-in ckpt [:items item-id :execution])]
+                                                      (when (integer? (get-in exec [:worker-proc :pid]))
+                                                        (swap! ckpt-during assoc item-id exec)
+                                                        true))))
+                                  (finally
+                                    (spit (str gate) "go"))))
                               proc)))]
             (let [r (command root "run" "copilot" "--branch" "feature" "--items" "T1,T2"
                              "--grant" "T1=commit" "--grant" "T2=commit,ticket-note")]
@@ -4718,10 +4726,10 @@
                 (is (str/includes? (:err r) "no new commits over base") r)))
             ;; 2. Worker resets/rebases onto an orphan commit off base-sha -> rejected!
             (with-redefs [worker/run (fn [{:keys [repo branch]} _]
-                                       (git-in repo "checkout" "--orphan" "tmp-orphan")
+                                       (git-in repo "checkout" "-q" "--orphan" "tmp-orphan")
                                        (git-in repo "commit" "--allow-empty" "-qm" "orphan")
                                        (git-in repo "branch" "-f" branch "HEAD")
-                                       (git-in repo "checkout" branch)
+                                       (git-in repo "checkout" "-q" branch)
                                        (git-in repo "branch" "-D" "tmp-orphan")
                                        (ready-in repo))]
               (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
@@ -4785,10 +4793,10 @@
               (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main"
                                        "--items" "T2" "--grant" "commit")))))
             (let [run-id (:id (last (json/parse-string (:out (command root "runs" "--json")) true)))]
-              (git-in backend "checkout" "--orphan" "tmp-rebased")
+              (git-in backend "checkout" "-q" "--orphan" "tmp-rebased")
               (git-in backend "commit" "--allow-empty" "-qm" "unrelated root")
               (git-in backend "branch" "-f" "rebased-off-base-on-resume" "HEAD")
-              (git-in backend "checkout" "rebased-off-base-on-resume")
+              (git-in backend "checkout" "-q" "rebased-off-base-on-resume")
               (git-in backend "branch" "-D" "tmp-rebased")
               (with-redefs [worker/run (fn [& _] (is false "must not start worker when branch no longer descends from base"))]
                 (let [r (command root "resume" run-id)]
@@ -6173,3 +6181,506 @@
                       (is (= "Worktree MR body." (:body mr)))
                       (is (not (fs/exists? wt)))
                       (is (= "dirty-main" (git-in backend "branch" "--show-current"))))))))))))))
+
+;; ------------------------------------------------------------- Review regression tests
+
+(deftest completing-state-1-failure-preserves-locks-and-resumes-across-modes
+  (when (fs/which "git")
+    (testing "transient cmd/done failure in :completing State 1 keeps locks and resumes cleanly on :own-branch (in-place & worktree) and :no-repo"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]
+                                                     :static ["staging-1" "staging-2"]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "own branch state 1" "--checkout" "backend" "--resources" "staging-1")
+              _ (add! root "no repo state 1" "--checkout" "none" "--resources" "staging-2")
+              orig-done cmd/done
+              fail-once (atom #{"T1" "T2"})]
+          (with-redefs [worker/run (fn [{:keys [repo no-repo? item]} _]
+                                     (if no-repo?
+                                       "READY [tests=passed] no-repo ok"
+                                       (do
+                                         (spit (str (fs/path repo (str item ".txt"))) "work\n")
+                                         (git-in repo "add" (str item ".txt"))
+                                         (git-in repo "commit" "-qm" (str "Implement " item))
+                                         (ready-in repo))))
+                        cmd/done (fn [ctx & more]
+                                   (let [id (first (:args ctx))]
+                                     (if (contains? @fail-once id)
+                                       (do (swap! fail-once disj id)
+                                           (u/fail! u/exit-conflict "simulated transient write-lock busy"))
+                                       (apply orig-done ctx more))))]
+            (let [r1 (command root "run" "codex" "--branch-per-item" "--base" "main"
+                              "--items" "T1,T2" "--grant" "T1=commit" "--grant" "T2=none")
+                  run1 (newest root)]
+              (is (= 1 (:exit r1)) r1)
+              ;; Resume finishes State 1 without "lost resource lock" and without re-running workers.
+              (with-redefs [worker/run (fn [& _] (is false "must not re-run worker during :completing State 1"))]
+                (let [r2 (command root "resume" (:id run1))]
+                  (is (zero? (:exit r2)) r2)
+                  (is (= "done" (:status (newest root))))
+                  (is (= 2 (finished-count (newest root))))
+                  ;; Empty scratch parent directory cleaned up on finalize.
+                  (is (not (fs/exists? (fs/path (config/state-dir) "runs" (:id run1))))))))))
+
+        (testing "deleted worktree in :completing State 1 still verifies branch ref and completes cleanly"
+          (tu/with-isolated-config
+            (let [repos-parent (tu/temp-dir)
+                  remote (tu/temp-dir)
+                  backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]
+                                                         :static ["staging-1"]}
+                                             :gates {:grantable [:commit]}}})
+                  _ (add! root "worktree state 1 deleted" "--checkout" "backend" "--resources" "staging-1")
+                  orig-done cmd/done
+                  failed? (atom false)]
+              (with-redefs [worker/run (fn [{:keys [repo]} _]
+                                         (spit (str (fs/path repo "wt.txt")) "work\n")
+                                         (git-in repo "add" "wt.txt")
+                                         (git-in repo "commit" "-qm" "Worktree work")
+                                         (ready-in repo))
+                            cmd/done (fn [ctx & more]
+                                       (if (compare-and-set! failed? false true)
+                                         (u/fail! u/exit-conflict "simulated crash before move")
+                                         (apply orig-done ctx more)))]
+                (let [r1 (command root "run" "codex" "--branch-per-item" "--worktrees" "--base" "main"
+                                  "--items" "T1" "--grant" "commit")
+                      run1 (newest root)
+                      wt (get-in run1 [:items :T1 :worktree])]
+                  (is (= 1 (:exit r1)) r1)
+                  (is (fs/exists? wt))
+                ;; User removes worktree directory while item is in :completing State 1.
+                  (fs/delete-tree wt)
+                  (with-redefs [worker/run (fn [& _] (is false "must not re-run worker"))]
+                    (let [r2 (command root "resume" (:id run1))]
+                      (is (zero? (:exit r2)) r2)
+                      (is (= "done" (:status (newest root))))
+                    ;; Worktree metadata pruned so main checkout can check out the branch!
+                      (let [branch (get-in run1 [:items :T1 :branch])]
+                        (git-in backend "checkout" "-q" branch)
+                        (is (= branch (git-in backend "branch" "--show-current")))))))))))))))
+
+(deftest scheduler-exception-drains-active-workers-and-persists-failed-status
+  (when (fs/which "git")
+    (testing "watch/check-available! failure while T1 is active awaits T1 before releasing run lock and saves :status :failed"
+      (tu/with-isolated-config
+        (let [root (tu/make-ws {:config {:resources {:static ["r1" "r2"]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "active no-repo item" "--checkout" "none" "--resources" "r1")
+              _ (add! root "contended no-repo item" "--checkout" "none" "--resources" "r2")
+              ws (config/load-workspace root {} nil)
+              _ (is (:ok (lock/try-take! (:locks-dir ws) ["r2"]
+                                         (lock/render-body {:holder "ext-1" :item "EXT"}))))
+              t1-started (promise)
+              t1-release (promise)
+              t1-finished (atom false)
+              check-hit (promise)]
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (when (= "T1" item)
+                                       (deliver t1-started true)
+                                       @t1-release
+                                       (reset! t1-finished true)
+                                       "READY [tests=passed] t1 finished cleanly"))
+                        watch/check-available! (fn []
+                                                 (deliver check-hit true)
+                                                 ;; Release T1 slightly after the scheduler throws to prove
+                                                 ;; execute! waits for T1 instead of returning early!
+                                                 (future
+                                                   (Thread/sleep 80)
+                                                   (deliver t1-release true))
+                                                 (u/fail! u/exit-error "simulated missing watcher"))]
+            (let [r (command root "run" "codex" "--no-repo" "--parallel" "2"
+                             "--items" "T1,T2" "--grant" "none")
+                  run (newest root)
+                  ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str (:id run) ".edn")))]
+              (is (true? (deref t1-started 1000 false)))
+              (is (true? (deref check-hit 1000 false)))
+              (is (= 1 (:exit r)) r)
+              (is (true? @t1-finished) "scheduler must drain active worker before returning and releasing .lock")
+              (is (= :failed (:status ckpt)) "checkpoint must not remain stuck at :running")
+              (is (nil? (:pid ckpt)))
+              (is (some? (:failure ckpt)))
+              (is (= :done (get-in ckpt [:items "T1" :completion :stage]))))))))))
+
+(deftest intra-run-dependency-gate-and-move-race-protection
+  (testing "derive-all treats active, missing-mid-move, and unpublished intra-run waits as unmet"
+    (tu/with-isolated-config
+      (let [root (tu/make-ws {:config {:gates {:grantable [:commit :push]}}})
+            _ (add! root "prereq")
+            _ (add! root "dependent" "--waits-on" "T1")
+            ws (config/load-workspace root {} nil)
+            run {:id "r-dep"
+                 :workspace root
+                 :order ["T1" "T2"]
+                 :items {"T1" {:id "T1" :mode :no-repo :grants #{} :locks []
+                               :execution {:stage :verified :by "codex-1"
+                                           :ready {:sha nil :summary "ok" :work-digest "d1"}}
+                               :publication {:stage :pending}
+                               :completion {:stage :pending}}
+                         "T2" {:id "T2" :mode :no-repo :grants #{} :locks []
+                               :execution {:stage :pending :by nil :ready nil}
+                               :publication {:stage :pending}
+                               :completion {:stage :pending}}}
+                 :shared-branches {}}
+            derive-all #'batch/derive-all]
+        ;; 1. T1 is live :done on disk, but intra-run :completion :stage is still :pending
+        ;;    (e.g. manual closure awaiting :finish-verified-closed) -> T2 must wait!
+        (is (zero? (:exit (run-cli "--root" root "--by" "alice" "claim" "T1"))))
+        (is (zero? (:exit (run-cli "--root" root "--by" "alice" "done" "T1" "--result" "manual"))))
+        (let [d (derive-all {:ws ws} ws run {} #{})]
+          (is (= :waiting (get-in d ["T2" :status])))
+          (is (= :waiting-on-dep (get-in d ["T2" :reason]))))
+        ;; 2. T1 disappears from files/load-all mid-move while active -> T2 must still wait!
+        (let [orig-load files/load-all]
+          (with-redefs [files/load-all (fn [w] (vec (remove #(= "T1" (:id %)) (orig-load w))))]
+            (let [d (derive-all {:ws ws} ws run {} #{"T1"})]
+              (is (= :waiting (get-in d ["T2" :status])))
+              (is (= :waiting-on-dep (get-in d ["T2" :reason]))))))
+        ;; 3. Once T1 is finished in run and not active, T2 becomes runnable!
+        (let [run-done (assoc-in run [:items "T1" :completion :stage] :done)
+              d (derive-all {:ws ws} ws run-done {} #{})]
+          (is (= :runnable (get-in d ["T2" :status]))))))))
+
+(deftest verify-post-worker-exit4-not-bypassed-and-class2-unconfirmed-and-sticky-offset
+  (when (fs/which "git")
+    (testing "unauthorized item edit on Class-1 item persists :verify-failed so plain resume refuses (exit 4) until --retry-item"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              calls (atom 0)]
+          (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                     (swap! calls inc)
+                                     (when (= 1 @calls)
+                                       ;; Tamper with item Prompt without ticket-create grant.
+                                       (let [p (fs/path root "in-progress" (str item ".md"))]
+                                         (spit (str p) (str (slurp (str p)) "\nTampered line.\n"))))
+                                     (spit (str (fs/path repo (str "c" @calls ".txt"))) "x\n")
+                                     (git-in repo "add" (str "c" @calls ".txt"))
+                                     (git-in repo "commit" "-qm" (str "Commit " @calls))
+                                     (ready-in repo))]
+            (let [r1 (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit")
+                  run1 (newest root)]
+              (is (= 4 (:exit r1)) r1)
+              (is (= 1 @calls))
+              ;; Plain resume MUST fail exit 4 without launching a second worker!
+              (let [r2 (command root "resume" (:id run1))]
+                (is (= 4 (:exit r2)) r2)
+                (is (= 1 @calls) "plain resume must not silently bypass exit-4 verify failure"))
+              ;; Explicit --retry-item T1 retries and completes!
+              (let [r3 (command root "resume" (:id run1) "--retry-item" "T1")]
+                (is (zero? (:exit r3)) r3)
+                (is (= 2 @calls))
+                (is (= "done" (:status (newest root))))))))))
+
+    (testing "verify-post-worker-item! rejects unconfirmed non-ticket-create writes (e.g. ticket-note) and repeated Class-2 crashes preserve earlier audit entries"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (let [cfile (str (fs/path root "config.edn"))]
+                  (spit cfile (pr-str (assoc (config/read-edn-file cfile)
+                                             :gates {:grantable [:commit :ticket-note]}))))
+              ws (config/load-workspace root {} nil)
+              attempt (atom 0)
+              prompts (atom [])]
+          (with-redefs [worker/run (fn [{:keys [by item repo]} p]
+                                     (swap! prompts conj p)
+                                     (let [n (swap! attempt inc)]
+                                       (cond
+                                         (= 1 n)
+                                         (do
+                                           (writes/append-audit! ws {:by by :item item :gate "ticket-note"
+                                                                     :ref "PROJ-123"
+                                                                     :change {:op "note" :unconfirmed true}})
+                                           (spit (str (fs/path repo "n1.txt")) "x\n")
+                                           (git-in repo "add" "n1.txt")
+                                           (git-in repo "commit" "-qm" "Note attempt")
+                                           (ready-in repo))
+
+                                         (= 2 n)
+                                         ;; Second attempt crashes before writing anything new to writes.log.
+                                         (u/fail! u/exit-error "simulated crash on retry")
+
+                                         :else
+                                         (ready-in repo))))]
+            ;; Attempt 1: unconfirmed ticket-note -> exit 4!
+            (let [r1 (command root "run" "codex" "--branch" "feature" "--items" "T1"
+                              "--grant" "commit,ticket-note")
+                  run1 (newest root)]
+              (is (= 4 (:exit r1)) r1)
+              (is (str/includes? (:err r1) "unconfirmed remote write") r1)
+              ;; Attempt 2 via --retry-item crashes without writing to writes.log.
+              (let [r2 (command root "resume" (:id run1) "--retry-item" "T1")]
+                (is (= 1 (:exit r2)) r2))
+              ;; Next plain resume MUST still report Attempt 1's PROJ-123 audit entry (via sticky :first-writes-log-offset)!
+              (let [r3 (command root "resume" (:id run1))]
+                (is (= 4 (:exit r3)) r3)
+                (is (str/includes? (:err r3) "PROJ-123") r3)
+                (is (not (str/includes? (:err r3) "no audit entry was recorded")) r3)))))))))
+
+(deftest shared-branch-pause-skip-blocked-and-completing-state3-regressions
+  (testing "classify-completing rejects :done State 3 when claimed-by or work-digest changed"
+    (let [facts {:id "T1"
+                 :execution {:stage :verified :by "codex-1"
+                             :ready {:sha "aaa111" :summary "ok" :work-digest "d1"}}
+                 :completion {:stage :completing :target-state :done}}]
+      (is (= :state-3-cleanup
+             (batch/classify-completing facts {:state :done :claimed-by "codex-1" :result "ok" :phase nil} "d1")))
+      (is (= :manual-reconciliation
+             (batch/classify-completing facts {:state :done :claimed-by "other" :result "ok" :phase nil} "d1")))
+      (is (= :manual-reconciliation
+             (batch/classify-completing facts {:state :done :claimed-by "codex-1" :result "ok" :phase nil} "d2")))))
+
+  (testing "shared-branch-paused? checks only the cursor head and does not stall healthy T1 when trailing T2 is claimed elsewhere"
+    (when (fs/which "git")
+      (tu/with-isolated-config
+        (let [root (setup!)
+              seen (atom [])
+              calls (atom 0)]
+          ;; First run pauses after T1 fails once, then T2 is claimed by another session while T1 is healthy.
+          (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                     (let [n (swap! calls inc)]
+                                       (if (= 1 n)
+                                         (u/fail! u/exit-error "transient T1 failure")
+                                         (do
+                                           (swap! seen conj item)
+                                           (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                           (git-in repo "add" (str item ".txt"))
+                                           (git-in repo "commit" "-qm" (str "Work " item))
+                                           (ready-in repo)))))]
+            (let [r1 (command root "run" "codex" "--branch" "feature" "--items" "T1,T2" "--grant" "commit")
+                  run1 (newest root)]
+              (is (= 1 (:exit r1)) r1)
+              ;; T2 is now claimed by another session, while T1 (cursor head) is healthy and runnable!
+              (is (zero? (:exit (run-cli "--root" root "--by" "other-1" "claim" "T2"))))
+              (let [r2 (command root "resume" (:id run1))
+                    run2 (newest root)]
+                (is (= 1 (:exit r2)) r2)
+                (is (= ["T1"] @seen) "T1 must run before T2's claimed-elsewhere failure pauses the branch")
+                (is (= "done" (get-in run2 [:items :T1 :completion :stage]))))))))))
+
+  (testing "--skip-item drops a runner-blocked :shared-branch item instead of exiting 2 waiting"
+    (when (fs/which "git")
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (let [cfile (str (fs/path root "config.edn"))]
+                  (spit cfile (pr-str (assoc (config/read-edn-file cfile)
+                                             :done-at :push
+                                             :gates {:grantable [:commit]}))))]
+          (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                     (spit (str (fs/path repo (str item ".txt"))) "ok\n")
+                                     (git-in repo "add" (str item ".txt"))
+                                     (git-in repo "commit" "-qm" (str "Work " item))
+                                     (ready-in repo))]
+            ;; T1 finishes as :blocked under :done-at :push with --grant commit.
+            (let [r1 (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit")
+                  run1 (newest root)]
+              (is (= 2 (:exit r1)) r1)
+              (is (= "blocked" (get-in run1 [:items :T1 :completion :stage])))
+              ;; --skip-item T1 must drop T1 from the run cleanly and finish :done!
+              (let [r2 (command root "resume" (:id run1) "--skip-item" "T1")
+                    run2 (newest root)]
+                (is (zero? (:exit r2)) r2)
+                (is (= "done" (:status run2)))
+                (is (= "skipped" (get-in run2 [:items :T1 :completion :stage])))))))))))
+
+(deftest inplace-own-branch-recover-worktree-after-prior-clean-failure
+  (when (fs/which "git")
+    (testing "T1 failing cleanly then T2 failing dirty on same checkout allows --recover-worktree T2"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit]}}})
+              _ (add! root "first clean fail" "--checkout" "backend")
+              _ (add! root "second dirty fail" "--checkout" "backend")
+              calls (atom {})]
+          (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                     (let [n (get (swap! calls update item (fnil inc 0)) item)]
+                                       (cond
+                                         (= "T1" item)
+                                         (u/fail! u/exit-error "clean failure on T1")
+
+                                         (and (= "T2" item) (= 1 n))
+                                         (do
+                                           (spit (str (fs/path repo "wip.txt")) "partial\n")
+                                           (u/fail! u/exit-error "interrupted dirty on T2"))
+
+                                         :else
+                                         (do
+                                           (git-in repo "add" "wip.txt")
+                                           (git-in repo "commit" "-qm" "Finish T2")
+                                           (ready-in repo)))))]
+            (let [r1 (command root "run" "codex" "--branch-per-item" "--base" "main"
+                              "--items" "T1,T2" "--grant" "commit")
+                  run1 (newest root)]
+              (is (= 1 (:exit r1)) r1)
+              (is (= 1 (get @calls "T1")))
+              (is (= 1 (get @calls "T2")))
+              ;; Skip T1 or keep T1 failed (T1 failed cleanly so T2 owns the dirty worktree):
+              ;; resume with --recover-worktree T2 must recover T2 instead of deadlocking!
+              (let [r2 (command root "resume" (:id run1) "--recover-worktree" "T2")
+                    run2 (newest root)]
+                (is (= 1 (:exit r2)) r2) ;; T1 still failed cleanly, T2 succeeded!
+                (is (= 2 (get @calls "T2")) "T2 must run its recovery attempt")
+                (is (= "done" (get-in run2 [:items :T2 :completion :stage])))))))))))
+
+(deftest mr-recovery-mixed-dedup-prompt-validation-and-partial-reviewers
+  (when (fs/which "git")
+    (testing "prompt includes commit-message-to-MR guidance, post-create writes.log failure stays :opening and reconciles, and manual closure on :opening audits adoption"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              state (atom {:mrs [] :next-num 30
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})
+              prompts (atom [])]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  _ (add! root "mr audit fail recover" "--checkout" "backend")
+                  orig-append writes/append-audit!
+                  fail-audit? (atom true)]
+              (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            writes/append-audit! (fn [& args]
+                                                   (if (compare-and-set! fail-audit? true false)
+                                                     (throw (ex-info "disk full" {}))
+                                                     (apply orig-append args)))
+                            worker/run (fn [{:keys [repo]} p]
+                                         (swap! prompts conj p)
+                                         (spit (str (fs/path repo "f.txt")) "ok\n")
+                                         (git-in repo "add" "f.txt")
+                                         (git-in repo "commit" "-qm" "MR subject\n\nMR body.")
+                                         (ready-in repo))]
+                ;; Run 1: MR created on host, then writes.log fails -> exit 4, stays :opening!
+                (let [r1 (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                  "--grant" "commit,push,open-mr")
+                      run1 (newest root)]
+                  (is (= 4 (:exit r1)) r1)
+                  (is (= 1 (count (:mrs @state))))
+                  (is (= "opening" (get-in run1 [:items :T1 :publication :stage])))
+                  (is (str/includes? (first @prompts) "Make one clean commit whose subject and body will be used as the merge request title and description"))
+                  ;; Resume adopts existing MR without creating a duplicate, audits it, links, and closes!
+                  (with-redefs [worker/run (fn [& _] (is false "must not re-run worker"))]
+                    (let [r2 (command root "resume" (:id run1))
+                          run2 (newest root)
+                          ws (config/load-workspace root {} nil)
+                          audit (writes/read-audit-since ws 0)]
+                      (is (zero? (:exit r2)) r2)
+                      (is (= 1 (count (:mrs @state))) "no duplicate MR created")
+                      (is (= "done" (:status run2)))
+                      (is (some #(and (= "open" (get-in % [:change :op]))
+                                      (true? (get-in % [:change :adopted])))
+                                audit)))))))))))
+
+    (testing "GitHub :reject-reviewers and GitLab :drop-reviewer partial reviewer failures stop with exit 4 on verify-mr!"
+      (doseq [[kind hook-mode] [[:github :reject-reviewers] [:gitlab :drop-reviewer]]]
+        (tu/with-isolated-config
+          (let [repos-parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                _backend (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+                state (atom {:mrs [] :next-num 40 :post-mode hook-mode
+                             :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+            (tu/with-fake-server [srv (partial fake-mr-server kind state)]
+              (let [fake-url (fake-remote-url-for kind srv)
+                    root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                               :gates {:grantable [:commit :push :open-mr]}
+                                               :git-host (host-cfg-for kind srv)
+                                               :done-at :mr-open}})
+                    _ (add! root "reviewer verify" "--checkout" "backend")]
+                (with-redefs [batch/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                              worker/run (fn [{:keys [repo]} _]
+                                           (spit (str (fs/path repo "rv.txt")) "ok\n")
+                                           (git-in repo "add" "rv.txt")
+                                           (git-in repo "commit" "-qm" "Reviewer check")
+                                           (ready-in repo))]
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                   "--grant" "commit,push,open-mr" "--reviewer" "alice,bob")]
+                    (is (= 4 (:exit r)) (str kind " " r))))))))))
+
+    (testing "mixed open-mr and push-only items across two clones deduplicate branches, and offline checks reject unset origin/HEAD, bad --target, and GitLab sub-path mismatch"
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              clone-a (init-bare-and-clone! remote (fs/path repos-parent "clone-a") "main")
+              clone-b (let [p (str (fs/path repos-parent "clone-b"))]
+                        (p/shell {:out :string :err :string} "git" "clone" "-q" remote p)
+                        (git-in p "config" "user.name" "alice")
+                        (git-in p "config" "user.email" "alice@example.com")
+                        (git-in p "config" "commit.gpgsign" "false")
+                        (str (fs/canonicalize p)))
+              root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                         :gates {:grantable [:commit :push :open-mr]}
+                                         :git-host {:adapter :github}}})
+              _ (add! root "same feature title" "--checkout" "clone-a")
+              _ (add! root "same feature title" "--checkout" "clone-b")]
+          ;; Case-insensitive path normalization on network push URLs:
+          (is (= (batch/normalize-push-url clone-a "https://github.com/Org/Repo.git")
+                 (batch/normalize-push-url clone-b "git@github.com:org/repo.git")))
+          ;; Mixed open-mr + push-only across two independent clones of the same remote deduplicates (-2)!
+          (with-redefs [batch/single-push-url! (fn [_] "https://github.com/org/repo.git")
+                        batch/mr-remote-urls! (fn [_ br] {:push-url "https://github.com/org/repo.git"
+                                                          :fetch-url (when br "https://github.com/org/repo.git")})]
+            (let [r (command root "run" "draft" "codex" "--branch-per-item" "--items" "T1,T2"
+                             "--grant" "T1=commit,push,open-mr" "--grant" "T2=commit,push" "--json")
+                  j (json/parse-string (:out r) true)]
+              (is (zero? (:exit r)) r)
+              (is (= "same-feature-title" (get-in j [:items :T1 :branch])))
+              (is (= "same-feature-title-2" (get-in j [:items :T2 :branch])))))
+          ;; Invalid --target fails offline in draft.
+          (let [r (command root "run" "draft" "codex" "--branch-per-item" "--items" "T1"
+                           "--grant" "commit,push,open-mr" "--target" "bad..branch")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "invalid --target branch") r))
+          ;; Explicit --base origin/HEAD when refs/remotes/origin/HEAD is unset fails offline.
+          (git-in clone-a "remote" "set-head" "origin" "-d")
+          (let [r (command root "run" "draft" "codex" "--branch-per-item" "--items" "T1"
+                           "--base" "origin/HEAD" "--grant" "commit")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "origin/HEAD is not set") r)))))
+
+    (testing "resume skips grant validation on already-finished items, swap-save! preserves atom on write error, and minor helpers behave cleanly"
+      (tu/with-isolated-config
+        (let [root (tu/make-ws {:config {:gates {:grantable [:commit :deploy]}}})
+              _ (add! root "done item" "--checkout" "none")
+              _ (add! root "pending item" "--checkout" "none")]
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (if (= "T1" item)
+                                       "READY [tests=passed] t1 done"
+                                       (u/fail! u/exit-error "t2 failed")))]
+            (let [r1 (command root "run" "codex" "--no-repo" "--items" "T1,T2"
+                              "--grant" "T1=deploy" "--grant" "T2=none")
+                  run1 (newest root)]
+              (is (= 1 (:exit r1)) r1)
+              (is (= "done" (get-in run1 [:items :T1 :completion :stage])))
+              ;; Revoke :deploy from workspace :grantable before resuming T2!
+              (let [cfile (str (fs/path root "config.edn"))]
+                (spit cfile (pr-str (assoc (config/read-edn-file cfile) :gates {:grantable [:commit]}))))
+              (with-redefs [worker/run (fn [_ _] "READY [tests=passed] t2 done")]
+                (let [r2 (command root "resume" (:id run1))]
+                  (is (zero? (:exit r2)) r2)
+                  (is (= "done" (:status (newest root)))))))))
+        ;; swap-save! does not mutate run-atom if save! fails.
+        (let [a (atom {:id "r1" :status :running})
+              lk (Object.)]
+          (with-redefs [batch/save! (fn [_] (throw (ex-info "disk full" {})))]
+            (is (thrown-with-msg? clojure.lang.ExceptionInfo #"disk full"
+                                  (#'batch/swap-save! a lk assoc :status :failed)))
+            (is (= :running (:status @a)))))
+        ;; classify-worker-liveness checks :worker-proc even when :worker-exited? is nil.
+        (is (= :live (:state (batch/classify-worker-liveness
+                              {:stage :worker-started :worker-exited? nil
+                               :worker-proc {:pid 999 :start 1 :host "h" :pid-ns "ns"}}
+                              {:host "h" :pid-ns "ns" :alive-fn (constantly true)}))))
+        ;; sanitize-item-for-report does not inject :mr nil when :mr is absent.
+        (let [s (#'batch/sanitize-item-for-report {:id "T1" :execution {:ready nil} :publication {:stage :pending} :history []})]
+          (is (not (contains? (:publication s) :mr))))
+        ;; item-counts reports 0 failed on :paused runs even with prior failed attempt on a blocked item.
+        (let [counts (#'batch/item-counts {:status :paused :order ["T1"]
+                                           :items {"T1" {:completion {:stage :pending}
+                                                         :history [{:outcome :failed}]}}})]
+          (is (= 0 (:failed counts)))
+          (is (= 1 (:waiting counts))))))))

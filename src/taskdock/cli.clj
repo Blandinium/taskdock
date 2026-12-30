@@ -60,9 +60,9 @@
    :worktrees (b "run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item)")
    :worktree-dir (s "base directory for private Git worktrees (requires --worktrees; default <state-dir>/worktrees)")
    :target (s "MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch)")
-   :mr-draft (b "open merge requests as draft (requires --branch-per-item)")
-   :reviewer (many "MR reviewer username(s), comma list; repeatable (requires --branch-per-item)")
-   :assignee (many "MR assignee username(s), comma list; repeatable (requires --branch-per-item)")
+   :mr-draft (b "open merge requests as draft (requires --branch-per-item and open-mr in --grant)")
+   :reviewer (many "MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant)")
+   :assignee (many "MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant)")
    :checkout (many "override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable")
    :no-repo (b "run all selected items without a Git repository, in private per-attempt scratch directories")
    :parallel {:coerce :long :desc "maximum active workers (1-20, default 1)"}
@@ -464,7 +464,7 @@
       :usage "agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress" :run batch/resume
       :spec {:recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
-             :retry-item (many "item ids or ranges to re-run after inspecting stale results or state drift; comma list; repeatable")
+             :retry-item (many "item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable")
              :skip-item (many "item ids or ranges to drop from this run without changing workspace state; comma list; repeatable")}}
      {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"
       :desc "request a pause before the next item" :run batch/stop :spec {}}

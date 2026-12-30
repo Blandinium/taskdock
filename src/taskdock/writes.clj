@@ -11,7 +11,8 @@
             [taskdock.item :as item]
             [taskdock.store.files :as files]
             [taskdock.util :as u])
-  (:import [java.nio ByteBuffer]
+  (:import [java.io StringReader]
+           [java.nio ByteBuffer]
            [java.nio.channels FileChannel]
            [java.nio.charset StandardCharsets]
            [java.nio.file NoSuchFileException StandardOpenOption]
@@ -108,21 +109,27 @@
           (catch NoSuchFileException _ 0))))))
 
 (defn- parse-audit-lines!
-  "Parse newline-delimited JSON objects from text; fail with exit 4 on malformed or
-  non-object lines."
+  "Parse newline-delimited JSON objects from text; fail with exit 4 on malformed,
+  non-object, or multi-value lines (e.g. concatenated objects without a newline)."
   [path text]
   (let [raw (str/split text #"\r?\n" -1)
         lines (if (and (seq raw) (= "" (peek raw))) (pop raw) raw)]
     (mapv (fn [idx line]
-            (let [entry (try (json/parse-string line true)
-                             (catch Exception e
-                               (u/fail! u/exit-manual
-                                        (str path ": malformed JSON at line " (inc idx)
-                                             ": " (ex-message e)))))]
-              (when-not (map? entry)
+            (let [entries (try
+                            (with-open [rdr (StringReader. line)]
+                              (doall (json/parsed-seq rdr true)))
+                            (catch Exception e
+                              (u/fail! u/exit-manual
+                                       (str path ": malformed JSON at line " (inc idx)
+                                            ": " (ex-message e)))))]
+              (when (not= 1 (count entries))
                 (u/fail! u/exit-manual
-                         (str path ": expected JSON object at line " (inc idx))))
-              entry))
+                         (str path ": expected JSON object (found " (count entries) ") at line " (inc idx))))
+              (let [entry (first entries)]
+                (when-not (map? entry)
+                  (u/fail! u/exit-manual
+                           (str path ": expected JSON object at line " (inc idx))))
+                entry)))
           (range) lines)))
 
 (defn read-audit-since
@@ -219,10 +226,11 @@
   command, so a grant added meanwhile changes nothing. A grant that was relied on must still
   stand: writes.log records it as the basis. A forbidden gate is never granted."
   [planned current]
-  (every? true? (map (fn [before now]
-                       (and (:granted now)
-                            (or (= :approval (:basis before)) (= (:basis before) (:basis now)))))
-                     planned current)))
+  (and (= (count planned) (count current))
+       (every? true? (map (fn [before now]
+                            (and (:granted now)
+                                 (or (= :approval (:basis before)) (= (:basis before) (:basis now)))))
+                          planned current))))
 
 (defn apply-checked!
   "Run an authorized write while its claim and the basis of each gate still hold.

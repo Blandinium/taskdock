@@ -2036,7 +2036,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 | Flag | What it does |
 |---|---|
-| `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item) |
+| `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
@@ -2044,12 +2044,12 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
-| `--mr-draft` | open merge requests as draft (requires --branch-per-item) |
+| `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
-| `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item) |
+| `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 | `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
@@ -2065,7 +2065,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 
 | Flag | What it does |
 |---|---|
-| `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item) |
+| `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
@@ -2073,12 +2073,12 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
-| `--mr-draft` | open merge requests as draft (requires --branch-per-item) |
+| `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
-| `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item) |
+| `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 | `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
@@ -2111,7 +2111,7 @@ taskdock agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--s
 | Flag | What it does |
 |---|---|
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
-| `--retry-item` | item ids or ranges to re-run after inspecting stale results or state drift; comma list; repeatable |
+| `--retry-item` | item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable |
 | `--skip-item` | item ids or ranges to drop from this run without changing workspace state; comma list; repeatable |
 
 #### `agent stop`
@@ -3055,46 +3055,66 @@ Windows Terminal tabs), each told to read the workspace `AGENTS.md` and pick up 
 It runs the agent's `:cmd` from the config as it is, and never adds flags that skip the agent's
 permission prompts.
 
-### Run a batch on one branch
+### Run a batch
 
-From a clean Git checkout on the intended branch, preview the exact order. Use the same
-arguments without `draft` to start the foreground runner.
+`taskdock agent run` runs fresh unattended worker sessions per item. Preview the plan first
+with `draft`, then run with the same arguments without `draft`.
+
+Choose an explicit execution strategy for repo items:
+
+- **Shared branch** (`--branch NAME`): work through items in order on one existing branch.
+- **Branch per item** (`--branch-per-item`): create a dedicated branch per repo item from
+  `--base REF`, the item's `Base:` field, or `origin/HEAD`. Add `--worktrees` (and optional
+  `--worktree-dir DIR`) to give each item an isolated Git worktree so items in the same repo
+  can run in parallel. Add `open-mr` to `--grant` (with optional `--target`, `--mr-draft`,
+  `--reviewer`, `--assignee`) to have the runner open, link and verify a merge request per item.
+- **Repo-free** (`--no-repo`, `Checkout: none`, or `--checkout IDS=none`): run items without a
+  Git repository in private per-attempt scratch directories.
 
 ```sh
+# Shared branch, pushing each verified item
 taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
 taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
+
+# Branch per item in parallel worktrees, opening draft MRs
+taskdock agent run draft claude --where Batch=search --branch-per-item --worktrees --parallel 3 \
+  --grant commit,push,open-mr --mr-draft --reviewer alice
+taskdock agent run claude --where Batch=search --branch-per-item --worktrees --parallel 3 \
+  --grant commit,push,open-mr --mr-draft --reviewer alice
+
+# Local commits only or repo-free items
+taskdock agent run opencode --where Batch=search --branch feat/search --grant commit
+taskdock agent run codex --items T10,T11 --no-repo --grant none
 ```
 
 The agent is `codex`, `claude`, `copilot`, `opencode` or `antigravity`. Codex, Claude and
-Antigravity take `--reasoning`. This example keeps the commits local:
+Antigravity take `--reasoning`.
 
-```sh
-taskdock agent run draft opencode --where Batch=search --branch feat/search --grant commit
-taskdock agent run opencode --where Batch=search --branch feat/search --grant commit
-```
+`--items` keeps the order you give; a range includes every ID between its endpoints.
+`--where Batch=search` selects matching open items in dependency order (ready items by
+priority `high`, `normal`, `low`, then numeric ID). `agent resume` keeps the saved order even
+if priorities change. Items with text under "Needs from the user" are refused; record your
+answers with `taskdock answer T1 --text "..."` and clear the field with
+`taskdock edit T1 --needs "None known"`. `--where` skips deferred items (`Not before`); with
+`--items`, a single deferred item stops the batch before it starts. Unfinished dependencies
+must be in the selection (and earlier in `--items`), and dependent items wait for their
+prerequisites' completion and requested publication.
 
-`--items` keeps the order you give. A range includes every ID between its endpoints.
-`--where Batch=search` selects matching open items. At each step it takes, from the items whose
-dependencies are finished or earlier in the batch, the one with the highest priority (high,
-normal, low), then the lowest numeric ID. `agent resume` keeps the saved order even if
-priorities change. Items with text under "Needs from the user" are refused. Record your answers with `taskdock answer T1 --text "..."`, then clear the
-field with `taskdock edit T1 --needs "None known"`. The runner checks again before each item
-starts, so a question you add during the run stops it there. Once an item is claimed, clear
-the field in its file.
-`--where` skips items whose `Not before` time has not arrived. If none remain, the runner
-reports `no items selected`. With `--items`, a single deferred item prevents the batch from
-starting. The runner checks `Not before` again before each attempt, including on resume.
-Each unfinished dependency must be in the selection, and with `--items` it must come earlier.
-The runner saves the order
-locally without changing dependencies. Give each item the checkout's shared resource so
-other sessions respect its lock. Future items stay open until their turn.
+**Checkouts and locks:** Each item resolves its checkout from `--no-repo` / `--checkout SPEC`,
+its `Checkout:` field (`none` or a configured repo resource name), a unique repo resource in
+`Resources:`, or the invoking directory. Set `Checkout:` instead of listing a repo in
+`Resources:` when you want `--checkout` substitution or parallel `--worktrees`: `Resources:`
+entries stay locked verbatim, whereas `Checkout:` is locked only for in-place execution. With
+`--parallel N` (1–20), the runner acquires each item's effective locks before claiming it and
+never holds a worker slot while waiting on an external lock.
 
 Each item gets a fresh session. Install the CLI on PATH and set up its model and credentials
 before you start. The batch uses the CLI directly. The `:agents` launch settings apply to
 `agent spawn`.
 
-- **Codex**: `codex exec --approve-for-me` requires a CLI with automatic approval review.
-  Use `--reasoning` to set the effort for the batch.
+- **Codex**: `codex exec --approve-for-me` requires a CLI with automatic approval review (adds
+  `--skip-git-repo-check` for repo-free items). Use `--reasoning` to set the effort for the
+  batch.
 - **Claude Code**: `claude -p --permission-mode auto --permission-prompts none` requires
   version 2.1.259 or later. `--reasoning` takes `low`, `medium`, `high`, `xhigh` or `max`.
   In auto mode a classifier reviews actions; it depends on your model, provider and
@@ -3134,19 +3154,21 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   the worker to edit, run checks and commit without asking, and only run it in a checkout you
   trust. See [Antigravity's headless mode reference](https://antigravity.google/docs/cli/headless).
 
-Review the items and permissions first. Taskdock asks the worker to run checks, commit only
-the requested changes and leave pushes and item state to the runner. The runner opens no
-merge requests. The worker follows these instructions on trust.
+**Grants, publication and `:done-at`:** Pass `--grant GATES` as a run-wide default and optional
+`--grant IDS=GATES` per-item overrides (e.g. `--grant commit,push --grant T2=commit,push,open-mr`).
+The runner owns `push` and `open-mr` and never writes them to `Granted:` on the item; `Granted:`
+records only the worker's authorized gates. The runner tells the worker to run checks, commit
+only the requested changes (without taskdock IDs in commit messages or MR text), and leave
+pushes, MRs and item state to the runner. The worker follows these instructions on trust.
 
-The runner claims the item, waits for its resources, records exactly the requested gates and
-checks the worker's final HEAD against a clean checkout. The worker reports its own test results.
-With `--grant commit`, all commits stay local. With `--grant commit,push`, the runner pushes
-the branch to origin and verifies its head before marking each item done. Origin must have
-one push URL. If it differs from the fetch URL, the runner uses the push URL for all remote
-head checks. A new remote branch includes **all** local commits on that branch. An existing
-remote branch must match the local head at the start. The runner never force-pushes.
+With `push`, the runner pushes verified commits to origin's single push URL and checks the
+remote head without force-pushing. With `open-mr` (under `--branch-per-item`, unless `--no-mr`
+is passed), the runner extracts the MR title and description from the branch commits, creates
+the MR via the configured `:git-host`, links it to `Related:` and verifies it on the host.
+Each item finishes as `:done` or `:blocked` according to the workspace's live `:done-at`
+setting (`:commit` default, `:push`, `:mr-open`, `:mr-merged`, or `:manual`).
 
-Any uncommitted change stops the run, and stderr names the files. Changes to taskdock's own
+Any uncommitted change stops the item, and stderr names the files. Changes to taskdock's own
 files do not count: the workspace folder and its locks folder, when they are inside the
 checkout, and `.taskdock.edn`. If the workspace is the checkout itself, only its state folders,
 `ids`, `cache`, `writes.log` and the locks folder do not count. The runner never commits
@@ -3157,67 +3179,62 @@ of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 taskdock agent runs
 taskdock agent report RUN [--json]
 taskdock agent stop RUN
-taskdock agent resume RUN
+taskdock agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
 Use the run ID printed at startup. `agent report` reads only the local checkpoint. It lists
-items in run order, with a row for each attempt. Retry 0 is the first attempt. `BY` is the
-Taskdock owner, retained on retry. `SESSION` is the Codex thread ID, the Antigravity
-conversation ID or the Claude, Copilot or OpenCode session ID when the worker supplied one.
-Attempts include lock waits and completion. A retry that reuses a verified result launches no
-worker. Times are UTC in text
-and Unix milliseconds in JSON (`attempts`). An interrupted attempt has no known end time.
+items in run order, with a row for each attempt (showing `CHECKOUT`, `BRANCH`, `WORKTREE` when
+used, `MR`, retry count, owner `BY`, worker `SESSION`, UTC timestamps, SHA, verification and
+failure). A retry that reuses a verified result launches no worker. The report omits free-form
+worker replies and logs. Missing values appear as `-` or JSON `null`.
 
-The SHA is the verified HEAD, which may be unchanged. Verification shows the runner's
-check. It also shows the worker's test result when the reply includes `[tests=passed]`
-or `[tests=not-run]` immediately after the SHA. A failed, unknown or malformed test marker
-stops the run before publishing. The report omits free-form worker replies and logs.
-Missing values appear as `-` or JSON `null`. Older checkpoints
-cannot distinguish completed and skipped items (`unknown`) or count earlier retries.
+`agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
+reuses the saved agent, strategy, checkouts and grants on the same machine and workspace:
 
-Stop takes effect between items, including after any
-current lock wait and worker finish. Resume uses the saved agent, checkout, selection and grants
-on the same machine and workspace. A failed worker leaves the item claimed and its locks
-held for inspection. Check that the worker has exited and resolve any head mismatch before
-resuming. Plain resume refuses a checkout with uncommitted changes; see below to recover them. If the worker already committed, the retry continues from those
-commits, so remove any you do not want first. After a verified result, the runner can retry a
-failed push without repeating the worker, even if you closed the item by hand. If the item
-was reclaimed or its instructions or answers changed, the worker reviews the existing commits
-and works from the updated item. A changed item already closed by hand requires inspection.
-If you close or drop an item before the runner has a verified result, resume skips it and
-continues with the next one. With `--grant commit,push`, first push its commits or remove them:
-the runner does not push work it has not verified.
+- **Liveness and side effects:** The runner tracks each spawned worker's process identity and
+  refuses to replace a still-running worker (exit 1). If liveness cannot be verified (e.g.
+  different host/PID namespace), or an interrupted worker had remote-write or external grants
+  (inspecting `writes.log` when available), resume stops with exit 4 until you confirm and pass
+  `--retry-item IDS`.
+- **Crash-safe publication and completion:** Verified commits, pushes, in-flight MR opens
+  (reconciled read-only against the git host before ever retrying), and 3-state `done`/`block`
+  transitions resume without re-running the worker. If an item was closed by hand, resume
+  finishes any verified push and reconciles/verifies any opened MR before moving on.
+- **Explicit overrides:** Pass `--retry-item IDS` to re-run after inspecting stale item edits,
+  state drift, uncertain liveness, side effects or an unconfirmed MR open; pass `--skip-item IDS`
+  to drop items from this run without changing workspace state.
+
 Progress goes to stderr, with the final result on stdout.
 
 #### Recover uncommitted work
 
-A worker that is interrupted, for example by a timeout, can leave uncommitted changes. To let a
-new worker finish them:
+A worker that is interrupted, for example by a timeout, can leave uncommitted changes in a
+checkout or private worktree. To let a replacement worker finish them:
 
-1. Check that the old worker has exited. Taskdock cannot tell if it outlived a killed runner.
-2. Look at `git status` and `git diff`. Move changes that do not belong to the item out of the
-   checkout yourself.
-3. Resume with the flag:
+1. Check that the old worker has exited (taskdock refuses to resume while a recorded worker
+   process is still alive on this host).
+2. Look at `git status` and `git diff` in the reported checkout or worktree. Move changes that
+   do not belong to the item out yourself.
+3. Resume with the item ID(s):
 
    ```sh
-   taskdock agent resume RUN --recover-worktree
+   taskdock agent resume RUN --recover-worktree T1
    ```
 
-The new worker gets the list of staged, unstaged and untracked changes. It must check each one
-against the item before it goes on. If a change is unrelated or unclear, it leaves everything in
-place and the run stops. Move that change out and use the same command again.
+The replacement worker gets the list of staged, unstaged and untracked changes. It must check
+each one against the item before it goes on. If a change is unrelated or unclear, it leaves
+everything in place and the run stops. Move that change out and use the same command again.
 
-- The flag works only for an item on which a worker started and left no verified result. A plain
-  resume that failed in between does not matter.
-- It covers one worker on that item. Later items need a clean checkout, and the run does not
-  save the flag.
+- The flag applies only to named items on which a worker started and left no verified result
+  (and whose uncommitted changes sit on that item's own branch).
+- It covers one replacement worker per named item and is not saved in the checkpoint.
+- If the item also requires `--retry-item ID` (for example, uncertain liveness or remote-write
+  grants), pass both `--retry-item ID --recover-worktree ID`.
 - All other checks stay: claim, locks, grants, branch, commits and remote. The new worker must
-  end with a clean checkout, and its commits must include every path that was listed. Otherwise
-  nothing is pushed. If a listed path is missing from the commits, stderr names it. Check what
-  happened to it before you resume, because the next worker sees only what is left.
-- Ignored files are not listed. Git cannot show who made a change, so the review is the
-  worker's judgment, on trust.
-- Taskdock itself never stashes, discards, stages or commits the changes.
+  end with a clean working tree, and its commits must include every listed path; otherwise
+  nothing is pushed and stderr names what is missing.
+- Ignored files are not listed. Taskdock itself never stashes, discards, stages or commits the
+  changes.
 
 ## Safety
 

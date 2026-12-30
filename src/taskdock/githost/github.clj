@@ -458,7 +458,8 @@
                    :url (:html_url pr)
                    :state (cond (:merged_at pr) :merged
                                 (= "closed" (:state pr)) :closed
-                                :else :opened)
+                                (= "open" (:state pr)) :opened
+                                :else :unknown)
                    :source (get-in pr [:head :ref])
                    :target (get-in pr [:base :ref])
                    :sha (get-in pr [:head :sha])

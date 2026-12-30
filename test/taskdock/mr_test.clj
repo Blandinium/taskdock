@@ -3317,4 +3317,90 @@
                     (is (= ref (:ref adopted)))
                     (is (= "open" (get-in adopted [:change :op])))
                     (is (true? (get-in adopted [:change :adopted])))
-                    (is (not (get-in adopted [:change :unconfirmed])))))))))))))
+                    (is (not (get-in adopted [:change :unconfirmed])))))
+                (testing "post-create writes.log failure in create-mr! marks :http/outcome-unknown? true (exit 4)"
+                  (let [ok-server (fn [req]
+                                    (if (and (= :post (:method req))
+                                             (or (= "/api/v4/projects/group%2Fproject/merge_requests" (:uri req))
+                                                 (= "/api/v3/repos/owner/repo/pulls" (:uri req))))
+                                      (if gitlab?
+                                        [201 {:iid 99 :web_url "https://example.com/group/project/-/merge_requests/99"
+                                              :references {:full "group/project!99"}}]
+                                        [201 {:number 99 :html_url "https://example.com/owner/repo/pull/99"}])
+                                      (field-server kind (atom nil) req)))]
+                    (tu/with-fake-server [srv2 ok-server]
+                      (let [hcfg2 (if gitlab?
+                                    {:adapter :gitlab :base-url (:url srv2)}
+                                    {:adapter :github :base-url (str (:url srv2) "/api/v3") :token-env "PATH"})
+                            host2 (githost/adapter hcfg2)
+                            env2 {:ws ws :hcfg hcfg2 :host host2 :check-gates (constantly ok-checks)}
+                            ex (with-redefs [writes/append-audit! (fn [& _] (throw (ex-info "disk full" {})))]
+                                 (try (mr-write/create-mr! env2 "alice" it "agent run" ok-checks plan)
+                                      nil
+                                      (catch clojure.lang.ExceptionInfo e e)))]
+                        (is (some? ex))
+                        (is (= u/exit-manual (u/exit-code ex)))
+                        (is (true? (:http/outcome-unknown? (ex-data ex))))
+                        (is (some? (:ref (ex-data ex))))))))))))))))
+
+(deftest writes-and-host-state-fail-closed-regressions
+  (testing "writes/read-audit-since fails with exit 4 on concatenated JSON objects on one line"
+    (tu/with-isolated-config
+      (let [root (tu/make-ws)
+            ws (config/load-workspace root {} nil)]
+        (spit (str (fs/path root "writes.log")) "{\"a\":1}{\"b\":2}\n")
+        (let [ex (try (writes/read-audit-since ws 0)
+                      nil
+                      (catch clojure.lang.ExceptionInfo e e))]
+          (is (some? ex))
+          (is (= u/exit-manual (u/exit-code ex)))
+          (is (str/includes? (ex-message ex) "expected JSON object (found 2)"))))))
+
+  (testing "writes/apply-checked! refuses when custom check-gates returns fewer entries than planned"
+    (tu/with-isolated-config
+      (let [root (tu/make-ws)
+            id (tu/add! root "Short check-gates")
+            _ (is (zero? (:exit (run-cli "--root" root "--by" "alice" "claim" id))))
+            ws (config/load-workspace root {} nil)
+            it (files/get-item! ws id)
+            planned [{:gate :open-mr :granted true :basis :approval :forbidden false}]
+            called? (atom false)
+            ex (try (writes/apply-checked! ws it planned (fn [_ _] [])
+                                           #(reset! called? true) (fn []))
+                    nil
+                    (catch clojure.lang.ExceptionInfo e e))]
+        (is (some? ex))
+        (is (= u/exit-conflict (u/exit-code ex)))
+        (is (false? @called?)))))
+
+  (testing "find-open-candidates maps unknown host states to :unknown instead of :opened"
+    (doseq [[kind path body]
+            [[:gitlab "/api/v4/projects/group%2Fproject/merge_requests"
+              [{:iid 7 :state "unexpected_state" :source_branch "feat" :target_branch "main"
+                :sha merge-head :title "T" :description "" :draft false
+                :web_url "https://example.com/group/project/-/merge_requests/7"
+                :source_project_id 12 :target_project_id 12
+                :references {:full "group/project!7"}}]]
+             [:github "/api/v3/repos/owner/repo/pulls"
+              [{:number 7 :state "unexpected_state" :merged_at nil
+                :html_url "https://example.com/owner/repo/pull/7"
+                :title "T" :body "" :draft false
+                :head {:ref "feat" :sha merge-head :repo {:full_name "owner/repo"}}
+                :base {:ref "main" :repo {:full_name "owner/repo"}}
+                :assignees [] :requested_reviewers []}]]]]
+      (let [handler (fn [req]
+                      (cond
+                        (= "/api/v4/projects/group%2Fproject" (:uri req))
+                        [200 {:id 12 :path_with_namespace "group/project"}]
+                        (= path (:uri req)) [200 body]
+                        :else [404 {}]))]
+        (tu/with-fake-server [srv handler]
+          (let [hcfg (if (= :gitlab kind)
+                       {:adapter :gitlab :base-url (:url srv)}
+                       {:adapter :github :base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                host (githost/adapter hcfg)
+                repo (if (= :gitlab kind) "group/project" "owner/repo")
+                cands ((:find-open-candidates host) repo "feat" "main")
+                rec (mr-write/reconcile-open! host {:repo repo :source "feat" :target "main" :sha merge-head})]
+            (is (= [:unknown] (mapv :state cands)) (str kind))
+            (is (= :conflict (:status rec)) (str kind))))))))

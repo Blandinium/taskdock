@@ -168,6 +168,9 @@
         (finally
           (when cancel (swap! cancel assoc :proc nil))
           (kill! proc)
+          (doseq [k [:out :err :in]]
+            (when-let [s (get proc k)]
+              (try (.close ^java.io.Closeable s) (catch Exception _ nil))))
           (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil)))))))
 
 (defn wait-for-delete!

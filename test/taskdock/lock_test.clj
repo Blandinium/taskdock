@@ -149,7 +149,8 @@
     (let [d (tu/temp-dir)
           h (watch/cancel-handle)]
       (with-redefs [watch/waiter (fn [_ _ _]
-                                   {:cmd ["bb" "--config" "/dev/null" "-e" "(Thread/sleep 30000)"]
+                                   {:cmd ["bb" "--config" (if (u/windows?) "NUL" "/dev/null")
+                                          "-e" "(Thread/sleep 30000)"]
                                     :armed-line #"Watches established"})]
         (let [t0 (System/currentTimeMillis)
               w (future (watch/wait-for-change! [d] watch/safety-wake-ms (constantly false) h))]

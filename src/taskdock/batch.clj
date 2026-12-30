@@ -169,7 +169,8 @@
             clean-path (-> raw-path
                            (str/replace #"^/+" "")
                            (str/replace #"/+$" "")
-                           (str/replace #"\.git$" ""))]
+                           (str/replace #"\.git$" "")
+                           str/lower-case)]
         (str "net:" host "/" clean-path))
 
       scp-match
@@ -177,7 +178,8 @@
             clean-path (-> raw-path
                            (str/replace #"^/+" "")
                            (str/replace #"/+$" "")
-                           (str/replace #"\.git$" ""))]
+                           (str/replace #"\.git$" "")
+                           str/lower-case)]
         (str "net:" (str/lower-case host) "/" clean-path))
 
       :else
@@ -296,12 +298,16 @@
 (defn- cleanup-worktree!
   "Idempotently remove an item's private Git worktree if and only if it is clean.
   Never uses --force: if uncommitted changes remain (or Git status cannot be verified),
-  leaves the worktree on disk and warns on stderr with its exact path. Removes the empty
-  <worktree-dir>/<run-id> parent folder when no sibling worktrees remain."
+  leaves the worktree on disk and warns on stderr with its exact path. Prunes stale Git
+  worktree metadata when the directory was already removed on disk. Removing the empty
+  <worktree-dir>/<run-id> parent folder is deferred to finalize-run! so concurrent workers
+  never race with sibling git worktree add calls."
   [run {:keys [id repo worktree]}]
   (when worktree
     (if-not (fs/exists? worktree)
-      (remove-empty-run-worktree-dir! (:worktree-dir run) (:id run))
+      (with-git-meta-lock repo
+        (fn []
+          (try (git repo "worktree" "prune") (catch Exception _ nil))))
       (let [found (try
                     (vec (changes {:repo worktree :workspace (:workspace run)}))
                     (catch Exception _ ::error))]
@@ -315,12 +321,10 @@
             (u/warn! (str id ": worktree has uncommitted changes; leaving worktree on disk at " worktree)))
 
           :else
-          (do
-            (with-git-meta-lock repo
-              (fn []
-                (when (fs/exists? worktree)
-                  (git repo "worktree" "remove" (str worktree)))))
-            (remove-empty-run-worktree-dir! (:worktree-dir run) (:id run))))))))
+          (with-git-meta-lock repo
+            (fn []
+              (when (fs/exists? worktree)
+                (git repo "worktree" "remove" (str worktree))))))))))
 
 (defn- valid-branch-name?
   "Check whether branch-name is a valid Git branch name via git check-ref-format --branch."
@@ -338,6 +342,16 @@
   (zero? (:exit (p/sh {:dir repo
                        :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
                       "git" "show-ref" "--verify" "--quiet" (str "refs/heads/" branch)))))
+
+(defn- local-branch-sha
+  "Return the commit SHA of refs/heads/<branch> in repo without touching the working tree,
+  or nil if the local branch does not exist."
+  [repo branch]
+  (let [r (p/sh {:dir repo
+                 :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                "git" "rev-parse" "--verify" "--quiet" (str "refs/heads/" branch "^{commit}"))]
+    (when (zero? (:exit r))
+      (str/trim (:out r)))))
 
 (defn- git-commit-exists?
   "True when ref resolves locally to a commit object in repo."
@@ -391,14 +405,16 @@
 (defn- validate-base-offline!
   "Validate a resolved base ref offline in draft and start (never runs git fetch).
   Remote-tracking refs are valid when their tracking ref resolves locally or names a configured
-  remote; local refs must resolve locally to a commit."
+  remote (except <remote>/HEAD, which git fetch does not create and must already exist);
+  local refs must resolve locally to a commit."
   [id repo base]
   (check! (not (str/blank? base)) (str id ": empty base ref"))
-  (if-let [{:keys [tracking-ref]} (remote-tracking-ref repo base)]
-    ;; Configured remote matched: local tracking ref may not exist yet before runtime fetch.
-    (when-not (git-commit-exists? repo tracking-ref)
-      ;; Still valid offline because the remote is configured; runtime fetch will verify it.
-      nil)
+  (if-let [{:keys [remote branch tracking-ref]} (remote-tracking-ref repo base)]
+    (when (= "HEAD" branch)
+      (check! (git-commit-exists? repo tracking-ref)
+              (str id ": " base " is not set in " repo
+                   "; pass an explicit branch ref like " remote "/main or run git remote set-head "
+                   remote " -a")))
     (check! (git-commit-exists? repo base)
             (str id ": base ref not found in " repo ": " base))))
 
@@ -622,15 +638,15 @@
                   (:order cursor)))))
 
 (defn shared-branch-paused?
-  "True when a shared branch has any failed item in :order (including state drift on an
-  earlier item). Pause state is derived rather than stored as a separate mutable flag."
+  "True when a shared branch's first non-finished item in :order (the cursor head, including
+  state drift on an earlier item) has derived status :failed. Pause state is derived rather
+  than stored as a separate mutable flag."
   ([items cursor derived]
    (shared-branch-paused? items cursor derived nil))
   ([items cursor derived live-items]
    (boolean
-    (or (when-let [head-id (shared-branch-head-id items cursor live-items)]
-          (= :failed (:status (get derived head-id))))
-        (some #(= :failed (:status (get derived %))) (:order cursor))))))
+    (when-let [head-id (shared-branch-head-id items cursor live-items)]
+      (= :failed (:status (get derived head-id)))))))
 
 (defn interrupted?
   "Whether a worker started on this item without leaving a verified result. Only then
@@ -640,12 +656,14 @@
     (and (= :worker-started stage) (nil? ready))))
 
 (defn- has-prior-attempt?
-  "Whether this item has already started a worker attempt or pushed commits on this branch."
+  "Whether this item has already started a worker attempt, recorded a ready SHA, or pushed
+  commits on this branch."
   [item-facts]
-  (let [{:keys [stage before-sha]} (:execution item-facts)
+  (let [{:keys [stage before-sha ready]} (:execution item-facts)
         {:keys [pushed-sha]} (:publication item-facts)]
     (boolean (or (#{:worker-started :verified} stage)
                  (some? before-sha)
+                 (some? (:sha ready))
                  (some? pushed-sha)))))
 
 (defn- ready-verified?
@@ -777,6 +795,8 @@
                        (str " " (plural n-waiting "dependent item")
                             " will wait for manual completion."))
         blocked-items (map items blocked-now)
+        any-push? (boolean (some #(contains? (:grants %) :push) (vals items)))
+        any-mr? (boolean (some #(contains? (:grants %) :open-mr) (vals items)))
         all-push? (and (seq blocked-items) (every? #(contains? (:grants %) :push) blocked-items))
         none-push? (every? #(not (contains? (:grants %) :push)) blocked-items)
         after-stage (cond
@@ -788,12 +808,14 @@
         :commit nil
 
         :push
-        (str "warning: done-at is push, but this run does not push.\n"
+        (str "warning: done-at is push, but "
+             (if any-push? "not every item pushes" "this run does not push") ".\n"
              (plural n-blocked "item") " will be blocked after committing."
              dep-sentence)
 
         :mr-open
-        (str "warning: done-at is mr-open, but this run cannot open MRs.\n"
+        (str "warning: done-at is mr-open, but "
+             (if any-mr? "not every item opens MRs" "this run cannot open MRs") ".\n"
              (plural n-blocked "item") " will be blocked after " after-stage "."
              dep-sentence)
 
@@ -803,7 +825,8 @@
                               blocked-items)]
           (cond
             lacks-mr?
-            (str "warning: done-at is mr-merged, but this run cannot open MRs.\n"
+            (str "warning: done-at is mr-merged, but "
+                 (if any-mr? "not every item opens MRs" "this run cannot open MRs") ".\n"
                  (plural n-blocked "item") " will be blocked after " after-stage "."
                  dep-sentence)
 
@@ -856,7 +879,10 @@
 
       (and (= :done target-state) (= :done live-state))
       (cond
-        (and (some? (:result live-item)) (nil? (:phase live-item)))
+        (and (= by (:claimed-by live-item))
+             (= ready-digest live-digest)
+             (some? (:result live-item))
+             (nil? (:phase live-item)))
         :state-3-cleanup
 
         (and (= by (:claimed-by live-item))
@@ -952,14 +978,16 @@
         entries))
 
 (defn classify-worker-liveness
-  "Classify worker process liveness when :execution :stage is :worker-started and
-  :worker-exited? is false. Accepts optional env {:host :pid-ns :alive-fn} for pure tests.
+  "Classify worker process liveness when :execution :stage is :worker-started and the
+  worker has not recorded a clean exit (either :worker-exited? is false or :worker-proc is
+  still present). Accepts optional env {:host :pid-ns :alive-fn} for pure tests.
   Returns nil when the gate does not apply, else {:state :live :pid pid},
   {:state :uncertain :reason string}, or {:state :dead}."
   ([execution] (classify-worker-liveness execution nil))
   ([execution env]
    (when (and (= :worker-started (:stage execution))
-              (false? (:worker-exited? execution)))
+              (or (false? (:worker-exited? execution))
+                  (some? (:worker-proc execution))))
      (let [proc (:worker-proc execution)
            cur-host (if (contains? env :host) (:host env) (u/hostname))
            cur-pid-ns (if (contains? env :pid-ns) (:pid-ns env) (u/pid-namespace))
@@ -1041,7 +1069,12 @@
           skip? (contains? (:skip-item resume-opts) id)
           cursor (when (= :shared-branch mode) (get shared-branches (:repo item-facts)))
           cursor-head-id (when cursor (shared-branch-head-id items cursor live-items))
-          behind-branch? (and (= :shared-branch mode) (some? cursor) (not= id cursor-head-id))
+          behind-branch? (and (= :shared-branch mode)
+                              (some? cursor)
+                              (some? cursor-head-id)
+                              (let [idx-id (.indexOf ^java.util.List (:order cursor) id)
+                                    idx-head (.indexOf ^java.util.List (:order cursor) cursor-head-id)]
+                                (and (not= -1 idx-id) (not= -1 idx-head) (> idx-id idx-head))))
           liveness (when (and (not (run-finished-stages comp-stage))
                               (not= :completing comp-stage))
                      (classify-worker-liveness execution liveness-env))
@@ -1059,7 +1092,10 @@
                                                   :message (str "cannot verify whether previous worker for " id
                                                                 " exited (" (:reason liveness)
                                                                 "); confirm it has stopped, then run taskdock agent resume "
-                                                                run-id " --retry-item " id)}))]
+                                                                run-id " --retry-item " id
+                                                                (when (and (:dirty? git-state)
+                                                                           (not (:other-branch-dirty? git-state)))
+                                                                  (str " --recover-worktree " id)))}))]
       (cond
         ;; Live worker refuses all replacement, recovery, and --skip-item / lock release (exit 1).
         live-worker-fail
@@ -1136,11 +1172,11 @@
               behind-branch?
               {:status :waiting :reason :waiting-branch :action nil :obligations [] :exit nil}
 
-                ;; When an MR was already attempted or opened, allow live-digest to differ
-                ;; (e.g. user ran `taskdock link ID --mr REF`); execute-finish-verified-closed!
-                ;; runs read-only reconcile/verify and checks whether the MR is linked.
+                ;; When an MR was attempted or opened but not yet linked into :work-digest,
+                ;; allow live-digest to differ (e.g. user ran `taskdock link ID --mr REF`);
+                ;; once :linked or :verified, :work-digest already includes the link.
               (and (contains? grants :open-mr)
-                   (#{:opening :opened :linked :verified} pub-stage))
+                   (#{:opening :opened} pub-stage))
               {:status :runnable :reason nil :action :finish-verified-closed :obligations [] :exit nil}
 
               (not= (:work-digest ready) live-digest)
@@ -1290,6 +1326,18 @@
                          (cond-> {:type :uncertain-side-effects
                                   :message (side-effect-failure-message run-id id c2 c3 audit-entries dirty? (:worktree item-facts))}
                            dirty? (assoc :dirty-paths (:dirty-paths git-state))))
+
+            ;; Post-worker verification failure (e.g. unauthorized item edit or corrupted
+            ;; writes.log): never silently auto-retry on plain resume; require --retry-item ID.
+            (and is-interrupted? (some? (:verify-failed execution)) (not retry?))
+            (fail-result :verify-failed u/exit-manual
+                         {:type :verify-failed
+                          :message (str id ": " (:verify-failed execution)
+                                        ". Inspect the item and commits, then run taskdock agent resume "
+                                        run-id " --retry-item " id
+                                        (when (and dirty? (not (:other-branch-dirty? git-state)))
+                                          (str " --recover-worktree " id))
+                                        " (or --skip-item " id ")")})
 
             ;; Dirty working tree check (still required even when --retry-item was passed).
             ;; Never allow --recover-worktree when uncommitted changes sit on a different branch.
@@ -1663,13 +1711,16 @@
           port-ok? (if http? (= port (:port parsed)) true)
           raw-project (:project parsed)
           prefix-clean (when path-prefix (str/replace path-prefix #"^/+" ""))
-          project (if (and http? prefix-clean (str/starts-with? raw-project (str prefix-clean "/")))
+          prefix-ok? (if (and http? prefix-clean)
+                       (str/starts-with? raw-project (str prefix-clean "/"))
+                       true)
+          project (if (and http? prefix-clean prefix-ok?)
                     (subs raw-project (inc (count prefix-clean)))
                     raw-project)
           project-re (case kind
                        :github #"^[\w.-]+/[\w.-]+$"
                        :gitlab #"^[\w.-]+(?:/[\w.-]+)+$")]
-      (check! (and host-ok? port-ok?)
+      (check! (and host-ok? port-ok? prefix-ok?)
               (str label " host does not match configured :git-host (" (name kind) ")"))
       (check! (boolean (re-matches project-re project))
               (str label " does not resolve to a valid " (name kind) " project path"))
@@ -1819,12 +1870,14 @@
               (map (fn [id]
                      (let [{:keys [repo grants mr-config]} (get items id)
                            git-key [:git-common (git-common-dir repo)]
-                           pub-key (cond
-                                     (contains? grants :open-mr)
-                                     [:pub-mr host-kind (str/lower-case (:repo mr-config))]
-                                     (contains? grants :push)
-                                     [:pub (normalize-push-url repo (single-push-url! repo))])]
-                       [id (cond-> [git-key] pub-key (conj pub-key))])))
+                           pub-url-key (when (or (contains? grants :push)
+                                                 (contains? grants :open-mr))
+                                         [:pub (normalize-push-url repo (single-push-url! repo))])
+                           pub-mr-key (when (contains? grants :open-mr)
+                                        [:pub-mr host-kind (str/lower-case (:repo mr-config))])]
+                       [id (cond-> [git-key]
+                             pub-url-key (conj pub-url-key)
+                             pub-mr-key (conj pub-mr-key))])))
               own-ids)
         ;; Pass 1: validate and reserve explicit Branch: names across their identity keys.
         [explicit-branches used-by-key]
@@ -2048,6 +2101,10 @@
       (when branch-prefix
         (check! (valid-branch-name? (:root ws) (str branch-prefix "sample"))
                 (str "invalid --branch-prefix: " branch-prefix)))
+      (when target-opt
+        (check! (and (not (re-find #"[\r\n]" target-opt))
+                     (valid-branch-name? (:root ws) target-opt))
+                (str "invalid --target branch: " target-opt)))
       (let [order (select-items ctx)
             checkout-overrides (resolve-checkout-overrides! ws order (:checkout opts))
             _ (when (and no-repo? (some #(not= "none" %) (vals checkout-overrides)))
@@ -2304,6 +2361,17 @@
     (when (fs/exists? d)
       (fs/delete-tree d))))
 
+(defn- remove-empty-run-scratch-dir!
+  "Remove empty <runs>/<run-id>/work and <runs>/<run-id> folders once no workers are active."
+  [run-id]
+  (when run-id
+    (let [run-dir (fs/path (folder) run-id)
+          work-dir (fs/path run-dir "work")]
+      (when (and (fs/directory? work-dir) (empty? (fs/list-dir work-dir)))
+        (try (fs/delete-if-exists work-dir) (catch Exception _ nil)))
+      (when (and (fs/directory? run-dir) (empty? (fs/list-dir run-dir)))
+        (try (fs/delete-if-exists run-dir) (catch Exception _ nil))))))
+
 (defn- save! [run]
   (let [run (assoc run :updated (u/epoch-ms))]
     (fsx/atomic-write! (path (:id run) ".edn") (pr-str run))
@@ -2443,10 +2511,12 @@
   "Strip :history (reported separately in :attempts) and free-form worker :ready :summary
   and :publication :mr :fields so private prose never leaks into report or runs JSON."
   [item-facts]
-  (-> item-facts
-      (dissoc :history)
-      (update-in [:execution :ready] #(when % (dissoc % :summary)))
-      (update-in [:publication :mr] #(when % (dissoc % :fields)))))
+  (cond-> (dissoc item-facts :history)
+    (some? (get-in item-facts [:execution :ready]))
+    (update-in [:execution :ready] dissoc :summary)
+
+    (some? (get-in item-facts [:publication :mr]))
+    (update-in [:publication :mr] dissoc :fields)))
 
 (defn report
   "Read one workspace checkpoint without consulting Git, items or worker logs."
@@ -2510,7 +2580,8 @@
                        last-outcome (:outcome (peek (:history it)))]
                    (cond
                      (and (= :running vis) (= :running last-outcome)) :active
-                     (and (not= :waiting vis)
+                     (and (not (#{:waiting :paused} vis))
+                          (not (run-finished-stages comp-stage))
                           (or (#{:failed :interrupted} last-outcome)
                               (and (= :interrupted vis) (= :running last-outcome)))) :failed
                      (run-finished-stages comp-stage) :finished
@@ -2668,6 +2739,8 @@
            (str "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
                 (worker-grants-prompt item-facts)
                 "Do not include taskdock item IDs in commit messages or MR text. "
+                (when (contains? (:grants item-facts) :open-mr)
+                  "Make one clean commit whose subject and body will be used as the merge request title and description. ")
                 "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
                 ;; The clean-tree check does not see these files, so a stray `git add -A` would commit and
                 ;; push the item's state without any warning.
@@ -2780,20 +2853,25 @@
                   (catch clojure.lang.ExceptionInfo e
                     (u/fail! u/exit-manual (ex-message e)
                              {::safe-reason "writes.log verification failed"})))
-        creates (filterv #(ticket-create-entry? by id %) entries)
+        by-item (filterv #(and (= by (:by %)) (= id (:item %))) entries)
+        creates (filterv #(ticket-create-entry? by id %) by-item)
         unconfirmed (filterv #(or (get-in % [:change :unconfirmed])
                                   (seq (get-in % [:change :unconfirmed-links])))
-                             creates)
+                             by-item)
         confirmed-refs (vec (keep (fn [e]
                                     (let [r (:ref e)]
                                       (when (and (string? r) (not (str/blank? r)))
                                         r)))
                                   creates))]
     (when (seq unconfirmed)
-      (u/fail! u/exit-manual
-               (str id ": unconfirmed ticket create or link recorded in writes.log; "
-                    "inspect the tracker and item before resuming")
-               {::safe-reason "unconfirmed ticket create in writes.log"}))
+      (let [create-unconfirmed? (some #(ticket-create-entry? by id %) unconfirmed)]
+        (u/fail! u/exit-manual
+                 (str id ": unconfirmed " (if create-unconfirmed? "ticket create" "remote write")
+                      " or link recorded in writes.log; "
+                      "inspect the " (if create-unconfirmed? "tracker" "server") " and item before resuming")
+                 {::safe-reason (if create-unconfirmed?
+                                  "unconfirmed ticket create in writes.log"
+                                  "unconfirmed remote write in writes.log")})))
     (if (= cur-digest pre-digest)
       (do
         ;; Confirm zero confirmed ticket-create entries are unexpectedly missing from Related:.
@@ -2832,9 +2910,9 @@
   "Return the registered workspace name if ws's canonical root is in user-config's registry,
   else nil."
   [ctx ws]
-  (let [root (str (fs/normalize (fs/absolutize (:root ws))))]
+  (let [root (canonicalize-existing-prefix (:root ws))]
     (some (fn [[n p]]
-            (when (= root (str (fs/normalize (fs/absolutize p)))) n))
+            (when (= root (canonicalize-existing-prefix p)) n))
           (config/registry (:user-config ctx)))))
 
 (defn- stop-worker! [reason recovery]
@@ -2928,10 +3006,26 @@
 ;; ------------------------------------------------------------- execution actions
 
 (defn- swap-save!
-  "Atomically update the in-memory run map and persist it inside save-lock."
+  "Persist the next run state atomically inside save-lock and update run-atom only after
+  fsx/atomic-write! succeeds so an I/O error never mutates in-memory state."
   [run-atom save-lock f & args]
   (locking save-lock
-    (save! (apply swap! run-atom f args))))
+    (let [saved (save! (apply f @run-atom args))]
+      (reset! run-atom saved)
+      saved)))
+
+(defn- verify-item-and-record!
+  "Run verify-post-worker-item!, persisting :execution :verify-failed on exit-4 failures so
+  plain agent resume never silently auto-retries past an unauthorized edit or corrupt log."
+  [ws run-atom save-lock id item-facts pre-it log-offset]
+  (try
+    (verify-post-worker-item! ws item-facts pre-it log-offset)
+    (catch clojure.lang.ExceptionInfo e
+      (when (= u/exit-manual (u/exit-code e))
+        (swap-save! run-atom save-lock
+                    assoc-in [:items id :execution :verify-failed]
+                    (or (::safe-reason (ex-data e)) (ex-message e))))
+      (throw e))))
 
 (defn- work-no-repo! [{:keys [ws] :as ctx} run-atom save-lock id it retry-ctx]
   (let [run @run-atom
@@ -2948,6 +3042,8 @@
                                   (assoc-in [:items id :execution :worker-exited?] false)
                                   (assoc-in [:items id :execution :worker-proc] nil)
                                   (assoc-in [:items id :execution :writes-log-offset] log-offset)
+                                  (update-in [:items id :execution :first-writes-log-offset] #(if (some? %) % log-offset))
+                                  (update-in [:items id :execution] dissoc :verify-failed)
                                   (assoc-in [:items id :execution :before-sha] nil)
                                   (assoc-in [:items id :execution :ready] nil)
                                   (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))))
@@ -2976,13 +3072,14 @@
         target {:mode :no-repo :repo scratch :workspace (:workspace updated)}
         p (prompt updated updated-item (:execution updated-item) nil it nil nil retry-ctx)
         result (worker-result worker-ctx target p nil nil nil record-exit!)
-        verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
+        verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (check-owner! ws updated-item)
     (swap-save! run-atom save-lock
                 (fn [r]
                   (-> r
                       (update-item-attempt id (select-keys result [:sha :verification]))
                       (assoc-in [:items id :execution :stage] :verified)
+                      (update-in [:items id :execution] dissoc :verify-failed :first-writes-log-offset)
                       (assoc-in [:items id :execution :ready]
                                 (assoc result :work-digest verified-digest)))))))
 
@@ -3095,12 +3192,15 @@
                                   (assoc-in [:items id :execution :worker-exited?] false)
                                   (assoc-in [:items id :execution :worker-proc] nil)
                                   (assoc-in [:items id :execution :writes-log-offset] log-offset)
+                                  (update-in [:items id :execution :first-writes-log-offset] #(if (some? %) % log-offset))
+                                  (update-in [:items id :execution] dissoc :verify-failed)
                                   (assoc-in [:items id :execution :base-sha] base-sha)
                                   (assoc-in [:items id :execution :before-sha] before)
                                   (assoc-in [:items id :execution :ready] nil)
-                                  ;; Preserve any prior :pushed-sha so publish! accepts pushes
+                                  ;; Preserve any prior :pushed-sha and :mr so publish! accepts pushes
                                   ;; on top of this run's own earlier push after --retry-item.
-                                  (assoc-in [:items id :publication :stage] :pending))))
+                                  (assoc-in [:items id :publication :stage]
+                                            (if (get-in r [:items id :publication :mr :ref]) :opened :pending)))))
         updated-item (get-in updated [:items id])
         record-session! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
         record-start! #(swap-save! run-atom save-lock
@@ -3124,13 +3224,14 @@
                     :on-session record-session!}
         p (prompt updated updated-item (:execution updated-item) base-sha it before found retry-ctx)
         result (worker-result worker-ctx target p base-sha before found record-exit!)
-        verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
+        verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (check-owner! ws updated-item)
     (swap-save! run-atom save-lock
                 (fn [r]
                   (-> r
                       (update-item-attempt id (select-keys result [:sha :verification]))
                       (assoc-in [:items id :execution :stage] :verified)
+                      (update-in [:items id :execution] dissoc :verify-failed :first-writes-log-offset)
                       (assoc-in [:items id :execution :ready]
                                 (assoc result :work-digest verified-digest)))))))
 
@@ -3170,6 +3271,8 @@
                                         (assoc-in [:items id :execution :worker-exited?] false)
                                         (assoc-in [:items id :execution :worker-proc] nil)
                                         (assoc-in [:items id :execution :writes-log-offset] log-offset)
+                                        (update-in [:items id :execution :first-writes-log-offset] #(if (some? %) % log-offset))
+                                        (update-in [:items id :execution] dissoc :verify-failed)
                                         (assoc-in [:items id :execution :before-sha] before)
                                         (assoc-in [:items id :execution :ready] nil)
                                         (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})
@@ -3197,7 +3300,7 @@
                           :on-session record-session!}
               p (prompt updated updated-item (:execution updated-item) (:head cursor) it before found retry-ctx)
               result (worker-result worker-ctx target p nil before found record-exit!)
-              verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
+              verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
           (check-owner! ws updated-item)
           ;; On retry we can distinguish an interrupted push from an unfinished worker.
           (swap-save! run-atom save-lock
@@ -3205,6 +3308,7 @@
                         (-> r
                             (update-item-attempt id (select-keys result [:sha :verification]))
                             (assoc-in [:items id :execution :stage] :verified)
+                            (update-in [:items id :execution] dissoc :verify-failed :first-writes-log-offset)
                             (assoc-in [:items id :execution :ready]
                                       (assoc result :work-digest verified-digest))))))))))
 
@@ -3213,58 +3317,72 @@
   #{:pushed :opening :open-failed :opened :linked :verified})
 
 (defn- publish-git!
-  "Verify local HEAD and push to origin's push URL if requested and not yet pushed at sha."
-  [run-atom save-lock id]
-  (let [run @run-atom
-        {:keys [mode repo branch grants execution publication]} (get-in run [:items id])]
-    (case mode
-      :no-repo nil
+  "Verify local HEAD and push to origin's push URL if requested and not yet pushed at sha.
+  With {:allow-unlocked? true} (manual-closure recovery), verifies refs/heads/<branch>
+  directly in :repo without switching branches in a shared checkout."
+  ([run-atom save-lock id]
+   (publish-git! run-atom save-lock id nil))
+  ([run-atom save-lock id {:keys [allow-unlocked?]}]
+   (let [run @run-atom
+         {:keys [mode repo branch grants execution publication]} (get-in run [:items id])]
+     (case mode
+       :no-repo nil
 
-      :shared-branch
-      (let [cursor (get-in run [:shared-branches repo])
-            sha (get-in execution [:ready :sha])
-            target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
-        (check! (= sha (head target)) "local HEAD changed before completion")
-        (when (and (:push? cursor)
-                   (not (and (pushed-or-beyond-stages (:stage publication))
-                             (= sha (:pushed-sha publication)))))
-          (let [current (remote target)]
-            (when-not (= sha current)
-              (check! (= current (:upstream cursor)) "remote branch changed before push")
-              (push-branch! repo sha branch))
-            (check! (= sha (remote target)) "remote HEAD verification failed"))
-          (swap-save! run-atom save-lock
-                      (fn [r]
-                        (assoc-in r [:items id :publication]
-                                  {:stage :pushed :pushed-sha sha})))))
+       :shared-branch
+       (let [cursor (get-in run [:shared-branches repo])
+             sha (get-in execution [:ready :sha])
+             target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+         (check! (= sha (head target)) "local HEAD changed before completion")
+         (when (and (:push? cursor)
+                    (not (and (pushed-or-beyond-stages (:stage publication))
+                              (= sha (:pushed-sha publication)))))
+           (let [current (remote target)]
+             (when-not (= sha current)
+               (check! (= current (:upstream cursor)) "remote branch changed before push")
+               (push-branch! repo sha branch))
+             (check! (= sha (remote target)) "remote HEAD verification failed"))
+           (swap-save! run-atom save-lock
+                       (fn [r]
+                         (-> r
+                             (assoc-in [:items id :publication :stage] :pushed)
+                             (assoc-in [:items id :publication :pushed-sha] sha))))))
 
-      :own-branch
-      (let [item-facts (get-in run [:items id])
-            push? (contains? grants :push)
-            work-dir (or (ensure-existing-worktree! run-atom save-lock id item-facts) repo)
-            sha (get-in execution [:ready :sha])
-            base-sha (:base-sha execution)
-            target {:repo work-dir :branch branch :workspace (:workspace run) :push? push?}]
-        (ensure-own-branch-checked-out! target)
-        (check! (= sha (head target)) "local HEAD changed before completion")
-        (when base-sha
-          (check! (and (descends? work-dir base-sha sha) (not= sha base-sha))
-                  "local HEAD no longer descends from base"))
-        (when (and push?
-                   (not (and (pushed-or-beyond-stages (:stage publication))
-                             (= sha (:pushed-sha publication)))))
-          (let [current (remote target)
-                prior-pushed (:pushed-sha publication)]
-            (when-not (= sha current)
-              (check! (or (str/blank? current)
-                          (and (some? prior-pushed) (= current prior-pushed)))
-                      "remote branch changed before push")
-              (push-branch! work-dir sha branch))
-            (check! (= sha (remote target)) "remote HEAD verification failed"))
-          (swap-save! run-atom save-lock
-                      (fn [r]
-                        (assoc-in r [:items id :publication]
-                                  {:stage :pushed :pushed-sha sha}))))))))
+       :own-branch
+       (let [item-facts (get-in run [:items id])
+             push? (contains? grants :push)
+             sha (get-in execution [:ready :sha])
+             base-sha (:base-sha execution)
+             work-dir (if allow-unlocked?
+                        repo
+                        (or (ensure-existing-worktree! run-atom save-lock id item-facts) repo))
+             target {:repo work-dir :branch branch :workspace (:workspace run) :push? push?}]
+         (if allow-unlocked?
+           (check! (= sha (local-branch-sha repo branch)) "local HEAD changed before completion")
+           (do
+             (ensure-own-branch-checked-out! target)
+             (check! (= sha (head target)) "local HEAD changed before completion")))
+         (when base-sha
+           (check! (and (descends? work-dir base-sha sha) (not= sha base-sha))
+                   "local HEAD no longer descends from base"))
+         (when (and push?
+                    (not (and (pushed-or-beyond-stages (:stage publication))
+                              (= sha (:pushed-sha publication)))))
+           (let [current (remote target)
+                 prior-pushed (:pushed-sha publication)]
+             (when-not (= sha current)
+               (check! (or (str/blank? current)
+                           (and (some? prior-pushed) (= current prior-pushed)))
+                       "remote branch changed before push")
+               (push-branch! work-dir sha branch))
+             (check! (= sha (remote target)) "remote HEAD verification failed"))
+           (swap-save! run-atom save-lock
+                       (fn [r]
+                         (-> r
+                             (assoc-in [:items id :publication :pushed-sha] sha)
+                             (assoc-in [:items id :publication :stage]
+                                       (if (get-in r [:items id :publication :mr :ref])
+                                         :opened
+                                         :pushed)))))))))))
 
 (defn- publish-mr!
   "Advance runner-owned MR publication through the linear crash-safe state machine:
@@ -3477,9 +3595,10 @@
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         closed? (#{:done :dropped} (:state live-item))
         target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
+        live-by-id (cmd/lookup-fn (files/load-all (:ws ctx)))
         need-git-check? (and (= :shared-branch mode)
                              cursor
-                             (or (= id (shared-branch-head-id (:items run) cursor))
+                             (or (= id (shared-branch-head-id (:items run) cursor live-by-id))
                                  (not= :pending (:stage execution))
                                  closed?))
         [new-head new-upstream]
@@ -3599,7 +3718,9 @@
       :none
       (if retry?
         (do
-          (check-result! ready live-item)
+          (when (not= (:work-digest ready) (work-digest live-item))
+            (u/fail! u/exit-manual
+                     (str id " changed since verification. Inspect the item and commits before resuming.")))
           (swap-save! run-atom save-lock
                       assoc-in [:items id :publication :stage] :open-failed))
         (u/fail! u/exit-manual
@@ -3637,8 +3758,11 @@
     ;; Finish any pending verified Git push first (Git does not need an active Taskdock claim).
     (when (or (not open-mr?) push-needed?)
       (check-result! ready live-item)
-      (when push-needed?
-        (publish-git! run-atom save-lock id)))
+      (if push-needed?
+        (publish-git! run-atom save-lock id {:allow-unlocked? true})
+        (when (= :shared-branch mode)
+          (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+            (check! (= sha (head target)) "local HEAD changed before completion")))))
     (if-not open-mr?
       (do
         (release-item-session! ctx by)
@@ -3676,7 +3800,10 @@
 
               :match
               (let [{:keys [ref url]} rec
-                    adopted-mr (assoc mr :ref ref :url url)]
+                    adopted-mr (assoc mr :ref ref :url url)
+                    audit-checks [{:gate :open-mr :basis :approval :granted true :forbidden false}]]
+                (mr-write/audit-adopted-open! ws by live-item "agent run --grant open-mr"
+                                              audit-checks (assoc mr :op :open) ref)
                 (swap-save! run-atom save-lock
                             (fn [r]
                               (-> r
@@ -3735,24 +3862,41 @@
 
 (defn- execute-finish-completing!
   "Resume an item whose :completion :stage was :completing when the runner stopped.
-  Inspects and recovers all three files/transition! states under files/with-item-write, then
-  runs idempotent session cleanup and cursor advancement."
+  Verifies Git HEAD outside files/with-item-write so write-monitor is never held across git
+  subprocesses, then recovers all three files/transition! states under files/with-item-write
+  and runs idempotent session cleanup and cursor advancement."
   [{:keys [ws] :as ctx} run-atom save-lock id _live-item]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [mode repo branch execution completion]} item-facts
+        {:keys [mode repo worktree branch execution completion]} item-facts
         target-state (or (:target-state completion) :done)
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         {:keys [by ready]} execution
         {:keys [sha]} ready
-        work-dir (item-work-dir item-facts)
-        target {:repo work-dir :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+        pre-live (files/find-item ws id)
+        pre-digest (when (:doc pre-live) (work-digest pre-live))]
     ;; Record a recovery attempt so report and runs reflect completion cleanly after an interrupt.
     (when (not= :running (:outcome (peek (:history item-facts))))
       (swap-save! run-atom save-lock
                   (fn [r]
                     (append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
                                                :sha sha :verification "resumed completion"}))))
+    ;; Verify Git state before acquiring files/with-item-write (and without unlocked branch switches).
+    (when (and (not= :no-repo mode)
+               (= :state-1-ready (classify-completing item-facts pre-live pre-digest)))
+      (case mode
+        :shared-branch
+        (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+          (check! (= sha (head target)) "local HEAD changed while completing"))
+
+        :own-branch
+        (if (and worktree (fs/exists? worktree))
+          (let [wt-target {:repo worktree :branch branch :workspace (:workspace run)}]
+            (check! (= sha (head wt-target)) "local HEAD changed while completing"))
+          ;; In-place or deleted worktree: verify refs/heads/<branch> without switching branches.
+          (check! (= sha (local-branch-sha repo branch)) "local HEAD changed while completing"))
+
+        nil))
     (let [final-stage
           (files/with-item-write ws id nil
             (fn []
@@ -3762,10 +3906,6 @@
                   :state-1-ready
                   (do
                     (check-result! ready (check-owner! ws item-facts))
-                    (when (not= :no-repo mode)
-                      (when (= :own-branch mode)
-                        (ensure-own-branch-checked-out! target))
-                      (check! (= sha (head target)) "local HEAD changed while completing"))
                     (let [r (if (= :done target-state)
                               (cmd/done (assoc ctx :by by :args [id] :opts {:result (done-result-text item-facts)})
                                         (partial check-result! ready))
@@ -3833,14 +3973,20 @@
                               (assoc-in [:items id :completion] {:stage :pending :target-state nil})
                               (assoc-in [:items id :execution :stage] (if keep-claim? :acquired :pending))
                               (assoc-in [:items id :execution :by] (when keep-claim? (:by exec)))
+                              (update-in [:items id :execution] dissoc :verify-failed)
                               (assoc-in [:items id :execution :ready]
                                         (when (and (not drifted?) prev-sha) {:sha prev-sha})))
                     clear-base?
                     (-> (assoc-in [:items id :execution :base-sha] nil)
                         (assoc-in [:items id :execution :before-sha] nil))
 
+                    (not drifted?)
+                    (assoc-in [:items id :publication :stage]
+                              (if (get-in r [:items id :publication :mr :ref]) :opened :pending))
+
                     drifted?
-                    (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))))))
+                    (-> (update-in [:items id :execution] dissoc :first-writes-log-offset)
+                        (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})))))))
 
 (defn- try-acquire-and-claim!
   "Non-blocking, lock-decoupled acquisition and claim for one :run-item candidate:
@@ -3994,11 +4140,13 @@
                :claimed claimed
                :locks (set needed)
                :exec-dir (item-exec-dir item-facts)}))
-          (catch Exception e
+          (catch Throwable e
             (when (seq taken)
               (lock/release-taken! locks-dir taken take-id))
             (when @created-session?
-              (session/end! owner))
+              (if @claim-succeeded?
+                (session/end! owner)
+                (try (fsx/delete! (session/session-path owner)) (catch Exception _ nil))))
             (when-not @claim-succeeded?
               (swap-save! run-atom save-lock assoc-in [:items id :execution :by] existing-owner))
             (throw e)))))))
@@ -4146,6 +4294,7 @@
     :live-worker (str "worker process " pid " still running")
     :uncertain-liveness "uncertain worker liveness"
     :uncertain-side-effects "uncertain external side effects"
+    :verify-failed "post-worker verification failed"
     :audit-log-error "audit log unreadable"
     :dirty-worktree dirty
     :state-drift "state drift"
@@ -4156,12 +4305,12 @@
     (or message "item failed")))
 
 (defn- probe-audit-state
-  "Read structured Class 2 audit metadata from writes.log since the item's recorded
-  :writes-log-offset for entries matching this item's :by and :id."
+  "Read structured Class 2 audit metadata from writes.log since the item's earliest recorded
+  writes.log offset for this attempt chain, for entries matching this item's :by and :id."
   [ws {:keys [id grants execution] :as item-facts}]
   (when (and (interrupted? item-facts)
              (seq (class-2-worker-grants grants)))
-    (let [offset (:writes-log-offset execution)
+    (let [offset (or (:first-writes-log-offset execution) (:writes-log-offset execution))
           by (:by execution)]
       (if (nil? offset)
         {:entries []}
@@ -4226,7 +4375,27 @@
                (let [active? (contains? active-ids id)
                      item-facts (get-in run [:items id])
                      live-item (local id)
-                     unmet (when (and (not active?) live-item) (deps/unmet-waits live-item lookup))
+                     base-unmet (when (and (not active?) live-item)
+                                  (vec (deps/unmet-waits live-item lookup)))
+                     ;; Guard against files/load-all move races and enforce intra-run
+                     ;; completion/publication ordering for prerequisites in this run.
+                     unmet (when (and (not active?) live-item)
+                             (let [seen (into #{} (map :id) base-unmet)
+                                   extra (keep (fn [wid]
+                                                 (when (and (not (contains? seen wid))
+                                                            (contains? (:items run) wid))
+                                                   (let [w-facts (get-in run [:items wid])
+                                                         w-live (local wid)
+                                                         w-stage (get-in w-facts [:completion :stage])
+                                                         finished? (and (not (contains? active-ids wid))
+                                                                        (some? w-live)
+                                                                        (run-finished-stages w-stage)
+                                                                        (not (item-drifted? w-facts w-live)))]
+                                                     (when-not finished?
+                                                       {:id wid
+                                                        :state (or (:state w-live) :in-progress)}))))
+                                               (:waits live-item))]
+                               (into base-unmet extra)))
                      git-state (when-not active? (git-for item-facts live-item))
                      audit-state (when-not active? (probe-audit-state ws item-facts))
                      d (derive-item-status {:run-id (:id run)
@@ -4267,6 +4436,7 @@
               (let [item-facts (get-in r [:items id])
                     live-it (live-by-id id)]
                 (if (and (= :pending (get-in item-facts [:execution :stage]))
+                         (not (run-finished-stages (get-in item-facts [:completion :stage])))
                          live-it
                          (not (#{:done :dropped} (:state live-it))))
                   (assoc-in r [:items id :locks]
@@ -4292,11 +4462,12 @@
 
 (defn- failed-retained-dirs
   "Execution working directories retained by :failed items in this run:
-  - Every failed :shared-branch item retains its checkout.
+  - A failed :shared-branch item retains its checkout only when it holds locks or is the
+    branch's cursor head (never when a trailing unstarted item failed before its turn).
   - A failed in-place :own-branch item retains its checkout only when it still holds locks
-    or its working tree is dirty (clean failures release all locks and let independent items
-    in the same checkout continue immediately)."
-  [ws run derived]
+    or its own branch is currently checked out dirty (clean failures release all locks and
+    never block another item's --recover-worktree on the same checkout)."
+  [ws run derived live-map]
   (let [locks-by-holder (group-by :holder (lock/list-locks (:locks-dir ws)))]
     (into #{}
           (keep (fn [[oid d]]
@@ -4305,11 +4476,19 @@
                           dir (item-exec-dir it)
                           by (get-in it [:execution :by])]
                       (when (and dir
-                                 (or (= :shared-branch (:mode it))
+                                 (or (and (= :shared-branch (:mode it))
+                                          (or (seq (get locks-by-holder by))
+                                              (= oid (shared-branch-head-id
+                                                      (:items run)
+                                                      (get-in run [:shared-branches (:repo it)])
+                                                      live-map))))
                                      (and (= :own-branch (:mode it))
                                           (nil? (:worktree it))
                                           (or (seq (get locks-by-holder by))
-                                              (not (checkout-clean? (:workspace run) (:repo it)))))))
+                                              (let [cur-branch (try (git (:repo it) "branch" "--show-current")
+                                                                    (catch Exception _ nil))]
+                                                (and (= (:branch it) cur-branch)
+                                                     (not (checkout-clean? (:workspace run) (:repo it)))))))))
                         dir)))))
           derived)))
 
@@ -4329,6 +4508,8 @@
 
 (defn- apply-failure-isolation!
   "Apply per-mode lock isolation after an item fails:
+  - Items already in :completion :stage :completing keep their locks so resume's
+    execute-finish-completing! can finish closing/blocking without losing lock ownership.
   - :no-repo keeps its :in-progress claim and releases ALL locks so independent items continue.
   - :own-branch (in-place) releases ALL locks when its working tree is clean, or retains ALL
     locks when dirty so the checkout is paused without leaving partial locks on resume.
@@ -4336,10 +4517,12 @@
   [ctx run item-facts]
   (let [mode (:mode item-facts)
         by (get-in item-facts [:execution :by])
-        release-all? (or (= :no-repo mode)
-                         (and (= :own-branch mode)
-                              (or (some? (:worktree item-facts))
-                                  (checkout-clean? (:workspace run) (:repo item-facts)))))]
+        completing? (= :completing (get-in item-facts [:completion :stage]))
+        release-all? (and (not completing?)
+                          (or (= :no-repo mode)
+                              (and (= :own-branch mode)
+                                   (or (some? (:worktree item-facts))
+                                       (checkout-clean? (:workspace run) (:repo item-facts))))))]
     (when (and release-all? by)
       (try
         (cmd/lock-release (assoc ctx :by by :args [] :opts {:all true}))
@@ -4404,6 +4587,8 @@
   "Record terminal run status (:done, :paused, :waiting or :failed) once no active workers
   and no runnable items remain."
   [run-atom save-lock id derived failed-in-pass stop-requested?]
+  (remove-empty-run-worktree-dir! (:worktree-dir @run-atom) id)
+  (remove-empty-run-scratch-dir! id)
   (let [run @run-atom
         {:keys [status exit]} (derive-terminal-status (:order run) derived stop-requested?)]
     (case status
@@ -4459,9 +4644,10 @@
               (swap-save! run-atom save-lock
                           #(-> % (assoc :status :failed :failure full-failure) (dissoc :pid)))
               (u/fail! exit full-failure))
-            (let [wt (get-in saved [:items item-id :worktree])]
+            (let [wt (get-in saved [:items item-id :worktree])
+                  safe (str item-id ": " (safe-failure-reason exception (get-in saved [:items item-id])))]
               (swap-save! run-atom save-lock
-                          #(-> % (assoc :status :failed) (dissoc :pid)))
+                          #(-> % (assoc :status :failed :failure safe) (dissoc :pid)))
               (when (and wt (fs/exists? wt) (not (str/includes? (str (ex-message exception)) wt)))
                 (u/warn! (str item-id ": worktree preserved at " wt)))
               (u/warn! "Stopped. Inspect before agent resume" id)
@@ -4500,16 +4686,27 @@
                              "--parallel must be an integer from 1 to 20")
                      n)
           _ (worker/validate! loaded)
-          _ (doseq [it (vals (:items loaded))]
+          initial-resume-opts (parse-resume-opts! ws loaded (:opts ctx))
+          live-before (cmd/lookup-fn (files/load-all ws))
+          _ (doseq [[item-id it] (:items loaded)
+                    :let [finished? (and (run-finished-stages (get-in it [:completion :stage]))
+                                         (not (item-drifted? it (live-before item-id))))
+                          retrying? (contains? (:retry-item initial-resume-opts) item-id)
+                          skipping? (contains? (:skip-item initial-resume-opts) item-id)]
+                    :when (and (not skipping?) (or (not finished?) retrying?))]
               (check-item-grants! ws it (:no-mr loaded)))
-          _ (when (some (fn [it]
-                          (and (contains? (:grants it) :open-mr)
-                               (not (run-finished-stages (get-in it [:completion :stage])))))
-                        (vals (:items loaded)))
+          _ (when (some (fn [[item-id it]]
+                          (let [finished? (and (run-finished-stages (get-in it [:completion :stage]))
+                                               (not (item-drifted? it (live-before item-id))))
+                                retrying? (contains? (:retry-item initial-resume-opts) item-id)
+                                skipping? (contains? (:skip-item initial-resume-opts) item-id)]
+                            (and (contains? (:grants it) :open-mr)
+                                 (not skipping?)
+                                 (or (not finished?) retrying?))))
+                        (:items loaded))
               (parse-git-host-config! (get-in ws [:config :git-host])))
           _ (check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
           _ (check-shared-branch-push-collisions! (:shared-branches loaded))
-          initial-resume-opts (parse-resume-opts! ws loaded (:opts ctx))
           ;; Re-derive live :pending locks from disk and persist immediately.
           refreshed (rederive-pending-locks! ws loaded)
           stop-file (path id ".stop")
@@ -4523,6 +4720,7 @@
                                     (dissoc :failure)
                                     (assoc :status :running :pid (u/pid)))))
           completion-q (LinkedBlockingQueue.)
+          active-atom (atom {})
           current-watch (atom nil)
           waiters-atom (atom {})
           since-counter (atom 0)
@@ -4534,7 +4732,9 @@
                active {}
                failed-in-pass {}
                warned-finished #{}]
+          (reset! active-atom active)
           (let [[active failed-in-pass] (drain-completions! completion-q active failed-in-pass)
+                _ (reset! active-atom active)
                 stop-requested? (fs/exists? stop-file)
                 _ (when stop-requested?
                     (dequeue-all-waiters! waiters-atom)
@@ -4543,6 +4743,7 @@
                 active-ids (set (keys active))
                 raw-derived (derive-all ctx ws run resume-opts active-ids failed-in-pass)
                 derived (overlay-failed-in-pass raw-derived failed-in-pass)
+                live-map (into {} (map (fn [[k v]] [k (:live-item v)])) raw-derived)
                 new-warned (reduce (fn [seen item-id]
                                      (if-let [w (and (not (contains? seen item-id))
                                                      (:warning (get derived item-id)))]
@@ -4558,7 +4759,7 @@
                   (recur resume-opts active'' failed'' new-warned))
                 (finalize-run! run-atom save-lock id derived failed-in-pass true))
               (let [retained-locks (failed-retained-locks ws run derived)
-                    retained-dirs (failed-retained-dirs ws run derived)
+                    retained-dirs (failed-retained-dirs ws run derived live-map)
                     init-locks (into retained-locks (mapcat :locks) (vals active))
                     init-dirs (into retained-dirs (keep :exec-dir) (vals active))
                     ;; Prune waiters that are no longer runnable or now conflict with active/failed items.
@@ -4570,7 +4771,7 @@
                         (cond
                           (or (not= :runnable (:status d))
                               (not= :run-item (:action d))
-                              (and cursor (shared-branch-paused? (:items run) cursor derived)))
+                              (and cursor (shared-branch-paused? (:items run) cursor derived live-map)))
                           (drop-waiter! waiters-atom wid)
 
                           (or (>= (count active) parallel)
@@ -4586,6 +4787,7 @@
                            al init-locks
                            ad init-dirs
                            prog? false]
+                      (reset! active-atom act)
                       (if-not item-id
                         {:resume-opts ro :active act :failed-in-pass fip
                          :active-locks al :active-dirs ad :progressed? prog? :stopped? false}
@@ -4595,7 +4797,7 @@
                                        (get-in run [:shared-branches (:repo it)]))
                               eligible? (and (= :runnable (:status d))
                                              (or (nil? cursor)
-                                                 (not (shared-branch-paused? (:items run) cursor derived))))]
+                                                 (not (shared-branch-paused? (:items run) cursor derived live-map))))]
                           (if-not eligible?
                             (recur more ro act fip al ad prog?)
                             (let [{:keys [action recover? side-effect-retry? audit-entries live-item]} d
@@ -4742,6 +4944,34 @@
                   ;; No active workers, no runnable items, no external-lock waiters: done!
                   :else
                   (finalize-run! run-atom save-lock id derived failed-in-pass false))))))
+        (catch Throwable e
+          ;; Never exit with-open (dropping <run-id>.lock) while background workers are still
+          ;; running, and never leave the checkpoint stuck at :status :running.
+          (dequeue-all-waiters! waiters-atom)
+          (loop []
+            (let [[act _] (drain-completions! completion-q @active-atom {})]
+              (reset! active-atom act)
+              (when (seq act)
+                (try
+                  (let [done (.take completion-q)
+                        [act' _] (apply-completion [act {}] done)]
+                    (reset! active-atom act'))
+                  (catch InterruptedException _
+                    (doseq [{:keys [future]} (vals act)]
+                      (try @future (catch Throwable _ nil)))
+                    (reset! active-atom {})))
+                (recur))))
+          (remove-empty-run-worktree-dir! (:worktree-dir @run-atom) id)
+          (remove-empty-run-scratch-dir! id)
+          (when (= :running (:status @run-atom))
+            (try
+              (let [reason (or (::safe-reason (ex-data e))
+                               (when (u/exit-code e) (ex-message e))
+                               "scheduler error")]
+                (swap-save! run-atom save-lock
+                            #(-> % (assoc :status :failed :failure reason) (dissoc :pid))))
+              (catch Throwable _ nil)))
+          (throw e))
         (finally
           (dequeue-all-waiters! waiters-atom)
           (try (.removeShutdownHook (Runtime/getRuntime) hook) (catch Exception _ nil)))))))

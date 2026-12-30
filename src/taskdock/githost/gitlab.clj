@@ -452,10 +452,11 @@
                   (let [fields (mr-fields c mr)
                         ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
                         state (case (:state mr)
+                                "opened" :opened
                                 "merged" :merged
                                 "closed" :closed
                                 "locked" :locked
-                                :opened)]
+                                :unknown)]
                     (assoc fields :ref ref :state state)))))
           (tg/paged c (str path "/merge_requests")
                     {:scope "all" :state "all" :source_branch source :target_branch target}))))

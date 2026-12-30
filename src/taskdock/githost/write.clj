@@ -671,14 +671,18 @@
         changed (reduce dissoc fields incomplete-fields)
         verified-plan (cond-> plan (seq incomplete-fields) (assoc :fields changed))
         partial? (boolean people-error)]
-    (lookups/forget-mr! env ref)
     (try
+      (lookups/forget-mr! env ref)
       (writes/append-audit! ws (audit-entry by it approved checks plan ref changed
                                             (cond-> (select-keys receipt [:note-only :dismissed])
                                               partial? (assoc :partial true))))
       (catch Exception e
-        (u/fail! u/exit-error (str "MR write was made, but writes.log could not be updated: "
-                                   (ex-message e)))))
+        ;; The MR was already created on the host; mark outcome-unknown so callers keep
+        ;; :opening and reconcile read-only on resume instead of attempting a duplicate create.
+        (u/fail! u/exit-manual
+                 (str "MR write was made, but writes.log could not be updated: "
+                      (ex-message e))
+                 {:http/outcome-unknown? true :ref ref})))
     {:ref ref
      :url url
      :receipt receipt
