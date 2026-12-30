@@ -17,6 +17,7 @@
             [taskdock.queue :as queue]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
+            [taskdock.tickets.core :as tickets]
             [taskdock.util :as u]
             [taskdock.watch :as watch]
             [taskdock.worker :as worker]
@@ -219,6 +220,220 @@
                             [(str "--config-env=remote." alias ".url=TASKDOCK_PUSH_URL")]
                             "ls-remote" alias ref)))]
       (first (str/split rows #"\s+")))))
+
+(defn- push-branch!
+  "Push sha to refs/heads/<branch> via origin's single push URL, using the TASKDOCK_PUSH_URL
+  temporary-remote pattern when the push URL differs from origin's fetch URL so credentials
+  never appear in argv and fetch tracking refs are untouched."
+  [repo sha branch]
+  (let [url (single-push-url! repo)
+        refspec (str sha ":refs/heads/" branch)]
+    (if (= url (git repo "remote" "get-url" "origin"))
+      (git repo "push" "--no-follow-tags" "origin" refspec)
+      (let [alias (str "taskdock-" (random-uuid))]
+        (run-git repo {"TASKDOCK_PUSH_URL" url}
+                 [(str "--config-env=remote." alias ".url=TASKDOCK_PUSH_URL")]
+                 "push" "--no-follow-tags" alias refspec)))))
+
+(defn- git-common-dir
+  "Canonicalized --git-common-dir for repo, identifying the shared .git object/ref store
+  across symlinks and linked worktrees."
+  [repo]
+  (let [raw (git repo "rev-parse" "--git-common-dir")]
+    (str (fs/canonicalize (fsx/resolve-path repo raw)))))
+
+(def ^:private git-meta-locks
+  "Per-git-common-dir monitors serializing shared .git metadata operations (git fetch) in-process."
+  (atom {}))
+
+(defn- with-git-meta-lock
+  "Run f while holding the in-process monitor for repo's --git-common-dir."
+  [repo f]
+  (let [k (git-common-dir repo)
+        monitor (or (get @git-meta-locks k)
+                    (get (swap! git-meta-locks #(if (contains? % k) % (assoc % k (Object.)))) k))]
+    (locking monitor
+      (f))))
+
+(defn- valid-branch-name?
+  "Check whether branch-name is a valid Git branch name via git check-ref-format --branch."
+  [dir branch-name]
+  (let [s (str branch-name)]
+    (and (not (str/blank? s))
+         (not (str/starts-with? s "-"))
+         (zero? (:exit (p/sh {:dir (str dir)
+                              :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                             "git" "check-ref-format" "--branch" s))))))
+
+(defn- local-branch-exists?
+  "True when refs/heads/<branch> already exists in repo's Git metadata store."
+  [repo branch]
+  (zero? (:exit (p/sh {:dir repo
+                       :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                      "git" "show-ref" "--verify" "--quiet" (str "refs/heads/" branch)))))
+
+(defn- git-commit-exists?
+  "True when ref resolves locally to a commit object in repo."
+  [repo ref]
+  (zero? (:exit (p/sh {:dir repo
+                       :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                      "git" "rev-parse" "--verify" "--quiet" (str ref "^{commit}")))))
+
+(defn- git-remotes
+  "Configured remote names in repo, sorted longest-first for unambiguous prefix matching."
+  [repo]
+  (let [r (p/sh {:dir repo :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                "git" "remote")]
+    (if (zero? (:exit r))
+      (->> (str/split-lines (:out r))
+           (remove str/blank?)
+           (sort-by (comp - count))
+           vec)
+      [])))
+
+(defn- remote-tracking-ref
+  "If base names a remote-tracking ref (<remote>/<branch> or refs/remotes/<remote>/<branch>)
+  for a configured remote in repo, return {:remote r :branch b :tracking-ref ...}.
+  Returns nil for local branches, tags, and commit SHAs."
+  [repo base]
+  (let [s (str/trim (str base))
+        explicit? (str/starts-with? s "refs/remotes/")
+        stripped (if explicit? (subs s (count "refs/remotes/")) s)
+        remotes (git-remotes repo)]
+    (some (fn [r]
+            (when (str/starts-with? stripped (str r "/"))
+              (let [b (subs stripped (inc (count r)))]
+                (when-not (str/blank? b)
+                  {:remote r
+                   :branch b
+                   :tracking-ref (str "refs/remotes/" r "/" b)}))))
+          remotes)))
+
+(defn- resolve-default-base!
+  "Resolve repo's local refs/remotes/origin/HEAD symbolic ref (stripping refs/remotes/),
+  or fail fast telling the user how to configure a base ref."
+  [id repo]
+  (let [r (p/sh {:dir repo :extra-env {"GIT_TERMINAL_PROMPT" "0" "GIT_OPTIONAL_LOCKS" "0"}}
+                "git" "symbolic-ref" "refs/remotes/origin/HEAD")
+        sym (when (zero? (:exit r)) (str/trim (:out r)))]
+    (check! (not (str/blank? sym))
+            (str id ": cannot determine base ref (origin/HEAD is not set in " repo
+                 "); pass --base REF, set Base: on the item, or run git remote set-head origin -a"))
+    (str/replace sym #"^refs/remotes/" "")))
+
+(defn- validate-base-offline!
+  "Validate a resolved base ref offline in draft and start (never runs git fetch).
+  Remote-tracking refs are valid when their tracking ref resolves locally or names a configured
+  remote; local refs must resolve locally to a commit."
+  [id repo base]
+  (check! (not (str/blank? base)) (str id ": empty base ref"))
+  (if-let [{:keys [tracking-ref]} (remote-tracking-ref repo base)]
+    ;; Configured remote matched: local tracking ref may not exist yet before runtime fetch.
+    (when-not (git-commit-exists? repo tracking-ref)
+      ;; Still valid offline because the remote is configured; runtime fetch will verify it.
+      nil)
+    (check! (git-commit-exists? repo base)
+            (str id ": base ref not found in " repo ": " base))))
+
+(defn- resolve-and-fetch-base-sha!
+  "Resolve base to a commit SHA before creating a fresh :own-branch branch.
+  Fetches from the remote's fetch URL when base is a remote-tracking ref; performs no
+  network or remote lookup when base is a local branch, tag or commit SHA."
+  [repo base]
+  (if-let [{:keys [remote branch tracking-ref]} (remote-tracking-ref repo base)]
+    (do
+      (with-git-meta-lock repo
+        (fn []
+          (if (= "HEAD" branch)
+            (git repo "fetch" remote)
+            (git repo "fetch" remote (str "+refs/heads/" branch ":" tracking-ref)))))
+      (git repo "rev-parse" "--verify" (str tracking-ref "^{commit}")))
+    (git repo "rev-parse" "--verify" (str base "^{commit}"))))
+
+(defn- checkout-clean?
+  "True when repo's working tree has no uncommitted changes (ignoring taskdock own-paths).
+  Returns false on git errors so callers err on the side of retaining locks."
+  [workspace repo]
+  (try
+    (empty? (changes {:repo repo :workspace workspace}))
+    (catch Exception _ false)))
+
+(defn- ensure-own-branch-checked-out!
+  "If repo is not already on (:branch target), verify the working tree is clean and switch
+  to (:branch target)."
+  [{:keys [repo branch] :as target}]
+  (when (not= branch (git repo "branch" "--show-current"))
+    (let [found (vec (changes target))]
+      (when (seq found)
+        (warn-paths! "uncommitted changes" (map second found))
+        (u/fail! u/exit-error dirty)))
+    (git repo "checkout" branch)))
+
+(defn- path-under-own?
+  "True if committed path p equals or lies inside any taskdock own-path."
+  [own p]
+  (let [p (str/replace (str p) #"/$" "")]
+    (some (fn [o]
+            (let [o (str/replace (str o) #"/$" "")]
+              (and (seq o)
+                   (or (= p o)
+                       (str/starts-with? p (str o "/"))))))
+          own)))
+
+(defn- check-no-own-paths-committed!
+  "Refuse commits in ancestor..sha that modified any taskdock own-path."
+  [target ancestor sha]
+  (when (and ancestor sha (not= ancestor sha))
+    (let [own (own-paths target)
+          touched (nul-split (run-git (:repo target) nil nil "diff" "--name-only" "-z"
+                                      "--no-renames" "--ignore-submodules=none" ancestor sha))
+          bad (vec (filter #(path-under-own? own %) touched))]
+      (when (seq bad)
+        (warn-paths! "taskdock files committed" bad)
+        (u/fail! u/exit-error "worker committed taskdock files")))))
+
+(defn- probe-own-branch-git-state
+  "Inspect local git state for an :own-branch item without failing on expected branch or git errors.
+  Fresh items (:base-sha nil) accept a clean checkout on any branch; attempted items verify
+  that their branch exists, descends from :base-sha, and detect uncommitted changes."
+  [{:keys [workspace]} {:keys [repo branch execution]}]
+  (try
+    (let [base-sha (:base-sha execution)
+          current-branch (git repo "branch" "--show-current")
+          found (vec (changes {:repo repo :workspace workspace}))
+          dirty? (boolean (seq found))]
+      (if (nil? base-sha)
+        {:branch current-branch
+         :dirty? dirty?
+         :dirty-paths found}
+        (if (= branch current-branch)
+          (let [sha (git repo "rev-parse" "HEAD")]
+            (if (descends? repo base-sha sha)
+              {:branch current-branch
+               :head sha
+               :dirty? dirty?
+               :dirty-paths found}
+              {:error (str "branch " branch " no longer descends from base " base-sha)}))
+          (cond
+            (not (local-branch-exists? repo branch))
+            {:error (str "expected local branch " branch " does not exist in " repo)}
+
+            dirty?
+            {:branch current-branch
+             :dirty? true
+             :dirty-paths found
+             :other-branch-dirty? true}
+
+            :else
+            (let [branch-sha (git repo "rev-parse" (str "refs/heads/" branch))]
+              (if (descends? repo base-sha branch-sha)
+                {:branch branch
+                 :head branch-sha
+                 :dirty? false
+                 :dirty-paths []}
+                {:error (str "branch " branch " no longer descends from base " base-sha)}))))))
+    (catch Exception e
+      {:error (or (ex-message e) (str "git failed in " repo))})))
 
 (defn- probe-git-state
   "Inspect local branch, HEAD, ancestry relative to cursor :head, and dirty paths without
@@ -944,8 +1159,9 @@
                            dirty? (assoc :dirty-paths (:dirty-paths git-state))))
 
             ;; Dirty working tree check (still required even when --retry-item was passed).
-            (and dirty? (not (and is-interrupted? recover?)))
-            (if is-interrupted?
+            ;; Never allow --recover-worktree when uncommitted changes sit on a different branch.
+            (and dirty? (not (and is-interrupted? recover? (not (:other-branch-dirty? git-state)))))
+            (if (and is-interrupted? (not (:other-branch-dirty? git-state)))
               (fail-result :dirty-worktree u/exit-error
                            {:type :dirty-worktree
                             :recoverable? true
@@ -959,8 +1175,11 @@
                             :dirty-paths (:dirty-paths git-state)
                             :message (str dirty
                                           (when recover?
-                                            (str ". No worker was interrupted on " id
-                                                 ", so there is nothing to recover")))}))
+                                            (if (:other-branch-dirty? git-state)
+                                              (str " on branch " (:branch git-state)
+                                                   " (expected " (:branch item-facts) ")")
+                                              (str ". No worker was interrupted on " id
+                                                   ", so there is nothing to recover"))))}))
 
             ;; HEAD ancestry / cursor consistency checks.
             (and (some? (:descends-cursor? git-state)) (not (:descends-cursor? git-state)))
@@ -1182,15 +1401,151 @@
                  (config/check-checkout! ws checkout))]
         (vec (distinct (concat resources (when co [co]))))))))
 
+(def ^:private max-generated-branch-len 60)
+
+(defn slugify
+  "Convert text to a lowercase ASCII slug: non-ASCII-alphanumeric runs become a single '-',
+  trimmed at both ends. Returns empty string when no ASCII alphanumerics remain."
+  [s]
+  (-> (str s)
+      (str/replace #"[^A-Za-z0-9]+" "-")
+      (.toLowerCase java.util.Locale/ROOT)
+      (str/replace #"^-+|-+$" "")))
+
+(defn strip-title-tags
+  "Remove trailing (...) version tags from an item title (matching item/title-tags)."
+  [title]
+  (str/replace (str title) #"\s*\([^()]*\)\s*$" ""))
+
+(defn related-ticket-refs
+  "Extract distinct ticket refs from an item's Related: field using workspace :tickets config
+  (which falls back to all standard tracker patterns when :adapter is :none)."
+  [ws it]
+  (let [entries (item/related-entries (:related it))
+        tcfg (get-in ws [:config :tickets])]
+    (->> entries
+         (mapcat #(tickets/refs tcfg %))
+         distinct
+         vec)))
+
+(defn- trim-branch-end [s]
+  (str/replace (str s) #"[-/]+$" ""))
+
+(defn- truncate-branch [s limit]
+  (let [s (str s)]
+    (trim-branch-end (if (> (count s) limit) (subs s 0 limit) s))))
+
+(defn- derive-own-branch-raw!
+  "Derive the un-truncated generated branch name for an :own-branch item without an explicit
+  Branch: field. Never falls back to the taskdock item ID and never emits a bare prefix."
+  [ws branch-prefix it]
+  (let [id (:id it)
+        trefs (related-ticket-refs ws it)
+        title-slug (slugify (strip-title-tags (:title it)))
+        ticket-slug (when (= 1 (count trefs)) (slugify (first trefs)))
+        body (cond
+               (and (seq ticket-slug) (seq title-slug)) (str ticket-slug "-" title-slug)
+               (seq ticket-slug) ticket-slug
+               :else title-slug)]
+    (check! (seq body)
+            (str "cannot derive branch name for " id
+                 " (empty title slug); set an explicit Branch: field on " id))
+    (str (or branch-prefix "") body)))
+
+(defn- resolve-own-branches!
+  "Resolve, deduplicate and validate branch names for every :own-branch item in order.
+  - Explicit Branch: names are validated with git check-ref-format --branch and rejected on
+    duplicate within any shared Git metadata identity (--git-common-dir) or shared publication
+    identity destination (normalized push URL when :push is granted).
+  - Generated branch names are truncated to 60 chars (reserving room for -2, -3, ... suffixes
+    before truncation), deduplicated across shared Git metadata and publication identities
+    (also avoiding explicit Branch: names in the same groups), and validated.
+  - Verifies locally (refs/heads/<branch>) that no planned branch already exists."
+  [ws order raw-items items branch-prefix]
+  (let [own-ids (vec (filter #(= :own-branch (:mode (get items %))) order))
+        prefix-min-len (if (seq branch-prefix) (count (trim-branch-end branch-prefix)) 0)
+        ;; Compute Git metadata identity (always) and publication identity (only when :push).
+        identities
+        (into {}
+              (map (fn [id]
+                     (let [{:keys [repo grants]} (get items id)
+                           git-key [:git-common (git-common-dir repo)]
+                           pub-key (when (contains? grants :push)
+                                     [:pub (normalize-push-url repo (single-push-url! repo))])]
+                       [id (cond-> [git-key] pub-key (conj pub-key))])))
+              own-ids)
+        ;; Pass 1: validate and reserve explicit Branch: names across their identity keys.
+        [explicit-branches used-by-key]
+        (reduce (fn [[chosen used] id]
+                  (if-let [explicit (:branch (get raw-items id))]
+                    (let [repo (get-in items [id :repo])
+                          keys-for-id (get identities id)]
+                      (check! (valid-branch-name? repo explicit)
+                              (str id ": invalid Branch name: " explicit))
+                      (doseq [k keys-for-id]
+                        (when-let [other (get-in used [k explicit])]
+                          (u/fail! u/exit-error
+                                   (str "duplicate Branch name " explicit
+                                        " on items " other " and " id
+                                        " sharing a repository or push destination"))))
+                      [(assoc chosen id explicit)
+                       (reduce (fn [u k] (assoc-in u [k explicit] id)) used keys-for-id)])
+                    [chosen used]))
+                [{} {}]
+                own-ids)
+        taken? (fn [used keys-for-id cand]
+                 (boolean (some #(contains? (get used %) cand) keys-for-id)))
+        ;; Pass 2: derive, truncate, deduplicate and validate generated branch names.
+        [all-branches _]
+        (reduce (fn [[chosen used] id]
+                  (if (contains? chosen id)
+                    [chosen used]
+                    (let [raw-it (get raw-items id)
+                          repo (get-in items [id :repo])
+                          keys-for-id (get identities id)
+                          raw (derive-own-branch-raw! ws branch-prefix raw-it)
+                          cand0 (truncate-branch raw max-generated-branch-len)
+                          _ (check! (and (seq cand0) (> (count cand0) prefix-min-len))
+                                    (str "cannot derive branch name for " id
+                                         " with --branch-prefix " branch-prefix
+                                         "; set an explicit Branch: field on " id))
+                          final (if-not (taken? used keys-for-id cand0)
+                                  cand0
+                                  (loop [n 2]
+                                    (let [suffix (str "-" n)
+                                          limit (- max-generated-branch-len (count suffix))
+                                          head (when (pos? limit) (truncate-branch raw limit))]
+                                      (check! (and (seq head) (> (count head) prefix-min-len))
+                                              (str "cannot derive unique branch name for " id
+                                                   "; set an explicit Branch: field on " id))
+                                      (let [cand (str head suffix)]
+                                        (if-not (taken? used keys-for-id cand)
+                                          cand
+                                          (recur (inc n)))))))]
+                      (check! (valid-branch-name? repo final)
+                              (str id ": derived invalid branch name: " final
+                                   "; set an explicit Branch: field on " id))
+                      [(assoc chosen id final)
+                       (reduce (fn [u k] (assoc-in u [k final] id)) used keys-for-id)])))
+                [explicit-branches used-by-key]
+                own-ids)]
+    ;; Pass 3: verify no planned branch already exists locally in its Git metadata store.
+    (doseq [id own-ids
+            :let [repo (get-in items [id :repo])
+                  b (get all-branches id)]]
+      (check! (not (local-branch-exists? repo b))
+              (str id ": local branch already exists: " b " in " repo)))
+    all-branches))
+
 (defn- resolve-item-target!
   "Run the 4-layer directory-independent checkout & mode resolution for one item:
   1. CLI override (--no-repo or --checkout IDS=REPO|none)
   2. Built-in Checkout: item field
   3. Unique repo resource fallback in Resources: ∩ config/repo-dirs
-  4. Invoking cwd fallback (only when --branch is given; never silently assumes :no-repo)
+  4. Invoking cwd fallback (only when --branch or --branch-per-item is given; never silently assumes :no-repo)
   Returns {:mode (:repo | :no-repo) :checkout name-or-nil :repo canonical-path-or-nil
            :warning string-or-nil}."
-  [ws repos it {:keys [no-repo? override branch cwd-repo-delay]}]
+  [ws repos it {:keys [no-repo? override has-branch-strategy? cwd-repo-delay]}]
   (let [id (:id it)
         resources (config/check-resources! ws (:resources it))
         item-checkout (:checkout it)]
@@ -1236,9 +1591,9 @@
                    (str id " lists multiple repo resources (" (str/join ", " repo-res)
                         "); set Checkout: or pass --checkout " id "=REPO (or " id "=none)"))
 
-          ;; Layer 4: Invoking checkout (cwd) fallback when --branch is given.
+          ;; Layer 4: Invoking checkout (cwd) fallback when --branch or --branch-per-item is given.
           ;; Never silently assume :no-repo when Resources is none.
-          branch
+          has-branch-strategy?
           (let [repo-path @cwd-repo-delay
                 co (matching-repo-name repos repo-path)]
             {:mode :repo :checkout co :repo repo-path :warning nil})
@@ -1248,14 +1603,14 @@
 
 (defn- initial-item-facts
   "Construct the initial persistent fact map for one selected item."
-  [ws it {:keys [mode checkout repo branch grants]}]
+  [ws it {:keys [mode checkout repo branch base grants]}]
   (let [facts {:id (:id it)
                :mode mode
                :checkout checkout
                :repo repo
                :worktree nil
                :branch (when (not= :no-repo mode) branch)
-               :base nil
+               :base (when (= :own-branch mode) base)
                :grants grants
                :title (:title it)
                :execution {:stage :pending
@@ -1280,97 +1635,146 @@
         no-mr? (boolean (:no-mr opts))
         no-repo? (boolean (:no-repo opts))
         parallel (if (contains? opts :parallel) (:parallel opts) 1)
-        branch (when (contains? opts :branch) (cmd/opt! ctx :branch))]
+        branch (when (contains? opts :branch) (cmd/opt! ctx :branch))
+        branch-per-item? (boolean (:branch-per-item opts))
+        has-prefix-opt? (contains? opts :branch-prefix)
+        has-base-opt? (contains? opts :base)]
     (check! (and (integer? parallel) (<= 1 parallel 20))
             "--parallel must be an integer from 1 to 20")
     (worker/validate! {:agent agent :reasoning effort})
     (when no-repo?
-      (check! (not (some opts [:branch :branch-prefix :base :worktrees :worktree-dir :branch-per-item]))
+      (check! (not (or branch branch-per-item? has-prefix-opt? has-base-opt?
+                       (:worktrees opts) (contains? opts :worktree-dir)))
               "cannot combine --no-repo with Git branch or worktree flags"))
-    (let [order (select-items ctx)
-          checkout-overrides (resolve-checkout-overrides! ws order (:checkout opts))
-          _ (when (and no-repo? (some #(not= "none" %) (vals checkout-overrides)))
-              (u/fail! u/exit-error "cannot combine --no-repo with --checkout targeting a repo"))
-          repos (config/repo-dirs ws)
-          cwd-repo-delay (delay (git-toplevel! (str (or config/*cwd* (fs/cwd))) "working directory"))
-          raw-items (into {} (map (fn [id] [id (files/get-item! ws id)])) order)
-          resolved (into {}
-                         (map (fn [id]
-                                [id (resolve-item-target! ws repos (get raw-items id)
-                                                          {:no-repo? no-repo?
-                                                           :override (get checkout-overrides id)
-                                                           :branch branch
-                                                           :cwd-repo-delay cwd-repo-delay})]))
-                         order)
-          ;; Explicit branch strategy validation: no --branch is valid ONLY when every item
-          ;; resolves to :no-repo.
-          repo-ids (vec (filter #(not= :no-repo (:mode (get resolved %))) order))
-          _ (when (and (nil? branch) (seq repo-ids))
-              (u/fail! u/exit-error
-                       (str "repository items (" (str/join ", " repo-ids)
-                            ") require --branch NAME (or pass --no-repo / --checkout ID=none / set Checkout: none for repo-free execution)")))
-          ;; Refuse item-level Branch: or Base: fields on :shared-branch and :no-repo items.
-          _ (doseq [id order
-                    :let [it (get raw-items id)
-                          mode (:mode (get resolved id))]]
-              (when (or (:branch it) (:base it))
-                (let [field (if (:branch it) "Branch" "Base")]
-                  (if (= :no-repo mode)
-                    (u/fail! u/exit-error (str id " is repo-free and cannot set " field))
-                    (u/fail! u/exit-error (str id " sets " field " which cannot be used with --branch " branch))))))
-          strategy (if branch :shared-branch :no-repo)
-          resolved-grants (resolve-grants! ws order (:grant opts))
-          items (into {}
-                      (map (fn [id]
-                             (let [it (get raw-items id)
-                                   {:keys [mode checkout repo]} (get resolved id)
-                                   final-mode (if (= :no-repo mode) :no-repo :shared-branch)
-                                   facts (initial-item-facts ws it {:mode final-mode
-                                                                    :checkout checkout
-                                                                    :repo repo
-                                                                    :branch branch
-                                                                    :grants (get resolved-grants id)})]
-                               (check-item-grants! ws facts no-mr?)
-                               [id facts])))
-                      order)
-          ;; Build one :shared-branches cursor per distinct canonical checkout in batch order.
-          raw-branches (reduce (fn [acc id]
-                                 (let [{:keys [mode repo]} (get items id)]
-                                   (if (= :shared-branch mode)
-                                     (update acc repo
-                                             (fn [cur]
-                                               (if cur
-                                                 (update cur :order conj id)
-                                                 {:repo repo
-                                                  :branch branch
-                                                  :push? false
-                                                  :order [id]
-                                                  :head nil
-                                                  :upstream nil})))
-                                     acc)))
-                               (array-map) order)
-          ;; Verify every distinct checkout in :shared-branch mode is on the required branch.
-          _ (doseq [[repo {:keys [branch]}] raw-branches]
-              (check! (= branch (git repo "branch" "--show-current"))
-                      (str "expected checked-out branch " branch " in " repo)))
-          push-by-branch (check-shared-branch-push-policy! items raw-branches)
-          shared-branches (into {}
-                                (map (fn [[k cursor]]
-                                       [k (assoc cursor :push? (get push-by-branch k false))]))
-                                raw-branches)
-          _ (check-shared-branch-push-collisions! shared-branches)
-          warnings (vec (keep #(:warning (get resolved %)) order))]
-      {:workspace (str (:root ws))
-       :agent agent
-       :reasoning effort
-       :strategy strategy
-       :parallel parallel
-       :mr false
-       :no-mr no-mr?
-       :order order
-       :items items
-       :shared-branches shared-branches
-       :warnings warnings})))
+    (check! (not (and branch branch-per-item?))
+            "cannot combine --branch and --branch-per-item")
+    (when has-prefix-opt?
+      (check! branch-per-item? "--branch-prefix requires --branch-per-item"))
+    (when has-base-opt?
+      (check! branch-per-item? "--base requires --branch-per-item"))
+    (let [branch-prefix (when has-prefix-opt? (cmd/opt! ctx :branch-prefix))
+          base-opt (when has-base-opt? (cmd/opt! ctx :base))]
+      (when branch-prefix
+        (check! (valid-branch-name? (:root ws) (str branch-prefix "sample"))
+                (str "invalid --branch-prefix: " branch-prefix)))
+      (let [order (select-items ctx)
+            checkout-overrides (resolve-checkout-overrides! ws order (:checkout opts))
+            _ (when (and no-repo? (some #(not= "none" %) (vals checkout-overrides)))
+                (u/fail! u/exit-error "cannot combine --no-repo with --checkout targeting a repo"))
+            repos (config/repo-dirs ws)
+            cwd-repo-delay (delay (git-toplevel! (str (or config/*cwd* (fs/cwd))) "working directory"))
+            raw-items (into {} (map (fn [id] [id (files/get-item! ws id)])) order)
+            resolved (into {}
+                           (map (fn [id]
+                                  [id (resolve-item-target! ws repos (get raw-items id)
+                                                            {:no-repo? no-repo?
+                                                             :override (get checkout-overrides id)
+                                                             :has-branch-strategy? (boolean (or branch branch-per-item?))
+                                                             :cwd-repo-delay cwd-repo-delay})]))
+                           order)
+            ;; Refuse item-level Branch: or Base: fields on :no-repo items, with --branch,
+            ;; or when --branch-per-item is omitted (no implicit mode activation).
+            _ (doseq [id order
+                      :let [it (get raw-items id)
+                            mode (:mode (get resolved id))]]
+                (when (or (:branch it) (:base it))
+                  (let [field (if (:branch it) "Branch" "Base")]
+                    (cond
+                      (= :no-repo mode)
+                      (u/fail! u/exit-error (str id " is repo-free and cannot set " field))
+
+                      (not branch-per-item?)
+                      (u/fail! u/exit-error
+                               (str id " sets " field " which requires --branch-per-item"
+                                    (when branch (str " (cannot be used with --branch " branch ")"))))))))
+            ;; Explicit branch strategy validation: omitting both --branch and --branch-per-item
+            ;; is valid ONLY when every selected item resolves to :no-repo.
+            repo-ids (vec (filter #(not= :no-repo (:mode (get resolved %))) order))
+            _ (when (and (nil? branch) (not branch-per-item?) (seq repo-ids))
+                (u/fail! u/exit-error
+                         (str "repository items (" (str/join ", " repo-ids)
+                              ") require --branch NAME or --branch-per-item (or pass --no-repo / --checkout ID=none / set Checkout: none for repo-free execution)")))
+            strategy (cond
+                       branch-per-item? :own-branch
+                       branch :shared-branch
+                       :else :no-repo)
+            resolved-grants (resolve-grants! ws order (:grant opts))
+            ;; Resolve and offline-validate base refs for :own-branch items.
+            own-bases (into {}
+                            (keep (fn [id]
+                                    (let [{:keys [mode repo]} (get resolved id)]
+                                      (when (and branch-per-item? (not= :no-repo mode))
+                                        (let [b (or base-opt
+                                                    (:base (get raw-items id))
+                                                    (resolve-default-base! id repo))]
+                                          (validate-base-offline! id repo b)
+                                          [id b])))))
+                            order)
+            pre-items (into {}
+                            (map (fn [id]
+                                   (let [it (get raw-items id)
+                                         {:keys [mode checkout repo]} (get resolved id)
+                                         final-mode (cond
+                                                      (= :no-repo mode) :no-repo
+                                                      branch-per-item? :own-branch
+                                                      :else :shared-branch)
+                                         facts (initial-item-facts ws it {:mode final-mode
+                                                                          :checkout checkout
+                                                                          :repo repo
+                                                                          :branch (when (= :shared-branch final-mode) branch)
+                                                                          :base (get own-bases id)
+                                                                          :grants (get resolved-grants id)})]
+                                     (check-item-grants! ws facts no-mr?)
+                                     (when (contains? (:grants facts) :open-mr)
+                                       (u/fail! u/exit-error "open-mr is not implemented yet"))
+                                     [id facts])))
+                            order)
+            own-branches (if branch-per-item?
+                           (resolve-own-branches! ws order raw-items pre-items branch-prefix)
+                           {})
+            items (reduce-kv (fn [acc id b]
+                               (assoc-in acc [id :branch] b))
+                             pre-items
+                             own-branches)
+            ;; Build one :shared-branches cursor per distinct canonical checkout in batch order.
+            raw-branches (reduce (fn [acc id]
+                                   (let [{:keys [mode repo]} (get items id)]
+                                     (if (= :shared-branch mode)
+                                       (update acc repo
+                                               (fn [cur]
+                                                 (if cur
+                                                   (update cur :order conj id)
+                                                   {:repo repo
+                                                    :branch branch
+                                                    :push? false
+                                                    :order [id]
+                                                    :head nil
+                                                    :upstream nil})))
+                                       acc)))
+                                 (array-map) order)
+            ;; Verify every distinct checkout in :shared-branch mode is on the required branch.
+            _ (doseq [[repo {:keys [branch]}] raw-branches]
+                (check! (= branch (git repo "branch" "--show-current"))
+                        (str "expected checked-out branch " branch " in " repo)))
+            push-by-branch (check-shared-branch-push-policy! items raw-branches)
+            shared-branches (into {}
+                                  (map (fn [[k cursor]]
+                                         [k (assoc cursor :push? (get push-by-branch k false))]))
+                                  raw-branches)
+            _ (check-shared-branch-push-collisions! shared-branches)
+            warnings (vec (keep #(:warning (get resolved %)) order))]
+        (cond-> {:workspace (str (:root ws))
+                 :agent agent
+                 :reasoning effort
+                 :strategy strategy
+                 :parallel parallel
+                 :mr false
+                 :no-mr no-mr?
+                 :order order
+                 :items items
+                 :shared-branches shared-branches
+                 :warnings warnings}
+          branch-prefix (assoc :branch-prefix branch-prefix))))))
 
 (defn- mode-checkout-col [{:keys [mode checkout]}]
   (if checkout
@@ -1619,14 +2023,14 @@
                                    header]
                                   lines))}))
 
-(defn- target-summary [{:keys [strategy shared-branches items legacy-branch]}]
+(defn- target-summary [{:keys [strategy shared-branches items legacy-branch branch-prefix]}]
   (let [modes (set (map :mode (vals items)))
         has-no-repo? (contains? modes :no-repo)
         has-repo? (boolean (some #(not= :no-repo %) modes))]
     (cond
       (and has-no-repo? has-repo?) "mixed"
       (and has-no-repo? (not has-repo?)) "no-repo"
-      (= :own-branch strategy) "own-branch"
+      (= :own-branch strategy) (if (seq branch-prefix) (str branch-prefix "*") "own-branch")
       (= :shared-branch strategy)
       (let [branches (distinct (keep :branch (vals shared-branches)))]
         (or (when (seq branches) (str/join "," branches))
@@ -1986,8 +2390,10 @@
         (warn-paths! "not in the worker's commits" missing)
         (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
 
-(defn- worker-result [worker-ctx target prompt before found on-exit!]
-  (let [no-repo? (= :no-repo (:mode target))
+(defn- worker-result [worker-ctx target prompt base-sha before found on-exit!]
+  (let [mode (:mode target)
+        no-repo? (= :no-repo mode)
+        own-branch? (= :own-branch mode)
         answer (try
                  (worker/run worker-ctx prompt)
                  (catch Exception e
@@ -2019,7 +2425,13 @@
       (do
         (try
           (check! (= sha (head target)) "reported SHA differs from HEAD")
+          (when own-branch?
+            (check! (descends? (:repo target) base-sha sha) "HEAD does not descend from base"))
           (check! (descends? (:repo target) before sha) "worker rewrote earlier commits")
+          (when own-branch?
+            (check! (not= sha base-sha) "no new commits over base")
+            (check-no-own-paths-committed! target base-sha sha))
+          (check-no-own-paths-committed! target before sha)
           (check-recovered! (:repo target) before sha found)
           (catch Exception e
             (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
@@ -2100,7 +2512,94 @@
                     :on-session record-session!}
         target {:mode :no-repo :repo scratch :workspace (:workspace updated)}
         p (prompt updated updated-item (:execution updated-item) nil it nil nil retry-ctx)
-        result (worker-result worker-ctx target p nil nil record-exit!)
+        result (worker-result worker-ctx target p nil nil nil record-exit!)
+        verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
+    (check-owner! ws updated-item)
+    (swap-save! run-atom save-lock
+                (fn [r]
+                  (-> r
+                      (update-item-attempt id (select-keys result [:sha :verification]))
+                      (assoc-in [:items id :execution :stage] :verified)
+                      (assoc-in [:items id :execution :ready]
+                                (assoc result :work-digest verified-digest)))))))
+
+(defn- work-own-branch!
+  "Prepare or resume an in-place :own-branch branch, launch the worker, verify all 4 Git
+  conditions plus taskdock own-paths and item-digest integrity, and checkpoint :verified."
+  [{:keys [ws] :as ctx} run-atom save-lock id it recover? retry-ctx]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])
+        {:keys [repo branch base grants execution]} item-facts
+        push? (contains? grants :push)
+        target {:mode :own-branch :repo repo :branch branch :workspace (:workspace run) :push? push?}
+        existing-base-sha (:base-sha execution)
+        [base-sha before found]
+        (if (nil? existing-base-sha)
+          ;; Fresh attempt: require clean tree, fetch remote base if remote-tracking, resolve
+          ;; base-sha, verify local & (when :push) remote branch do not exist, then checkout -b.
+          (let [dirty-found (vec (changes target))]
+            (when (seq dirty-found)
+              (warn-paths! "uncommitted changes" (map second dirty-found))
+              (u/fail! u/exit-error dirty))
+            (let [resolved-base-sha (resolve-and-fetch-base-sha! repo base)]
+              (check! (not (local-branch-exists? repo branch))
+                      (str "local branch already exists: " branch))
+              (when push?
+                (check! (str/blank? (remote target))
+                        (str "remote branch already exists: " branch)))
+              (git repo "checkout" "-b" branch resolved-base-sha)
+              (swap-save! run-atom save-lock
+                          (fn [r]
+                            (-> r
+                                (assoc-in [:items id :execution :base-sha] resolved-base-sha)
+                                (assoc-in [:items id :execution :before-sha] resolved-base-sha))))
+              [resolved-base-sha resolved-base-sha []]))
+          ;; Retry / resume attempt: switch to branch if clean, verify HEAD still descends
+          ;; from base-sha (accepting user-amended commits), and refresh :before-sha from HEAD.
+          (do
+            (ensure-own-branch-checked-out! target)
+            (let [cur-head (branch-head target)
+                  found (found-changes! (:id run) item-facts target recover?)]
+              (check! (descends? repo existing-base-sha cur-head)
+                      (str "branch " branch " no longer descends from base " existing-base-sha))
+              [existing-base-sha cur-head found])))
+        log-offset (writes/audit-offset ws)
+        updated (swap-save! run-atom save-lock
+                            (fn [r]
+                              (-> r
+                                  (assoc-in [:items id :execution :stage] :worker-started)
+                                  (assoc-in [:items id :execution :worker-exited?] false)
+                                  (assoc-in [:items id :execution :worker-proc] nil)
+                                  (assoc-in [:items id :execution :writes-log-offset] log-offset)
+                                  (assoc-in [:items id :execution :base-sha] base-sha)
+                                  (assoc-in [:items id :execution :before-sha] before)
+                                  (assoc-in [:items id :execution :ready] nil)
+                                  ;; Preserve any prior :pushed-sha so publish! accepts pushes
+                                  ;; on top of this run's own earlier push after --retry-item.
+                                  (assoc-in [:items id :publication :stage] :pending))))
+        updated-item (get-in updated [:items id])
+        record-session! #(swap-save! run-atom save-lock update-item-attempt id {:session %})
+        record-start! #(swap-save! run-atom save-lock
+                                   assoc-in [:items id :execution :worker-proc] %)
+        record-exit! #(swap-save! run-atom save-lock
+                                  (fn [r]
+                                    (-> r
+                                        (assoc-in [:items id :execution :worker-proc] nil)
+                                        (assoc-in [:items id :execution :worker-exited?] true))))
+        worker-ctx {:id (:id updated)
+                    :agent (:agent updated)
+                    :reasoning (:reasoning updated)
+                    :workspace (:workspace updated)
+                    :workspace-name (registered-workspace-name ctx ws)
+                    :grants grants
+                    :repo repo
+                    :branch branch
+                    :by (get-in updated-item [:execution :by])
+                    :item id
+                    :on-start record-start!
+                    :on-session record-session!}
+        p (prompt updated updated-item (:execution updated-item) base-sha it before found retry-ctx)
+        result (worker-result worker-ctx target p base-sha before found record-exit!)
         verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
     (check-owner! ws updated-item)
     (swap-save! run-atom save-lock
@@ -2114,8 +2613,14 @@
 (defn- work! [{:keys [ws] :as ctx} run-atom save-lock id it recover? retry-ctx]
   (let [run @run-atom
         item-facts (get-in run [:items id])]
-    (if (= :no-repo (:mode item-facts))
+    (case (:mode item-facts)
+      :no-repo
       (work-no-repo! ctx run-atom save-lock id it retry-ctx)
+
+      :own-branch
+      (work-own-branch! ctx run-atom save-lock id it recover? retry-ctx)
+
+      :shared-branch
       (let [{:keys [repo branch grants]} item-facts
             cursor (get-in run [:shared-branches repo])
             target {:mode :shared-branch :repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
@@ -2167,7 +2672,7 @@
                           :on-start record-start!
                           :on-session record-session!}
               p (prompt updated updated-item (:execution updated-item) (:head cursor) it before found retry-ctx)
-              result (worker-result worker-ctx target p before found record-exit!)
+              result (worker-result worker-ctx target p nil before found record-exit!)
               verified-digest (verify-post-worker-item! ws updated-item it log-offset)]
           (check-owner! ws updated-item)
           ;; On retry we can distinguish an interrupted push from an unfinished worker.
@@ -2181,8 +2686,11 @@
 
 (defn- publish! [run-atom save-lock id]
   (let [run @run-atom
-        {:keys [mode repo branch execution publication]} (get-in run [:items id])]
-    (when (not= :no-repo mode)
+        {:keys [mode repo branch grants execution publication]} (get-in run [:items id])]
+    (case mode
+      :no-repo nil
+
+      :shared-branch
       (let [cursor (get-in run [:shared-branches repo])
             sha (get-in execution [:ready :sha])
             target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
@@ -2192,7 +2700,33 @@
           (let [current (remote target)]
             (when-not (= sha current)
               (check! (= current (:upstream cursor)) "remote branch changed before push")
-              (git repo "push" "--no-follow-tags" "origin" (str sha ":refs/heads/" branch)))
+              (push-branch! repo sha branch))
+            (check! (= sha (remote target)) "remote HEAD verification failed"))
+          (swap-save! run-atom save-lock
+                      (fn [r]
+                        (-> r
+                            (assoc-in [:items id :publication :stage] :pushed)
+                            (assoc-in [:items id :publication :pushed-sha] sha))))))
+
+      :own-branch
+      (let [push? (contains? grants :push)
+            sha (get-in execution [:ready :sha])
+            base-sha (:base-sha execution)
+            target {:repo repo :branch branch :workspace (:workspace run) :push? push?}]
+        (ensure-own-branch-checked-out! target)
+        (check! (= sha (head target)) "local HEAD changed before completion")
+        (when base-sha
+          (check! (and (descends? repo base-sha sha) (not= sha base-sha))
+                  "local HEAD no longer descends from base"))
+        (when (and push?
+                   (not (and (= :pushed (:stage publication)) (= sha (:pushed-sha publication)))))
+          (let [current (remote target)
+                prior-pushed (:pushed-sha publication)]
+            (when-not (= sha current)
+              (check! (or (str/blank? current)
+                          (and (some? prior-pushed) (= current prior-pushed)))
+                      "remote branch changed before push")
+              (push-branch! repo sha branch))
             (check! (= sha (remote target)) "remote HEAD verification failed"))
           (swap-save! run-atom save-lock
                       (fn [r]
@@ -2390,6 +2924,8 @@
                   (do
                     (check-result! ready (check-owner! ws item-facts))
                     (when (not= :no-repo mode)
+                      (when (= :own-branch mode)
+                        (ensure-own-branch-checked-out! target))
                       (check! (= sha (head target)) "local HEAD changed while completing"))
                     (let [r (if (= :done target-state)
                               (cmd/done (assoc ctx :by by :args [id] :opts {:result (done-result-text item-facts)})
@@ -2450,15 +2986,22 @@
                                        (some? (:by exec))
                                        (= (:by exec) (:claimed-by live-item)))
                       drifted? (shared-branch-finished-stages comp-stage)
+                      clear-base? (and drifted?
+                                       (= :own-branch (:mode item-facts))
+                                       (not (local-branch-exists? (:repo item-facts) (:branch item-facts))))
                       prev-sha (get-in exec [:ready :sha])]
-                  (-> r
-                      (assoc-in [:items id :completion] {:stage :pending :target-state nil})
-                      (assoc-in [:items id :execution :stage] (if keep-claim? :acquired :pending))
-                      (assoc-in [:items id :execution :by] (when keep-claim? (:by exec)))
-                      (assoc-in [:items id :execution :ready]
-                                (when (and (not drifted?) prev-sha) {:sha prev-sha}))
-                      (cond-> drifted?
-                        (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})))))))
+                  (cond-> (-> r
+                              (assoc-in [:items id :completion] {:stage :pending :target-state nil})
+                              (assoc-in [:items id :execution :stage] (if keep-claim? :acquired :pending))
+                              (assoc-in [:items id :execution :by] (when keep-claim? (:by exec)))
+                              (assoc-in [:items id :execution :ready]
+                                        (when (and (not drifted?) prev-sha) {:sha prev-sha})))
+                    clear-base?
+                    (-> (assoc-in [:items id :execution :base-sha] nil)
+                        (assoc-in [:items id :execution :before-sha] nil))
+
+                    drifted?
+                    (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))))))
 
 (defn- try-acquire-and-claim!
   "Non-blocking, lock-decoupled acquisition and claim for one :run-item candidate:
@@ -2632,9 +3175,12 @@
         reuse? (and (ready-verified? after-acq)
                     (= (get-in after-acq [:execution :ready :work-digest]) (work-digest claimed)))
         _ (if reuse?
-            (swap-save! run-atom save-lock update-item-attempt id
-                        {:sha (get-in after-acq [:execution :ready :sha])
-                         :verification "reused verified result"})
+            (do
+              (when (= :own-branch mode)
+                (ensure-own-branch-checked-out! {:repo repo :branch branch :workspace (:workspace run)}))
+              (swap-save! run-atom save-lock update-item-attempt id
+                          {:sha (get-in after-acq [:execution :ready :sha])
+                           :verification "reused verified result"}))
             (work! ctx run-atom save-lock id claimed recover? retry-ctx))
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])
@@ -2725,6 +3271,10 @@
     (or (::failure (ex-data e))
         (::safe-reason (ex-data e))
         (when (str/starts-with? msg "git push failed in ") "git push failed")
+        (when (str/starts-with? msg "git fetch failed in ") "git fetch failed")
+        (when (str/starts-with? msg "git checkout failed in ") "git checkout failed")
+        (when (str/starts-with? msg "local branch already exists:") "local branch already exists")
+        (when (str/starts-with? msg "remote branch already exists:") "remote branch already exists")
         (when (str/starts-with? msg dirty) dirty)
         (if (get-in item-facts [:execution :ready]) "completion failed" "item setup failed"))))
 
@@ -2764,27 +3314,50 @@
 (defn- derive-all
   "Derive scheduling status for every item in the run from live workspace, audit log, and git state."
   ([ctx ws run resume-opts]
-   (derive-all ctx ws run resume-opts #{}))
+   (derive-all ctx ws run resume-opts #{} {}))
   ([ctx ws run resume-opts active-ids]
+   (derive-all ctx ws run resume-opts active-ids {}))
+  ([ctx ws run resume-opts active-ids failed-in-pass]
    (let [all-live (files/load-all ws)
          lookup (cmd/lookup ctx ws all-live)
          local (cmd/lookup-fn all-live)
          now (u/now)
+         ;; Never probe a repo while an active worker is mutating it, and do not blame a fresh
+         ;; :own-branch item for an interrupted or failed item's dirty tree in the same checkout.
+         active-repos (into #{} (keep #(get-in run [:items % :repo])) active-ids)
+         occupied-own-repos (into #{}
+                                  (keep (fn [[oid it]]
+                                          (when (and (= :own-branch (:mode it))
+                                                     (or (interrupted? it)
+                                                         (contains? failed-in-pass oid)))
+                                            (:repo it))))
+                                  (:items run))
          ;; Probe each shared-branch checkout at most once per pass, only when its head item
          ;; is live open/in-progress, not currently active, and needs a git check.
          git-cache (atom {})
          git-for (fn [item-facts live-item]
                    (when (and (not (contains? active-ids (:id item-facts)))
-                              (= :shared-branch (:mode item-facts))
                               (#{:open :in-progress} (:state live-item)))
-                     (let [repo (:repo item-facts)
-                           cursor (get-in run [:shared-branches repo])]
-                       (when (and cursor (= (:id item-facts) (shared-branch-head-id (:items run) cursor local)))
-                         (if (contains? @git-cache repo)
-                           (@git-cache repo)
-                           (let [st (probe-git-state run cursor)]
-                             (swap! git-cache assoc repo st)
-                             st))))))]
+                     (case (:mode item-facts)
+                       :shared-branch
+                       (let [repo (:repo item-facts)
+                             cursor (get-in run [:shared-branches repo])]
+                         (when (and cursor (= (:id item-facts) (shared-branch-head-id (:items run) cursor local)))
+                           (if (contains? @git-cache repo)
+                             (@git-cache repo)
+                             (let [st (probe-git-state run cursor)]
+                               (swap! git-cache assoc repo st)
+                               st))))
+
+                       :own-branch
+                       (let [repo (:repo item-facts)
+                             fresh? (nil? (get-in item-facts [:execution :base-sha]))]
+                         (cond
+                           (contains? active-repos repo) nil
+                           (and fresh? (contains? occupied-own-repos repo)) nil
+                           :else (probe-own-branch-git-state run item-facts)))
+
+                       nil)))]
      (reduce (fn [acc id]
                (let [active? (contains? active-ids id)
                      item-facts (get-in run [:items id])
@@ -2851,8 +3424,11 @@
       #{})))
 
 (defn- failed-retained-dirs
-  "Execution working directories retained by :failed items in this run (every failed
-  :shared-branch item, or any failed repo item still holding locks)."
+  "Execution working directories retained by :failed items in this run:
+  - Every failed :shared-branch item retains its checkout.
+  - A failed in-place :own-branch item retains its checkout only when it still holds locks
+    or its working tree is dirty (clean failures release all locks and let independent items
+    in the same checkout continue immediately)."
   [ws run derived]
   (let [locks-by-holder (group-by :holder (lock/list-locks (:locks-dir ws)))]
     (into #{}
@@ -2863,7 +3439,10 @@
                           by (get-in it [:execution :by])]
                       (when (and dir
                                  (or (= :shared-branch (:mode it))
-                                     (seq (get locks-by-holder by))))
+                                     (and (= :own-branch (:mode it))
+                                          (nil? (:worktree it))
+                                          (or (seq (get locks-by-holder by))
+                                              (not (checkout-clean? (:workspace run) (:repo it)))))))
                         dir)))))
           derived)))
 
@@ -2884,10 +3463,17 @@
 (defn- apply-failure-isolation!
   "Apply per-mode lock isolation after an item fails:
   - :no-repo keeps its :in-progress claim and releases ALL locks so independent items continue.
+  - :own-branch (in-place) releases ALL locks when its working tree is clean, or retains ALL
+    locks when dirty so the checkout is paused without leaving partial locks on resume.
   - :shared-branch keeps claim and ALL locks (pausing that checkout's cursor)."
-  [ctx item-facts]
-  (when (= :no-repo (:mode item-facts))
-    (when-let [by (get-in item-facts [:execution :by])]
+  [ctx run item-facts]
+  (let [mode (:mode item-facts)
+        by (get-in item-facts [:execution :by])
+        release-all? (or (= :no-repo mode)
+                         (and (= :own-branch mode)
+                              (or (some? (:worktree item-facts))
+                                  (checkout-clean? (:workspace run) (:repo item-facts)))))]
+    (when (and release-all? by)
       (try
         (cmd/lock-release (assoc ctx :by by :args [] :opts {:all true}))
         (catch Exception _ nil)))))
@@ -2899,7 +3485,7 @@
   (let [saved @run-atom
         item-facts (get-in saved [:items id])
         reason (safe-failure-reason e item-facts)]
-    (apply-failure-isolation! ctx item-facts)
+    (apply-failure-isolation! ctx saved item-facts)
     (swap-save! run-atom save-lock
                 (fn [r]
                   (let [attempts (get-in r [:items id :history])]
@@ -3040,7 +3626,9 @@
                      n)
           _ (worker/validate! loaded)
           _ (doseq [it (vals (:items loaded))]
-              (check-item-grants! ws it (:no-mr loaded)))
+              (check-item-grants! ws it (:no-mr loaded))
+              (when (contains? (:grants it) :open-mr)
+                (u/fail! u/exit-error "open-mr is not implemented yet")))
           _ (check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
           _ (check-shared-branch-push-collisions! (:shared-branches loaded))
           initial-resume-opts (parse-resume-opts! ws loaded (:opts ctx))
@@ -3075,7 +3663,7 @@
                     (reset! waiters-atom {}))
                 run @run-atom
                 active-ids (set (keys active))
-                raw-derived (derive-all ctx ws run resume-opts active-ids)
+                raw-derived (derive-all ctx ws run resume-opts active-ids failed-in-pass)
                 derived (overlay-failed-in-pass raw-derived failed-in-pass)
                 new-warned (reduce (fn [seen item-id]
                                      (if-let [w (and (not (contains? seen item-id))
