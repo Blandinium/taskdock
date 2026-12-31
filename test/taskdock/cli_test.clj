@@ -67,6 +67,34 @@
       (is (= 1 (:exit (run-cli "add" "--root" root "--prompt-file" "x"))) "missing --title")
       (is (= 1 (:exit (run-cli "claim" "--root" root))) "no --by"))))
 
+(deftest usage-suggestions
+  ;; Even a suggestion for a write must stop before loading the workspace or dispatching.
+  (let [called (atom false)]
+    (with-redefs [config/user-config #(reset! called true)
+                  cli/commands (mapv #(assoc % :run (fn [_] (reset! called true))) cli/commands)]
+      (doseq [[args hint] [[["tickets" "show" "12"] "ticket show"]
+                           [["ticket" "update"] "ticket status or ticket set or ticket edit"]
+                           [["mr" "comment"] "mr note"]
+                           [["lock" "drop" "device-a"] "lock release"]
+                           [["mrs" "REF" "REF"] "mr show --brief REF..."]
+                           [["ticket" "draft" "create" "--tracker" "Bug"] "--type"]
+                           [["ticket" "create" "--tyep" "Bug"] "--type"]
+                           [["--workspce=example" "list"] "--workspace"]
+                           [["cliam"] "claim"]
+                           [["mr" "shwo"] "mr show"]
+                           [["ticket" "draft" "edti"] "ticket draft edit"]
+                           [["mr" "draft" "comment"] "mr draft note"]]]
+        (let [{:keys [exit out err]} (apply run-cli args)]
+          (is (= 1 exit) (str args))
+          (is (empty? out))
+          (is (str/includes? err (str "Did you mean " hint "? Run taskdock")) err)))
+      (let [{:keys [exit err]} (run-cli "lock" "release" "device-a" "--item" "T5")]
+        (is (= 1 exit))
+        (is (str/includes? err "unknown flag: --item. Valid flags: --all"))
+        (is (str/includes? err "--force"))
+        (is (not (str/includes? err "Did you mean"))))
+      (is (false? @called)))))
+
 (defn- usage-max-args
   "The most positional args a usage line names: the words in capitals (`ID`, `[ID]`, `TYPE:REF`,
   `GATES|none`) that are not the value of the flag before them; :many when one ends in `...`."
@@ -98,6 +126,7 @@
               r (run-cli "refresh" "drafts" "--root" root)]
           (is (= 1 (:exit r)))
           (is (str/includes? (:err r) "unexpected argument: drafts"))
+          (is (str/includes? (:err r) "Did you mean refresh draft?"))
           (is (not (str/includes? (:out r) "wrote")))
           (is (= before (slurp agents-path)))))
       (testing "every command refuses positional args it does not use"

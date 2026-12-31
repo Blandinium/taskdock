@@ -841,6 +841,8 @@ checkout after changing a command), so the two always agree.
 
 Aliases: pr for mr, prs for mrs.
 
+Usage errors may suggest a command or flag. Taskdock never runs a suggestion.
+
 `taskdock --version`: print the commit, its date and the babashka version.
 
 Global flags work with every command, before, inside or after it:
@@ -1682,7 +1684,7 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
-| `--type` | ticket type |
+| `--type` | ticket type (Redmine tracker name, required unless configured) |
 
 #### `ticket draft note`
 
@@ -1793,7 +1795,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | ticket title |
-| `--type` | ticket type |
+| `--type` | ticket type (Redmine tracker name, required unless configured) |
 
 #### `ticket note`
 
