@@ -394,10 +394,11 @@
              :interval (s "ask the host again after this long: 30s by default, at least 10s")}}]
     mr-write-commands
     [{:cmd ["ticket" "find"] :max-args :many :group "Tickets"
-      :usage "ticket find TEXT... [--project P] [--state open|all] [--limit N] [--json]"
+      :usage "ticket find TEXT... [--project P | --all-projects] [--state open|all] [--limit N] [--json]"
       :desc "search ticket titles and descriptions before creating a ticket; show each ticket once with the terms that matched"
       :run ticket-read/find-tickets
       :spec {:project (s "project or repository (default: ticket create's project, otherwise all accessible projects)")
+             :all-projects (b "search all accessible projects even when a default project is configured")
              :state (s "open or all (default: all, including closed tickets)")
              :limit {:coerce :long :desc "maximum tickets to display (default: 20), then a count of the rest found"}}}
      {:cmd ["ticket" "show"] :max-args 1 :group "Tickets" :usage "ticket show REF [--json] [--notes N]"

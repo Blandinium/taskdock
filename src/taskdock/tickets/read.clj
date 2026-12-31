@@ -86,12 +86,14 @@
 (defn find-tickets
   "Search each term separately and limit the combined list of distinct tickets."
   [{:keys [opts args] :as ctx}]
-  (let [{:keys [state limit project] :or {state "all" limit 20}} opts
+  (let [{:keys [state limit project all-projects] :or {state "all" limit 20}} opts
         terms (distinct (map str/trim args))]
     (when (:q opts)
       (u/fail! u/exit-unavailable "ticket search is unavailable with -q"))
     (when (or (empty? terms) (some str/blank? terms))
       (u/fail! u/exit-error "give one or more non-empty search terms"))
+    (when (and project all-projects)
+      (u/fail! u/exit-error "use either --project or --all-projects"))
     (when (and project (str/blank? project))
       (u/fail! u/exit-error "--project cannot be blank"))
     (when-not (#{"all" "open"} state)
@@ -99,22 +101,27 @@
     (when-not (pos? limit)
       (u/fail! u/exit-error "--limit must be a positive integer"))
     (let [cfg (get-in (cmd/ws! ctx) [:config :tickets])
-          scope (or project (get-in cfg [:create :project]) (:repo cfg) (:project cfg))
+          scope (when-not all-projects
+                  (or project (get-in cfg [:create :project]) (:repo cfg) (:project cfg)))
+          label (if scope (str "project " (pr-str scope)) "all accessible projects")
           ;; One more than we show, so that a search cut short always leaves a rest to report.
           {found :tickets truncated? :truncated?}
           (matches (:find (adapter! cfg)) terms scope (= state "open") (inc limit))
           tickets (vec (take limit found))
           more (- (count found) (count tickets))
+          heading (if (or (seq tickets) truncated?)
+                    (str "Matching tickets in " label ":")
+                    (str "No matching tickets in " label "."
+                         (when scope " Use --project to search another project or --all-projects to search all accessible projects.")))
           footer (cond
                    (pos? more) (str (when truncated? "at least ") more " more")
-                   truncated? "Search truncated. Narrow the search to see more results."
-                   (empty? tickets) "No matching tickets.")
+                   truncated? "Search truncated. Narrow the search to see more results.")
           rows (for [{:keys [id status project title url terms]} tickets]
                  (cond-> (mapv #(str/replace (display %) #"[\r\n\t]+" " ")
                                [id status project title url])
                    (next args) (conj (str "matched: " (str/join ", " (map pr-str terms))))))]
-      {:data (cond-> {:tickets tickets :more more} truncated? (assoc :truncated true))
-       :text (str/join "\n" (concat (report/table rows "") (when footer [footer])))})))
+      {:data (cond-> {:project scope :tickets tickets :more more} truncated? (assoc :truncated true))
+       :text (str/join "\n" (concat [heading] (report/table rows "") (when footer [footer])))})))
 
 (defn show
   "Show a fresh ticket and its notes, optionally limited to the latest N."
