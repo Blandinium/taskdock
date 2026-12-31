@@ -27,6 +27,7 @@ and authorize local commits, pushes or draft pull requests up front.
 11. [Safety](#safety)
 12. [Limits](#limits)
 13. [Why babashka](#why-babashka)
+14. [Running the tests](#running-the-tests)
 
 ## What it is
 
@@ -3538,3 +3539,11 @@ taskdock runs on [babashka](https://babashka.org), a Clojure scripting runtime.
 - **Self-contained.** The HTTP client, JSON, file and process tools are built in: no packages
   to install.
 - **The same everywhere.** It runs the same on Linux, macOS and Windows.
+
+## Running the tests
+
+From a checkout, run `bb test` for the full suite or `bb test taskdock.config-test` for one
+namespace. The tests use fake servers on localhost. Both forms start a fresh process without
+the caller's `TASKDOCK_WORKSPACE`, `TASKDOCK_ROOT` or `TASKDOCK_BY`. Subprocesses inherit that
+environment unless a test sets its own values. Your shell and normal taskdock commands keep
+their settings.
