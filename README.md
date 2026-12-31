@@ -806,8 +806,8 @@ taskdock mr draft review REF --request-changes --text "Please revise" --comments
 taskdock mr review REF --request-changes --text "Please revise" --comments-file comments.json --sha REVIEWED_SHA --item ITEM
 ```
 
-GitHub requires overall review text. On GitLab you can omit it when there are line comments.
-The write needs the `mr-comment` gate and the head SHA shown by the draft. If the head changed,
+GitHub requires overall review text. GitLab allows line comments without overall text.
+Posting line comments needs the `mr-comment` gate and the head SHA shown by the draft. If the head changed,
 review the new diff and draft again. If any pin is invalid, no remarks are published.
 On GitLab, clear any existing draft notes on that MR first.
 Older GitLab versions publish all drafts for the account on that MR, so avoid adding drafts in
@@ -1432,7 +1432,7 @@ taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
 
 #### `mr draft review`
 
-Show a draft to submit a merge request review; overall text is required except for GitLab reviews with line comments.
+Show a draft to submit a merge request review; GitHub requires overall text, GitLab allows line comments or --request-changes alone.
 
 ```text
 taskdock mr draft review REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]] [--item ID]
@@ -1580,7 +1580,7 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--draft-hash HASH] [--
 
 #### `mr review`
 
-Submit a merge request review; overall text is required except for GitLab reviews with line comments; checks the gates first.
+Submit a merge request review; GitHub requires overall text, GitLab allows line comments or --request-changes alone; checks the gates first.
 
 ```text
 taskdock mr review REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA] [--item ID] [--draft-hash HASH] [--approved WORDS]
@@ -2935,15 +2935,23 @@ for general comments.
 #### Reviewing and approving merge requests
 
 `mr review REF --comment` posts a review comment. Use `--request-changes` to request changes
-and supply the review text with `--text` or `--text-file`. Both modes use the `mr-comment`
-gate. GitHub submits a review.
+instead. Both modes use the `mr-comment` gate. GitHub requires `--text` or `--text-file`.
 
 On GitLab, `mr draft review` and `mr review` with `--request-changes` check that the token
 owner is a reviewer. If the account is missing from the list, both commands exit 1 and
 show the current reviewers before posting anything. Use `mr edit REF --reviewer USER`
 to set the reviewer. This replaces the reviewer list.
 
-For a review without line comments, GitLab posts the text as a
+To request changes on GitLab without posting a comment, omit both text and line comments.
+Taskdock sets the token owner's review state and checks it afterwards. The command fails
+if GitLab cannot set or verify the state.
+
+```sh
+taskdock mr draft review REF --request-changes
+taskdock mr review REF --request-changes --item ITEM
+```
+
+For a review with only overall text, GitLab posts the text as a
 plain note by default. Add `--thread` to make the review text a resolvable thread. GitLab sets
 the request-changes status through GraphQL where available. If requesting changes is unavailable,
 the command reports that it posted the text without setting the status.

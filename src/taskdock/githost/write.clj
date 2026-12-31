@@ -325,10 +325,12 @@
                    nil)
         expected (:sha opts)
         sha (:sha (meta plan))]
-    (when (and (= :review op) (seq comments))
+    (when (= :review op)
       (cond
         (and (nil? text) (= :github (:kind adapter)))
         (u/fail! u/exit-error "GitHub requires overall review text; give --text or --text-file")
+        (and (nil? text) (empty? comments) (= "COMMENT" (:event plan)))
+        (u/fail! u/exit-error "--comment requires text or line comments")
         (and (some? text) (str/blank? text))
         (u/fail! u/exit-error "overall review text must not be blank")))
     (when (and expected (empty? comments))
@@ -393,13 +395,19 @@
       (u/fail! u/exit-error "only one of --text-file and --comments-file may read stdin"))
     (let [plan (comment-plan! adapter op ctx)]
       (case op
-        :review (let [text (when (or (:text opts) (:text-file opts) (not (:comments-file opts)))
+        :review (let [text (when (or (:text opts) (:text-file opts))
                              (writes/text-input! ctx))
                       supported? (:request-changes-supported? adapter)]
                   (when (and request-changes (= :gitlab (:kind adapter)))
                     (require-gitlab-reviewer! adapter plan))
-                  (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
-                         :note-only (boolean (and request-changes supported? (not (supported?))))))
+                  (let [note-only (boolean (and request-changes supported? (not (supported?))))
+                        state-only (and request-changes (= :gitlab (:kind adapter))
+                                        (nil? text) (nil? (:comments-file opts)))]
+                    (when (and state-only note-only)
+                      (u/fail! u/exit-error "Requesting changes is unavailable on this GitLab instance"))
+                    (cond-> (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
+                                   :note-only note-only)
+                      state-only (assoc :state-only true))))
         :approve (approval-plan! adapter plan opts expected)))))
 
 (defn- resolution
@@ -529,7 +537,7 @@
                                           as-thread "post as a thread"
                                           :else "post as a note")
                                         ")"))
-                                 "\n" (or text "No overall text."))
+                                 "\n" (if (:state-only plan) "No comment will be posted." (or text "No overall text.")))
                     :approve (str (cond unapprove "\nWithdraw approval"
                                         already-approved "\nAlready approved"
                                         :else "\nApprove")
@@ -596,7 +604,8 @@
                                   (= target (:target actual))
                                   (or (nil? sha) (= sha (:sha actual)))))))
     :note (verified-comment? adapter plan receipt)
-    :review (and (or (and (not (seq comments)) (not= :gitlab (:kind adapter)))
+    :review (and (or (:state-only plan)
+                     (and (not (seq comments)) (not= :gitlab (:kind adapter)))
                      (verified-comment? adapter plan receipt))
                  ((:verify-review adapter) plan receipt))
     :approve ((:verify-review adapter) plan receipt)
@@ -891,6 +900,8 @@
       (when (and review-error (= :approve op))
         (u/fail! u/exit-error (str ref " approval withdrawal was partial: " review-error)))
       (let [read-back (writes/verify! (partial verified? host) verified-plan receipt ref)]
+        (when (and (:state-only plan) (= :unavailable read-back))
+          (u/fail! u/exit-manual (str ref " change request read-back unavailable")))
         (when branch-error
           (u/fail! u/exit-error (str ref " merged, but source branch deletion failed: " branch-error)))
         (when review-error
@@ -904,6 +915,7 @@
                       :edit (str ref " edited: " url)
                       :note (str ref " comment " id)
                       :review (cond
+                                (:state-only plan) (str ref " " (:event plan))
                                 (seq comments) (str ref " review" (when id (str " " id))
                                                     ": " (count comments) " line comments"
                                                     (when note-only " (request changes unavailable)"))

@@ -749,7 +749,7 @@
       (if (http/not-found? e) false (throw e)))))
 
 (defn- request-changes!
-  "Record the review status separately from the REST write that carries the text."
+  "Record the review status separately from any REST write that carries text."
   [c {:keys [project num]}]
   (let [response (graphql c "mutation($input: MergeRequestRequestChangesInput!) {
                                mergeRequestRequestChanges(input: $input) { errors mergeRequest { id } }
@@ -804,7 +804,7 @@
       (change-request-status-from c parsed :reviewers)
       status)))
 
-(defn- review!
+(defn- review-with-comments!
   "Post the text once, retaining its receipt if setting the status fails."
   [c parsed {:keys [event note-only comments] :as plan}]
   (let [path (mr-path parsed)
@@ -817,6 +817,18 @@
         (catch Exception e
           (assoc receipt :review-error (ex-message e))))
       (assoc receipt :note-only note-only))))
+
+(defn- review!
+  "With no comment to post, the mutation is the only write and has no fallback."
+  [c parsed plan]
+  (if (:state-only plan)
+    (let [{:keys [note-only review-error]} (request-changes! c parsed)]
+      (when note-only
+        (u/fail! u/exit-error "Requesting changes is unavailable on this GitLab instance"))
+      (when review-error
+        (u/fail! u/exit-error review-error))
+      {:event (:event plan)})
+    (review-with-comments! c parsed plan)))
 
 (defn- review-discussion
   "Keep plain notes for the cutoff too. System events neither start nor answer a thread."
