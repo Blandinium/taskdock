@@ -693,6 +693,15 @@ your answers), `waiting-items` (its waits are not met yet), `waiting-locks`, `wo
 `approval` (waiting for your yes). `asking` and `approval` put the item under NEEDS YOU in
 `taskdock status`, and run `:notify-cmd` if you set one.
 
+When ready items have questions, `taskdock status` lists their count and IDs in the
+`NEEDS YOU` heading. Their rows stay in `READY` because `claim` and `next` can still pick
+them for interactive work. In `--json`, `ready-needs-answers` gives the `count` and `ids`
+in claim order. Both summaries also appear with `--section needs-you` or `--section ready`.
+
+Unattended `agent run` refuses items with questions in `Needs from the user`. Recording
+an answer with `taskdock answer` leaves that field intact. Once the questions are resolved,
+clear the field on the open item with `taskdock edit T1 --needs ""` or set it to `None known`.
+
 ### Agent sessions
 
 A session id says who acts: every command that changes something takes `--by`. An agent gets
@@ -1152,7 +1161,7 @@ taskdock unset ID NAME
 
 #### `status`
 
-The overview to read when you come back.
+NEEDS YOU shows claimed items awaiting answers or approval and flags ready items with open questions. These stay in READY for interactive claim and next, but questions block unattended agent run.
 
 ```text
 taskdock status [--section S] [--all-workspaces]
