@@ -41,10 +41,13 @@
 (defn- many [desc] {:coerce [:string] :desc desc})
 
 ;; Flag sets shared by several commands.
-(def filter-spec
+(def exclusion-spec
   {:skip (many "leave out these ids or ranges (T52,T53 or T73-T80); repeatable")
    :skip-version (many "leave out items whose release lines are all these, comma list; repeatable")
    :where (many "keep items whose extra field NAME has VALUE (NAME=VALUE); repeatable")})
+
+(def filter-spec
+  (assoc exclusion-spec :items (many "keep only these ids or ranges (T1,T3-T5), comma list; repeatable")))
 
 (def wait-spec
   {:wait (b "if a resource is held, block until you have it")
@@ -262,7 +265,7 @@
                     :field (many "extra field NAME=VALUE; repeatable")
                     :prompt-file (s "file with the prompt, or - for stdin")
                     :include (many "append blocks/<name>.md to the prompt, comma list; repeatable")})}
-     {:cmd ["claim"] :max-args 1 :group "Items: lifecycle" :usage "claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
+     {:cmd ["claim"] :max-args 1 :group "Items: lifecycle" :usage "claim [ID | --items IDS] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]"
       :desc "claim the first ready item by priority then ID. Naming an open ID without --start allows an early claim with a warning. Prints its path" :run cmd/claim :id-arg true
       :spec (merge filter-spec wait-spec
                    {:start (b "also lock its resources (start) in the same call")
@@ -340,10 +343,10 @@
       :run (fn [ctx] (cmd/status (assoc ctx :blocked-hook views/blocked-mrs)))
       :spec {:section (s "only one section: needs-you, in-progress, ready, waiting, blocked, locks")
              :all-workspaces (b "every registered workspace")}}
-     {:cmd ["list"] :group "Views" :usage "list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
+     {:cmd ["list"] :group "Views" :usage "list [--items IDS] [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
       :desc "one line per item" :run cmd/list-items
       :spec (merge filter-spec {:state (many "only these states, comma list; repeatable") :all (b "add done and dropped") :all-workspaces (b "every registered workspace")})}
-     {:cmd ["next"] :group "Views" :usage "next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
+     {:cmd ["next"] :group "Views" :usage "next [--items IDS] [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]"
       :desc "the next N ready items in claim order, without claiming" :run cmd/next-items
       :spec (merge filter-spec {:n {:coerce :long :desc "how many (default 1)"} :all-workspaces (b "every registered workspace")})}
      {:cmd ["refs"] :max-args 1 :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
@@ -471,7 +474,7 @@
       :desc "request a pause before the next item" :run batch/stop :spec {}}
      {:cmd ["agent" "spawn"] :max-args 1 :group "Workspace and agents" :usage "agent spawn -n N AGENT [--skip IDS] [--skip-version V] [--where N=V]"
       :desc "start N agent sessions (tmux windows or Windows Terminal tabs)" :run agent-spawn
-      :spec (merge filter-spec {:n {:coerce :long :desc "how many"}})}])))
+      :spec (merge exclusion-spec {:n {:coerce :long :desc "how many"}})}])))
 
 ;; `taskdock --version`. Not in `commands`, because it is a flag, but it runs like one, so -h,
 ;; --json and stray arguments work as they do for every command. :no-user-config: it must answer

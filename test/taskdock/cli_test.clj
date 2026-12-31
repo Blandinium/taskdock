@@ -547,6 +547,45 @@
         (is (not (str/includes? (:out (run "show" id)) "Not before")))
         (is (zero? (:exit (run "next"))))))))
 
+(deftest pick-from-items
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          run #(apply run-cli "--root" root "--by" "alice-1" %&)
+          data #(json/parse-string (:out (apply run "--json" %&)) true)]
+      (add! root "outside" "--field" "priority=high")
+      (add! root "normal")
+      (add! root "first" "--field" "priority=high")
+      (add! root "second (9.1)" "--field" "priority=high")
+      (add! root "third" "--field" "priority=high")
+      (is (= ["T3" "T4" "T5" "T2"]
+             (mapv :id (data "next" "-n" 10 "--items" "T5,T4" "--items" "T2-T4"))))
+      (is (= ["T5"] (mapv :id (data "list" "--items" "T2-T5" "--skip" "T3"
+                                    "--where" "priority=high" "--skip-version" "9.1"))))
+      (is (= 1 (:exit (run "claim" "T1" "--items" "T2"))))
+      (is (= 1 (:exit (run "claim" "--items" "T5-T2"))))
+      (is (= "T3" (:id (data "claim" "--items" "T4,T2-T3")))))))
+
+(deftest unavailable-items
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          run #(apply run-cli "--root" root "--by" "alice-1" %&)]
+      (add! root "outside")
+      (add! root "waiting" "--waits-on" "T1")
+      (add! root "taken")
+      (add! root "finished")
+      (add! root "blocked")
+      (run "claim" "T3")
+      (run "done" "T4" "--result" "finished")
+      (run "block" "T5" "--reason" "pending")
+      (doseq [verb ["claim" "next"]]
+        (let [r (run verb "--items" "T2-T6")]
+          (is (= 2 (:exit r)))
+          (doseq [reason ["T2: waits on T1" "T3: in progress by alice-1" "T4: done"
+                          "T5: blocked" "T6: unknown"]]
+            (is (str/includes? (:err r) reason) (:err r)))))
+      (is (= 2 (:exit (run "claim" "--items" "T99"))))
+      (is (str/includes? (:out (run "list" "--all" "--items" "T4,T99")) "T4")))))
+
 (deftest stored-priority
   (tu/with-isolated-config
     (let [root (tu/make-ws)
