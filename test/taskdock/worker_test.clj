@@ -871,7 +871,9 @@
 (deftest scoped-scratch-writes
   (tu/with-isolated-config
     (let [process p/process
-          parent (fs/path (tu/temp-dir) "state with spaces")]
+          base (tu/temp-dir)
+          target (fs/create-dirs (fs/path base "state with spaces"))
+          parent (if (u/windows?) target (fs/create-sym-link (fs/path base "alias") target))]
       (doseq [[agent output] {"codex" ""
                               "claude" (lines claude-init (result-event "READY"))
                               "antigravity" (lines (antigravity-response 1 "READY") (antigravity-success))
@@ -886,7 +888,7 @@
                                   config (get-in opts [:env "OPENCODE_CONFIG_CONTENT"])
                                   dir (if (= agent "opencode")
                                         (let [rules (get-in (json/parse-string config) ["permission" "external_directory"])]
-                                          (is (= {(str (fs/unixify scratch) "/*") "allow"} rules))
+                                          (is (= {(str (fs/unixify (fs/real-path scratch)) "/*") "allow"} rules))
                                           (str/replace (ffirst rules) #"\/\*$" ""))
                                         (do (is (= [scratch] (values "--add-dir")))
                                             (first (values "--add-dir"))))]
@@ -904,6 +906,12 @@
 
 (deftest opencode-scratch-preflight
   (tu/with-isolated-config
+    (when-not (u/windows?)
+      (let [base (tu/temp-dir)
+            target (fs/create-dirs (fs/path base "state*"))]
+        (binding [config/*state-dir* (fs/create-sym-link (fs/path base "alias") target)]
+          (is (thrown-with-msg? Exception #"without"
+                                (worker/validate-scratch! "opencode" [{:mode :own-branch}]))))))
     (binding [config/*state-dir* (fs/path (tu/temp-dir) "state{one,two}")]
       (is (thrown-with-msg? Exception #"OpenCode scratch access"
                             (worker/validate-scratch! "opencode" [{:mode :own-branch}])))

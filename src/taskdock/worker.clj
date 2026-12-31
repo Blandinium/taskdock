@@ -20,15 +20,21 @@
    "claude" ["low" "medium" "high" "xhigh" "max"]
    "antigravity" ["low" "medium" "high" "xhigh" "max"]})
 
+(defn- opencode-path [dir]
+  (when (System/getenv "OPENCODE_CONFIG_CONTENT")
+    (u/fail! u/exit-error "OpenCode scratch access needs OPENCODE_CONFIG_CONTENT unset. Move your settings to an OpenCode config file."))
+  ;; OpenCode matches resolved paths. A symlink target can introduce wildcards.
+  (let [path (fs/unixify (fs/canonicalize dir))]
+    (when (re-find #"[?*{}]" path)
+      (u/fail! u/exit-error "OpenCode scratch access requires a state path without ?, *, { or }"))
+    path))
+
 (defn validate-scratch!
   "Check external directory support before a repository batch starts or resumes."
   [agent items]
   ;; OpenCode takes a pattern, so a wildcard in the state path could grant siblings.
   (when (and (= agent "opencode") (some #(not= :no-repo (:mode %)) items))
-    (when (System/getenv "OPENCODE_CONFIG_CONTENT")
-      (u/fail! u/exit-error "OpenCode scratch access needs OPENCODE_CONFIG_CONTENT unset. Move your settings to an OpenCode config file."))
-    (when (re-find #"[?*{}]" (str (fs/absolutize (config/state-dir))))
-      (u/fail! u/exit-error "OpenCode scratch access requires a state path without ?, *, { or }"))))
+    (opencode-path (config/state-dir))))
 
 (defn validate!
   "Check both new plans and saved settings before the runner claims an item."
@@ -186,7 +192,7 @@
               (assoc "OPENCODE_CONFIG_CONTENT"
                      (json/generate-string
                       {:permission {:external_directory
-                                    {(str (fs/unixify (:scratch batch)) "/*") "allow"}}})))
+                                    {(str (opencode-path (:scratch batch)) "/*") "allow"}}})))
         proc (apply p/process (assoc opts :env env) args)]
     (try
       (record-start! proc batch)

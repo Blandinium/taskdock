@@ -685,7 +685,6 @@
                                 skipping? (contains? (:skip-item resume-opts) item-id)]
                             (and (not skipping?) (or (not finished?) retrying?))))
         active-items (filter active-for-run? (:items loaded))]
-    (worker/validate-scratch! (:agent settings) (map val active-items))
     (doseq [[_ it] active-items]
       (bplan/check-item-grants! ws it (:no-mr loaded)))
     (when (some #(contains? (:grants (val %)) :open-mr) active-items)
@@ -802,6 +801,10 @@
 
               :else
               (let [res (try
+                          ;; Reconciliation and publication can finish without a CLI.
+                          ;; A retry reset clears the verified result before this pass.
+                          (when-not (policy/ready-verified? it)
+                            (worker/validate-scratch! (get-in ctx [:worker-settings :agent]) [it]))
                           (try-acquire-and-claim! ctx run-atom save-lock item-id waiters-atom since-counter)
                           (catch Throwable e
                             {:status :failed

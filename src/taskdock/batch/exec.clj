@@ -109,16 +109,24 @@
              (when (seq ext-g)
                (str "Authorized external gates: " ext-str ". ")))))))
 
+(defn- workspace-instructions [workspace agent]
+  ;; Copilot's path checks can exclude the workspace even with read tools enabled.
+  (if (= agent "copilot")
+    (apply str (for [file ["AGENTS.md" "RULES.md"]
+                     :let [path (fs/path workspace file)]
+                     :when (fs/exists? path)]
+                 (str "\nWorkspace instructions from " path ":\n" (slurp (str path)) "\n")))
+    (str "Read " (fs/path workspace "AGENTS.md") " and RULES.md if present. ")))
+
 (defn- prompt
   "Build the full prompt sent to the worker CLI on stdin for one item attempt."
-  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by]}
+  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by agent]}
    cursor-head it current-head found retry-ctx]
   (let [id (:id it)
         work-dir (bgit/item-work-dir item-facts)]
-    (str "Handle only " id " as " by ". Read " (fs/path workspace "AGENTS.md")
-         " and RULES.md if present"
-         (when (not= :no-repo mode) ", plus the repository instructions")
-         ".\n"
+    (str "Handle only " id " as " by ". " (workspace-instructions workspace agent)
+         (when (not= :no-repo mode) "Read the repository instructions.")
+         "\n"
          "Use your private scratch directory " (bstore/scratch-dir run-id id)
          " for build logs, message drafts and temporary scripts. Keep them out of Git.\n"
          (if (= :no-repo mode)
@@ -454,7 +462,7 @@
                             :on-start record-start!
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
-        p (prompt updated updated-item (:execution updated-item) prompt-cursor-head it before found retry-ctx)
+        p (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx)
         result (worker-result worker-ctx target p base-sha before found record-exit!)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (check-owner! ws updated-item)
@@ -1167,7 +1175,7 @@
         by (:by execution)
         sha (get-in execution [:ready :sha])]
     (release-item-session! ctx by)
-    (when (or (= :no-repo mode) (= :done final-stage))
+    (when (or (= :no-repo mode) (#{:done :skipped} final-stage))
       (bstore/cleanup-scratch-dir! (:id run) id))
     (bgit/cleanup-worktree! run item-facts)
     (advance-cursor-and-finish! run-atom save-lock id

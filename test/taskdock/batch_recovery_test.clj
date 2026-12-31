@@ -664,6 +664,7 @@
             (let [run (latest root)
                   id (:id run)
                   by (item-by run "T1")]
+              (is (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1")))
               (is (zero? (:exit (apply run-cli (concat ext-cmd ["--root" root])))))
               (set-done-at! root :commit)
               (with-redefs [worker/run worker-fn]
@@ -671,6 +672,7 @@
                   (is (zero? (:exit r)) (pr-str [ext-cmd r]))))
               (let [ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))]
                 (is (= expected-stage (get-in ckpt [:items "T1" :completion :stage])) ext-cmd)
+                (is (not (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1"))))
                 (is (= :ended (:state (session/read-session by))) ext-cmd)
                 (is (= ["T1" "T2"] @calls) ext-cmd)
                 (is (= "done" (:status (latest root))) ext-cmd)))))))
@@ -876,7 +878,11 @@
               _ (add! root "no repo state 1" "--checkout" "none" "--resources" "staging-2")
               orig-done cmd/done
               fail-once (atom #{"T1" "T2"})]
-          (with-redefs [worker/run (fn [{:keys [repo no-repo? item]} _]
+          (spit (str (fs/path root "AGENTS.md")) "Workspace agent guidance")
+          (spit (str (fs/path root "RULES.md")) "Workspace rule text")
+          (with-redefs [worker/run (fn [{:keys [repo no-repo? item]} prompt]
+                                     (is (str/includes? prompt "Workspace agent guidance"))
+                                     (is (str/includes? prompt "Workspace rule text"))
                                      (if no-repo?
                                        "READY [tests=passed] no-repo ok"
                                        (do
@@ -890,12 +896,13 @@
                                        (do (swap! fail-once disj id)
                                            (u/fail! u/exit-conflict "simulated transient write-lock busy"))
                                        (apply orig-done ctx more))))]
-            (let [r1 (command root "run" "codex" "--branch-per-item" "--base" "main"
+            (let [r1 (command root "run" "copilot" "--branch-per-item" "--base" "main"
                               "--items" "T1,T2" "--grant" "T1=commit" "--grant" "T2=none")
                   run1 (newest root)]
               (is (= 1 (:exit r1)) r1)
               ;; Resume finishes State 1 without "lost resource lock" and without re-running workers.
-              (with-redefs [worker/run (fn [& _] (is false "must not re-run worker during :completing State 1"))]
+              (with-redefs [worker/validate-scratch! (fn [& _] (is false "no scratch validation during completion"))
+                            worker/run (fn [& _] (is false "must not re-run worker during :completing State 1"))]
                 (let [r2 (command root "resume" (:id run1))]
                   (is (zero? (:exit r2)) r2)
                   (is (= "done" (:status (newest root))))
