@@ -10,6 +10,13 @@
             [taskdock.util :as u]
             [taskdock.worker :as worker]))
 
+(defn check-git-guidance
+  "Check the metadata instructions shared by all repository worker attempts."
+  [prompt]
+  (is (str/includes? prompt "Do not read the .git file or directory directly"))
+  (is (str/includes? prompt "git status"))
+  (is (str/includes? prompt "git rev-parse")))
+
 (defn git [& args]
   (str/trim (:out (apply p/shell {:dir config/*cwd* :out :string} "git" args))))
 

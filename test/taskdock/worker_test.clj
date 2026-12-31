@@ -24,14 +24,20 @@
 (defn- copilot-output [& events]
   (str "(slurp *in*) (println " (pr-str (apply lines events)) ")"))
 
+(defn- prompt-dir [prompt]
+  (when-let [[_ path] (re-find #"private scratch directory (.*) for build logs" prompt)]
+    ["--add-dir" path]))
+
 (defn- fake-copilot [script]
   (let [process p/process]
     (fn [opts & args]
       (if (= "git" (first args))
         (apply process opts args)
         (do
-          (is (= ["copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
-                  "--deny-tool=shell(git push)" "--trust-folder"] args))
+          (is (= (concat ["copilot" "-s" "--output-format" "json" "--no-ask-user"
+                          "--allow-tool=read" "--allow-tool=write" "--allow-tool=shell"
+                          "--deny-tool=shell(git push)" "--trust-folder"]
+                         (prompt-dir (:in opts))) args))
           (is (= [config/*cwd* :discard] [(:dir opts) (:err opts)]))
           (process opts "bb" "-e"
                    (str "(binding [*out* *err*] (println \"private error\")) " (script (:in opts)))))))))
@@ -58,7 +64,7 @@
          (apply process opts args)
          (do
            (is (= (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
-                           "--mode" "auto" "--disable-slash-commands"] flags)
+                           "--mode" "auto" "--disable-slash-commands"] flags (prompt-dir (get-in (json/parse-string (:in opts) true) [:message :content])))
                   args))
            (is (= [config/*cwd* nil] [(:dir opts) (:err opts)]))
            (let [payload (json/parse-string (:in opts) true)]
@@ -861,3 +867,52 @@
             (is (= "myreg" (get @captured "TASKDOCK_WORKSPACE")))
             (is (not (contains? @captured "TASKDOCK_ROOT")))
             (is (not (contains? @captured "TASKDOCK_BY")))))))))
+
+(deftest scoped-scratch-writes
+  (tu/with-isolated-config
+    (let [process p/process
+          base (tu/temp-dir)
+          target (fs/create-dirs (fs/path base "state with spaces"))
+          parent (if (u/windows?) target (fs/create-sym-link (fs/path base "alias") target))]
+      (doseq [[agent output] {"codex" ""
+                              "claude" (lines claude-init (result-event "READY"))
+                              "antigravity" (lines (antigravity-response 1 "READY") (antigravity-success))
+                              "copilot" (lines (copilot-message "READY") copilot-success)
+                              "opencode" (step "message" "READY" "stop")}]
+        (testing agent
+          (let [scratch (str (fs/create-dirs (fs/path parent agent)))
+                draft (str (fs/path scratch "ticket-note.md"))]
+            (with-redefs [p/process
+                          (fn [opts & args]
+                            (let [values (fn [flag] (for [[k v] (partition 2 1 args) :when (= k flag)] v))
+                                  config (get-in opts [:env "OPENCODE_CONFIG_CONTENT"])
+                                  dir (if (= agent "opencode")
+                                        (let [rules (get-in (json/parse-string config) ["permission" "external_directory"])]
+                                          (is (= {(str (fs/unixify (fs/real-path scratch)) "/*") "allow"} rules))
+                                          (str/replace (ffirst rules) #"\/\*$" ""))
+                                        (do (is (= [scratch] (values "--add-dir")))
+                                            (first (values "--add-dir"))))]
+                              (is (not-any? #{"--allow-all" "--allow-all-paths" "--dangerously-skip-permissions"
+                                              "--dangerously-bypass-approvals-and-sandbox" "--auto"} args))
+                              (process opts "bb" "-e"
+                                       (pr-str '(let [[dir out result] *command-line-args*]
+                                                  (slurp *in*)
+                                                  (spit (str (babashka.fs/path dir "ticket-note.md")) "draft")
+                                                  (when result (spit result "READY"))
+                                                  (println out)))
+                                       dir output (or (first (values "-o")) (str (fs/path scratch "answer"))))))]
+              (is (= "READY" (worker/run {:agent agent :repo config/*cwd* :scratch scratch} draft)))
+              (is (= "draft" (slurp draft))))))))))
+
+(deftest opencode-scratch-preflight
+  (tu/with-isolated-config
+    (when-not (u/windows?)
+      (let [base (tu/temp-dir)
+            target (fs/create-dirs (fs/path base "state*"))]
+        (binding [config/*state-dir* (fs/create-sym-link (fs/path base "alias") target)]
+          (is (thrown-with-msg? Exception #"without"
+                                (worker/validate-scratch! "opencode" [{:mode :own-branch}]))))))
+    (binding [config/*state-dir* (fs/path (tu/temp-dir) "state{one,two}")]
+      (is (thrown-with-msg? Exception #"OpenCode scratch access"
+                            (worker/validate-scratch! "opencode" [{:mode :own-branch}])))
+      (is (nil? (worker/validate-scratch! "opencode" [{:mode :no-repo}]))))))

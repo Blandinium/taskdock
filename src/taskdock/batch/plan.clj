@@ -986,6 +986,7 @@
         items (reduce-kv (fn [acc id b] (assoc-in acc [id :branch] b)) pre-items own-branches)
         shared-branches (build-shared-branch-cursors! order items branch)
         warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
+    (worker/validate-scratch! agent (vals items))
     (cond-> {:workspace (str (:root ws))
              :agent agent
              :reasoning reasoning

@@ -9,7 +9,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [command latest newest finished-count item-by report set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
+            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.write :as mr-write]
@@ -1216,8 +1216,12 @@
               release (promise)
               worker-dirs (atom {})]
           (binding [config/*cwd* outside]
-            (with-redefs [worker/run (fn [{:keys [item repo branch]} _]
+            (with-redefs [worker/run (fn [{:keys [item repo branch scratch]} prompt]
                                        (swap! worker-dirs assoc item repo)
+                                       (is (= item (str (fs/file-name scratch))))
+                                       (is (str/includes? prompt scratch))
+                                       (check-git-guidance prompt)
+                                       (spit (str (fs/path scratch "ticket-note.md")) item)
                                        ;; Neither worker runs in the main checkout!
                                        (is (not= backend (str (fs/canonicalize repo))))
                                        ;; Verify no backend lock is held!
@@ -1231,6 +1235,7 @@
                                                   (is (true? (deref t1-in 8000 :timeout))
                                                       "T1 must enter concurrently with T2 in the same repo!")
                                                   (is (true? (deref release 8000 :timeout)))))
+                                       (is (= item (slurp (str (fs/path scratch "ticket-note.md")))))
                                        (spit (str (fs/path repo (str item ".txt"))) (str "from " branch "\n"))
                                        (git-in repo "add" (str item ".txt"))
                                        (git-in repo "commit" "-qm" (str "Implement " item))
@@ -1337,11 +1342,14 @@
               ws (config/load-workspace root {} nil)
               _ (add! root "dirty worktree fail" "--checkout" "backend" "--resources" "staging-1")
               _ (add! root "same repo sibling" "--checkout" "backend" "--resources" "staging-1")
+              run-worker worker/run
+              process p/process
               ran (atom [])]
           (binding [config/*cwd* outside]
             ;; T1 leaves uncommitted wip.txt and fails; T1 releases staging-1 so T2 runs immediately in its own worktree!
-            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+            (with-redefs [worker/run (fn [{:keys [item repo scratch]} _]
                                        (swap! ran conj item)
+                                       (spit (str (fs/path scratch "attempt.log")) item)
                                        (if (= "T1" item)
                                          (do
                                            (spit (str (fs/path repo "wip.txt")) "unfinished work\n")
@@ -1359,6 +1367,8 @@
                     wt2 (get-in run [:items :T2 :worktree])
                     rep-text (:out (command root "report" run-id "-q"))
                     rep-json (report root run-id)]
+                (is (= [:T1] (keys (:scratch rep-json))))
+                (is (str/includes? rep-text (get-in rep-json [:scratch :T1])))
                 (is (= 1 (:exit r)) r)
                 (is (= "failed" (:status run)))
                 (is (= ["T1" "T2"] @ran) "sibling T2 continued immediately after dirty T1 released staging-1")
@@ -1383,17 +1393,28 @@
                   (is (str/includes? (:err plain) wt1))
                   (is (str/includes? (:err plain) "--recover-worktree T1")))
                 ;; Resume with --recover-worktree T1 finishes in preserved worktree and removes it cleanly!
-                (with-redefs [worker/run (fn [{:keys [item repo]} prompt]
-                                           (is (= "T1" item))
-                                           (is (= wt1 (str (fs/canonicalize repo))))
-                                           (is (str/includes? prompt "wip.txt"))
-                                           (is (= "unfinished work\n" (slurp (str (fs/path repo "wip.txt")))))
-                                           (git-in repo "add" "wip.txt")
-                                           (git-in repo "commit" "-qm" "recover T1")
-                                           (ready-in repo))]
+                (with-redefs [worker/run run-worker
+                              p/process (fn [{:keys [dir in] :as opts} & args]
+                                          (if-not (= "codex" (first args))
+                                            (apply process opts args)
+                                            (let [scratch (get-in rep-json [:scratch :T1])
+                                                  flags (partition 2 1 args)
+                                                  out (some (fn [[k v]] (when (= "-o" k) v)) flags)]
+                                              (is (= [scratch] (for [[k v] flags :when (= "--add-dir" k)] v)))
+                                              (is (str/includes? in scratch))
+                                              (is (empty? (fs/list-dir scratch)))
+                                              (is (= wt1 (str (fs/canonicalize dir))))
+                                              (is (str/includes? in "wip.txt"))
+                                              (is (= "unfinished work\n" (slurp (str (fs/path dir "wip.txt")))))
+                                              (git-in dir "add" "wip.txt")
+                                              (git-in dir "commit" "-qm" "recover T1")
+                                              (process opts "bb" "-e"
+                                                       "(slurp *in*) (spit (first *command-line-args*) (second *command-line-args*))"
+                                                       out (ready-in dir)))))]
                   (let [res (command root "resume" run-id "--recover-worktree" "T1")
                         final-run (newest root)]
                     (is (zero? (:exit res)) res)
+                    (is (not (fs/exists? (get-in rep-json [:scratch :T1]))))
                     (is (= "done" (:status final-run)))
                     (is (= :done (:state (files/get-item! ws "T1"))))
                     (is (not (fs/exists? wt1)) "clean worktree removed after recovery completion")

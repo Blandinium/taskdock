@@ -109,16 +109,26 @@
              (when (seq ext-g)
                (str "Authorized external gates: " ext-str ". ")))))))
 
+(defn- workspace-instructions [workspace agent]
+  ;; Copilot's path checks can exclude the workspace even with read tools enabled.
+  (if (= agent "copilot")
+    (apply str (for [file ["AGENTS.md" "RULES.md"]
+                     :let [path (fs/path workspace file)]
+                     :when (fs/exists? path)]
+                 (str "\nWorkspace instructions from " path ":\n" (slurp (str path)) "\n")))
+    (str "Read " (fs/path workspace "AGENTS.md") " and RULES.md if present. ")))
+
 (defn- prompt
   "Build the full prompt sent to the worker CLI on stdin for one item attempt."
-  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by]}
+  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by agent]}
    cursor-head it current-head found retry-ctx]
   (let [id (:id it)
         work-dir (bgit/item-work-dir item-facts)]
-    (str "Handle only " id " as " by ". Read " (fs/path workspace "AGENTS.md")
-         " and RULES.md if present"
-         (when (not= :no-repo mode) ", plus the repository instructions")
-         ".\n"
+    (str "Handle only " id " as " by ". " (workspace-instructions workspace agent)
+         (when (not= :no-repo mode) "Read the repository instructions.")
+         "\n"
+         "Use your private scratch directory " (bstore/scratch-dir run-id id)
+         " for build logs, message drafts and temporary scripts. Keep them out of Git.\n"
          (if (= :no-repo mode)
            (str "The user chose unattended repo-free execution in an isolated scratch directory (not a Git checkout). No questions. "
                 (worker-grants-prompt item-facts)
@@ -129,6 +139,8 @@
                 "If blocked reply BLOCKED <reason>. Choose one exact reason: "
                 (str/join ", " blockers) ". Never include credentials.\n")
            (str "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
+                "Do not read the .git file or directory directly. Use git status for changes and "
+                "git rev-parse for repository metadata (e.g. git rev-parse HEAD). "
                 (worker-grants-prompt item-facts)
                 "Do not include taskdock item IDs in commit messages or MR text. "
                 (when (contains? grants :open-mr)
@@ -409,11 +421,14 @@
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
            update-before-launch]}]
-  (let [log-offset (writes/audit-offset ws)
+  (let [settings (:worker-settings ctx)
+        scratch (if no-repo? work-dir (bstore/reset-scratch-dir! (:id @run-atom) id))
+        log-offset (writes/audit-offset ws)
         updated (bstore/swap-save!
                  run-atom save-lock
                  (fn [r]
                    (let [r' (-> r
+                                (bstore/update-item-attempt id settings)
                                 (assoc-in [:items id :execution :stage] :worker-started)
                                 (assoc-in [:items id :execution :worker-exited?] false)
                                 (assoc-in [:items id :execution :worker-proc] nil)
@@ -434,8 +449,9 @@
                                                (assoc-in [:items id :execution :worker-proc] nil)
                                                (assoc-in [:items id :execution :worker-exited?] true))))
         worker-ctx (cond-> {:id (:id updated)
-                            :agent (:agent updated)
-                            :reasoning (:reasoning updated)
+                            :scratch scratch
+                            :agent (:agent settings)
+                            :reasoning (:reasoning settings)
                             :workspace (:workspace updated)
                             :workspace-name (registered-workspace-name ctx ws)
                             :grants (:grants updated-item)
@@ -446,7 +462,7 @@
                             :on-start record-start!
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
-        p (prompt updated updated-item (:execution updated-item) prompt-cursor-head it before found retry-ctx)
+        p (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx)
         result (worker-result worker-ctx target p base-sha before found record-exit!)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (check-owner! ws updated-item)
@@ -554,8 +570,6 @@
         (if (nil? (:base-sha execution))
           (prepare-own-branch-fresh! run-atom save-lock id run item-facts wt-path push?)
           (prepare-own-branch-retry! run-atom save-lock id run item-facts wt-path push? recover?))]
-    (when (policy/post-mr-ticket-note? grants)
-      (bstore/reset-scratch-dir! (:id run) id))
     (run-worker-attempt!
      ctx run-atom save-lock id it
      {:work-dir work-dir
@@ -1151,7 +1165,7 @@
 
 (defn finish-completion-cleanup!
   "Idempotent post-transition cleanup: release remaining locks and end the item's session,
-  remove any :no-repo scratch dir or clean private worktree, advance the shared-branch
+  clean up scratch directories and private worktrees, advance the shared-branch
   cursor (for both :done and :blocked), and record final completion."
   [ctx run-atom save-lock id final-stage]
   (let [run @run-atom
@@ -1161,9 +1175,8 @@
         by (:by execution)
         sha (get-in execution [:ready :sha])]
     (release-item-session! ctx by)
-    (if (= :no-repo mode)
-      (bstore/cleanup-scratch-dir! (:id run) id)
-      (bstore/cleanup-ticket-note-draft! (:id run) id))
+    (when (or (= :no-repo mode) (#{:done :skipped} final-stage))
+      (bstore/cleanup-scratch-dir! (:id run) id))
     (bgit/cleanup-worktree! run item-facts)
     (advance-cursor-and-finish! run-atom save-lock id
                                 {:stage final-stage
