@@ -2079,6 +2079,19 @@ Lines for that agent's global instructions.
 taskdock agent docs AGENT
 ```
 
+#### `agent quota`
+
+Show remaining quota and resets for codex, claude, antigravity, copilot or opencode (default all). Use -q for local snapshots only.
+
+```text
+taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--claude-status` | Claude Code status line JSON file with rate_limits |
+| `--copilot-quota` | GitHub Copilot SDK account.getQuota JSON file |
+
 #### `agent run draft`
 
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
@@ -3124,6 +3137,47 @@ foreground wait with `--timeout`.
 Windows Terminal tabs), each told to read the workspace `AGENTS.md` and pick up the next item.
 It runs the agent's `:cmd` from the config as it is, and never adds flags that skip the agent's
 permission prompts.
+
+### Check agent quota
+
+```text
+taskdock agent quota
+taskdock agent quota codex --json
+taskdock agent quota -q --claude-status claude.json --copilot-quota copilot.json
+```
+
+Each line shows the agent, provider, shared allowance, status, remaining percentage,
+source and observation age, followed by each window and its UTC reset time. The
+percentage is the **lowest remaining percentage** among that allowance's windows.
+Use it as a rough guide. A task's cost varies, other sessions can spend the same
+allowance and a reset time alone never proves that quota has returned. Separate
+allowances have separate lines. The command works outside a workspace and has no
+effect on batch scheduling.
+
+| Agent | Where the report comes from |
+|---|---|
+| Codex | The [Codex app server](https://developers.openai.com/codex/app-server/) reads ChatGPT limits with `account/rateLimits/read`. Each metered bucket has its own windows. API key billing is outside this report. |
+| Antigravity | [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) reports Google quota by model group. Models in one group share the limits, including third-party models billed through Google. |
+| Claude Code | Supply `--claude-status FILE` with the [status line](https://code.claude.com/docs/en/statusline) JSON. Only the top-level `rate_limits` object is needed. It can contain five-hour, seven-day and gateway spend limits after a response. |
+| GitHub Copilot | Supply `--copilot-quota FILE` with a saved [SDK account.getQuota result](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing). Only a finite `quotaSnapshots.premium_interactions` entitlement gives a percentage here. |
+| OpenCode | The [provider depends on the selected model](https://opencode.ai/docs/models/). Session usage gives no reliable account allowance, so the report says `unknown`. |
+
+Taskdock starts no model turns, reads no credential files or session histories and
+saves no provider output. Live reads use the installed CLIs' own authentication.
+For local snapshots, keep just the quota fields in a JSON object in a private file
+outside the repo. For example, a Claude snapshot can contain
+`{"rate_limits":{"five_hour":{"used_percentage":35,"resets_at":1893456000}}}`.
+Keep the original file modification time. Taskdock uses that time as the observation
+time, or the time of the response for live reads.
+
+`--json` returns an array with the same rows, including `observed-at`, `age-seconds`,
+`remaining-percent` and `windows`. A `fresh` row has a current estimate. Zero remaining
+or an explicit provider limit gives `exhausted`. Observations older than five minutes
+or past a reported reset are `stale`. Window values on those rows are historical.
+Failed reads are `unavailable`. Missing or inconclusive evidence gives `unknown`.
+Check each row's status and reason. A missing value appears as `-` or JSON `null`.
+`-q` skips all live probes and exits 2 if there is no local observation. Otherwise
+a completed report exits 0 even if some providers have no data.
 
 ### Run a batch
 

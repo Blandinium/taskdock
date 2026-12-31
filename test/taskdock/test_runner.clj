@@ -10,6 +10,7 @@
     taskdock.lock-test
     taskdock.cli-test
     taskdock.version-test
+    taskdock.quota-test
     taskdock.worker-test
     taskdock.batch-test
     taskdock.batch-report-test
