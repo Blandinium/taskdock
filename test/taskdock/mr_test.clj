@@ -85,6 +85,7 @@
               (is (= 1 (:exit (apply cli args)))))
             (is (= n (count @(:requests srv)))))
           (reset! head "new")
+          (is (= {:exit 0 :out "No checks reported yet for the head." :err ""} (cli)))
           (is (= {:exit 0 :out "[]" :err ""} (cli "--json"))))))))
 
 (deftest github-checks
@@ -728,7 +729,7 @@
       "" [200 {:references {:full "group/project!12"} :state "opened" :draft true
                :title "Update export" :description "Export details" :web_url "https://example.com/mr/12"
                :source_branch "export" :target_branch "main" :author {:username "alice"}
-               :sha merge-head :head_pipeline {:status "running" :sha "older"} :detailed_merge_status "conflict"
+               :sha merge-head :head_pipeline {:status "running" :sha merge-head} :detailed_merge_status "conflict"
                :assignee {:username "alice"}
                :reviewers [{:id 2 :username "bob"} {:id 3 :username "carol"}
                            {:id 4 :username "dana"} {:id 5 :username "erin"}]}]
@@ -1243,6 +1244,19 @@
               (is (zero? (:exit (apply!))))
               (is (= 1 (count (filter remote-write? @(:requests srv))))))))))))
 
+(deftest gitlab-show-head-checks
+  (tu/with-isolated-config
+    (let [state (atom {:checks "success" :pipeline-sha "previous-head"})]
+      (tu/with-fake-server [srv (partial merge-server :gitlab state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :token-env "PATH" :base-url (:url srv)}}})
+              show #(apply run-cli "--root" root "mr" "show" "group/project!12" %&)]
+          (is (str/includes? (:out (show)) "Checks: none yet\n"))
+          (is (str/includes? (:out (show "--brief")) "  main  none yet  "))
+          (swap! state assoc :pipeline-sha "merge-result" :pipeline-ref "refs/merge-requests/12/merge"
+                 :pipeline-parents ["target-head" merge-head])
+          (is (str/includes? (:out (show)) "Checks: success\n"))
+          (is (str/includes? (:out (show "--brief")) "  main  success  ")))))))
+
 (deftest mr-merge-checks-and-writes
   (doseq [[adapter ref host-url] [[:gitlab "group/project!12" ""]
                                   [:github "owner/repo/pull/12" "/api/v3"]]]
@@ -1280,7 +1294,8 @@
                   (is (str/includes? (:err result) "UNKNOWN. Retry shortly.")))))
             (when (= :gitlab adapter)
               (reset! state (assoc ready :pipeline-sha "previous-head"))
-              (is (str/includes? (:err (apply!)) "pipeline does not match"))
+              (doseq [result [(cli "draft" "merge" ref) (apply!)]]
+                (is (str/includes? (:err result) "pipeline does not match")))
               (reset! state (assoc ready :pipeline-sha "merge-result"
                                    :pipeline-ref "refs/merge-requests/12/merge"
                                    :pipeline-parents ["target-head" merge-head]))

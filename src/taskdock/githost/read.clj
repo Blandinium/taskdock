@@ -281,10 +281,13 @@
     (when (and tail (or (nil? log) (not (and n (pos? n)))))
       (u/fail! u/exit-error "--tail needs --log and a positive line count"))
     (let [[ref adapter] (target! ctx)
-          rows (lookup! adapter :mr-checks ref)
-          rows (if failed (filterv #(host/failed-check-states (:state %)) rows) rows)]
+          all (lookup! adapter :mr-checks ref)
+          rows (if failed (filterv #(host/failed-check-states (:state %)) all) all)]
       (if (nil? log)
-        {:data rows :text (str/join "\n" (map check-line rows))}
+        {:data rows
+         :text (if (empty? all)
+                 "No checks reported yet for the head."
+                 (str/join "\n" (map check-line rows)))}
         (let [check (selected-check rows log)
               text ((:check-log adapter) check)
               lines (when-not (str/blank? text)

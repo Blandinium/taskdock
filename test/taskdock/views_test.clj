@@ -319,8 +319,9 @@
                  (let [[_ number endpoint] (re-matches #"/api/v4/projects/42/merge_requests/(\d+)(?:/(\w+))?" uri)
                        n (some-> number parse-long)]
                    (case endpoint
-                     nil [200 {:has_conflicts (= n 7)
-                               :head_pipeline {:status (if (= n 8) "failed" "running")}}]
+                     nil [200 {:has_conflicts (= n 7) :sha "head"
+                               :head_pipeline {:sha (if (= n 1) "older" "head")
+                                               :status (if (#{1 8} n) "failed" "running")}}]
                      "reviewers" (if (= n 6)
                                    [403 {}]
                                    [200 [{:user {:id 46} :state (if (= n 5) "requested_changes" "unreviewed")}
@@ -339,6 +340,7 @@
           (is (re-find #"changes requested\s+bob \(requested-changes\), carol \(approved\)" out))
           (is (re-find #"WAITS ON THE REVIEWERS \(2\)\n  grp/server!1.*awaiting review.*\n  grp/server!6.*bob \(approved\), carol \(unknown\)" out))
           (is (= [item] (:items (second rows))))
+          (is (re-find #"grp/server!1\s+opened.*no checks yet" out))
           (is (= [[false {}] [true {:open-threads 2}] [true {:general-comments 1}]
                   [true {:general-comments 1}] [true {:changes-requested true}] [false {}]
                   [true {:conflicts true}] [true {:failed-checks true}]]
