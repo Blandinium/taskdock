@@ -133,11 +133,12 @@
 (defn- check-closed-shared-branch!
   "Verify HEAD ancestry and remote consistency on a shared branch whose item was closed
   outside this run. Returns [sha remote-sha]."
-  [repo branch workspace cursor id live-item]
+  [{:keys [repo branch] :as item-facts} workspace cursor id live-item]
   (let [target {:repo repo :branch branch :workspace workspace :push? (:push? cursor)}
         sha (bgit/head target)
         current (bgit/remote target)]
     (policy/check! (bgit/descends? repo (:head cursor) sha) "local HEAD changed since checkpoint")
+    (bgit/check-shared-amends! item-facts (:head cursor) sha)
     (when (:push? cursor)
       (policy/check! (or (= sha current) (and (= sha (:head cursor)) (= (:upstream cursor) current)))
                      (str id " is " (name (:state live-item))
@@ -188,7 +189,7 @@
         [new-head new-upstream]
         (when need-git-check?
           (if closed?
-            (check-closed-shared-branch! repo branch (:workspace run) cursor id live-item)
+            (check-closed-shared-branch! item-facts (:workspace run) cursor id live-item)
             (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
                   sha (bgit/head target)
                   current (bgit/remote target)]
@@ -207,11 +208,11 @@
   [ctx run-atom save-lock id live-item]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [mode repo branch]} item-facts
+        {:keys [mode repo]} item-facts
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         [sha current]
         (when (and (= :shared-branch mode) cursor)
-          (check-closed-shared-branch! repo branch (:workspace run) cursor id live-item))]
+          (check-closed-shared-branch! item-facts (:workspace run) cursor id live-item))]
     (finish-skipped-item! ctx run-atom save-lock id item-facts
                           (str id " is already " (name (:state live-item)) ", skipped")
                           false sha current)))
@@ -388,7 +389,8 @@
         (bexec/publish-git! run-atom save-lock id {:allow-unlocked? true})
         (when (= :shared-branch mode)
           (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
-            (policy/check! (= sha (bgit/head target)) "local HEAD changed before completion")))))
+            (policy/check! (= sha (bgit/head target)) "local HEAD changed before completion")
+            (bgit/check-shared-amends! item-facts (:head cursor) sha)))))
     (if-not open-mr?
       (do
         (bexec/release-item-session! ctx by)
@@ -476,7 +478,8 @@
       (case mode
         :shared-branch
         (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
-          (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing"))
+          (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing")
+          (bgit/check-shared-amends! item-facts (:head cursor) sha))
 
         :own-branch
         (do

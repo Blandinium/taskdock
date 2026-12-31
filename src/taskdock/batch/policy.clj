@@ -30,6 +30,7 @@
     :execution   {:stage :pending -> :acquired -> :worker-started -> :verified
                   :by session-id :worker-proc {:pid :start :host :pid-ns} :worker-exited? bool
                   :writes-log-offset int :first-writes-log-offset int
+                  :reflog-boundary {:head sha :size int :digest b64} (shared branch, first launch)
                   :base-sha sha :before-sha sha :verify-failed safe-string
                   :ready {:sha sha-or-nil :summary text :verification safe-string :work-digest b64}}
     :publication {:stage :pending -> :pushed -> :opening -> (:open-failed | :opened) -> :linked -> :verified

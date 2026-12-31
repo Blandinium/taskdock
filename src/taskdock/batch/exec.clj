@@ -454,6 +454,8 @@
         p (prompt updated updated-item (:execution updated-item) prompt-cursor-head it before found retry-ctx)
         result (worker-result worker-ctx target p base-sha before found record-exit!)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
+    (when (= :shared-branch (:mode updated-item))
+      (bgit/check-shared-amends! updated-item prompt-cursor-head (:sha result)))
     (check-owner! ws updated-item)
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
@@ -597,7 +599,13 @@
                    "local HEAD changed since checkpoint")
     ;; An edit can invalidate a result after the push but before closing the item.
     ;; In that case the verified commit is the starting point for the new work.
-    (let [current (bgit/remote target)
+    (let [saved (get-in item-facts [:execution :reflog-boundary])
+          ;; Reopening a completed item starts a new interval at the advanced cursor.
+          boundary (cond
+                     (= (:head saved) (:head cursor)) saved
+                     (or saved (not (policy/has-prior-attempt? item-facts)))
+                     (bgit/shared-log-boundary repo branch (:head cursor)))
+          current (bgit/remote target)
           prior-pushed (or (get-in item-facts [:publication :pushed-sha])
                            (get-in item-facts [:execution :ready :sha]))]
       (policy/check! (or (= (:upstream cursor) current) (= current before prior-pushed))
@@ -615,6 +623,7 @@
         (fn [r]
           (-> r
               (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})
+              (assoc-in [:items id :execution :reflog-boundary] boundary)
               (assoc-in [:shared-branches repo :upstream] current)))}))))
 
 (defn- work!
@@ -728,7 +737,7 @@
              sha (get-in execution [:ready :sha])
              target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
          (policy/check! (= sha (bgit/head target)) "local HEAD changed before completion")
-         (bgit/check-shared-amends! repo branch (:head cursor) sha)
+         (bgit/check-shared-amends! (get-in run [:items id]) (:head cursor) sha)
          (when (and (:push? cursor)
                     (not (and (policy/pushed-or-beyond-stages (:stage publication))
                               (= sha (:pushed-sha publication)))))

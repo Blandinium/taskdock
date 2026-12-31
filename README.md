@@ -3231,9 +3231,12 @@ their instructions on trust.
 
 With `--branch-per-item`, a worker may amend only an unpushed commit it made in the
 current attempt. Commits from earlier attempts or other items are off limits. Workers
-may never amend on a shared branch. The runner uses the branch reflog to check new
-shared-branch commits for amendments. Before publishing and on resume, the runner checks
-that the item's branch still contains the attempt's starting commit and the remote
+may never amend on a shared branch. Keep the branch reflog enabled and intact across
+attempts. The runner checks updates since the item's first attempt and stops if it
+detects an amendment or the log no longer covers the checkpoint.
+
+With `--branch-per-item`, before publishing and on resume, the runner checks that
+the item's branch still contains the attempt's starting commit and the remote
 branch tip. If either is missing, the runner stops the item without pushing. This check
 reads origin's push URL even for commit-only runs when origin is configured.
 
