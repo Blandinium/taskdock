@@ -1,5 +1,6 @@
 (ns taskdock.cli-test
   (:require [babashka.fs :as fs]
+            [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
@@ -12,6 +13,14 @@
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]
             [taskdock.writes :as writes]))
+
+(deftest bb-test-isolates-the-callers-environment
+  ;; Exercise the entrypoint even when the outer suite started in a clean shell.
+  (let [env {"TASKDOCK_WORKSPACE" "parent" "TASKDOCK_ROOT" (tu/temp-dir) "TASKDOCK_BY" "alice"}
+        r (p/shell {:extra-env env :out :string :err :string :continue true}
+                   "bb" "test" "taskdock.config-test")]
+    (is (zero? (:exit r)) (str (:out r) (:err r)))
+    (is (str/includes? (:out r) "Testing taskdock.config-test"))))
 
 (deftest every-command-has-help
   (doseq [c cli/commands]

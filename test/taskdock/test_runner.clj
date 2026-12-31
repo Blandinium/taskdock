@@ -1,4 +1,5 @@
 (ns taskdock.test-runner
+  "Run the namespaces selected by bb test in its isolated process."
   (:require [clojure.test :as t]))
 
 (def test-namespaces
@@ -30,9 +31,9 @@
     taskdock.smoke-test
     taskdock.concurrency-test])
 
-(defn run
+(defn -main
   "Run all tests, or the namespaces named in args (e.g. `bb test taskdock.ids-test`)."
-  [args]
+  [& args]
   (let [nss (if (seq args) (map symbol args) test-namespaces)]
     (apply require nss)
     (let [{:keys [fail error]} (apply t/run-tests nss)]
