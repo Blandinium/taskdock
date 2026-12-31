@@ -24,7 +24,8 @@
 ;; ------------------------------------------------------------- item selection & grants
 
 (defn- select-items
-  "Select ordered open items from --items or --where, verifying readiness, resources, and
+  "Select ordered open items from --items or --where, verifying open state, readiness
+  (reporting all selected items with unanswered questions together), resources, and
   that all unmet waits appear earlier in the batch."
   [{:keys [ws opts] :as ctx}]
   (policy/check! (not= (boolean (:items opts)) (boolean (:where opts))) "use exactly one of --items or --where")
@@ -41,14 +42,18 @@
                                             (not (deps/skip-reason % fl (cmd/versions-cfg ws)))) all)
                               lookup)))]
     (policy/check! (seq selected) "no items selected")
-    (reduce (fn [earlier id]
-              (let [it (local id)]
-                (policy/check! (= :open (:state it)) (str id " is not open in this workspace"))
+    (let [items (mapv local selected)]
+      (doseq [[id it] (map vector selected items)]
+        (policy/check! (= :open (:state it)) (str id " is not open in this workspace")))
+      (policy/check-questions! items)
+      (reduce (fn [earlier {:keys [id] :as it}]
                 (policy/check-ready! it)
                 (config/check-resources! ws (:resources it))
                 (doseq [wait (deps/unmet-waits it lookup)]
                   (policy/check! (earlier (:id wait)) (str id " needs " (:id wait) " earlier in the batch")))
-                (conj earlier id))) #{} selected)
+                (conj earlier id))
+              #{}
+              items))
     selected))
 
 (defn- parse-grant-value!

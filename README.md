@@ -2047,7 +2047,7 @@ taskdock agent docs AGENT
 
 #### `agent run draft`
 
-Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs.
+Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
 
 ```text
 taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2077,7 +2077,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -3136,9 +3136,15 @@ Antigravity take `--reasoning`.
 `--items` keeps the order you give; a range includes every ID between its endpoints.
 `--where Batch=search` selects matching open items in dependency order (ready items by
 priority `high`, `normal`, `low`, then numeric ID). `agent resume` keeps the saved order even
-if priorities change. Items with unanswered questions are refused. Record your
-answers with `taskdock answer T1 --text "..."` and clear the field with
-`taskdock edit T1 --needs "None known"`. `--where` skips deferred items (`Not before`); with
+if priorities change.
+
+If any selected items have questions under `Needs from the user`, both `agent run draft` and
+`agent run` list them in selection order and exit 1 before claiming any item or starting a
+worker. Each entry shows the questions and the commands to resolve them. Record the answers
+with `taskdock answer T1 --text "..."`, then clear the field with
+`taskdock edit T1 --needs "None known"`.
+
+`--where` skips deferred items (`Not before`). With
 `--items`, a single deferred item stops the batch before it starts. Unfinished dependencies
 must be in the selection (and earlier in `--items`), and dependent items wait for their
 prerequisites' completion and requested publication. A dependency orders work. It does
