@@ -338,28 +338,37 @@
                             :passed "; worker: tests passed"
                             :not-run "; worker: tests not run"
                             nil))}
-      (do
-        (try
-          (policy/check! (= sha (bgit/head target)) "reported SHA differs from HEAD")
-          (when own-branch?
-            (policy/check! (bgit/descends? (:repo target) base-sha sha) "HEAD does not descend from base"))
-          (policy/check! (bgit/descends? (:repo target) before sha) "worker rewrote earlier commits")
-          (when own-branch?
-            (policy/check! (not= sha base-sha) "no new commits over base")
-            (bgit/check-no-own-paths-committed! target base-sha sha))
-          (bgit/check-no-own-paths-committed! target before sha)
-          (check-recovered! (:repo target) before sha found)
-          (catch Exception e
-            (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
-                          "Inspect the branch, commits and working tree")))
+      (let [commit-shas
+            (try
+              (policy/check! (= sha (bgit/head target)) "reported SHA differs from HEAD")
+              (when own-branch?
+                (policy/check! (bgit/descends? (:repo target) base-sha sha) "HEAD does not descend from base"))
+              (policy/check! (bgit/descends? (:repo target) before sha) "worker rewrote earlier commits")
+              (when own-branch?
+                (policy/check! (not= sha base-sha) "no new commits over base")
+                (bgit/check-no-own-paths-committed! target base-sha sha))
+              (bgit/check-no-own-paths-committed! target before sha)
+              (check-recovered! (:repo target) before sha found)
+              ;; Preserve identities so a report can deduplicate overlapping branches offline.
+              ;; A missing statistic must never cause a verified worker to be rerun.
+              (when base-sha
+                (if (= base-sha sha)
+                  []
+                  (try
+                    (str/split-lines (bgit/git (:repo target) "rev-list" (str base-sha ".." sha)))
+                    (catch Exception _ nil))))
+              (catch Exception e
+                (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
+                              "Inspect the branch, commits and working tree")))]
         ;; Keep free-form prose out of history.
-        {:sha sha
-         :summary summary
-         :verification (str "clean HEAD"
-                            (case tests
-                              :passed "; worker: tests passed"
-                              :not-run "; worker: tests not run"
-                              nil))}))))
+        (cond-> {:sha sha
+                 :summary summary
+                 :verification (str "clean HEAD"
+                                    (case tests
+                                      :passed "; worker: tests passed"
+                                      :not-run "; worker: tests not run"
+                                      nil))}
+          commit-shas (assoc :commit-shas commit-shas))))))
 
 (defn- found-changes!
   "The uncommitted changes to hand to the next worker. Refuse them unless the user asked to
@@ -414,6 +423,7 @@
                  run-atom save-lock
                  (fn [r]
                    (let [r' (-> r
+                                (bstore/update-item-attempt id {:kind :worker :worker-started (u/epoch-ms)})
                                 (assoc-in [:items id :execution :stage] :worker-started)
                                 (assoc-in [:items id :execution :worker-exited?] false)
                                 (assoc-in [:items id :execution :worker-proc] nil)
@@ -432,6 +442,7 @@
                                          (fn [r]
                                            (-> r
                                                (assoc-in [:items id :execution :worker-proc] nil)
+                                               (bstore/update-item-attempt id {:worker-ended (u/epoch-ms)})
                                                (assoc-in [:items id :execution :worker-exited?] true))))
         worker-ctx (cond-> {:id (:id updated)
                             :agent (:agent updated)
@@ -602,6 +613,7 @@
        {:work-dir repo
         :branch branch
         :target target
+        :base-sha (:head cursor)
         :before before
         :prompt-cursor-head (:head cursor)
         :found found
@@ -609,6 +621,7 @@
         :update-before-launch
         (fn [r]
           (-> r
+              (assoc-in [:items id :execution :base-sha] (:head cursor))
               (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil})
               (assoc-in [:shared-branches repo :upstream] current)))}))))
 
@@ -1188,13 +1201,14 @@
                     (or (= (get-in after-acq [:execution :ready :work-digest]) claimed-digest)
                         post-link-match?))
         _ (if reuse?
-            (do
+            (let [rec-kind (policy/recovery-kind after-acq cursor)]
+              (bstore/swap-save! run-atom save-lock bstore/update-item-attempt id
+                                 {:kind rec-kind
+                                  :sha (get-in after-acq [:execution :ready :sha])
+                                  :verification "reused verified result"})
               (when (= :own-branch mode)
                 (let [wd (or (ensure-existing-worktree! run-atom save-lock id after-acq) repo)]
-                  (bgit/ensure-own-branch-checked-out! {:repo wd :branch branch :workspace (:workspace run)})))
-              (bstore/swap-save! run-atom save-lock bstore/update-item-attempt id
-                                 {:sha (get-in after-acq [:execution :ready :sha])
-                                  :verification "reused verified result"}))
+                  (bgit/ensure-own-branch-checked-out! {:repo wd :branch branch :workspace (:workspace run)}))))
             (work! ctx run-atom save-lock id claimed recover? retry-ctx))
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])

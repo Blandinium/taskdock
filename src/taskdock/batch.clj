@@ -55,7 +55,7 @@
                            upstream (bgit/remote target)]
                        (when (seq upstream)
                          (policy/check! (= sha upstream) "local and remote branch heads differ"))
-                       [checkout-id (assoc cursor :head sha :upstream upstream)])))
+                       [checkout-id (assoc cursor :head sha :initial-head sha :upstream upstream)])))
               shared-branches)
         _ (bplan/warn-done-at-policy! ws planned)
         id (str (random-uuid))

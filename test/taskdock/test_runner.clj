@@ -12,6 +12,7 @@
     taskdock.version-test
     taskdock.worker-test
     taskdock.batch-test
+    taskdock.batch-report-test
     taskdock.batch-recovery-test
     taskdock.batch-scheduler-test
     taskdock.batch-branch-mr-test

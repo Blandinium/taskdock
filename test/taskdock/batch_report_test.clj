@@ -1,0 +1,675 @@
+(ns taskdock.batch-report-test
+  "Tests for `agent report` summaries: elapsed vs active timing, slowest workers, worker
+  retries vs publication/completion recovery, verified commits, partial/paused/resumed runs,
+  unchanged HEAD, repeated SHAs, and legacy/incomplete checkpoints."
+  (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
+            [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.policy :as policy]
+            [taskdock.batch.store :as bstore]
+            [taskdock.batch-test-util :refer [bare-origin! command failing-origin! git git-in
+                                              init-bare-and-clone! latest newest
+                                              ready ready-in report setup! start]]
+            [taskdock.commands :as cmd]
+            [taskdock.config :as config]
+            [taskdock.test-util :as tu :refer [add!]]
+            [taskdock.util :as u]
+            [taskdock.worker :as worker]))
+
+(defn- write-checkpoint!
+  "Write a synthetic checkpoint map directly to <state-dir>/runs/<id>.edn and return its id."
+  [run]
+  (let [id (or (:id run) (str (random-uuid)))
+        dir (fs/create-dirs (fs/path (config/state-dir) "runs"))
+        path (fs/path dir (str id ".edn"))]
+    (spit (str path) (pr-str (assoc run :id id)))
+    id))
+
+(deftest report-parallel-timing-slowest-workers-and-pause-gap
+  (testing "elapsed vs active vs worker time across overlapping parallel workers and a pause gap"
+    (let [run {:id "00000000-0000-0000-0000-000000000001"
+               :workspace "/tmp/ws"
+               :agent "opencode"
+               :strategy :own-branch
+               :parallel 3
+               :worktrees true
+               :worktree-dir "/tmp/wt"
+               :status :done
+               :started 1000
+               ;; Wave 1: 1000..121000 (T1=120s, T2=90s, T3=60s)
+               ;; Pause gap: 121000..721000 (10m idle)
+               ;; Wave 2: 721000..871000 (T4=150s, T5=45s, T6=30s)
+               :updated 872000
+               :order ["T1" "T2" "T3" "T4" "T5" "T6"]
+               :shared-branches {}
+               :items
+               {"T1" {:id "T1" :mode :own-branch :checkout "app" :branch "b1" :worktree "/tmp/wt/T1"
+                      :grants #{:commit}
+                      :execution {:stage :verified :base-sha "0000" :ready {:sha "1111" :commit-shas ["1111"] :summary "secret"}}
+                      :publication {:stage :pending}
+                      :completion {:stage :done :target-state :done}
+                      :history [{:by "w1" :session "s1" :kind :worker :started 1000 :ended 121000
+                                 :outcome :done :sha "1111" :verification "clean HEAD"}]}
+                "T2" {:id "T2" :mode :own-branch :checkout "app" :branch "b2" :worktree "/tmp/wt/T2"
+                      :grants #{:commit}
+                      :execution {:stage :verified :base-sha "0000" :ready {:sha "2222" :commit-shas ["2222" "abcd"]}}
+                      :publication {:stage :pending}
+                      :completion {:stage :done :target-state :done}
+                      :history [{:by "w2" :session "s2" :kind :worker :started 1000 :ended 91000
+                                 :outcome :done :sha "2222" :verification "clean HEAD"}]}
+                "T3" {:id "T3" :mode :own-branch :checkout "app" :branch "b3" :worktree "/tmp/wt/T3"
+                      :grants #{:commit}
+                      :execution {:stage :verified :base-sha "0000" :ready {:sha "3333" :commit-shas ["3333"]}}
+                      :publication {:stage :pending}
+                      :completion {:stage :done :target-state :done}
+                      :history [{:by "w3" :session "s3" :kind :worker :started 1000 :ended 61000
+                                 :outcome :done :sha "3333" :verification "clean HEAD"}]}
+                "T4" {:id "T4" :mode :own-branch :checkout "app" :branch "b4" :worktree "/tmp/wt/T4"
+                      :grants #{:commit :push}
+                      :execution {:stage :verified :base-sha "0000" :ready {:sha "4444" :commit-shas ["4444"]}}
+                      :publication {:stage :pushed :pushed-sha "4444"}
+                      :completion {:stage :done :target-state :done}
+                      :history [{:by "w4" :session "s4" :kind :worker :started 721000 :ended 871000
+                                 :outcome :done :sha "4444" :verification "clean HEAD"}]}
+                "T5" {:id "T5" :mode :own-branch :checkout "app" :branch "b5" :worktree "/tmp/wt/T5"
+                      :grants #{:commit}
+                      :execution {:stage :verified :base-sha "0000" :ready {:sha "5555" :commit-shas ["5555"]}}
+                      :publication {:stage :pending}
+                      :completion {:stage :done :target-state :done}
+                      :history [{:by "w5" :session "s5" :kind :worker :started 721000 :ended 766000
+                                 :outcome :done :sha "5555" :verification "clean HEAD"}]}
+                "T6" {:id "T6" :mode :own-branch :checkout "app" :branch "b6" :worktree "/tmp/wt/T6"
+                      :grants #{:commit}
+                      :execution {:stage :verified :base-sha "0000" :ready {:sha "6666" :commit-shas ["6666"]}}
+                      :publication {:stage :pending}
+                      :completion {:stage :done :target-state :done}
+                      :history [{:by "w6" :session "s6" :kind :worker :started 721000 :ended 751000
+                                 :outcome :done :sha "6666" :verification "clean HEAD"}]}}}
+          data (bstore/report-data run)
+          text (bstore/format-report data)
+          timing (get-in data [:summary :timing])
+          commits (get-in data [:summary :commits])
+          slowest (get-in data [:summary :slowest-workers])]
+      ;; Elapsed covers full wall clock including the 10m pause gap (871s).
+      (is (= 871000 (:elapsed-ms timing)))
+      ;; Active merges overlapping intervals across both waves: 120s + 150s = 270s.
+      (is (= 270000 (:active-ms timing)))
+      ;; Cumulative worker time sums all 6 parallel workers: 120+90+60+150+45+30 = 495s.
+      (is (= 495000 (:worker-ms timing)))
+      (is (= 495000 (:attempt-total-ms timing)))
+      (is (true? (:complete? timing)))
+      (is (false? (:partial? timing)))
+      ;; Slowest workers capped at top 5, descending by duration.
+      (is (= ["T4" "T1" "T2" "T3" "T5"] (mapv :item slowest)))
+      (is (= [150000 120000 90000 60000 45000] (mapv :duration-ms slowest)))
+      ;; Commits exact across all 6 branches.
+      (is (true? (:exact? commits)))
+      (is (= 7 (:commit-count commits)))
+      (is (= 6 (:changed-items commits)))
+      (is (= 0 (:unchanged-items commits)))
+      ;; Text includes summary lines and omits private summary prose.
+      (is (str/includes? text "Timing: elapsed=14m31s  active=4m30s  worker=8m15s"))
+      (is (str/includes? text "Slowest workers: T4 2m30s (done, session=s4), T1 2m00s (done, session=s1)"))
+      (is (str/includes? text "Commits: 7 verified (6/6 changed, 0 unchanged, 6 distinct HEADs)"))
+      (is (not (str/includes? text "secret"))))))
+
+(deftest report-distinguishes-worker-retries-from-publication-and-completion-recovery
+  (testing "worker retries, preflight failures, MR/push publication recovery and :completing recovery"
+    (let [make-run
+          (fn [with-kinds?]
+            {:id "00000000-0000-0000-0000-000000000002"
+             :workspace "/tmp/ws"
+             :agent "codex"
+             :strategy :own-branch
+             :parallel 1
+             :status :done
+             :started 1000
+             :updated 300000
+             :order ["T1"]
+             :shared-branches {}
+             :items
+             {"T1" {:id "T1" :mode :own-branch :checkout "app" :branch "feat/t1"
+                    :grants #{:commit :push :open-mr}
+                    :execution {:stage :verified :base-sha "aaaa" :before-sha "aaaa"
+                                :ready {:sha "bbbb" :commit-shas ["bbbb" "abcd"] :summary "private"}}
+                    :publication {:stage :verified :pushed-sha "bbbb" :mr {:ref "org/app/pull/7"}}
+                    :completion {:stage :done :target-state :done}
+                    :history
+                    (mapv #(if with-kinds? % (dissoc % :kind))
+                          [{:by "w1" :session "s1" :kind :worker :started 1000 :ended 31000
+                            :outcome :failed :failure "BLOCKED: tests failed"}
+                           {:by "w1" :kind :check :started 40000 :ended 40000
+                            :outcome :failed :failure "working tree has changes, inspect before continuing"}
+                           {:by "w1" :session "s2" :kind :worker :started 50000 :ended 140000
+                            :outcome :failed :sha "bbbb" :verification "clean HEAD; worker: tests passed"
+                            :failure "MR creation failed"}
+                           {:by "w1" :kind :publication :started 200000 :ended 210000
+                            :outcome :failed :sha "bbbb" :verification "reused verified result"
+                            :failure "completion failed"}
+                           {:by "w1" :kind :completion :started 250000 :ended 255000
+                            :outcome :done :sha "bbbb" :verification "resumed completion"}])}}})]
+      ;; Verify both explicit :kind (new checkpoints) and inferred classification (older checkpoints).
+      (doseq [with-kinds? [true false]]
+        (let [data (bstore/report-data (make-run with-kinds?))
+              text (bstore/format-report data)
+              retries (get-in data [:summary :retries])
+              timing (get-in data [:summary :timing])
+              commits (get-in data [:summary :commits])
+              slowest (get-in data [:summary :slowest-workers])
+              item-sum (first (:item-summaries data))]
+          (is (= [:worker :check :worker :publication :completion]
+                 (mapv :kind (:attempts data)))
+              (str "with-kinds?=" with-kinds?))
+          (is (true? (:complete? retries)))
+          (is (= 2 (:worker-attempts retries)))
+          (is (= 1 (:worker-retries retries)))
+          (is (= 1 (:publication-recoveries retries)))
+          (is (= 1 (:completion-recoveries retries)))
+          (is (= 2 (:recovery-attempts retries)))
+          (is (= 1 (:preflight-failures retries)))
+          ;; Item elapsed: 1000..255000 = 254s; active: 30s + 0s + 90s + 10s + 5s = 135s.
+          (is (= 254000 (get-in item-sum [:timing :elapsed-ms])))
+          (is (= 135000 (get-in item-sum [:timing :active-ms])))
+          (is (= 120000 (:worker-ms timing)))
+          (is (= 15000 (:recovery-ms timing)))
+          ;; Slowest workers include ONLY the two worker launches (90s and 30s), never recoveries or checks.
+          (is (= [90000 30000] (mapv :duration-ms slowest)))
+          (is (= ["s2" "s1"] (mapv :session slowest)))
+          ;; Repeated SHA "bbbb" across worker + publication + completion is counted ONCE (2 commits).
+          (is (true? (:exact? commits)))
+          (is (= 2 (:commit-count commits)))
+          (is (= ["bbbb"] (:changed-shas commits)))
+          (is (str/includes? text "Retries: worker=1  recovery=2 (publication=1, completion=1)  preflight-failures=1"))
+          (is (str/includes? text "recovery=15s")))))))
+
+(deftest report-paused-resumed-partial-and-interrupted-runs
+  (testing "paused run reports partial timing and verified-so-far commits without claiming exact run total"
+    (let [run {:id "00000000-0000-0000-0000-000000000003"
+               :workspace "/tmp/ws"
+               :agent "codex"
+               :strategy :shared-branch
+               :parallel 1
+               :status :paused
+               :started 1000
+               :updated 62000
+               :order ["T1" "T2"]
+               :shared-branches {"/tmp/r" {:repo "/tmp/r" :branch "feature" :order ["T1" "T2"]
+                                           :initial-head "0000" :head "1111"}}
+               :items
+               {"T1" {:id "T1" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                      :execution {:stage :verified :base-sha "0000" :before-sha "0000"
+                                  :ready {:sha "1111" :commit-shas ["1111" "abcd"]}}
+                      :publication {:stage :pending}
+                      :completion {:stage :done :target-state :done}
+                      :history [{:by "w1" :session "s1" :kind :worker :started 2000 :ended 62000
+                                 :outcome :done :sha "1111" :verification "clean HEAD"}]}
+                "T2" {:id "T2" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                      :execution {:stage :pending}
+                      :publication {:stage :pending}
+                      :completion {:stage :pending}
+                      :history []}}}
+          data (bstore/report-data run)
+          text (bstore/format-report data)
+          [s1 s2] (:item-summaries data)]
+      (is (= 61000 (get-in data [:summary :timing :elapsed-ms])))
+      (is (= 60000 (get-in data [:summary :timing :active-ms])))
+      (is (true? (get-in data [:summary :timing :partial?])))
+      (is (false? (get-in data [:summary :commits :exact?])))
+      (is (nil? (get-in data [:summary :commits :commit-count])))
+      (is (= 2 (get-in data [:summary :commits :verified-commits])))
+      (is (= 2 (get-in s1 [:commits :commit-count])))
+      (is (nil? (get-in s2 [:commits :commit-count])))
+      (is (= :pending (:outcome s2)))
+      (is (nil? (get-in s2 [:timing :elapsed-ms])))
+      (is (str/includes? text "(partial)"))
+      (is (str/includes? text "Commits: 2 verified so far (1/2 repo items verified, 1 changed, 0 unchanged; partial)"))))
+
+  (testing "interrupted run and resumed-after-interrupt handle missing :ended honestly"
+    (let [interrupted-run
+          {:id "00000000-0000-0000-0000-000000000004"
+           :workspace "/tmp/ws"
+           :agent "codex"
+           :strategy :shared-branch
+           :parallel 1
+           :status :running
+           :pid 999999999
+           :started 1000
+           :updated 5000
+           :order ["T1"]
+           :shared-branches {"/tmp/r" {:repo "/tmp/r" :branch "feature" :order ["T1"] :head "0000"}}
+           :items
+           {"T1" {:id "T1" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                  :execution {:stage :worker-started :by "w1" :base-sha "0000" :before-sha "0000"}
+                  :publication {:stage :pending}
+                  :completion {:stage :pending}
+                  :history [{:by "w1" :kind :worker :started 2000 :outcome :running}]}}}
+          interrupted-data (with-redefs [u/pid-alive? (constantly false)]
+                             (bstore/report-data interrupted-run))
+          interrupted-text (bstore/format-report interrupted-data)]
+      (is (= :interrupted (:status interrupted-data)))
+      (is (= 1 (get-in interrupted-data [:summary :timing :incomplete-attempts])))
+      (is (nil? (get-in interrupted-data [:summary :timing :active-ms])))
+      (is (empty? (get-in interrupted-data [:summary :slowest-workers])))
+      (is (nil? (get-in interrupted-data [:summary :commits :commit-count])))
+      (is (str/includes? interrupted-text "1 incomplete attempt"))
+      (is (str/includes? interrupted-text "Slowest workers: -")))
+
+    (let [resumed-run
+          {:id "00000000-0000-0000-0000-000000000005"
+           :workspace "/tmp/ws"
+           :agent "codex"
+           :strategy :shared-branch
+           :parallel 1
+           :status :done
+           :started 1000
+           :updated 100000
+           :order ["T1"]
+           :shared-branches {"/tmp/r" {:repo "/tmp/r" :branch "feature" :order ["T1"]
+                                       :initial-head "0000" :head "1111"}}
+           :items
+           {"T1" {:id "T1" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                  :execution {:stage :verified :base-sha "0000" :before-sha "0000"
+                              :ready {:sha "1111" :commit-shas ["1111"]}}
+                  :publication {:stage :pending}
+                  :completion {:stage :done :target-state :done}
+                  :history [{:by "w1" :kind :worker :started 2000 :outcome :interrupted}
+                            {:by "w1" :session "s2" :kind :worker :started 70000 :ended 100000
+                             :outcome :done :sha "1111" :verification "clean HEAD"}]}}}
+          data (bstore/report-data resumed-run)
+          item-sum (first (:item-summaries data))]
+      ;; Item elapsed covers from interrupted attempt start (2000) to resumed end (100000) = 98s.
+      (is (= 98000 (get-in item-sum [:timing :elapsed-ms])))
+      ;; Active time includes only closed attempt (30s) and marks partial because attempt 0 had no :ended.
+      (is (= 30000 (get-in item-sum [:timing :active-ms])))
+      (is (= 1 (get-in item-sum [:timing :incomplete-attempts])))
+      (is (true? (get-in data [:summary :timing :partial?])))
+      (is (= 1 (get-in data [:summary :retries :worker-retries])))
+      (is (= 1 (get-in data [:summary :commits :commit-count]))))))
+
+(deftest report-legacy-incomplete-checkpoints-and-repeated-shas
+  (testing "v1 legacy checkpoint without timestamps or history never invents timing, retries or commit counts"
+    (let [v1-no-ts (policy/normalize-run
+                    {:workspace "/tmp/ws" :id "00000000-0000-0000-0000-000000000010"
+                     :agent "codex" :items ["T1" "T2"] :index 1 :status :failed :by "alice"
+                     :ready {:summary "private"}})
+          data (bstore/report-data v1-no-ts)
+          text (bstore/format-report data)]
+      (is (nil? (get-in data [:summary :timing :elapsed-ms])))
+      (is (nil? (get-in data [:summary :timing :active-ms])))
+      (is (true? (get-in data [:summary :timing :partial?])))
+      (is (false? (get-in data [:summary :retries :complete?])))
+      (is (nil? (get-in data [:summary :retries :worker-retries])))
+      (is (false? (get-in data [:summary :commits :exact?])))
+      (is (nil? (get-in data [:summary :commits :commit-count])))
+      (is (nil? (get-in data [:summary :commits :verified-commits])))
+      (is (empty? (get-in data [:summary :slowest-workers])))
+      (is (str/includes? text "Timing: elapsed=-  active=-  worker=-"))
+      (is (str/includes? text "Retries: unknown (incomplete checkpoint)"))
+      (is (str/includes? text "Commits: unknown exact count"))
+      (is (not (str/includes? text "private")))))
+
+  (testing "v1 legacy checkpoint with :created but no :updated does not report 0s elapsed"
+    (let [v1-created (policy/normalize-run
+                      {:workspace "/tmp/ws" :id "00000000-0000-0000-0000-000000000011"
+                       :agent "codex" :items ["T1"] :index 1 :status :done :created 1700000000000})
+          data (bstore/report-data v1-created)]
+      (is (nil? (:updated data)))
+      (is (nil? (get-in data [:summary :timing :elapsed-ms])))))
+
+  (testing "older v2 checkpoint without :commit-shas does not claim an exact commit count and deduplicates repeated SHAs"
+    (let [older-v2 {:id "00000000-0000-0000-0000-000000000012"
+                    :workspace "/tmp/ws"
+                    :agent "codex"
+                    :strategy :shared-branch
+                    :parallel 1
+                    :status :done
+                    :started 1000
+                    :updated 50000
+                    :order ["T1" "T2" "T3"]
+                    :shared-branches {"/tmp/r" {:repo "/tmp/r" :branch "feature" :order ["T1" "T2" "T3"] :head "bbb"}}
+                    :items
+                    {"T1" {:id "T1" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                           :execution {:stage :verified :before-sha "aaa" :ready {:sha "bbb"}}
+                           :publication {:stage :pending}
+                           :completion {:stage :done :target-state :done}
+                           :history [{:by "w1" :started 1000 :ended 20000 :outcome :done :sha "bbb" :verification "clean HEAD"}]}
+                     "T2" {:id "T2" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                           :execution {:stage :verified :before-sha "bbb" :ready {:sha "bbb"}}
+                           :publication {:stage :pending}
+                           :completion {:stage :done :target-state :done}
+                           :history [{:by "w2" :started 21000 :ended 35000 :outcome :done :sha "bbb" :verification "clean HEAD"}]}
+                     "T3" {:id "T3" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                           :execution {:stage :verified :ready {:sha "bbb"}}
+                           :publication {:stage :pending}
+                           :completion {:stage :done :target-state :done}
+                           :history [{:by "w3" :started 36000 :ended 50000 :outcome :done :sha "bbb" :verification "clean HEAD"}]}}}
+          data (bstore/report-data older-v2)
+          text (bstore/format-report data)
+          [s1 s2 s3] (:item-summaries data)
+          commits (get-in data [:summary :commits])]
+      ;; T1 changed HEAD (aaa -> bbb), exact count unknown (could be 1 or more).
+      (is (true? (get-in s1 [:commits :head-changed])))
+      (is (nil? (get-in s1 [:commits :commit-count])))
+      (is (false? (get-in s1 [:commits :exact?])))
+      ;; T2 and T3 repeated "bbb" -> unchanged HEAD (0 new commits), never counted as new commits!
+      (is (false? (get-in s2 [:commits :head-changed])))
+      (is (= 0 (get-in s2 [:commits :commit-count])))
+      (is (false? (get-in s3 [:commits :head-changed])))
+      (is (= 0 (get-in s3 [:commits :commit-count])))
+      ;; Aggregate never claims exact commit count, and lists "bbb" once.
+      (is (false? (:exact? commits)))
+      (is (nil? (:commit-count commits)))
+      (is (nil? (:verified-commits commits)))
+      (is (= 1 (:changed-items commits)))
+      (is (= 2 (:unchanged-items commits)))
+      (is (= ["bbb"] (:verified-shas commits)))
+      (is (= ["bbb"] (:changed-shas commits)))
+      (is (str/includes? text "Commits: unknown exact count (3/3 repo items verified, 1 changed HEAD, 2 unchanged HEAD, 1 distinct HEAD; incomplete checkpoint)"))
+      (is (str/includes? text "T1  shared-branch  done"))
+      (is (str/includes? text "  1+  bbb  -")))))
+
+(deftest report-end-to-end-unchanged-head-push-recovery-branch-per-item-and-no-repo
+  (when (fs/which "git")
+    (testing "shared-branch end-to-end: unchanged HEAD, multi-commit item, repeated SHA, and push recovery"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (add! root "third" "--resources" "repo")
+              _ (failing-origin!)
+              step (atom 0)]
+          (with-redefs [worker/run (fn [{:keys [item on-session]} _]
+                                     (when on-session (on-session (str "sess-" item "-" (swap! step inc))))
+                                     (case item
+                                       ;; T1: unchanged HEAD (0 new commits)
+                                       "T1" (ready)
+                                       ;; T2: 2 new commits after the push recovery
+                                       "T2" (do
+                                              (git "commit" "--allow-empty" "-qm" "T2 first commit")
+                                              (git "commit" "--allow-empty" "-qm" "T2 second commit")
+                                              (ready))
+                                       ;; T3: unchanged HEAD repeating T2's SHA (0 new commits)
+                                       "T3" (ready)))]
+            (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1-T3" "--grant" "commit,push")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "git push failed")))
+            (let [id (:id (latest root))
+                  partial-rep (report root id)]
+              ;; T1 verified with 0 commits, push failed before T1 finished (or on T1).
+              (is (false? (get-in partial-rep [:summary :commits :exact?])))
+              (is (nil? (get-in partial-rep [:summary :commits :commit-count]))))
+            (git "config" "--unset" "remote.origin.receivepack")
+            (let [id (:id (latest root))
+                  r (command root "resume" id)]
+              (is (zero? (:exit r)) r)
+              (let [rep (report root id)
+                    text (:out (command root "report" id "-q"))
+                    by-item (into {} (map (juxt :item identity)) (:item-summaries rep))]
+                (is (= "done" (:status rep)))
+                ;; T1: 0 commits (unchanged HEAD), 0 worker retries, 1 publication recovery (push failed -> resumed).
+                (is (= 0 (get-in by-item ["T1" :commits :commit-count])))
+                (is (false? (get-in by-item ["T1" :commits :head-changed])))
+                (is (= 0 (get-in by-item ["T1" :retries :worker-retries])))
+                (is (= 1 (get-in by-item ["T1" :retries :publication-recoveries])))
+                ;; T2: 2 commits, 0 worker retries, 0 recoveries.
+                (is (= 2 (get-in by-item ["T2" :commits :commit-count])))
+                (is (true? (get-in by-item ["T2" :commits :head-changed])))
+                ;; T3: 0 commits (repeated T2's SHA, unchanged HEAD).
+                (is (= 0 (get-in by-item ["T3" :commits :commit-count])))
+                (is (false? (get-in by-item ["T3" :commits :head-changed])))
+                (is (= (get-in by-item ["T2" :commits :sha])
+                       (get-in by-item ["T3" :commits :sha])))
+                ;; Aggregate: exact 2 verified commits, 0 worker retries, 1 publication recovery.
+                (is (true? (get-in rep [:summary :commits :exact?])))
+                (is (= 2 (get-in rep [:summary :commits :commit-count])))
+                (is (= 1 (get-in rep [:summary :commits :changed-items])))
+                (is (= 2 (get-in rep [:summary :commits :unchanged-items])))
+                (is (= 1 (count (get-in rep [:summary :commits :changed-shas]))))
+                (is (= 0 (get-in rep [:summary :retries :worker-retries])))
+                (is (= 1 (get-in rep [:summary :retries :publication-recoveries])))
+                (is (= 0 (get-in rep [:summary :retries :completion-recoveries])))
+                (is (= 3 (count (get-in rep [:summary :slowest-workers]))))
+                (is (str/includes? text "Commits: 2 verified (1/3 changed, 2 unchanged, 1 distinct HEAD)"))
+                (is (str/includes? text "Retries: worker=0  recovery=1 (publication=1, completion=0)"))))))))
+
+    (testing "branch-per-item with --parallel 2 and --worktrees reports exact multi-commit counts"
+      (tu/with-isolated-config
+        (let [base-tmp (tu/temp-dir)
+              repos-dir (fs/path base-tmp "repos")
+              _ (fs/create-dirs repos-dir)
+              _ (init-bare-and-clone! (fs/path base-tmp "remote.git") (fs/path repos-dir "app"))
+              wt-base (fs/create-temp-dir {:prefix "td-rep-wt-"})
+              root (tu/make-ws {:config {:resources {:git-repos-under [(str repos-dir)]}}})]
+          (try
+            (add! root "first" "--checkout" "app")
+            (add! root "second" "--checkout" "app")
+            (with-redefs [worker/run (fn [{:keys [item repo on-session]} _]
+                                       (when on-session (on-session (str "wt-" item)))
+                                       (git-in repo "commit" "--allow-empty" "-qm" (str item " commit 1"))
+                                       (when (= "T2" item)
+                                         (git-in repo "commit" "--allow-empty" "-qm" "T2 commit 2")
+                                         (git-in repo "commit" "--allow-empty" "-qm" "T2 commit 3"))
+                                       (ready-in repo))]
+              (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                               "--worktree-dir" (str wt-base) "--parallel" "2"
+                               "--items" "T1,T2" "--grant" "commit")
+                    run (newest root)
+                    rep (report root (:id run))
+                    text (:out (command root "report" (:id run) "-q"))
+                    by-item (into {} (map (juxt :item identity)) (:item-summaries rep))]
+                (is (zero? (:exit r)) r)
+                (is (= 2 (:parallel rep)))
+                (is (= 1 (get-in by-item ["T1" :commits :commit-count])))
+                (is (= 3 (get-in by-item ["T2" :commits :commit-count])))
+                (is (true? (get-in rep [:summary :commits :exact?])))
+                (is (= 4 (get-in rep [:summary :commits :commit-count])))
+                (is (= 2 (count (get-in rep [:summary :commits :changed-shas]))))
+                (is (str/includes? text "own-branch  parallel=2  2/2"))
+                (is (str/includes? text "Commits: 4 verified (2/2 changed, 0 unchanged, 2 distinct HEADs)"))))
+            (finally
+              (fs/delete-tree wt-base))))))
+
+    (testing "--no-repo run reports timing, retries and slowest workers with n/a commits"
+      (tu/with-isolated-config
+        (let [root (tu/make-ws {})]
+          (add! root "first")
+          (add! root "second")
+          (let [calls (atom 0)]
+            (with-redefs [worker/run (fn [{:keys [item on-session]} _]
+                                       (let [n (swap! calls inc)]
+                                         (when on-session (on-session (str "nr-" n)))
+                                         (if (and (= "T1" item) (= 1 n))
+                                           "BLOCKED needs a decision"
+                                           "READY [tests=passed] finished")))]
+              (let [r1 (command root "run" "codex" "--no-repo" "--items" "T1,T2" "--grant" "none")
+                    run-id (:id (latest root))]
+                (is (= 1 (:exit r1)) r1)
+                (let [r2 (command root "resume" run-id)]
+                  (is (zero? (:exit r2)) r2))
+                (let [rep (report root run-id)
+                      text (:out (command root "report" run-id "-q"))]
+                  (is (= "done" (:status rep)))
+                  (is (false? (get-in rep [:summary :commits :applicable?])))
+                  (is (= 0 (get-in rep [:summary :commits :repo-items])))
+                  (is (= 2 (get-in rep [:summary :commits :no-repo-items])))
+                  (is (nil? (get-in rep [:summary :commits :commit-count])))
+                  (is (= 1 (get-in rep [:summary :retries :worker-retries])))
+                  (is (= 0 (get-in rep [:summary :retries :recovery-attempts])))
+                  (is (= 3 (count (get-in rep [:summary :slowest-workers]))))
+                  (is (str/includes? text "Commits: n/a (no-repo)"))
+                  (is (str/includes? text "Retries: worker=1  recovery=0 (publication=0, completion=0)"))))))))
+
+      (testing "CLI report --json works offline on a written synthetic checkpoint"
+        (tu/with-isolated-config
+          (let [root (tu/make-ws {})
+                id (write-checkpoint!
+                    {:workspace root
+                     :agent "codex"
+                     :strategy :no-repo
+                     :parallel 1
+                     :status :done
+                     :started 1000
+                     :updated 6000
+                     :order ["T1"]
+                     :shared-branches {}
+                     :items {"T1" {:id "T1" :mode :no-repo :grants #{}
+                                   :execution {:stage :verified :ready {:sha nil :summary "hidden"}}
+                                   :publication {:stage :pending}
+                                   :completion {:stage :done :target-state :done}
+                                   :history [{:by "w1" :session "s1" :kind :worker :started 1000 :ended 6000
+                                              :outcome :done :verification "verified"}]}}})
+                r (command root "report" id "--json" "-q")
+                parsed (json/parse-string (:out r) true)]
+            (is (zero? (:exit r)) r)
+            (is (= 5000 (get-in parsed [:summary :timing :elapsed-ms])))
+            (is (= 5000 (get-in parsed [:summary :timing :active-ms])))
+            (is (not (str/includes? (:out r) "hidden"))))))
+
+      (testing "all-unchanged-HEAD completed run and mixed repo + no-repo run"
+        (let [unchanged-run {:id "00000000-0000-0000-0000-000000000020"
+                             :workspace "/tmp/ws"
+                             :agent "codex"
+                             :strategy :shared-branch
+                             :parallel 1
+                             :status :done
+                             :started 1000
+                             :updated 5000
+                             :order ["T1" "T2"]
+                             :shared-branches {"/tmp/r" {:repo "/tmp/r" :branch "feature" :order ["T1" "T2"]
+                                                         :initial-head "aaaa" :head "aaaa"}}
+                             :items
+                             {"T1" {:id "T1" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                                    :execution {:stage :verified :base-sha "aaaa" :before-sha "aaaa"
+                                                :ready {:sha "aaaa" :commit-shas []}}
+                                    :publication {:stage :pending}
+                                    :completion {:stage :done :target-state :done}
+                                    :history [{:by "w1" :kind :worker :started 1000 :ended 3000
+                                               :outcome :done :sha "aaaa" :verification "clean HEAD"}]}
+                              "T2" {:id "T2" :mode :shared-branch :repo "/tmp/r" :branch "feature" :grants #{:commit}
+                                    :execution {:stage :verified :base-sha "aaaa" :before-sha "aaaa"
+                                                :ready {:sha "aaaa" :commit-shas []}}
+                                    :publication {:stage :pending}
+                                    :completion {:stage :done :target-state :done}
+                                    :history [{:by "w2" :kind :worker :started 3000 :ended 5000
+                                               :outcome :done :sha "aaaa" :verification "clean HEAD"}]}}}
+              udata (bstore/report-data unchanged-run)
+              utext (bstore/format-report udata)]
+          (is (true? (get-in udata [:summary :commits :exact?])))
+          (is (= 0 (get-in udata [:summary :commits :commit-count])))
+          (is (= 0 (get-in udata [:summary :commits :changed-items])))
+          (is (= 2 (get-in udata [:summary :commits :unchanged-items])))
+          (is (empty? (get-in udata [:summary :commits :changed-shas])))
+          (is (str/includes? utext "Commits: 0 verified (2/2 unchanged HEAD)")))
+
+        (let [mixed-run {:id "00000000-0000-0000-0000-000000000021"
+                         :workspace "/tmp/ws"
+                         :agent "codex"
+                         :strategy :own-branch
+                         :parallel 2
+                         :status :done
+                         :started 1000
+                         :updated 9000
+                         :order ["T1" "T2"]
+                         :shared-branches {}
+                         :items
+                         {"T1" {:id "T1" :mode :own-branch :checkout "app" :branch "b1" :grants #{:commit}
+                                :execution {:stage :verified :base-sha "0000" :ready {:sha "1111" :commit-shas ["1111" "abcd"]}}
+                                :publication {:stage :pending}
+                                :completion {:stage :done :target-state :done}
+                                :history [{:by "w1" :kind :worker :started 1000 :ended 9000
+                                           :outcome :done :sha "1111" :verification "clean HEAD"}]}
+                          "T2" {:id "T2" :mode :no-repo :grants #{}
+                                :execution {:stage :verified :ready {:sha nil}}
+                                :publication {:stage :pending}
+                                :completion {:stage :done :target-state :done}
+                                :history [{:by "w2" :kind :worker :started 1000 :ended 4000
+                                           :outcome :done :verification "verified"}]}}}
+              mdata (bstore/report-data mixed-run)
+              [s1 s2] (:item-summaries mdata)]
+          (is (true? (get-in mdata [:summary :commits :applicable?])))
+          (is (= 1 (get-in mdata [:summary :commits :repo-items])))
+          (is (= 1 (get-in mdata [:summary :commits :no-repo-items])))
+          (is (true? (get-in mdata [:summary :commits :exact?])))
+          (is (= 2 (get-in mdata [:summary :commits :commit-count])))
+          (is (true? (get-in s1 [:commits :applicable?])))
+          (is (false? (get-in s2 [:commits :applicable?])))
+          (is (= 8000 (get-in mdata [:summary :timing :active-ms])))
+          (is (= 11000 (get-in mdata [:summary :timing :worker-ms]))))))))
+
+(deftest report-end-to-end-pause-resume-and-completing-recovery
+  (when (fs/which "git")
+    (testing "paused via agent stop, then resumed to completion"
+      (tu/with-isolated-config
+        (let [root (setup!)]
+          (with-redefs [worker/run (fn [{:keys [id item]} _]
+                                     (git "commit" "--allow-empty" "-qm" (str "work " item))
+                                     (when (= "T1" item)
+                                       (is (zero? (:exit (command root "stop" id)))))
+                                     (ready))]
+            (is (zero? (:exit (start root "codex" "--grant" "commit"))))
+            (let [id (:id (latest root))
+                  paused-rep (report root id)
+                  paused-text (:out (command root "report" id "-q"))]
+              (is (= "paused" (:status paused-rep)))
+              (is (true? (get-in paused-rep [:summary :timing :partial?])))
+              (is (false? (get-in paused-rep [:summary :commits :exact?])))
+              (is (nil? (get-in paused-rep [:summary :commits :commit-count])))
+              (is (= 1 (get-in paused-rep [:summary :commits :verified-commits])))
+              (is (str/includes? paused-text "verified so far"))
+              (is (zero? (:exit (command root "resume" id))))
+              (let [done-rep (report root id)]
+                (is (= "done" (:status done-rep)))
+                (is (true? (get-in done-rep [:summary :timing :complete?])))
+                (is (true? (get-in done-rep [:summary :commits :exact?])))
+                (is (= 2 (get-in done-rep [:summary :commits :commit-count])))
+                (is (= 0 (get-in done-rep [:summary :retries :worker-retries])))
+                (is (= 0 (get-in done-rep [:summary :retries :recovery-attempts])))))))))
+
+    (testing ":completing crash recovery records completion-recoveries=1 and worker-retries=0"
+      (tu/with-isolated-config
+        (let [root (setup!)
+              _ (bare-origin!)
+              crashed? (atom false)]
+          (with-redefs [worker/run (fn [{:keys [item]} _]
+                                     (git "commit" "--allow-empty" "-qm" (str "work " item))
+                                     (ready))]
+            ;; Inject a simulated crash right after :completing is persisted on T1.
+            (let [orig-done cmd/done]
+              (with-redefs [cmd/done
+                            (fn [& args]
+                              (if (compare-and-set! crashed? false true)
+                                (throw (ex-info "simulated crash during done" {}))
+                                (apply orig-done args)))]
+                (is (= 1 (:exit (start root "codex" "--grant" "commit"))))))
+            (let [id (:id (latest root))]
+              (is (= "completing" (get-in (latest root) [:items :T1 :completion :stage])))
+              (is (zero? (:exit (command root "resume" id))))
+              (let [rep (report root id)
+                    by-item (into {} (map (juxt :item identity)) (:item-summaries rep))]
+                (is (= "done" (:status rep)))
+                (is (= 0 (get-in by-item ["T1" :retries :worker-retries])))
+                (is (= 0 (get-in by-item ["T1" :retries :publication-recoveries])))
+                (is (= 1 (get-in by-item ["T1" :retries :completion-recoveries])))
+                (is (= 1 (get-in rep [:summary :retries :completion-recoveries])))
+                (is (= 0 (get-in rep [:summary :retries :worker-retries])))
+                (is (= 2 (get-in rep [:summary :commits :commit-count])))))))))))
+
+(deftest overlapping-branches-and-worker-only-timing
+  (let [item (fn [id commits end worker-end]
+               {:id id :mode :own-branch
+                :execution {:stage :verified :base-sha "base"
+                            :ready {:sha (first commits) :commit-shas commits}}
+                :completion {:stage :done}
+                :history [{:kind :worker :started 0 :ended end :outcome :done
+                           :worker-started 100 :worker-ended worker-end}]})
+        run {:order ["T1" "T2" "T3"] :status :done :started 0 :updated 30000
+             :items {"T1" (item "T1" ["a" "shared"] 30000 1100)
+                     "T2" (item "T2" ["b" "shared"] 4000 3100)
+                     "T3" (item "T3" ["a" "shared"] 2000 1600)}}
+        {:keys [summary item-summaries]} (bstore/report-data run)]
+    (is (= 3 (get-in summary [:commits :commit-count])))
+    (is (= [2 2 2] (mapv #(get-in % [:commits :commit-count]) item-summaries)))
+    (is (= ["T2" "T3" "T1"] (mapv :item (:slowest-workers summary))))
+    (is (= 5500 (get-in summary [:timing :worker-ms])))
+    (is (= 30000 (get-in summary [:timing :active-ms])))
+    (is (nil? (get-in (bstore/report-data (update-in run [:items "T1" :execution :ready] dissoc :commit-shas))
+                      [:summary :commits :commit-count])))))

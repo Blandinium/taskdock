@@ -141,31 +141,313 @@
   (reduce (fn [r id] (update-item-attempt r id {:outcome :interrupted}))
           run (:order run)))
 
+(defn- attempt-duration-ms
+  "Elapsed milliseconds for one closed attempt, or nil when :started or :ended is missing."
+  [{:keys [started ended]}]
+  (when (and (number? started) (number? ended) (<= started ended))
+    (- ended started)))
+
+(defn- merge-intervals-ms
+  "Total wall-clock milliseconds covered by the union of [start end] intervals, or nil when empty.
+  Merging intervals excludes pause/wait idle gaps without double-counting parallel overlap."
+  [intervals]
+  (when (seq intervals)
+    (let [sorted (sort-by first intervals)
+          merged (reduce (fn [acc [s e]]
+                           (let [[ps pe] (peek acc)]
+                             (if (<= s pe)
+                               (conj (pop acc) [ps (max pe e)])
+                               (conj acc [s e]))))
+                         [(first sorted)]
+                         (rest sorted))]
+      (reduce (fn [total [s e]] (+ total (- e s))) 0 merged))))
+
+(defn- classify-attempt
+  "Classify one history entry as :worker, :publication, :completion, :check, :skip,
+  :pending, or :unknown. Uses explicit :kind when recorded; infers from structured fields
+  for older checkpoints."
+  [item-facts attempt]
+  (let [k (:kind attempt)
+        outcome (:outcome attempt)
+        ver (:verification attempt)
+        fail (:failure attempt)]
+    (cond
+      (some? k) (if (= :setup k) :check k)
+      (= :pending outcome) :pending
+      (= :skipped outcome) :skip
+      (= :unknown outcome) :unknown
+      (= "resumed completion" ver) :completion
+      (= "reused verified result" ver)
+      (if (or (contains? (:grants item-facts) :push)
+              (contains? (:grants item-facts) :open-mr)
+              (policy/post-mr-ticket-note? (:grants item-facts))
+              (and fail (re-find #"(?i)push|MR|ticket note" fail)))
+        :publication
+        :completion)
+      (or (some? (:session attempt))
+          (and ver (or (str/starts-with? ver "clean HEAD")
+                       (str/starts-with? ver "verified"))))
+      :worker
+      (and fail (re-find #"^(worker process failed:|BLOCKED:|malformed worker reply|verification failed:)" fail))
+      :worker
+      (= :interrupted outcome) :unknown
+      (and fail
+           (re-find #"(?i)git push failed|MR creation|MR linking|MR verification|MR reconciliation|MR not linked|ticket note"
+                    fail))
+      :publication
+      (= "completion failed" fail)
+      :completion
+      (and (#{:done :blocked} outcome) (some? (:started attempt)))
+      :worker
+      (nil? (:started attempt))
+      :unknown
+      (= :running outcome)
+      (if (= :worker-started (get-in item-facts [:execution :stage]))
+        :worker
+        :check)
+      :else
+      :check)))
+
 (defn- attempt-rows [item-facts]
   (let [{:keys [id checkout branch worktree publication history]} item-facts
         mr-ref (get-in publication [:mr :ref])
         attempts (seq history)
         known? (:started (first attempts))]
     (map-indexed
-     (fn [n {:keys [by session started ended outcome sha verification failure]}]
-       {:item id
-        :checkout checkout
-        :branch branch
-        :worktree worktree
-        :mr mr-ref
-        :retry (when known? n)
-        :by by
-        :session session
-        :started started
-        :ended ended
-        :outcome outcome
-        :sha sha
-        :verification verification
-        :failure failure})
-     (or attempts [{:outcome :pending}]))))
+     (fn [n {:keys [by session started ended outcome sha verification failure] :as attempt}]
+       (let [kind (classify-attempt item-facts attempt)
+             duration (attempt-duration-ms attempt)]
+         {:item id
+          :checkout checkout
+          :branch branch
+          :worktree worktree
+          :mr mr-ref
+          :retry (when known? n)
+          :kind kind
+          :worker-ms (when (= :worker kind)
+                       (if (:worker-started attempt)
+                         (attempt-duration-ms {:started (:worker-started attempt) :ended (:worker-ended attempt)})
+                         duration))
+          :by by
+          :session session
+          :started started
+          :ended ended
+          :duration-ms duration
+          :outcome outcome
+          :sha sha
+          :verification verification
+          :failure failure}))
+     (or attempts [{:outcome (if (or (= :verified (get-in item-facts [:execution :stage]))
+                                     (#{:done :blocked} (get-in item-facts [:completion :stage])))
+                               :unknown :pending)}]))))
 
 (defn- timestamp [ms]
   (when ms (str (java.time.Instant/ofEpochMilli ms))))
+
+(defn- fmt-dur [ms]
+  (cond (nil? ms) "-" (< 0 ms 1000) (str ms "ms") :else (u/fmt-wait ms)))
+
+(defn- item-outcome
+  "Current concise outcome keyword for one item in an offline report."
+  [item-facts status]
+  (let [comp-stage (get-in item-facts [:completion :stage])
+        last-outcome (:outcome (peek (:history item-facts)))]
+    (cond
+      (#{:done :blocked :skipped} comp-stage) comp-stage
+      (and (= :interrupted status) (= :running last-outcome)) :interrupted
+      (some? last-outcome) last-outcome
+      :else :pending)))
+
+(defn- summarize-timing
+  "Elapsed spans gaps. Active counts only closed intervals, merging parallel overlap.
+  Worker and recovery totals sum individual durations, including concurrent work."
+  [rows start end finished?]
+  (let [recorded (remove #(= :pending (:kind %)) rows)
+        closed (filter :duration-ms recorded)
+        incomplete (- (count recorded) (count closed))
+        elapsed (attempt-duration-ms {:started start :ended end})
+        total #(when (seq %) (reduce + %))
+        complete? (boolean (and finished? elapsed (seq closed) (zero? incomplete)))]
+    {:elapsed-ms elapsed
+     :active-ms (merge-intervals-ms (map (juxt :started :ended) closed))
+     :attempt-total-ms (total (map :duration-ms closed))
+     :worker-ms (total (keep :worker-ms recorded))
+     :recovery-ms (total (keep #(when (#{:publication :completion} (:kind %)) (:duration-ms %)) closed))
+     :closed-attempts (count closed)
+     :incomplete-attempts incomplete
+     :complete? complete?
+     :partial? (not complete?)}))
+
+(def ^:private unknown-retries
+  {:worker-attempts nil :worker-retries nil :recovery-attempts nil
+   :publication-recoveries nil :completion-recoveries nil :preflight-failures nil
+   :complete? false})
+
+(defn- summarize-item-retries [rows]
+  (let [kinds (frequencies (map :kind rows))
+        workers (get kinds :worker 0)
+        publication (get kinds :publication 0)
+        completion (get kinds :completion 0)]
+    (if (:unknown kinds)
+      unknown-retries
+      {:worker-attempts workers
+       :worker-retries (max 0 (dec workers))
+       :recovery-attempts (+ publication completion)
+       :publication-recoveries publication
+       :completion-recoveries completion
+       :preflight-failures (count (filter #(and (= :check (:kind %)) (= :failed (:outcome %))) rows))
+       :complete? true})))
+
+(defn- verified-item-sha
+  "Return the verified Git HEAD SHA for a repository item, or nil when unverified or :no-repo."
+  [item-facts rows]
+  (when (not= :no-repo (:mode item-facts))
+    (let [exec (:execution item-facts)
+          comp-stage (get-in item-facts [:completion :stage])
+          ready (:ready exec)]
+      (cond
+        (and (:sha ready)
+             (or (= :verified (:stage exec))
+                 (#{:done :blocked} comp-stage)))
+        (:sha ready)
+
+        (#{:done :blocked} comp-stage)
+        (:sha (last (filter #(and (:sha %)
+                                  (or (#{:done :blocked} (:outcome %))
+                                      (some? (:verification %))))
+                            rows)))
+
+        :else nil))))
+
+(defn- summarize-item-commits
+  "Use the verified range for the whole item, including commits left by an earlier worker.
+  A legacy before-sha only describes the last launch, so it cannot rule out earlier work."
+  [{:keys [mode execution] :as it} rows worker-attempts previous]
+  (let [sha (verified-item-sha it rows)
+        shared? (= :shared-branch mode)
+        base (or (:base-sha execution)
+                 (when shared? previous)
+                 (when (= 1 worker-attempts) (:before-sha execution)))
+        recorded (get-in execution [:ready :commit-shas])
+        ids (when sha
+              (cond
+                (or (= sha base) (and shared? (= sha previous))) []
+                (and base (= sha (get-in execution [:ready :sha]))
+                     (vector? recorded) (every? string? recorded) (some #{sha} recorded))
+                (vec (distinct recorded))))
+        changed (when sha
+                  (cond
+                    ids (boolean (seq ids))
+                    base (not= sha base)
+                    (and (:before-sha execution) (not= sha (:before-sha execution))) true))]
+    {:applicable? (not= :no-repo mode)
+     :verified? (some? sha)
+     :sha sha
+     :base-sha base
+     :head-changed changed
+     :commit-shas ids
+     :commit-count (when ids (count ids))
+     :exact? (some? ids)}))
+
+(defn- build-item-summaries
+  "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
+  verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
+  [run status]
+  (let [shared-branches (:shared-branches run)
+        {:keys [summaries rows]}
+        (reduce (fn [{:keys [summaries rows shared-state]} id]
+                  (let [it (get-in run [:items id])
+                        item-rows (vec (attempt-rows it))
+                        outcome (item-outcome it status)
+                        timing (summarize-timing item-rows (:started (first item-rows)) (:ended (peek item-rows))
+                                                 (policy/run-finished-stages outcome))
+                        retries (summarize-item-retries item-rows)
+                        repo (:repo it)
+                        shared? (= :shared-branch (:mode it))
+                        previous (get shared-state repo (get-in shared-branches [repo :initial-head]))
+                        commits (summarize-item-commits it item-rows (:worker-attempts retries)
+                                                        previous)
+                        next-shared (if shared?
+                                      (assoc shared-state repo (:sha commits))
+                                      shared-state)
+                        summary {:item id
+                                 :mode (:mode it)
+                                 :checkout (:checkout it)
+                                 :branch (:branch it)
+                                 :worktree (:worktree it)
+                                 :mr (get-in it [:publication :mr :ref])
+                                 :outcome outcome
+                                 :timing timing
+                                 :retries retries
+                                 :commits commits}]
+                    {:summaries (conj summaries summary)
+                     :rows (into rows item-rows)
+                     :shared-state next-shared}))
+                {:summaries [] :rows [] :shared-state {}}
+                (:order run))]
+    {:item-summaries summaries :rows rows}))
+
+(def ^:private slowest-worker-limit 5)
+
+(defn- summarize-run-retries
+  "Aggregate retry and recovery totals across all items."
+  [item-summaries]
+  (if (every? #(get-in % [:retries :complete?]) item-summaries)
+    (let [sum-k (fn [k] (reduce + 0 (map #(get-in % [:retries k]) item-summaries)))]
+      {:worker-attempts (sum-k :worker-attempts)
+       :worker-retries (sum-k :worker-retries)
+       :recovery-attempts (sum-k :recovery-attempts)
+       :publication-recoveries (sum-k :publication-recoveries)
+       :completion-recoveries (sum-k :completion-recoveries)
+       :preflight-failures (sum-k :preflight-failures)
+       :complete? true})
+    unknown-retries))
+
+(defn- summarize-run-commits
+  "Aggregate verified commit information across all repository items.
+  Never counts repeated SHAs as new commits and never claims an exact run total from
+  partial runs or incomplete/legacy checkpoints."
+  [status item-summaries]
+  (let [repo-items (filter #(get-in % [:commits :applicable?]) item-summaries)
+        repo-count (count repo-items)
+        no-repo-count (- (count item-summaries) repo-count)
+        verified (filter #(get-in % [:commits :verified?]) repo-items)
+        changed (filter #(true? (get-in % [:commits :head-changed])) verified)
+        unchanged (filter #(false? (get-in % [:commits :head-changed])) verified)
+        unknown-count (- repo-count (count changed) (count unchanged))
+        verified-shas (vec (distinct (keep #(get-in % [:commits :sha]) verified)))
+        changed-shas (vec (distinct (keep #(get-in % [:commits :sha]) changed)))
+        all-verified-exact? (and (seq verified) (every? #(get-in % [:commits :exact?]) verified))
+        verified-commits (when (and (pos? repo-count) all-verified-exact?)
+                           (count (distinct (mapcat #(get-in % [:commits :commit-shas]) verified))))
+        exact? (boolean (and (pos? repo-count)
+                             (= :done status)
+                             (= repo-count (count verified))
+                             (every? #(= :done (:outcome %)) repo-items)
+                             all-verified-exact?))]
+    {:applicable? (pos? repo-count)
+     :repo-items repo-count
+     :no-repo-items no-repo-count
+     :verified-items (count verified)
+     :changed-items (count changed)
+     :unchanged-items (count unchanged)
+     :unknown-items unknown-count
+     :verified-shas verified-shas
+     :changed-shas changed-shas
+     :commit-count (when exact? verified-commits)
+     :verified-commits verified-commits
+     :exact? exact?
+     :complete? (or (zero? repo-count) exact?)}))
+
+(defn- slowest-workers
+  "Stable sorting preserves run order and attempt order when durations tie."
+  [rows]
+  (->> rows
+       (filter :worker-ms)
+       (sort-by :worker-ms >)
+       (take slowest-worker-limit)
+       (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome])
+                     :duration-ms (:worker-ms %)))))
 
 (defn sanitize-item-for-report
   "Strip :history (reported separately in :attempts), free-form worker :ready :summary,
@@ -174,7 +456,7 @@
   [item-facts]
   (cond-> (dissoc item-facts :history)
     (some? (get-in item-facts [:execution :ready]))
-    (update-in [:execution :ready] dissoc :summary)
+    (update-in [:execution :ready] dissoc :summary :commit-shas)
 
     (some? (get-in item-facts [:publication :mr]))
     (update-in [:publication :mr] dissoc :fields)
@@ -182,40 +464,178 @@
     (some? (get-in item-facts [:publication :ticket-note]))
     (update-in [:publication :ticket-note] dissoc :journal-ids :note-digest)))
 
+(declare item-counts)
+
+(defn- format-timing-line
+  [{:keys [elapsed-ms active-ms worker-ms recovery-ms incomplete-attempts partial?]}]
+  (str "Timing: elapsed=" (fmt-dur elapsed-ms)
+       "  active=" (fmt-dur active-ms)
+       "  worker=" (fmt-dur worker-ms)
+       (when (pos? (or recovery-ms 0))
+         (str "  recovery=" (fmt-dur recovery-ms)))
+       (when partial?
+         (str "  (partial"
+              (when (pos? incomplete-attempts)
+                (str "; " incomplete-attempts " incomplete "
+                     (if (= 1 incomplete-attempts) "attempt" "attempts")))
+              ")"))))
+
+(defn- format-retries-line
+  [{:keys [complete? worker-retries recovery-attempts publication-recoveries
+           completion-recoveries preflight-failures]}]
+  (if complete?
+    (str "Retries: worker=" worker-retries
+         "  recovery=" recovery-attempts
+         " (publication=" publication-recoveries ", completion=" completion-recoveries ")"
+         (when (pos? preflight-failures)
+           (str "  preflight-failures=" preflight-failures)))
+    "Retries: unknown (incomplete checkpoint)"))
+
+(defn- format-commits-line
+  [item-summaries {:keys [applicable? repo-items verified-items changed-items unchanged-items
+                          verified-shas changed-shas commit-count verified-commits exact?]}]
+  (cond
+    (not applicable?)
+    "Commits: n/a (no-repo)"
+
+    exact?
+    (if (zero? commit-count)
+      (str "Commits: 0 verified (" unchanged-items "/" repo-items " unchanged HEAD)")
+      (str "Commits: " commit-count " verified (" changed-items "/" repo-items " changed, "
+           unchanged-items " unchanged, " (count changed-shas) " distinct "
+           (if (= 1 (count changed-shas)) "HEAD" "HEADs") ")"))
+
+    (some? verified-commits)
+    (str "Commits: " verified-commits " verified so far (" verified-items "/" repo-items
+         " repo items verified, " changed-items " changed, " unchanged-items " unchanged; partial)")
+
+    (and (zero? verified-items)
+         (every? #(get-in % [:retries :complete?]) item-summaries)
+         (not-any? #(and (get-in % [:commits :applicable?])
+                         (#{:done :blocked} (:outcome %)))
+                   item-summaries))
+    (str "Commits: 0 verified so far (0/" repo-items " repo items verified; partial)")
+
+    :else
+    (str "Commits: unknown exact count (" verified-items "/" repo-items " repo items verified"
+         (when (pos? changed-items) (str ", " changed-items " changed HEAD"))
+         (when (pos? unchanged-items) (str ", " unchanged-items " unchanged HEAD"))
+         (when (seq verified-shas)
+           (str ", " (count verified-shas) " distinct "
+                (if (= 1 (count verified-shas)) "HEAD" "HEADs")))
+         "; incomplete checkpoint)")))
+
+(defn- format-slowest-line [workers]
+  (if (seq workers)
+    (str "Slowest workers: "
+         (str/join ", "
+                   (map (fn [{:keys [item retry session outcome duration-ms]}]
+                          (let [parts (cond-> [(some-> outcome name)]
+                                        (and (some? retry) (pos? retry)) (conj (str "retry=" retry))
+                                        (some? session) (conj (str "session=" session)))]
+                            (str item " " (fmt-dur duration-ms) " (" (str/join ", " parts) ")")))
+                        workers)))
+    "Slowest workers: -"))
+
+(defn- format-item-commits-col [{:keys [applicable? verified? head-changed commit-count]}]
+  (cond
+    (not applicable?) "-"
+    (not verified?) "-"
+    (some? commit-count) (str commit-count)
+    (true? head-changed) "1+"
+    :else "?"))
+
+(defn report-data
+  "Build the structured offline report map for a normalized run checkpoint."
+  [run]
+  (let [status (visible-status run)
+        run (if (= :interrupted status) (interrupt-running-attempts run) run)
+        counts (item-counts run)
+        {:keys [item-summaries rows]} (build-item-summaries run status)
+        timing (summarize-timing rows (:started run) (:updated run)
+                                 (and (= :done status) (every? #(get-in % [:timing :complete?]) item-summaries)))
+        retries (summarize-run-retries item-summaries)
+        commits (summarize-run-commits status item-summaries)
+        slowest (slowest-workers rows)]
+    {:id (:id run)
+     :agent (:agent run)
+     :strategy (:strategy run)
+     :parallel (or (:parallel run) 1)
+     :worktrees (boolean (:worktrees run))
+     :worktree-dir (:worktree-dir run)
+     :status status
+     :started (:started run)
+     :updated (:updated run)
+     :order (:order run)
+     :shared-branches (:shared-branches run)
+     :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
+     :summary {:counts counts
+               :timing timing
+               :retries retries
+               :commits commits
+               :slowest-workers slowest}
+     :item-summaries item-summaries
+     :attempts rows}))
+
+(defn format-report
+  "Render a structured report map produced by `report-data` into stable text output."
+  [{:keys [id agent strategy parallel status items summary item-summaries attempts]}]
+  (let [{:keys [counts timing retries commits slowest-workers]} summary
+        {:keys [finished total]} counts
+        has-worktrees? (boolean (some :worktree (vals items)))
+        title-line (str id "  " agent "  " (name status)
+                        (when strategy (str "  " (name strategy)))
+                        "  parallel=" parallel
+                        "  " finished "/" total)
+        item-header "ITEM  MODE  OUTCOME  ELAPSED  ACTIVE  WORKER  WORKER-RETRIES  PUB-RECOVERIES  COMP-RECOVERIES  COMMITS  SHA  MR"
+        item-lines (for [{:keys [item mode outcome timing retries commits mr]} item-summaries]
+                     (str/join "  "
+                               [item
+                                (if mode (name mode) "-")
+                                (some-> outcome name)
+                                (fmt-dur (:elapsed-ms timing))
+                                (fmt-dur (:active-ms timing))
+                                (fmt-dur (:worker-ms timing))
+                                (if (:complete? retries) (str (:worker-retries retries)) "-")
+                                (if (:complete? retries) (str (:publication-recoveries retries)) "-")
+                                (if (:complete? retries) (str (:completion-recoveries retries)) "-")
+                                (format-item-commits-col commits)
+                                (or (:sha commits) "-")
+                                (or mr "-")]))
+        attempt-header (if has-worktrees?
+                         "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND"
+                         "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND")
+        attempt-lines (for [{:keys [item checkout branch worktree mr retry kind by session
+                                    started ended duration-ms outcome sha verification failure]} attempts]
+                        (let [cols (if has-worktrees?
+                                     [item checkout branch worktree mr retry (some-> outcome name) by session
+                                      (timestamp started) (timestamp ended) sha verification failure
+                                      (fmt-dur duration-ms) (name kind)]
+                                     [item checkout branch mr retry (some-> outcome name) by session
+                                      (timestamp started) (timestamp ended) sha verification failure
+                                      (fmt-dur duration-ms) (name kind)])]
+                          (str/join "  " (map #(or % "-") cols))))]
+    (str/join "\n"
+              (concat [title-line
+                       (format-timing-line timing)
+                       (format-retries-line retries)
+                       (format-commits-line item-summaries commits)
+                       (format-slowest-line slowest-workers)
+                       ""
+                       "Items:"
+                       item-header]
+                      item-lines
+                      [""
+                       "Attempts:"
+                       attempt-header]
+                      attempt-lines))))
+
 (defn report
   "Read one workspace checkpoint without consulting Git, items or worker logs."
   [ctx]
-  (let [run (load-run ctx)
-        status (visible-status run)
-        run (if (= :interrupted status) (interrupt-running-attempts run) run)
-        has-worktrees? (boolean (some :worktree (vals (:items run))))
-        rows (vec (mapcat #(attempt-rows (get-in run [:items %])) (:order run)))
-        header (if has-worktrees?
-                 "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"
-                 "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE")
-        lines (for [{:keys [item checkout branch worktree mr retry by session started ended outcome sha verification failure]} rows]
-                (let [cols (if has-worktrees?
-                             [item checkout branch worktree mr retry (name outcome) by session
-                              (timestamp started) (timestamp ended) sha verification failure]
-                             [item checkout branch mr retry (name outcome) by session
-                              (timestamp started) (timestamp ended) sha verification failure])]
-                  (str/join "  " (map #(or % "-") cols))))]
-    {:data {:id (:id run)
-            :agent (:agent run)
-            :strategy (:strategy run)
-            :parallel (or (:parallel run) 1)
-            :worktrees (boolean (:worktrees run))
-            :worktree-dir (:worktree-dir run)
-            :status status
-            :started (:started run)
-            :updated (:updated run)
-            :order (:order run)
-            :shared-branches (:shared-branches run)
-            :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
-            :attempts rows}
-     :text (str/join "\n" (concat [(str (:id run) "  " (:agent run) "  " (name status))
-                                   header]
-                                  lines))}))
+  (let [data (report-data (load-run ctx))]
+    {:data data
+     :text (format-report data)}))
 
 (defn- target-summary [{:keys [strategy shared-branches items legacy-branch branch-prefix]}]
   (let [modes (set (map :mode (vals items)))
