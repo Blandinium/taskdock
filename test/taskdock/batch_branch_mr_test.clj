@@ -617,6 +617,118 @@
                 (is (= (git-in backend "rev-parse" "refs/heads/second-feature")
                        (git-in remote "rev-parse" "refs/heads/second-feature")))))))))))
 
+(defn- advance-target! [upstream branch path]
+  (spit (str (fs/path upstream path)) "upstream\n")
+  (git-in upstream "add" path)
+  (git-in upstream "commit" "-qm" "Advance target")
+  (git-in upstream "push" "-q" "origin" (str "HEAD:refs/heads/" branch))
+  (git-in upstream "rev-parse" "HEAD"))
+
+(deftest target-drift-during-dirty-recovery
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [parent (tu/temp-dir)
+            remote (tu/temp-dir)
+            main (init-bare-and-clone! remote (fs/path parent "backend"))
+            upstream (clone-remote! remote (tu/temp-dir))
+            base (git-in main "rev-parse" "HEAD")
+            root (tu/make-ws {:config {:resources {:git-repos-under [parent]}}})
+            candidate-path "shared file.txt"
+            pushed (atom [])
+            push! bgit/push-branch!]
+        (add! root "First" "--checkout" "backend")
+        (add! root "Second" "--checkout" "backend")
+        ;; The main checkout's index belongs to someone else in worktree mode.
+        (spit (str (fs/path main candidate-path)) "independent\n")
+        (git-in main "add" candidate-path)
+        (with-redefs [bgit/push-branch! (fn [repo sha branch]
+                                          (swap! pushed conj branch)
+                                          (push! repo sha branch))]
+          (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                     (let [path (if (= "T1" item) candidate-path "second.txt")]
+                                       (spit (str (fs/path repo path)) "worker\n")
+                                       (git-in repo "add" path)
+                                       (if (= "T1" item)
+                                         "BLOCKED service unavailable"
+                                         (do (git-in repo "commit" "-qm" "Finish second")
+                                             (ready-in repo)))))]
+            (let [r (command root "run" "codex" "--branch-per-item" "--worktrees"
+                             "--items" "T1,T2" "--grant" "commit,push")]
+              (is (= 1 (:exit r)) r)
+              (is (= ["second"] @pushed))
+              (is (not (str/includes? (:err r) "before publication")) "unchanged target is quiet")))
+          (let [run (latest root)
+                id (:id run)
+                wt (get-in run [:items :T1 :worktree])
+                snapshot #(vector (git-in main "show-ref")
+                                  (git-in main "worktree" "list" "--porcelain")
+                                  (git-in wt "diff" "--cached")
+                                  (git-in wt "status" "--porcelain"))
+                before (snapshot)
+                advanced (advance-target! upstream "main" "other.txt")]
+            (with-redefs [bgit/git-sh (fn [& _] (is false "offline resume must not run Git"))]
+              (is (= 1 (:exit (command root "resume" id "-q")))))
+            (let [r (command root "resume" id)]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "--recover-worktree T1"))
+              (is (str/includes? (:err r) (str "T1 on resume saved base " base " target origin/main " advanced)))
+              (is (str/includes? (:err r) (str "stale tracking ref " base)))
+              (is (not (str/includes? (:err r) "T2 on resume")))
+              (is (= before (snapshot))))
+            ;; The target changes again while the recovery worker finishes. Simulate
+            ;; against that tip even though neither update is in the tracking ref.
+            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+                                       (is (= "T1" item))
+                                       (is (= before (snapshot)))
+                                       (advance-target! upstream "main" candidate-path)
+                                       (git-in repo "commit" "-qm" "Finish first")
+                                       (ready-in repo))]
+              (let [r (command root "resume" id "--recover-worktree" "T1")
+                    tip (git-in remote "rev-parse" "main")
+                    sha (git-in remote "rev-parse" "first")]
+                (is (zero? (:exit r)) r)
+                (is (str/includes? (:err r) (str "candidate " sha " target origin/main " tip " (live")))
+                (is (str/includes? (:err r) (str "merge conflicts in " (pr-str candidate-path))))
+                (is (= ["second" "first"] @pushed))
+                (is (= "independent" (git-in main "show" (str ":" candidate-path))))
+                (is (= "independent\n" (slurp (str (fs/path main candidate-path)))))
+                (is (= base (get-in (latest root) [:items :T1 :execution :base-sha])
+                       (git-in main "rev-parse" "first^") (git-in main "rev-parse" "origin/main")
+                       (git-in main "rev-parse" "HEAD") (git-in main "rev-parse" "FETCH_HEAD")))
+                (is (= "main" (git-in main "branch" "--show-current")))))))))))
+
+(deftest unavailable-target-and-simulation-are-advisory
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [parent (tu/temp-dir)
+            remote (tu/temp-dir)
+            repo (init-bare-and-clone! remote (fs/path parent "backend"))
+            base (git-in repo "rev-parse" "HEAD")
+            root (tu/make-ws {:config {:resources {:git-repos-under [parent]}}})
+            git-sh bgit/git-sh]
+        (add! root "First" "--checkout" "backend")
+        (add! root "Second" "--checkout" "backend")
+        (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                   (git-in repo "commit" "--allow-empty" "-qm" "Finish work")
+                                   (when (= "T2" item)
+                                     ;; Preserve the push destination for mandatory source history checks.
+                                     (git-in repo "remote" "set-url" "--push" "origin" remote)
+                                     (git-in repo "remote" "set-url" "origin" (str (fs/path parent "missing"))))
+                                   (ready-in repo))]
+          (with-redefs [bgit/git-sh (fn [dir & args]
+                                      (if (= "merge-tree" (first (last args)))
+                                        {:exit 129 :out "" :err "private diagnostic"}
+                                        (apply git-sh dir args)))]
+            (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1" "--grant" "commit")]
+              (is (zero? (:exit r)) r)
+              (is (str/includes? (:err r) "merge simulation unavailable"))
+              (is (not (re-find #"merge conflicts|private diagnostic" (:err r))))))
+          (let [r (command root "run" "codex" "--branch-per-item" "--items" "T2" "--grant" "commit")]
+            (is (zero? (:exit r)) r)
+            (is (str/includes? (:err r) (str "target origin/main unavailable (using possibly stale tracking ref " base)))
+            (is (not (str/includes? (:err r) "missing")))
+            (is (empty? (git-in remote "branch" "--list" "first" "second")))))))))
+
 (deftest own-branch-amend-boundaries
   (when (fs/which "git")
     (doseq [scenario [:resume :rewrite-start :rewrite-pushed :commit-only]]
@@ -1935,17 +2047,22 @@
                                            (git-in repo "commit" "-qm" "Add f")
                                            (ready-in repo))]
                   (let [r1 (command root "run" "codex" "--branch-per-item"
-                                    "--items" "T1" "--grant" "commit,push,open-mr")
+                                    "--items" "T1" "--grant" "commit,push,open-mr" "--target" "release")
                         run-id (:id (newest root))
                         ckpt1 (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
                     (is (= 1 (:exit r1)) r1)
+                    (is (str/includes? (:err r1) "target origin/release unavailable"))
                     (is (= :open-failed (get-in ckpt1 [:items "T1" :publication :stage])))
                     (is (empty? (writes/read-audit-since ws 0)))
                     ;; Fix server to accept create -> plain resume creates MR without re-running worker!
                     (swap! state assoc :post-mode nil)
-                    (let [r2 (command root "resume" run-id)
+                    (let [release (advance-target! (clone-remote! remote (tu/temp-dir)) "release" "other.txt")
+                          r2 (with-redefs [bgit/push-branch! (fn [& _] (is false "already pushed"))]
+                               (command root "resume" run-id))
                           run2 (newest root)]
                       (is (zero? (:exit r2)) r2)
+                      (is (str/includes? (:err r2) (str "target origin/release " release " (live) differs from saved base, clean merge")))
+                      (is (not (str/includes? (:err r2) "merge conflicts")))
                       (is (= "done" (:status run2)))
                       (is (= 1 @worker-calls) "worker must NOT re-run on :open-failed resume")
                       (is (= ["owner/repo/pull/12"] (item/related-entries (:related (files/get-item! ws "T1"))))))))))))))

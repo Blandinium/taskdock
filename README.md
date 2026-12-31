@@ -2111,7 +2111,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2157,7 +2157,7 @@ taskdock agent report RUN [--json]
 
 #### `agent resume`
 
-Continue a stopped, waiting or failed batch from its saved progress.
+Continue a stopped, waiting or failed batch from its saved progress. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
@@ -3301,6 +3301,20 @@ With `--branch-per-item`, before publishing and on resume, the runner checks tha
 the item's branch still contains the attempt's starting commit and the remote
 branch tip. If either is missing, the runner stops the item without pushing. This check
 reads origin's push URL even for commit-only runs when origin is configured.
+
+For pending `--branch-per-item` work, `agent resume` compares the saved base commit
+with the MR target on origin, or with the base ref when no MR is planned. Before
+publication the runner checks again and uses `git merge-tree --write-tree` to simulate
+merging the verified commit into that target. A changed target can still merge cleanly.
+Warnings on stderr name the item, revisions and any conflicting paths. An unchanged
+target that merges cleanly produces no warning.
+
+The runner reads remote tips live and fetches missing objects without moving tracking
+refs. If the remote target is unavailable, the warning labels any cached comparison as
+possibly stale. Local bases are checked locally. If Git cannot simulate the merge, the
+runner reports that separately. These checks are advisory. They never rebase, change
+the saved base, index or working tree, or alter publication gates and retry rules.
+`agent run draft` and `agent report` do no live target checks.
 
 The runner performs all requested publication steps before applying the workspace's current
 `:done-at` setting. Check `END-STATE` in the preview. A blocked item holds up its dependents.
