@@ -331,9 +331,14 @@ Not shown: 9.1 1
 
 ### Find a ticket
 
-Before `ticket create`, try `taskdock ticket find retry timeout --project PROJ`. It searches
+Before `ticket create`, try `taskdock ticket find retry timeout`. It searches
 for either term, includes closed tickets and lists each ticket once. Use `--state open` to
 exclude closed tickets. Quote several words to send them as one search term.
+
+By default the search covers only the project or repository configured for `ticket create`.
+Use `--project PROJ` for another project or `--all-projects` for all accessible projects.
+Without a configured project, the default is all accessible projects. The output names
+the scope even when nothing matches. In JSON, the top-level `project` is `null` for all projects.
 
 Each tracker searches titles and descriptions. Jira and Redmine can also match notes. Jira does
 not index punctuation, so taskdock drops it: `"[export] fails"` finds tickets with both words.
@@ -1640,11 +1645,12 @@ taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
 Search ticket titles and descriptions before creating a ticket; show each ticket once with the terms that matched.
 
 ```text
-taskdock ticket find TEXT... [--project P] [--state open|all] [--limit N] [--json]
+taskdock ticket find TEXT... [--project P | --all-projects] [--state open|all] [--limit N] [--json]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--all-projects` | search all accessible projects even when a default project is configured |
 | `--limit` | maximum tickets to display (default: 20), then a count of the rest found |
 | `--project` | project or repository (default: ticket create's project, otherwise all accessible projects) |
 | `--state` | open or all (default: all, including closed tickets) |

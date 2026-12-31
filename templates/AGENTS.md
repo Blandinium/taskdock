@@ -202,7 +202,9 @@ taskdock ticket create --title T --text-file F --item ITEM --draft-hash HASH --a
 ```
 
 Before `ticket create`, run `taskdock ticket find TEXT...` to check for existing tickets.
-Try several terms in one call. It searches open and closed tickets by default.
+Try several terms in one call. By default it searches open and closed tickets in the
+single project configured for `ticket create`. Use `--project P` for another project or
+`--all-projects` for all accessible projects (the default when no project is configured).
 
 `ticket set`, `ticket link`, `ticket create --link` and `ticket create --priority` work only on
 Jira and Redmine. `ticket create --link` needs both `ticket-create` and `ticket-update`.
@@ -388,7 +390,7 @@ taskdock depend ID --on IDS | --off IDS
 taskdock link ID [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]...
 taskdock move draft ID --to WORKSPACE    taskdock move ID --to WORKSPACE
 taskdock ticket statuses [--workspace NAME] [--json]
-taskdock ticket find TEXT... [--project P] [--state open|all] [--limit N] [--json]
+taskdock ticket find TEXT... [--project P | --all-projects] [--state open|all] [--limit N] [--json]
 taskdock ticket draft create --title T (--text T | --text-file F) [--item ID]
 taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket draft status REF STATUS [--note T]
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
