@@ -109,8 +109,8 @@
   case-insensitively on Windows), then sets:
   1. Exactly one workspace pointer: TASKDOCK_WORKSPACE when :workspace-name is present,
      else TASKDOCK_ROOT when :workspace is present.
-  2. TASKDOCK_BY only when :by is present and :grants includes at least one gate in
-     taskdock-write-gates."
+  2. TASKDOCK_BY only when :by is present and :grants includes at least one worker-owned
+     gate in taskdock-write-gates (:ticket-note is runner-owned when combined with :open-mr)."
   ([batch] (build-env (System/getenv) batch))
   ([base-env {:keys [workspace workspace-name by grants]}]
    (let [win? (u/windows?)
@@ -118,7 +118,11 @@
                   #(contains? stripped-env-vars (str/upper-case (str %)))
                   #(contains? stripped-env-vars (str %)))
          cleaned (into {} (remove (comp strip? key)) base-env)
-         expose-by? (and (seq by) (boolean (some taskdock-write-gates grants)))]
+         g (set grants)
+         worker-grants (if (and (contains? g :open-mr) (contains? g :ticket-note))
+                         (disj g :ticket-note)
+                         g)
+         expose-by? (and (seq by) (boolean (some taskdock-write-gates worker-grants)))]
      (cond-> cleaned
        (some-> workspace-name str not-empty) (assoc "TASKDOCK_WORKSPACE" (str workspace-name))
        (and (not (some-> workspace-name str not-empty))

@@ -232,14 +232,17 @@
   "Send one request through client c. opts: :method (:get), :path (appended to base) or :url,
   :query (map), :body (encoded as JSON), :headers, :timeout-ms (30000 per attempt),
   :omit-error-detail? (for endpoints that might echo submitted text), :error-hint (fn of
-  status and parsed error body, returning extra guidance or nil). Returns
-  {:status :headers :body} with the body
+  status and parsed error body, returning extra guidance or nil), :retry-503? (default true
+  for non-POST requests; set false for non-idempotent PUT/PATCH writes such as Redmine notes).
+  Returns {:status :headers :body} with the body
   parsed as JSON (keyword keys) when it is JSON. With :raw-log?, keep the text body, skip
-  recording, and return redirects without following them. A 429, or a 503 for a non-POST request,
-  with Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw with :http/status."
-  [c {:keys [method path url query body headers timeout-ms omit-error-detail? error-hint raw-log?]
+  recording, and return redirects without following them. A 429, or a 503 when :retry-503? is
+  true, with Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw
+  with :http/status."
+  [c {:keys [method path url query body headers timeout-ms omit-error-detail? error-hint raw-log? retry-503?]
       :or {method :get timeout-ms 30000}}]
-  (let [url (or url (str (:base c) path))]
+  (let [url (or url (str (:base c) path))
+        retry-503? (if (some? retry-503?) (boolean retry-503?) (not= :post method))]
     (loop [attempt 0, maybe-applied? false]
       ;; Keep a local refusal out of the transport exception handler.
       (when (not= method :get) (check-before-write! (:name c) maybe-applied?))
@@ -269,9 +272,10 @@
                                                   (kit-timeout? e))})))
             status (:status resp)]
         (cond
-          ;; A POST may already have taken effect when a server returns 503; retrying could
-          ;; create a duplicate. A 429 explicitly rejects the request before processing it.
-          (and (or (= 429 status) (and (= 503 status) (not= :post method)))
+          ;; A POST (or a non-idempotent PUT such as Redmine note append) may already have taken
+          ;; effect when a server returns 503; retrying could create a duplicate. A 429 explicitly
+          ;; rejects the request before processing it.
+          (and (or (= 429 status) (and (= 503 status) retry-503?))
                (get-in resp [:headers "retry-after"]) (< attempt *max-retries*))
           (do (Thread/sleep (long (retry-after-ms resp)))
               ;; A proxy can answer 503 after the server made the change. A later 429

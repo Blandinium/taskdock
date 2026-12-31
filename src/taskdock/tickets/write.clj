@@ -219,6 +219,83 @@
     (catch Exception e
       {:error (str "created " ref ", but linking it to " (:id item) " failed: " (ex-message e))})))
 
+(defn- write-refused?
+  "True when a failed ticket write certainly changed nothing on the server: taskdock refused it
+  before sending (:http/refused? or a local exit-code failure with no HTTP status) or the
+  server answered with a 3xx/4xx status. Timeouts, dropped connections, 5xx responses and
+  unreadable answers leave the remote outcome unknown."
+  [e]
+  (let [data (ex-data e)
+        status (:http/status data)]
+    (and (not (:http/outcome-unknown? data))
+         (or (true? (:http/refused? data))
+             (boolean (and (u/exit-code e)
+                           (or (nil? status)
+                               (and (number? status) (< status 500)))))))))
+
+(defn plan-note
+  "Validate and plan a ticket `:note` write for `ref` and `text` using `adapter`."
+  [adapter tcfg ref text]
+  (when-not (every? #(fn? (get adapter %)) [:plan-write :apply-write :verify-write])
+    (u/fail! u/exit-error "the configured ticket adapter does not support writes"))
+  (when-not (contains? (:ops adapter #{:create :note :status :assign}) :note)
+    (u/fail! u/exit-error "ticket note is not available for this ticket system"))
+  ((:plan-write adapter) {:op :note :ref (tickets/check-ref! tcfg ref) :text text}))
+
+(defn post-note!
+  "Execute a `:note` plan through `writes/apply-checked!`, invalidate lookup caches, and
+  append the audit entry to `writes.log`, without running read-back verification yet.
+
+  `env` is `{:ws ws :adapter adapter :check-gates (fn [ws it] checks)}`.
+  On uncertain remote outcomes (timeouts, connection drops, 5xx responses, or
+  `:http/outcome-unknown?` from HTTP retries), records an `:unconfirmed` audit entry in
+  `writes.log` and rethrows with `:http/outcome-unknown? true` in `ex-data`.
+  Confirmed rejections (e.g. `:http/refused?` or 4xx responses) rethrow with their
+  original `ex-data` and write no audit entry.
+
+  Returns `{:ref ref :receipt receipt}`."
+  [{:keys [ws adapter check-gates]} by it approved checks plan]
+  (let [forget! #(lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} %)
+        audit-env {:ws ws :by by :approved approved :item it}
+        write! (fn []
+                 (try
+                   ((:apply-write adapter) plan)
+                   (catch clojure.lang.ExceptionInfo e
+                     (if (or (:http/outcome-unknown? (ex-data e))
+                             (write-refused? e))
+                       (throw e)
+                       (throw (ex-info (ex-message e)
+                                       (assoc (ex-data e) :http/outcome-unknown? true)
+                                       e))))
+                   (catch Exception e
+                     (throw (ex-info (or (ex-message e) (.getName (class e)))
+                                     {:taskdock/exit u/exit-error :http/outcome-unknown? true}
+                                     e)))))
+        receipt (writes/apply-checked!
+                 ws it checks check-gates write!
+                 (fn []
+                   (forget! (:ref plan))
+                   (writes/append-audit! ws (audit-entry audit-env checks plan (:ref plan) {:unconfirmed true}))))
+        ref (or (:ref receipt) (:ref plan))]
+    (try
+      (forget! ref)
+      (writes/append-audit! ws (audit-entry audit-env checks plan ref receipt))
+      (catch Exception e
+        ;; The note was already posted; mark outcome-unknown so callers do not blindly retry.
+        (u/fail! u/exit-manual
+                 (str "ticket write was made, but writes.log could not be updated: "
+                      (ex-message e))
+                 {:http/outcome-unknown? true :ref ref})))
+    {:ref ref :receipt receipt}))
+
+(defn verify-note!
+  "Read back a posted ticket note from `adapter` using `plan` and `receipt`.
+  Fails with exit 4 (`u/exit-manual`) on read-back mismatch."
+  [adapter plan receipt]
+  (let [plan (assoc plan :op :note)
+        ref (or (:ref receipt) (:ref plan))]
+    (writes/verify! (:verify-write adapter) plan receipt ref)))
+
 (defn- apply-plan! [{:keys [ws adapter item check-gates] :as env} checks plan]
   (let [forget! #(lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} %)
         receipt (writes/apply-checked!

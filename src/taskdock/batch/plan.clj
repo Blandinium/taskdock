@@ -437,6 +437,200 @@
     (or (githost/adapter hcfg)
         (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))))
 
+;; ------------------------------------------------------------- post-MR ticket note config & targeting
+
+(def ^:private github-default-api-base "https://api.github.com")
+
+(defn- normalize-tracker-url
+  "Normalize an HTTP(S) tracker base URL for identity comparison: lowercase scheme and host,
+  omit default ports (80/443), and strip trailing slashes."
+  [raw-url]
+  (let [uri (try (URI. (str/trim (str raw-url))) (catch Exception _ nil))
+        scheme (some-> uri .getScheme str/lower-case)
+        host (some-> uri .getHost str/lower-case)]
+    (policy/check! (and (#{"http" "https"} scheme) (seq host))
+                   ":tickets :base-url must be a valid http(s) URL")
+    (let [port (.getPort uri)
+          default-port? (or (neg? port)
+                            (and (= "http" scheme) (= 80 port))
+                            (and (= "https" scheme) (= 443 port)))
+          path (str/replace (or (.getRawPath uri) "") #"/+$" "")]
+      (str scheme "://" host (when-not default-port? (str ":" port)) path))))
+
+(defn parse-tickets-config!
+  "Offline-validate workspace :tickets config for runner-owned post-MR ticket notes and return
+  the normalized tracker identity `{:adapter kind :base-url url}`.
+  Requires a supported ticket adapter (:jira, :redmine, :github or :gitlab) and a valid
+  http(s) :base-url (optional for :github, which defaults to https://api.github.com)."
+  [tcfg]
+  (let [kind (:adapter tcfg)]
+    (policy/check! (#{:jira :redmine :github :gitlab} kind)
+                   "post-MR ticket-note requires :tickets :adapter (:jira, :redmine, :github or :gitlab) in config.edn")
+    (when (not= :github kind)
+      (policy/check! (and (string? (:base-url tcfg)) (not (str/blank? (:base-url tcfg))))
+                     ":tickets needs :base-url"))
+    (let [base-url (if-let [raw-url (:base-url tcfg)]
+                     (normalize-tracker-url raw-url)
+                     (normalize-tracker-url github-default-api-base))]
+      {:adapter kind :base-url base-url})))
+
+(defn check-ticket-tracker!
+  "Verify live :tickets config matches the planned :ticket-tracker identity ({:adapter :base-url}).
+  Fails with exit 4 if the checkpoint is missing :ticket-tracker or the workspace tracker changed."
+  [expected tcfg]
+  (let [live (parse-tickets-config! tcfg)]
+    (when-not (and (map? expected) (= expected live))
+      (u/fail! u/exit-manual
+               (if (map? expected)
+                 (str "workspace :tickets configuration changed since this run was planned "
+                      "(expected " (name (:adapter expected)) " " (:base-url expected)
+                      ", got " (name (:adapter live)) " " (:base-url live)
+                      "). Restore :tickets config or skip affected items with --skip-item")
+                 "run checkpoint is missing planned :ticket-tracker identity; cannot resume post-MR ticket note")
+               {::policy/safe-reason "ticket tracker configuration changed"}))
+    live))
+
+(defn check-planned-ticket-target!
+  "Verify a checkpointed :ticket-note-target is valid for tcfg and fully qualified on
+  GitHub/GitLab (never a bare #N that could redirect when the default :repo/:project changes)."
+  [tcfg id target]
+  (when (str/blank? target)
+    (u/fail! u/exit-manual
+             (str id ": missing post-MR ticket note target")
+             {::policy/safe-reason "missing ticket note target"}))
+  (when (and (#{:github :gitlab} (:adapter tcfg))
+             (re-matches #"#\d+" (str/trim (str target))))
+    (u/fail! u/exit-manual
+             (str id ": ticket note target " target
+                  " is not fully qualified for " (name (:adapter tcfg))
+                  "; cannot safely resume without a qualified repository/project target")
+             {::policy/safe-reason "unqualified ticket note target"}))
+  (when-not (tickets/valid-ref? tcfg target)
+    (u/fail! u/exit-manual
+             (str id ": planned ticket note target " target
+                  " is incompatible with the workspace :tickets configuration")
+             {::policy/safe-reason "incompatible ticket note target"}))
+  target)
+
+(defn ticket-adapter!
+  "Build the configured ticket adapter for ws, failing if not configured or if it cannot post notes."
+  [ws]
+  (let [tcfg (get-in ws [:config :tickets])]
+    (parse-tickets-config! tcfg)
+    (let [a (or (tickets/adapter tcfg)
+                (u/fail! u/exit-error "no ticket system configured: set :tickets :adapter in config.edn"))]
+      (policy/check! (and (every? #(fn? (get a %)) [:plan-write :apply-write :verify-write])
+                          (contains? (:ops a #{:create :note :status :assign}) :note))
+                     "the configured ticket adapter does not support ticket notes")
+      a)))
+
+(defn- check-ticket-ref-offline!
+  "Validate a ticket ref offline against workspace :tickets config and resolve bare #N refs
+  to fully qualified targets on GitHub/GitLab so checkpoints never depend on a mutable default
+  :repo/:project."
+  [tcfg raw-ref]
+  (let [ref (tickets/check-ref! tcfg (str/trim (str raw-ref)))]
+    (cond
+      (and (#{:github :gitlab} (:adapter tcfg))
+           (re-matches #"#\d+" ref))
+      (if-let [dp (tickets/default-project tcfg)]
+        (let [qualified (str dp ref)]
+          (when-not (tickets/valid-ref? tcfg qualified)
+            (u/fail! u/exit-error
+                     (str "qualified ticket ref " qualified
+                          " does not match :tickets :ref-regex; allow qualified refs for post-MR ticket notes")))
+          qualified)
+        (u/fail! u/exit-error
+                 (str "bare ticket ref " ref " requires :tickets :"
+                      (if (= :github (:adapter tcfg)) "repo" "project")
+                      " in config.edn or a qualified ref")))
+
+      (= :redmine (:adapter tcfg))
+      (if-let [[_ n] (re-matches #"#0*(\d+)" ref)]
+        (str "#" n)
+        ref)
+
+      :else
+      ref)))
+
+(defn- canonical-ticket-key-offline
+  "Offline canonical comparison key for deduplicating ticket refs within one tracker config."
+  [tcfg ref]
+  (let [s (str/trim (str ref))]
+    (case (:adapter tcfg)
+      :jira (str/upper-case s)
+      :redmine (if-let [[_ n] (re-matches #"#0*(\d+)" s)] (str "#" n) s)
+      (:github :gitlab)
+      (if (re-matches #"#\d+" s)
+        (if-let [dp (tickets/default-project tcfg)]
+          (str (str/lower-case dp) s)
+          s)
+        (str/lower-case s))
+      s)))
+
+(defn resolve-ticket-overrides!
+  "Parse repeatable --ticket SPEC flags (IDS=REF) and return {id ref}.
+  Requires every named item to be in order and have both :open-mr and :ticket-note granted."
+  [ws order resolved-grants raw-specs]
+  (let [order-set (set order)
+        tcfg (get-in ws [:config :tickets])]
+    (reduce (fn [acc spec]
+              (let [s (str spec)]
+                (policy/check! (str/includes? s "=")
+                               (str "bad --ticket " spec ": use IDS=REF"))
+                (let [[raw-ids raw-ref] (str/split s #"=" 2)
+                      _ (policy/check! (and (not (str/blank? raw-ids)) (not (str/blank? raw-ref)))
+                                       (str "bad --ticket " spec ": use IDS=REF"))
+                      ids (cmd/id-list ws (u/split-lists raw-ids))
+                      _ (policy/check! (seq ids) (str "bad --ticket " spec ": use IDS=REF"))
+                      unknown (sort (remove order-set ids))
+                      _ (policy/check! (empty? unknown)
+                                       (str "--ticket names item not in batch: " (str/join ", " unknown)))
+                      _ (doseq [id ids]
+                          (policy/check! (policy/post-mr-ticket-note? (get resolved-grants id))
+                                         (str id ": --ticket requires both open-mr and ticket-note in --grant")))
+                      ref (check-ticket-ref-offline! tcfg raw-ref)
+                      ref-key (canonical-ticket-key-offline tcfg ref)]
+                  (reduce (fn [m id]
+                            (when (and (contains? m id)
+                                       (not= (canonical-ticket-key-offline tcfg (get m id)) ref-key))
+                              (u/fail! u/exit-error (str "conflicting --ticket overrides for " id)))
+                            (assoc m id ref))
+                          acc ids))))
+            {} raw-specs)))
+
+(defn- resolve-ticket-note-target!
+  "Resolve the post-MR ticket note target ref for one item that grants both :open-mr and
+  :ticket-note. Uses --ticket override when provided; otherwise scans only Related: (never
+  the title or other fields) and requires exactly one distinct ticket."
+  [ws it override]
+  (let [tcfg (get-in ws [:config :tickets])
+        id (:id it)]
+    (if (some? override)
+      override
+      (let [raw-refs (related-ticket-refs ws it)
+            distinct-refs (reduce (fn [[seen acc] r]
+                                    (let [k (canonical-ticket-key-offline tcfg r)]
+                                      (if (contains? seen k)
+                                        [seen acc]
+                                        [(conj seen k) (conj acc r)])))
+                                  [#{} []]
+                                  raw-refs)
+            refs (second distinct-refs)]
+        (cond
+          (empty? refs)
+          (u/fail! u/exit-error
+                   (str id ": post-MR ticket-note requires a ticket target; add one ticket to Related: or pass --ticket "
+                        id "=REF"))
+
+          (> (count refs) 1)
+          (u/fail! u/exit-error
+                   (str id ": Related: names multiple tickets (" (str/join ", " refs)
+                        "); pass --ticket " id "=REF to pick one"))
+
+          :else
+          (check-ticket-ref-offline! tcfg (first refs)))))))
+
 ;; ------------------------------------------------------------- checkout resolution & planning
 
 (defn- resolve-item-target!
@@ -505,7 +699,7 @@
 
 (defn- initial-item-facts
   "Construct the initial persistent fact map for one selected item."
-  [ws it {:keys [mode checkout repo branch base grants mr-config worktrees?]}]
+  [ws it {:keys [mode checkout repo branch base grants mr-config ticket-note-target worktrees?]}]
   (let [facts (cond-> {:id (:id it)
                        :mode mode
                        :checkout checkout
@@ -528,7 +722,8 @@
                        :completion {:stage :pending
                                     :target-state nil}
                        :history []}
-                mr-config (assoc :mr-config mr-config))]
+                mr-config (assoc :mr-config mr-config)
+                ticket-note-target (assoc :ticket-note-target ticket-note-target))]
     (assoc facts :locks (derive-effective-locks! ws (assoc facts :worktrees? worktrees?) (:resources it)))))
 
 (defn- parse-plan-opts!
@@ -549,13 +744,14 @@
         mr-draft? (boolean (:mr-draft opts))
         has-reviewer-opt? (contains? opts :reviewer)
         has-assignee-opt? (contains? opts :assignee)
+        has-ticket-opt? (contains? opts :ticket)
         has-any-mr-opt? (or has-target-opt? mr-draft? has-reviewer-opt? has-assignee-opt?)]
     (policy/check! (and (integer? parallel) (<= 1 parallel 20))
                    "--parallel must be an integer from 1 to 20")
     (worker/validate! {:agent agent :reasoning effort})
     (when no-repo?
       (policy/check! (not (or branch branch-per-item? worktrees? has-worktree-dir?
-                              has-prefix-opt? has-base-opt? has-any-mr-opt?))
+                              has-prefix-opt? has-base-opt? has-any-mr-opt? has-ticket-opt?))
                      "cannot combine --no-repo with Git branch, MR or worktree flags"))
     (policy/check! (not (and branch branch-per-item?))
                    "cannot combine --branch and --branch-per-item")
@@ -575,6 +771,8 @@
       (policy/check! branch-per-item? "--reviewer requires --branch-per-item"))
     (when has-assignee-opt?
       (policy/check! branch-per-item? "--assignee requires --branch-per-item"))
+    (when has-ticket-opt?
+      (policy/check! branch-per-item? "--ticket requires --branch-per-item"))
     (let [worktree-dir (when worktrees?
                          (let [resolved (if has-worktree-dir?
                                           (let [raw (cmd/opt! ctx :worktree-dir)]
@@ -607,6 +805,7 @@
        :branch branch :branch-per-item? branch-per-item? :worktrees? worktrees?
        :worktree-dir worktree-dir :branch-prefix branch-prefix :base-opt base-opt
        :target-opt target-opt :mr-draft? mr-draft? :has-any-mr-opt? has-any-mr-opt?
+       :has-ticket-opt? has-ticket-opt?
        :raw-reviewers raw-reviewers :raw-assignees raw-assignees})))
 
 (defn- validate-item-strategies!
@@ -687,7 +886,7 @@
   (let [ws (cmd/ws! ctx)
         {:keys [agent reasoning no-mr? no-repo? parallel branch branch-per-item? worktrees?
                 worktree-dir branch-prefix base-opt target-opt mr-draft? has-any-mr-opt?
-                raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
+                has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
         order (select-items ctx)
         checkout-overrides (resolve-checkout-overrides! ws order (:checkout opts))
         _ (when (and no-repo? (some #(not= "none" %) (vals checkout-overrides)))
@@ -719,11 +918,20 @@
         _ (doseq [id order]
             (check-item-grants! ws {:id id :mode (final-mode-for id) :grants (get resolved-grants id)} no-mr?))
         any-open-mr? (boolean (some #(contains? % :open-mr) (vals resolved-grants)))
+        any-ticket-note? (boolean (some policy/post-mr-ticket-note? (vals resolved-grants)))
         _ (when (and has-any-mr-opt? (not any-open-mr?))
             (u/fail! u/exit-error
                      "--target, --mr-draft, --reviewer and --assignee require open-mr in --grant"))
+        _ (when (and has-ticket-opt? (not any-ticket-note?))
+            (u/fail! u/exit-error
+                     "--ticket requires open-mr and ticket-note in --grant"))
         host-info (when any-open-mr?
                     (parse-git-host-config! (get-in ws [:config :git-host])))
+        ticket-tracker (when any-ticket-note?
+                         (parse-tickets-config! (get-in ws [:config :tickets])))
+        ticket-overrides (if has-ticket-opt?
+                           (resolve-ticket-overrides! ws order resolved-grants (:ticket opts))
+                           {})
         ;; Validate reviewer and assignee syntax strictly offline in draft and start.
         reviewers (if (seq raw-reviewers)
                     (mr-write/validate-usernames! (:kind host-info) :reviewer raw-reviewers)
@@ -754,7 +962,9 @@
                                      grants (get resolved-grants id)
                                      base (get own-bases id)
                                      mr-cfg (when (contains? grants :open-mr)
-                                              (resolve-mr-config! host-info id repo base mr-opts))]
+                                              (resolve-mr-config! host-info id repo base mr-opts))
+                                     ticket-target (when (policy/post-mr-ticket-note? grants)
+                                                     (resolve-ticket-note-target! ws it (get ticket-overrides id)))]
                                  [id (initial-item-facts ws it {:mode final-mode
                                                                 :checkout checkout
                                                                 :repo repo
@@ -762,6 +972,7 @@
                                                                 :base base
                                                                 :grants grants
                                                                 :mr-config mr-cfg
+                                                                :ticket-note-target ticket-target
                                                                 :worktrees? worktrees?})])))
                         order)
         own-branches (if branch-per-item?
@@ -787,7 +998,8 @@
       any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
                                         target-opt (assoc :target target-opt)
                                         (seq reviewers) (assoc :reviewers reviewers)
-                                        (seq assignees) (assoc :assignees assignees))))))
+                                        (seq assignees) (assoc :assignees assignees)))
+      ticket-tracker (assoc :ticket-tracker ticket-tracker))))
 
 ;; ------------------------------------------------------------- draft formatting & warnings
 
@@ -832,23 +1044,37 @@
         {:keys [agent strategy parallel worktrees worktree-dir reasoning order items shared-branches warnings] :as planned} (plan ctx)
         _ (doseq [w warnings] (u/warn! w))
         _ (warn-done-at-policy! ws planned)
+        has-ticket-note? (boolean (some :ticket-note-target (vals items)))
         header (str agent "  " (name strategy)
                     (when worktrees (str "  worktrees=" worktree-dir))
                     "  parallel=" parallel
                     "  " (draft-mr-header planned) "  " (or reasoning "default") "  " (count order) " items")
-        cols "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  END-STATE  TITLE"
+        cols (if has-ticket-note?
+               "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  TICKET-NOTE  END-STATE  TITLE"
+               "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  END-STATE  TITLE")
         rows (for [id order
-                   :let [{:keys [locks grants branch base title] :as it} (get items id)
+                   :let [{:keys [locks grants branch base title ticket-note-target] :as it} (get items id)
                          end-state (policy/target-completion-state done-at it)]]
-               (str/join "  " [id
-                               (mode-checkout-col it)
-                               (if (seq locks) (str/join "," locks) "-")
-                               (grants-col grants)
-                               (or branch "-")
-                               (or base "-")
-                               (mr-col it)
-                               (name end-state)
-                               title]))]
+               (str/join "  " (if has-ticket-note?
+                                [id
+                                 (mode-checkout-col it)
+                                 (if (seq locks) (str/join "," locks) "-")
+                                 (grants-col grants)
+                                 (or branch "-")
+                                 (or base "-")
+                                 (mr-col it)
+                                 (or ticket-note-target "-")
+                                 (name end-state)
+                                 title]
+                                [id
+                                 (mode-checkout-col it)
+                                 (if (seq locks) (str/join "," locks) "-")
+                                 (grants-col grants)
+                                 (or branch "-")
+                                 (or base "-")
+                                 (mr-col it)
+                                 (name end-state)
+                                 title])))]
     {:data (-> planned
                (dissoc :warnings)
                (assoc :items (into {} (map (fn [[id it]]
@@ -858,7 +1084,8 @@
                                                              (update :grants #(vec (sort (map name %))))
                                                              (assoc :mr (boolean (:mr-config it))
                                                                     :end-state (policy/target-completion-state done-at it)))
-                                                   (:mr-config it) (assoc :mr-config (:mr-config it)))])
+                                                   (:mr-config it) (assoc :mr-config (:mr-config it))
+                                                   (:ticket-note-target it) (assoc :ticket-note-target (:ticket-note-target it)))])
                                            items))
                       :shared-branches shared-branches))
      :text (str/join "\n" (concat [header cols] rows))}))

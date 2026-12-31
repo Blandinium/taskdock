@@ -783,3 +783,38 @@
                                 "--approved" "write to the test project")]
               (is (= 0 (:exit r)) (:err r)))
             (is (str/includes? (:out (draft)) "required last time: Platforms."))))))))
+
+(deftest redmine-note-never-retries-503-with-retry-after
+  (tu/with-isolated-config
+    (let [state (atom {:puts 0 :journals [] :mode :503})]
+      (tu/with-fake-server
+        [srv (fn [{:keys [uri method json] :as req}]
+               (if (and (= uri "/issues/42.json") (= method :put))
+                 (let [n (:puts (swap! state update :puts inc))
+                       notes (get-in json [:issue :notes])]
+                   (case (:mode @state)
+                     :503 (do
+                            ;; Server applied the note, then returned 503 with Retry-After.
+                            (swap! state update :journals conj {:id (+ 100 n) :notes notes})
+                            (if (= 1 n)
+                              [503 {:error "busy"} {"Retry-After" "0"}]
+                              [204 nil]))
+                     :429 (if (= 1 n)
+                            [429 {:error "rate limit"} {"Retry-After" "0"}]
+                            (do
+                              (swap! state update :journals conj {:id (+ 100 n) :notes notes})
+                              [204 nil]))))
+                 (handler state req)))]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)}}})]
+          (testing "503 with Retry-After does not retry Redmine note PUT"
+            (let [r (run-ticket root ["note"] ["#42" "--text" "First note"] "--approved" "Post note")]
+              (is (= 1 (:exit r)))
+              (is (str/includes? (:err r) "HTTP 503"))
+              (is (= 1 (:puts @state)))
+              (is (= 1 (count (:journals @state))))))
+          (testing "429 with Retry-After still retries Redmine note PUT"
+            (swap! state assoc :puts 0 :journals [] :mode :429)
+            (let [r (run-ticket root ["note"] ["#42" "--text" "Second note"] "--approved" "Post note")]
+              (is (= 0 (:exit r)) (:err r))
+              (is (= 2 (:puts @state)))
+              (is (= 1 (count (:journals @state)))))))))))

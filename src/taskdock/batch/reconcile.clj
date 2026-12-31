@@ -10,6 +10,7 @@
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
+            [taskdock.config :as config]
             [taskdock.githost.write :as mr-write]
             [taskdock.store.files :as files]
             [taskdock.util :as u]
@@ -123,6 +124,7 @@
     :stale-ready "item changed since verification"
     :claimed-by-other "claimed elsewhere"
     :needs-from-user "item has open questions"
+    :uncertain-ticket-note "ticket note outcome uncertain"
     :manual-reconciliation "manual reconciliation required"
     (or message "item failed")))
 
@@ -150,8 +152,9 @@
   (let [run @run-atom
         {:keys [mode repo execution]} item-facts]
     (bexec/release-item-session! ctx (:by execution))
-    (when (= :no-repo mode)
-      (bstore/cleanup-scratch-dir! (:id run) id))
+    (if (= :no-repo mode)
+      (bstore/cleanup-scratch-dir! (:id run) id)
+      (bstore/cleanup-ticket-note-draft! (:id run) id))
     (bgit/cleanup-worktree! run item-facts)
     (u/warn! warning)
     (let [now (u/epoch-ms)]
@@ -222,8 +225,9 @@
         by (:by execution)
         stage (if (= :done (:state live-item)) :done :skipped)]
     (bexec/release-item-session! ctx by)
-    (when (= :no-repo mode)
-      (bstore/cleanup-scratch-dir! (:id run) id))
+    (if (= :no-repo mode)
+      (bstore/cleanup-scratch-dir! (:id run) id)
+      (bstore/cleanup-ticket-note-draft! (:id run) id))
     (bgit/cleanup-worktree! run item-facts)
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
@@ -281,32 +285,74 @@
                     ". Resolve manually before resuming or pass --skip-item " id)
                {::policy/safe-reason "MR reconciliation conflict"}))))
 
+(defn execute-reconcile-note-posting!
+  "After explicit --retry-item ID on an item stuck in :publication :stage :note-posting,
+  verify the live item digest still matches :ready and transition to :note-failed so the
+  scheduler retries only the post-MR ticket note without re-running the worker or MR open."
+  [run-atom save-lock id live-item]
+  (let [ready (get-in @run-atom [:items id :execution :ready])]
+    (when (not= (:work-digest ready) (policy/work-digest live-item))
+      (u/fail! u/exit-manual
+               (str id " changed since verification. Inspect the item and commits before resuming.")))
+    (bstore/swap-save! run-atom save-lock
+                       assoc-in [:items id :publication :stage] :note-failed)))
+
 (defn- verify-and-finish-closed-mr!
   "Verify an already-opened MR on a manually closed (:done) item and either finish cleanup
-  (when the MR is linked in Related:) or stop with exit 4 instructing the user to link it."
-  [ctx run-atom save-lock host id live-item by sha stage mr]
+  (when the MR is linked in Related: and any required post-MR ticket note is verified) or stop
+  with exit 4 instructing the user how to reconcile."
+  [{:keys [ws] :as ctx} run-atom save-lock host id live-item by sha stage mr]
   (let [ref (:ref mr)
-        url (:url mr)]
-    (when (not= :verified stage)
+        url (:url mr)
+        item-facts (get-in @run-atom [:items id])
+        need-note? (policy/post-mr-ticket-note? (:grants item-facts))]
+    (when (#{:opened :linked} stage)
       (try
         (mr-write/verify-mr! host (assoc mr :op :open) {:ref ref :url url})
         (catch Exception e
           (u/fail! u/exit-manual
                    (str id " is done, but verification of " ref " failed: " (ex-message e))
                    {::policy/safe-reason "MR verification failed"}))))
-    (if (bexec/mr-linked-on-item? host ref url live-item)
-      (do
-        (when (not= :verified stage)
-          (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified))
-        (bexec/release-item-session! ctx by)
-        (bgit/cleanup-worktree! @run-atom (get-in @run-atom [:items id]))
-        (bexec/advance-cursor-and-finish! run-atom save-lock id
-                                          {:stage :done :sha sha :upstream nil :outcome :done}))
+    (when-not (bexec/mr-linked-on-item? host ref url live-item)
       (u/fail! u/exit-manual
                (str id " is done, but MR " ref " is not linked on the item. Run: taskdock link "
                     id " --mr " (u/shell-quote ref) " (then agent resume " (:id @run-atom)
                     "), or pass --skip-item " id)
-               {::policy/safe-reason "MR not linked on closed item"}))))
+               {::policy/safe-reason "MR not linked on closed item"}))
+    (when (#{:opened :linked} stage)
+      (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified))
+    (when need-note?
+      (let [cur-facts (get-in @run-atom [:items id])
+            cur-stage (get-in cur-facts [:publication :stage])
+            ticket-ref (or (get-in cur-facts [:publication :ticket-note :ref])
+                           (:ticket-note-target cur-facts))]
+        (case cur-stage
+          :note-verified nil
+
+          :note-posted
+          (let [fresh-ws (config/load-workspace (:root ws) {} nil)
+                tcfg (get-in fresh-ws [:config :tickets])]
+            (bplan/check-ticket-tracker! (:ticket-tracker @run-atom) tcfg)
+            (bplan/check-planned-ticket-target! tcfg id (:ticket-note-target cur-facts))
+            (when-let [note-ref (get-in cur-facts [:publication :ticket-note :ref])]
+              (bplan/check-planned-ticket-target! tcfg id note-ref))
+            (bexec/verify-ticket-note-step! (delay (bplan/ticket-adapter! fresh-ws)) run-atom save-lock id cur-facts))
+
+          :note-posting
+          (u/fail! u/exit-manual
+                   (str id " is done and ticket note posting to " (or ticket-ref "(unknown)")
+                        " had an uncertain outcome (MR " ref " is open). Inspect the tracker or pass --skip-item " id)
+                   {::policy/safe-reason "manual closure with uncertain ticket note"})
+
+          (u/fail! u/exit-manual
+                   (str id " is done, so the runner cannot post its ticket note to " (or ticket-ref "(unknown)")
+                        " (MR " ref " is open). Post the note manually or pass --skip-item " id)
+                   {::policy/safe-reason "manual closure before ticket note"}))))
+    (bexec/release-item-session! ctx by)
+    (bstore/cleanup-ticket-note-draft! (:id @run-atom) id)
+    (bgit/cleanup-worktree! @run-atom (get-in @run-atom [:items id]))
+    (bexec/advance-cursor-and-finish! run-atom save-lock id
+                                      {:stage :done :sha sha :upstream nil :outcome :done})))
 
 (defn execute-finish-verified-closed!
   "Handle a verified item that was closed (:done) by hand before completion finished, without
@@ -390,7 +436,7 @@
                                          (assoc-in [:items id :publication :mr :url] url))))
                 (verify-and-finish-closed-mr! ctx run-atom save-lock host id live-item by sha :opened adopted-mr))))
 
-          (#{:opened :linked :verified} stage)
+          (policy/mr-opened-or-beyond-stages stage)
           (let [host (bplan/host-adapter! ws)]
             (verify-and-finish-closed-mr! ctx run-atom save-lock host id live-item by sha stage (:mr pub)))
 
@@ -524,7 +570,7 @@
 
                            (not clear-base?)
                            (-> (assoc-in [:items id :publication :stage] :pending)
-                               (update-in [:items id :publication] dissoc :post-link-digest))
+                               (update-in [:items id :publication] dissoc :post-link-digest :ticket-note))
 
                            drifted?
                            (update-in [:items id :execution] dissoc :first-writes-log-offset))))))

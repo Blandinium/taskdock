@@ -2050,7 +2050,7 @@ taskdock agent docs AGENT
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2070,6 +2070,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
+| `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 | `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
@@ -2079,7 +2080,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2099,6 +2100,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
+| `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 | `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
@@ -3205,17 +3207,27 @@ T2 to publish in a branch-per-item run.
 - `open-mr` requires `--branch-per-item` and `push` and conflicts with `--no-mr`.
   The runner asks for one commit and uses its subject and body as the MR title and description.
   Keep taskdock IDs out of commit messages.
+- Combining `open-mr` and `ticket-note` on an item activates runner-owned post-MR ticket notes.
+  Use `--ticket IDS=REF` to override the target ticket; otherwise the runner reads only the
+  item's `Related:` field and requires exactly one ticket. The worker writes its note draft to
+  a private file outside the checkout, using `{{MR_URL}}` where the MR link should go (if
+  omitted, the runner prepends the verified MR URL at the top). After the MR is verified on
+  the git host and before closing or blocking the item, the runner rechecks live workspace
+  `:gates`, posts and audits the note via `writes.log`, verifies read-back, and removes the
+  draft file. If the draft file is missing or blank, the runner keeps the MR, posts nothing,
+  and fails the item without marking it done.
 - `merge`, `add-item`, `move-item`, `approve-mr`, `force-push`, `break-lock`, `bypass-checks`
   and `secrets` are refused unconditionally in `agent run`, regardless of workspace `:gates`
   overrides.
 
 Only worker grants appear in the item's `Granted:` field. The runner strips inherited
 `TASKDOCK_BY`, `TASKDOCK_ROOT` and `TASKDOCK_WORKSPACE` from each worker and sets
-`TASKDOCK_BY` only when the item grants a Taskdock-mediated remote write (`ticket-create`,
-`ticket-note`, `ticket-update` or `mr-comment`). The runner handles pushes and MR
-creation itself. It pushes verified commits to origin's single push URL without force,
-checks the remote head, and links and verifies any requested MR. Workers follow their
-instructions on trust.
+`TASKDOCK_BY` only when the item grants a worker-owned Taskdock-mediated remote write
+(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update` or `mr-comment`). The
+runner handles pushes, MR creation, and post-MR ticket notes itself. It pushes verified
+commits to origin's single push URL without force, checks the remote head, links and verifies
+any requested MR, and posts and verifies any requested post-MR ticket note. Workers follow
+their instructions on trust.
 
 The runner performs all requested publication steps before applying the workspace's current
 `:done-at` setting. Check `END-STATE` in the preview. A blocked item holds up its dependents.

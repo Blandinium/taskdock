@@ -764,6 +764,15 @@
           (is (= "myws" (get env "TASKDOCK_WORKSPACE")) g)
           (is (not (contains? env "TASKDOCK_ROOT")) g)
           (is (= "codex-1" (get env "TASKDOCK_BY")) g)))
+      ;; Runner-owned post-MR ticket-note (open-mr + ticket-note): NO TASKDOCK_BY unless
+      ;; another worker write gate is also granted.
+      (let [env (worker/build-env parent {:workspace "/real/ws" :workspace-name "myws"
+                                          :by "codex-1" :grants #{:commit :push :open-mr :ticket-note}})]
+        (is (= "myws" (get env "TASKDOCK_WORKSPACE")))
+        (is (not (contains? env "TASKDOCK_BY"))))
+      (let [env (worker/build-env parent {:workspace "/real/ws" :workspace-name "myws"
+                                          :by "codex-1" :grants #{:commit :push :open-mr :ticket-note :ticket-update}})]
+        (is (= "codex-1" (get env "TASKDOCK_BY"))))
       ;; Case-insensitive stripping on Windows.
       (with-redefs [u/windows? (constantly true)]
         (let [win-parent {"Path" "C:\\bin" "taskdock_by" "alice" "Taskdock_Root" "C:\\wrong" "TASKDOCK_WORKSPACE" "other"}

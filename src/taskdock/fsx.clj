@@ -6,8 +6,10 @@
   (CREATE_NEW fails if the file exists; ATOMIC_MOVE fails if the source is gone)."
   (:require [babashka.fs :as fs]
             [clojure.string :as str])
-  (:import [java.nio.file Files Path CopyOption StandardCopyOption OpenOption StandardOpenOption
-            FileAlreadyExistsException NoSuchFileException]))
+  (:import [java.nio.charset StandardCharsets]
+           [java.nio.file Files LinkOption Path CopyOption StandardCopyOption OpenOption StandardOpenOption
+            FileAlreadyExistsException NoSuchFileException]
+           [java.nio.file.attribute BasicFileAttributes]))
 
 (defn expand-home
   "Expand a leading `~` to the home folder."
@@ -145,6 +147,43 @@
   (try (slurp (str p) :encoding "UTF-8")
        (catch java.io.FileNotFoundException _ nil)
        (catch NoSuchFileException _ nil)))
+
+(defn- read-nofollow-attrs
+  "Read BasicFileAttributes for path p without following symbolic links, or nil if absent."
+  ^BasicFileAttributes [^Path p]
+  (try
+    (Files/readAttributes p BasicFileAttributes (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+    (catch NoSuchFileException _ nil)))
+
+(defn- check-regular-nofollow!
+  "Throw an ex-info marked :fsx/not-regular-file when attrs describes a symlink or non-regular file."
+  [^BasicFileAttributes attrs]
+  (when (or (.isSymbolicLink attrs) (not (.isRegularFile attrs)))
+    (throw (ex-info (if (.isSymbolicLink attrs) "path is a symbolic link" "path is not a regular file")
+                    {:fsx/not-regular-file true :fsx/symlink? (.isSymbolicLink attrs)}))))
+
+(defn read-regular-text-nofollow
+  "Read UTF-8 text from regular file p without following symbolic links.
+  Returns nil when p does not exist (even as a dangling symlink). Throws ex-info with
+  `:fsx/not-regular-file true` (and `:fsx/symlink?`) if p is a symbolic link, directory, or
+  other non-regular file, or IOException if p is swapped for a symlink while opening."
+  [p]
+  (let [p (fs/path p)]
+    (when-let [attrs (read-nofollow-attrs p)]
+      (check-regular-nofollow! attrs)
+      (try
+        (with-open [in (try
+                         (Files/newInputStream p (into-array OpenOption [StandardOpenOption/READ
+                                                                         LinkOption/NOFOLLOW_LINKS]))
+                         (catch UnsupportedOperationException _
+                           ;; Windows NIO does not support NOFOLLOW_LINKS on newInputStream;
+                           ;; re-verify link attributes right before opening.
+                           (if-let [recheck (read-nofollow-attrs p)]
+                             (do (check-regular-nofollow! recheck)
+                                 (Files/newInputStream p (into-array OpenOption [StandardOpenOption/READ])))
+                             (throw (NoSuchFileException. (str p))))))]
+          (String. (.readAllBytes in) StandardCharsets/UTF_8))
+        (catch NoSuchFileException _ nil)))))
 
 (defn list-files
   "Regular files directly in dir (no temp files), sorted by name. Empty if dir is missing.

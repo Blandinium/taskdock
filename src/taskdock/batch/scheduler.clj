@@ -682,6 +682,12 @@
       (bplan/check-item-grants! ws it (:no-mr loaded)))
     (when (some #(contains? (:grants (val %)) :open-mr) active-items)
       (bplan/parse-git-host-config! (get-in ws [:config :git-host])))
+    (let [note-items (filter #(policy/post-mr-ticket-note? (:grants (val %))) active-items)]
+      (when (seq note-items)
+        (let [tcfg (get-in ws [:config :tickets])]
+          (bplan/check-ticket-tracker! (:ticket-tracker loaded) tcfg)
+          (doseq [[id it] note-items]
+            (bplan/check-planned-ticket-target! tcfg id (:ticket-note-target it))))))
     (bplan/check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
     (bgit/check-shared-branch-push-collisions! (:shared-branches loaded))
     {:parallel parallel
@@ -717,6 +723,7 @@
     :reconcile-external-finish (reconcile/execute-reconcile-external! ctx run-atom save-lock item-id live-item)
     :reconcile-blocked-finished (reconcile/execute-reconcile-blocked-finished! ctx run-atom save-lock item-id live-item)
     :reconcile-opening (reconcile/execute-reconcile-opening! ctx run-atom save-lock item-id live-item (:retry? d))
+    :reconcile-note-posting (reconcile/execute-reconcile-note-posting! run-atom save-lock item-id live-item)
     :finish-verified-closed (reconcile/execute-finish-verified-closed! ctx run-atom save-lock item-id live-item)
     :finish-completing (reconcile/execute-finish-completing! ctx run-atom save-lock item-id live-item)))
 
@@ -769,7 +776,7 @@
                 (recur more ro act fip al ad prog?)
                 (let [ro' (case action
                             :skip-item (update ro :skip-item disj item-id)
-                            :reconcile-opening (update ro :retry-item disj item-id)
+                            (:reconcile-opening :reconcile-note-posting) (update ro :retry-item disj item-id)
                             ro)
                       err (try
                             (run-reconcile-action! ctx run-atom save-lock action item-id live-item d)
