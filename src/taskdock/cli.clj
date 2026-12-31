@@ -756,12 +756,14 @@
 (defn- nearest [word names]
   ;; Allow a transposition on longer names. Skip distant lengths before computing
   ;; distances, since a stray argument can be arbitrarily long.
-  (let [limit (if (< (count word) 4) 1 2)]
-    (second (first (sort (for [n (distinct names)
-                               :when (<= (abs (- (count n) (count word))) limit)
-                               :let [d (edit-distance word n)]
-                               :when (<= d limit)]
-                           [d n]))))))
+  (let [limit (if (< (count word) 4) 1 2)
+        matches (for [n (distinct names)
+                      :when (<= (abs (- (count n) (count word))) limit)
+                      :let [d (edit-distance word n)]
+                      :when (<= d limit)]
+                  [d n])
+        [[best choice] [runner-up]] (sort-by first matches)]
+    (when (not= best runner-up) choice)))
 
 (defn- suggestion [choice]
   (when choice (str ". Did you mean " choice "?")))
@@ -791,11 +793,14 @@
     (when choices
       (suggestion (str/join " or " (map #(str/join " " (conj group %)) choices))))))
 
-(defn- extra-hint [{:keys [cmd usage]} extra]
+(defn- extra-hint [{:keys [cmd usage]} pargs extra]
   (case cmd
     ["tickets"] (command-hint ["ticket"] (first extra))
     ["mrs"] (suggestion "mr show --brief REF...")
-    (or (command-hint cmd (first extra)) (suggestion usage))))
+    ;; A misspelled draft can occupy the ID or agent slot, pushing the real value into extra.
+    (or (command-hint cmd (first pargs))
+        (command-hint cmd (first extra))
+        (suggestion usage))))
 
 (defn- no-command!
   "Exit for argv that names no command. Only the words read for a command are shown, never
@@ -805,9 +810,10 @@
     ;; Only global flags may come before the command (`taskdock --wait start` is refused): say
     ;; which flag, unless a word that is no command came first.
     (and stop (flag-token? stop) (not= stop "--") (or (empty? words) (group? words)))
-    (let [flag (first (str/split stop #"=" 2))]
+    (let [flag (first (str/split stop #"=" 2))
+          spec (cond-> global-spec (empty? words) (assoc :version version-command))]
       (u/fail! u/exit-error (str "unknown flag before the command: " flag
-                                 (help-hint [] (flag-hint global-spec (str/replace flag #"^--?" ""))))))
+                                 (help-hint [] (flag-hint spec (str/replace flag #"^--?" ""))))))
 
     (empty? words)
     (u/fail! u/exit-error "no command given. Run taskdock -h")
@@ -891,7 +897,7 @@
             (seq unknown) (u/fail! u/exit-error (str "unknown flag: " (str/join ", " (map #(str "--" (name %)) unknown))
                                                      (help-hint (:cmd c) (flag-hint spec (name (first unknown))))))
             (seq extra) (u/fail! u/exit-error (str "unexpected argument: " (str/join " " extra)
-                                                   (help-hint (:cmd c) (extra-hint c extra))))
+                                                   (help-hint (:cmd c) (extra-hint c pargs extra))))
             :else
             (let [ucfg (when-not (:no-user-config c) (config/user-config))
                   found (when-not (:no-ws c) (config/find-workspace opts ucfg))

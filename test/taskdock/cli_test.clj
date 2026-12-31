@@ -80,6 +80,9 @@
                            [["ticket" "draft" "create" "--tracker" "Bug"] "--type"]
                            [["ticket" "create" "--tyep" "Bug"] "--type"]
                            [["--workspce=example" "list"] "--workspace"]
+                           [["--versoin"] "--version"]
+                           [["move" "drfat" "T1" "--to" "example"] "move draft"]
+                           [["agent" "run" "drfat" "codex"] "agent run draft"]
                            [["cliam"] "claim"]
                            [["mr" "shwo"] "mr show"]
                            [["ticket" "draft" "edti"] "ticket draft edit"]
@@ -88,6 +91,11 @@
           (is (= 1 exit) (str args))
           (is (empty? out))
           (is (str/includes? err (str "Did you mean " hint "? Run taskdock")) err)))
+      (let [{:keys [exit out err]} (run-cli "list" "--j")]
+        (is (= 1 exit))
+        (is (empty? out))
+        (is (str/includes? err "unknown flag: --j. Valid flags:"))
+        (is (not (str/includes? err "Did you mean"))))
       (let [{:keys [exit err]} (run-cli "lock" "release" "device-a" "--item" "T5")]
         (is (= 1 exit))
         (is (str/includes? err "unknown flag: --item. Valid flags: --all"))
