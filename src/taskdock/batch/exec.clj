@@ -308,6 +308,35 @@
 (defn- stop-worker! [reason recovery]
   (u/fail! u/exit-error reason {::policy/failure (str reason ". " recovery)}))
 
+(defn- record-worker-exit [run id provider-error]
+  ;; Save the facts with the exit timestamp before any post-worker checks.
+  (let [fields (cond-> {:worker-ended (u/epoch-ms)}
+                 provider-error (assoc :provider-error provider-error))]
+    (-> run
+        (assoc-in [:items id :execution :worker-proc] nil)
+        (bstore/update-item-attempt id fields)
+        (assoc-in [:items id :execution :worker-exited?] true))))
+
+(defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt]
+  ;; Only the adapter's allowlisted facts and runner-generated failure may reach history.
+  ;; Process exceptions themselves can contain the prompt or other private data.
+  (let [{:keys [answer failure provider-error]}
+        (try
+          {:answer (worker/run worker-ctx prompt)}
+          (catch Exception e
+            {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
+             :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
+        saved (bstore/swap-save! run-atom save-lock record-worker-exit item provider-error)]
+    (when failure
+      (let [{:keys [category http-status reset-at]} provider-error
+            session (:session (peek (get-in saved [:items item :history])))]
+        (stop-worker! (str "worker process failed: " failure " (" (name category)
+                           (when http-status (str ", HTTP " http-status))
+                           (when reset-at (str ", reset " reset-at)) ")")
+                      (str "Check " (if session "worker" "taskdock") " session " (or session by)
+                           " and CLI access"))))
+    answer))
+
 (defn- check-recovered!
   "Every path that was dirty before the worker must be in its commits. A clean tree alone could
   also mean that the worker threw a change away."
@@ -321,20 +350,12 @@
         (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
 
 (defn- worker-result
-  "Invoke the worker CLI, parse READY/BLOCKED and [tests=...] markers, and verify Git state
+  "Parse READY/BLOCKED and [tests=...] markers and verify Git state
   (HEAD, ancestry, own-paths, and recovered paths) for repository items."
-  [worker-ctx target prompt base-sha before found on-exit!]
+  [answer target base-sha before found]
   (let [mode (:mode target)
         no-repo? (= :no-repo mode)
         own-branch? (= :own-branch mode)
-        answer (try
-                 (worker/run worker-ctx prompt)
-                 (catch Exception e
-                   (stop-worker! (str "worker process failed: "
-                                      (or (::worker/failure (ex-data e)) "worker crashed or could not start"))
-                                 "Check the worker CLI and its access"))
-                 (finally
-                   (on-exit!)))
         [_ sha summary] (if no-repo?
                           (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
                             [answer nil (str/trim s)])
@@ -457,12 +478,6 @@
         record-session! #(bstore/swap-save! run-atom save-lock bstore/update-item-attempt id {:session %})
         record-start! #(bstore/swap-save! run-atom save-lock
                                           assoc-in [:items id :execution :worker-proc] %)
-        record-exit! #(bstore/swap-save! run-atom save-lock
-                                         (fn [r]
-                                           (-> r
-                                               (assoc-in [:items id :execution :worker-proc] nil)
-                                               (bstore/update-item-attempt id {:worker-ended (u/epoch-ms)})
-                                               (assoc-in [:items id :execution :worker-exited?] true))))
         worker-ctx (cond-> {:id (:id updated)
                             :scratch scratch
                             :agent (:agent settings)
@@ -478,7 +493,8 @@
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
         p (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx)
-        result (worker-result worker-ctx target p base-sha before found record-exit!)
+        answer (invoke-worker! run-atom save-lock worker-ctx p)
+        result (worker-result answer target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (when (= :shared-branch (:mode updated-item))
       (bgit/check-shared-amends! updated-item prompt-cursor-head (:sha result)))

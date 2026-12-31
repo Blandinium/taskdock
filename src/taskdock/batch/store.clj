@@ -240,7 +240,8 @@
           :outcome outcome
           :sha sha
           :verification verification
-          :failure failure}))
+          :failure failure
+          :provider-error (:provider-error attempt)}))
      (or attempts [{:outcome (if (or (= :verified (get-in item-facts [:execution :stage]))
                                      (#{:done :blocked} (get-in item-facts [:completion :stage])))
                                :unknown :pending)}]))))
@@ -460,6 +461,11 @@
   leaks into report or runs JSON."
   [item-facts]
   (cond-> (dissoc item-facts :history)
+    ;; Runs omit the attempt table. Surface only the latest attempt's provider error
+    ;; so a successful retry never inherits a previous failure.
+    (:provider-error (peek (:history item-facts)))
+    (assoc :provider-error (:provider-error (peek (:history item-facts))))
+
     (some? (get-in item-facts [:execution :ready]))
     (update-in [:execution :ready] dissoc :summary :commit-shas)
 

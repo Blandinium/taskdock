@@ -11,7 +11,8 @@
             [taskdock.item :as item]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]
-            [taskdock.worker :as worker]))
+            [taskdock.worker :as worker]
+            [taskdock.worker.failure :as failure]))
 
 (defn- lines [& events]
   (str/join "\n" (map json/generate-string events)))
@@ -120,6 +121,74 @@
   (merge {:type "result" :subtype "success" :is_error false :result text} fields))
 
 (def ^:private claude-init {:type "system" :subtype "init" :permissionMode "auto"})
+
+(deftest provider-failure-events
+  (tu/with-isolated-config
+    (let [process p/process
+          session (str (random-uuid))
+          throttle {:category :throttled :http-status 429}
+          quota {:category :quota-exhausted :http-status 429 :reset-at "2030-01-01T00:00:00Z"}]
+      (doseq [[agent events expected]
+              [["codex" [{:type "thread.started" :thread_id session}
+                         {:type "turn.failed" :error {:message "private" :code "usage_limit_reached"
+                                                      :status 429 :resets_at 1893456000}}] quota]
+               ["codex" [{:type "error" :message "unexpected status 401 Unauthorized: private"}]
+                {:category :authentication :http-status 401}]
+               ["claude" [claude-init
+                          {:type "rate_limit_event" :rate_limit_info {:status "rejected" :resetsAt 1893456000}}
+                          (result-event "private" {:is_error true :api_error_status 429})]
+                (assoc throttle :reset-at (:reset-at quota))]
+               ["claude" [claude-init (result-event "private" {:is_error true :api_error_status 403})]
+                {:category :permission :http-status 403}]
+               ["claude" [claude-init (result-event "private" {:is_error true :api_error_status 999999})]
+                {:category :unknown}]
+               ["copilot" [{:type "session.error" :agentId "child" :data {:errorType "authentication"}}
+                           {:type "session.error" :data {:errorType "rate_limit" :statusCode 429 :message "private"}}
+                           {:type "result" :exitCode 1}] throttle]
+               ["copilot" [{:type "session.error" :data {:errorType "hook" :message "HTTP 429 private"}}
+                           {:type "result" :exitCode 1}] {:category :unknown}]
+               ["opencode" [{:type "error" :error {:type "provider.quota" :resetAt "not a date"
+                                                   :data {:responseBody "private" :statusCode 429}}}]
+                (dissoc quota :reset-at)]
+               ["opencode" [{:type "error" :error {:type "provider.auth" :message "private"}}]
+                {:category :authentication}]
+               ["antigravity" [{:event "result" :result {:status "ERROR"
+                                                         :error {:code 429 :status "RESOURCE_EXHAUSTED"
+                                                                 :details [{:reason "QUOTA_EXHAUSTED"
+                                                                            :metadata {:quotaResetTime "2030-01-01T01:00:00+01:00"
+                                                                                       :account "private"}}]}}}] quota]
+               ["antigravity" [(antigravity-response 1 "HTTP 429 quota exceeded")
+                               {:event "result" :result {:status "ERROR" :error "private 429"}}]
+                {:category :unknown}]]]
+        (testing (str agent " " expected)
+          (let [saved (atom nil)
+                batch {:agent agent :repo config/*cwd* :on-session #(reset! saved %)}
+                fake (fn [opts & _]
+                       (process opts "bb" "-e"
+                                "(slurp *in*) (println (first *command-line-args*)) (System/exit 3)"
+                                (apply lines events)))
+                error (with-redefs [p/process fake]
+                        (try (worker/run batch "private prompt") nil (catch Exception e e)))]
+            (is (= expected (::worker/provider-error (ex-data error))))
+            (is (not (str/includes? (str error (ex-data error)) "private")))
+            (when (= "thread.started" (:type (first events))) (is (= session @saved)))))))))
+
+(deftest provider-facts-validate-optional-fields
+  (doseq [reset [nil "2030-02-29T12:00:00Z" "2030-01-01T12:00:00" "2030-01-01T12:00:00Zprivate"
+                 -1 60 1.5 {} ["private"]]]
+    (is (= {:category :quota-exhausted}
+           (failure/facts {:type "provider.quota" :resetAt reset}))))
+  (doseq [status [nil -1 99 600 429.5 "429 private" {:status 403}]]
+    (is (= {:category :unknown}
+           (failure/facts {:statusCode status :body "HTTP 429" :resetAt "2030-01-01T12:00:00Z"}))))
+  (is (= {:category :throttled :http-status 429}
+         (failure/facts "HTTP 429. Reset at 2030-02-30T12:00:00Z")))
+  (doseq [message ["HTTP 429: You have reached your quota. Reset after 2030-01-01 00:00:00 UTC."
+                   (str "RESOURCE_EXHAUSTED: "
+                        (json/generate-string {:code 429 :reason "QUOTA_EXHAUSTED"
+                                               :metadata {:quotaResetTime "2030-01-01T00:00:00Z"}}))]]
+    (is (= {:category :quota-exhausted :http-status 429 :reset-at "2030-01-01T00:00:00Z"}
+           (failure/facts message)))))
 
 (deftest codex-command
   (tu/with-isolated-config
@@ -282,25 +351,59 @@
             (is (= ["T1" "T2"] @calls))
             (is (= (mapv sessions @calls) (mapv :session (:attempts (report root (:id (latest root)))))))))))))
 
+(deftest antigravity-quota-in-checkpoint-and-reports
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            session (str (random-uuid))
+            reset "2030-01-02T03:04:05Z"
+            facts {:category "quota-exhausted" :http-status 429 :reset-at reset}
+            result {:status "ERROR" :conversation_id session
+                    :error (str "HTTP 429: individual quota exhausted. Quota resets at " reset
+                                ". Authorization: private. Request body: private.")}
+            script (str (antigravity-output {:event "result" :result result}) " (System/exit 3)")
+            r (with-redefs [p/process (fake-antigravity (constantly script))]
+                (start root "antigravity" "--grant" "commit"))
+            run (latest root)
+            id (:id run)
+            checkpoint (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
+            attempt (first (:attempts (report root id)))
+            listing (:out (command root "runs"))
+            text (:out (command root "report" id))]
+        (is (= 1 (:exit r)))
+        (is (= (assoc facts :category :quota-exhausted)
+               (get-in checkpoint [:items "T1" :history 0 :provider-error])))
+        (is (= facts (:provider-error attempt) (get-in run [:items :T1 :provider-error])))
+        (doseq [out [(:err r) (:failure attempt) listing text]]
+          (doseq [expected ["exit 3: status ERROR" "quota-exhausted" "HTTP 429" reset session]]
+            (is (str/includes? out expected))))
+        (is (not (str/includes? (str checkpoint run attempt r listing text) "private")))))))
+
 (deftest antigravity-session-on-retry
   (when (fs/which "git")
     (tu/with-isolated-config
       (let [root (setup!)
             first-id (str (random-uuid))
             retry-id (str (random-uuid))
-            failed (str (antigravity-output {:event "init" :conversation_id first-id})
+            failed (str (antigravity-output {:event "init" :conversation_id first-id}
+                                            {:event "result" :result {:status "ERROR" :error "private"}})
                         " (System/exit 7)")
             resumed (antigravity-output {:event "init" :conversation_id "private invalid ID"}
                                         (antigravity-response 1 (ready))
                                         (antigravity-success {:conversation_id retry-id}))]
         (with-redefs [p/process (fake-antigravity (constantly failed))]
-          (is (= 1 (:exit (command root "run" "antigravity" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
+          (let [r (command root "run" "antigravity" "--branch" "feature" "--items" "T1" "--grant" "commit")]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:err r) (str "worker session " first-id)))
+            (is (not (str/includes? (:err r) "private")))))
         (let [id (:id (latest root))]
           (is (str/includes? (:out (command root "report" id)) first-id))
           (with-redefs [p/process (fake-antigravity (constantly resumed))]
             (is (zero? (:exit (command root "resume" id)))))
           (let [attempts (:attempts (report root id))]
             (is (= ["failed" "done"] (mapv :outcome attempts)))
+            (is (= [{:category "unknown"} nil] (mapv :provider-error attempts)))
+            (is (nil? (get-in (latest root) [:items :T1 :provider-error])))
             (is (= [first-id retry-id] (mapv :session attempts)))
             (is (apply = (map :by attempts)))))))))
 
