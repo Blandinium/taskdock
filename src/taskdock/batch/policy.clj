@@ -626,7 +626,7 @@
 (defn- side-effect-failure-message
   "Build the stderr/error message when plain resume refuses auto-retry of an interrupted
   item with audited remote-write and/or unobservable external worker grants."
-  [run-id id audited-grants ext-grants audit-entries dirty? worktree]
+  [audited-grants ext-grants audit-entries]
   (let [audited-str (str/join ", " (sort (map name audited-grants)))
         ext-str (str/join ", " (sort (map name ext-grants)))
         audited-part (when (seq audited-grants)
@@ -638,16 +638,12 @@
                               audited-str ") and may have crashed before flushing writes.log. Check the server before retrying.")))
         ext-part (when (seq ext-grants)
                    (str "previous worker started with unobservable external grants (" ext-str
-                        "); verify external state before retrying."))
-        cmd (str "run taskdock agent resume " run-id " --retry-item " id
-                 (when dirty? (str " --recover-worktree " id)))]
-    (str (str/join "\n" (keep identity [audited-part ext-part]))
-         (when dirty? (str "\n" dirty-worktree-msg (when worktree (str " in worktree " worktree)) "."))
-         "\nConfirm and " cmd)))
+                        "). Verify external state before retrying."))]
+    (str/join "\n" (keep identity [audited-part ext-part]))))
 
 (defn- derive-liveness-failure
   "Check whether a still-running or unverifiable worker process blocks resuming item id."
-  [{:keys [run-id id live-state execution liveness-env retry? skip? git-state]}]
+  [{:keys [id live-state execution liveness-env retry? skip?]}]
   (let [liveness (classify-worker-liveness execution liveness-env)]
     (case (:state liveness)
       :live
@@ -664,17 +660,13 @@
                      {:type :uncertain-liveness
                       :message (str "cannot verify whether previous worker for " id
                                     " exited (" (:reason liveness)
-                                    "); confirm it has stopped, then run taskdock agent resume "
-                                    run-id " --retry-item " id
-                                    (when (and (:dirty? git-state)
-                                               (not (:other-branch-dirty? git-state)))
-                                      (str " --recover-worktree " id)))}))
+                                    "). Confirm it has stopped before retrying.")}))
 
       nil)))
 
 (defn- derive-completing-status
   "Derive recovery action when :completion :stage is :completing."
-  [{:keys [run-id id item-facts live-item live-digest live-state retry? skip?]}]
+  [{:keys [id item-facts live-item live-digest live-state retry? skip?]}]
   (let [target-state (or (get-in item-facts [:completion :target-state]) :done)]
     (if skip?
       {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
@@ -687,8 +679,7 @@
           {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
           (fail-result :stale-ready u/exit-manual
                        {:type :stale-ready
-                        :message (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
-                                      run-id " --retry-item " id " (or --skip-item " id ")")}))
+                        :message (str id " changed since verification. Inspect the item and commits before retrying or pass --skip-item " id)}))
 
         :manual-reconciliation
         (fail-result :manual-reconciliation u/exit-manual
@@ -745,7 +736,7 @@
   "Check in-flight MR and post-MR ticket-note publication recovery obligations (:opening,
   :note-posting, :opened with :post-link-digest, or already-opened MR whose claim or item
   digest changed unexpectedly). Returns nil if none apply."
-  [{:keys [run-id id item-facts live-state live-digest ready ready-ok? retry?]}]
+  [{:keys [id item-facts live-state live-digest ready ready-ok? retry?]}]
   (let [publication (:publication item-facts)
         pub-stage (:stage publication)
         post-link-digest (:post-link-digest publication)
@@ -792,10 +783,8 @@
                       :message (str id ": ticket note posting to " (or ticket-ref "(unknown)")
                                     " had an uncertain outcome"
                                     (when mr-ref (str " (MR " mr-ref " is open)"))
-                                    ". Inspect " (or ticket-ref "the ticket") " and writes.log: "
-                                    "if the note was not posted, run taskdock agent resume "
-                                    run-id " --retry-item " id
-                                    "; if it was posted, pass --skip-item " id)}))
+                                    ". Inspect " (or ticket-ref "the ticket") " and writes.log. "
+                                    "Retry only if the note was not posted. Otherwise pass --skip-item " id)}))
 
       ;; In-flight MR linking recovery: disk must match either pre-link ready digest
       ;; or saved :post-link-digest; any other digest is an unrelated concurrent edit.
@@ -822,7 +811,7 @@
 
 (defn- derive-live-item-status
   "Derive scheduling status for an item whose live workspace state is :open or :in-progress."
-  [{:keys [run-id id item-facts cursor comp-stage live-item live-state live-digest ready ready-ok?
+  [{:keys [id item-facts cursor comp-stage live-item live-state live-digest ready ready-ok?
            behind-branch? unmet-waits now git-state audit-state recover? retry? skip?] :as dctx}]
   (let [grants (:grants item-facts)
         execution (:execution item-facts)
@@ -846,8 +835,7 @@
         :else (fail-result :state-drift u/exit-manual
                            {:type :state-drift
                             :message (str id " was " (name comp-stage) " in this run but is now "
-                                          (name live-state) ". Restore its state, or pass --skip-item "
-                                          id " or --retry-item " id)}))
+                                          (name live-state) ". Restore its state, retry it or pass --skip-item " id)}))
 
       ;; Explicit skip before execution checks (head/clean check runs in execute-skip-item!).
       skip?
@@ -869,8 +857,7 @@
               {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
               (fail-result :stale-ready u/exit-manual
                            {:type :stale-ready
-                            :message (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
-                                          run-id " --retry-item " id " (or --skip-item " id ")")}))
+                            :message (str id " changed since verification. Inspect the item and commits before retrying or pass --skip-item " id)}))
 
             ;; Shared-branch cursor head gating.
             behind-branch?
@@ -907,7 +894,7 @@
             (and has-side-effects? (not retry?))
             (fail-result :uncertain-side-effects u/exit-manual
                          (cond-> {:type :uncertain-side-effects
-                                  :message (side-effect-failure-message run-id id audited-g ext-g audit-entries dirty? (:worktree item-facts))}
+                                  :message (side-effect-failure-message audited-g ext-g audit-entries)}
                            dirty? (assoc :dirty-paths (:dirty-paths git-state))))
 
             ;; Post-worker verification failure (e.g. unauthorized item edit or corrupted
@@ -916,11 +903,7 @@
             (fail-result :verify-failed u/exit-manual
                          {:type :verify-failed
                           :message (str id ": " (:verify-failed execution)
-                                        ". Inspect the item and commits, then run taskdock agent resume "
-                                        run-id " --retry-item " id
-                                        (when (and dirty? (not (:other-branch-dirty? git-state)))
-                                          (str " --recover-worktree " id))
-                                        " (or --skip-item " id ")")})
+                                        ". Inspect the item and commits before retrying or pass --skip-item " id)})
 
             ;; Dirty working tree check (still required even when --retry-item was passed).
             ;; Never allow --recover-worktree when uncommitted changes sit on a different branch.
@@ -931,15 +914,13 @@
                              {:type :dirty-worktree
                               :recoverable? true
                               :dirty-paths (:dirty-paths git-state)
-                              :message (str dirty-worktree-msg wt-note ". If all of them belong to " id
-                                            ", run taskdock agent resume " run-id
-                                            " --recover-worktree " id)})
+                              :message (str dirty-worktree-msg wt-note)})
                 (fail-result :dirty-worktree u/exit-error
                              {:type :dirty-worktree
                               :recoverable? false
                               :dirty-paths (:dirty-paths git-state)
                               :message (str dirty-worktree-msg wt-note
-                                            (when recover?
+                                            (when (or recover? (:other-branch-dirty? git-state))
                                               (if (:other-branch-dirty? git-state)
                                                 (str " on branch " (:branch git-state)
                                                      " (expected " (:branch item-facts) ")")
@@ -988,7 +969,7 @@
            :reason keyword-or-nil :action keyword-or-nil :obligations [...] :exit int-or-nil
            :detail string-or-nil :warning string-or-nil :recover? bool
            :side-effect-retry? bool :audit-entries [...]}"
-  [{:keys [run-id item-facts items shared-branches live-item live-items unmet-waits now
+  [{:keys [item-facts items shared-branches live-item live-items unmet-waits now
            git-state live-work-digest resume-opts active? liveness-env audit-state]}]
   (if active?
     {:status :running :reason nil :action nil :obligations [] :exit nil}
@@ -1012,7 +993,7 @@
                               (let [idx-id (.indexOf ^java.util.List (:order cursor) id)
                                     idx-head (.indexOf ^java.util.List (:order cursor) cursor-head-id)]
                                 (and (not= -1 idx-id) (not= -1 idx-head) (> idx-id idx-head))))
-          dctx {:run-id run-id :id id :item-facts item-facts :cursor cursor :comp-stage comp-stage
+          dctx {:id id :item-facts item-facts :cursor cursor :comp-stage comp-stage
                 :execution execution :live-item live-item :live-state live-state :live-digest live-digest
                 :ready ready :ready-ok? (ready-verified? item-facts) :behind-branch? behind-branch?
                 :unmet-waits unmet-waits :now now :git-state git-state :audit-state audit-state
@@ -1059,6 +1040,33 @@
 
             :else
             (derive-live-item-status dctx))))))
+
+(defn recovery-requirements
+  "Describe the next invocation using this pass's probes. Try the consent flags only in
+  memory, so a higher-priority check cannot hide another requirement or a hard blocker."
+  [{:keys [item-facts audit-state] :as input}]
+  (let [{:keys [id grants]} item-facts
+        derive #(derive-item-status (assoc input :resume-opts %))
+        plain (derive {})
+        retry? (contains? #{:uncertain-liveness :uncertain-side-effects :verify-failed
+                            :stale-ready :state-drift :uncertain-ticket-note} (:reason plain))
+        opts (when retry? {:retry-item #{id}})
+        retried (if retry? (derive opts) plain)
+        recover? (get-in retried [:obligations 0 :recoverable?])
+        result (if recover? (derive (assoc opts :recover-worktree #{id})) retried)]
+    (if (= :failed (:status result))
+      {:manual? true :obligations (:obligations result)}
+      {:retry? retry?
+       :recover? recover?
+       :obligations
+       (cond-> (:obligations plain)
+         ;; A single retry acknowledges both checks. Explain both before suggesting it.
+         (and (= :uncertain-liveness (:reason plain)) (:side-effect-retry? result))
+         (conj {:type :uncertain-side-effects
+                :message (side-effect-failure-message (audited-worker-grants grants)
+                                                      (external-worker-grants grants)
+                                                      (:entries audit-state))})
+         (and retry? recover?) (into (:obligations retried)))})))
 
 (defn derive-terminal-status
   "Derive the terminal run status and exit code once no active workers and no runnable items

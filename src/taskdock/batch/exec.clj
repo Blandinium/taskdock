@@ -390,7 +390,7 @@
 (defn- found-changes!
   "The uncommitted changes to hand to the next worker. Refuse them unless the user asked to
   recover them and a worker was interrupted on this item."
-  [run-id item-facts target recover?]
+  [item-facts target recover?]
   (let [id (:id item-facts)
         wt-note (when-let [wt (:worktree item-facts)] (str " in worktree " wt))
         found (vec (bgit/changes target))]
@@ -402,9 +402,7 @@
                           (when recover?
                             (str ". No worker was interrupted on " id ", so there is nothing to recover"))))
       (policy/check! recover?
-                     (str policy/dirty-worktree-msg wt-note ". If all of them belong to " id
-                          ", run taskdock agent resume " run-id
-                          " --recover-worktree " id)))
+                     (str policy/dirty-worktree-msg wt-note)))
     found))
 
 (defn ensure-existing-worktree!
@@ -566,7 +564,7 @@
         target {:mode :own-branch :repo work-dir :branch branch :workspace (:workspace run) :push? push?}]
     (bgit/ensure-own-branch-checked-out! target)
     (let [cur-head (bgit/branch-head target)
-          found (found-changes! (:id run) facts-for-changes target recover?)]
+          found (found-changes! facts-for-changes target recover?)]
       ;; Check the interrupted attempt before the next launch replaces :before-sha.
       (bgit/check-own-history! item-facts cur-head)
       [work-dir existing-base-sha cur-head found])))
@@ -615,7 +613,7 @@
         cursor (get-in run [:shared-branches repo])
         target {:mode :shared-branch :repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}
         before (bgit/branch-head target)
-        found (found-changes! (:id run) item-facts target recover?)]
+        found (found-changes! item-facts target recover?)]
     ;; A worker can commit and then fail, be interrupted or report a blocker. Its retry
     ;; continues from those commits. Before the first attempt nobody may have added any.
     (policy/check! (or (= before (:head cursor))
@@ -1032,8 +1030,7 @@
       (u/fail! u/exit-error
                (str id ": missing or blank ticket note draft at " path
                     "; MR " mr-ref " (" mr-url ") was kept and no note was posted to " ticket-note-target
-                    ". Write the draft there and run taskdock agent resume " run-id
-                    ", or post manually and run taskdock agent resume " run-id " --skip-item " id)
+                    ". Write the draft there before resuming, or post manually and pass --skip-item " id)
                {::policy/safe-reason "missing ticket note draft"}))
     (let [note-digest (policy/text-digest text)
           adapter @adapter-delay
