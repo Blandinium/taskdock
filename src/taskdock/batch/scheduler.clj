@@ -682,8 +682,12 @@
       (bplan/check-item-grants! ws it (:no-mr loaded)))
     (when (some #(contains? (:grants (val %)) :open-mr) active-items)
       (bplan/parse-git-host-config! (get-in ws [:config :git-host])))
-    (when (some #(policy/post-mr-ticket-note? (:grants (val %))) active-items)
-      (bplan/parse-tickets-config! (get-in ws [:config :tickets])))
+    (let [note-items (filter #(policy/post-mr-ticket-note? (:grants (val %))) active-items)]
+      (when (seq note-items)
+        (let [tcfg (get-in ws [:config :tickets])]
+          (bplan/check-ticket-tracker! (:ticket-tracker loaded) tcfg)
+          (doseq [[id it] note-items]
+            (bplan/check-planned-ticket-target! tcfg id (:ticket-note-target it))))))
     (bplan/check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
     (bgit/check-shared-branch-push-collisions! (:shared-branches loaded))
     {:parallel parallel

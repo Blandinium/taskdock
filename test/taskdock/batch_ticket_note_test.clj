@@ -9,6 +9,7 @@
             [taskdock.batch.store :as bstore]
             [taskdock.batch-test-util :refer [command latest newest report git-in init-bare-and-clone!]]
             [taskdock.config :as config]
+            [taskdock.fsx :as fsx]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.worker :as worker]
@@ -87,23 +88,26 @@
                  pr)]
           [404 {:message "Not Found"}]))
 
-      ;; Get issue
-      (and (= method :get) (re-matches (re-pattern (str repo-prefix "/issues/(\\d+)")) uri))
-      (let [num (parse-long (second (re-matches (re-pattern (str repo-prefix "/issues/(\\d+)")) uri)))
-            issue (get-in @state [:issues num])]
+      ;; Get issue (supports both owner/repo and other/repo so redirect regressions are detectable)
+      (and (= method :get) (re-matches #"/api/v3/repos/([\w.-]+/[\w.-]+)/issues/(\d+)" uri))
+      (let [[_ repo num-s] (re-matches #"/api/v3/repos/([\w.-]+/[\w.-]+)/issues/(\d+)" uri)
+            num (parse-long num-s)
+            issue (or (get-in @state [:issues [repo num]])
+                      (when (= "owner/repo" repo) (get-in @state [:issues num])))]
         (if issue
           [200 (cond-> {:number num
                         :title (:title issue)
                         :body (or (:body issue) "")
                         :state (or (:state issue) "open")
-                        :repository_url "https://example.com/api/v3/repos/owner/repo"
-                        :html_url (str "https://example.com/owner/repo/issues/" num)}
+                        :repository_url (str "https://example.com/api/v3/repos/" repo)
+                        :html_url (str "https://example.com/" repo "/issues/" num)}
                  (:pull_request? issue) (assoc :pull_request {:url "..."}))]
           [404 {:message "Not Found"}]))
 
       ;; Post issue comment
-      (and (= method :post) (re-matches (re-pattern (str repo-prefix "/issues/(\\d+)/comments")) uri))
-      (let [num (parse-long (second (re-matches (re-pattern (str repo-prefix "/issues/(\\d+)/comments")) uri)))
+      (and (= method :post) (re-matches #"/api/v3/repos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments" uri))
+      (let [[_ repo num-s] (re-matches #"/api/v3/repos/([\w.-]+/[\w.-]+)/issues/(\d+)/comments" uri)
+            num (parse-long num-s)
             mode (:note-post-mode @state)]
         (swap! state update :note-posts (fnil inc 0))
         (cond
@@ -112,19 +116,21 @@
           :else
           (let [cid (or (:next-comment-id @state) 500)
                 comment {:id cid
+                         :repo repo
                          :issue-num num
                          :body (:body json)
-                         :html_url (str "https://example.com/owner/repo/issues/" num "#issuecomment-" cid)}]
+                         :html_url (str "https://example.com/" repo "/issues/" num "#issuecomment-" cid)}]
             (swap! state #(-> %
                               (assoc :next-comment-id (inc cid))
                               (assoc-in [:comments cid] comment)))
             [201 comment])))
 
       ;; Read back issue comment
-      (and (= method :get) (re-matches (re-pattern (str repo-prefix "/issues/comments/(\\d+)")) uri))
-      (let [cid (parse-long (second (re-matches (re-pattern (str repo-prefix "/issues/comments/(\\d+)")) uri)))
+      (and (= method :get) (re-matches #"/api/v3/repos/([\w.-]+/[\w.-]+)/issues/comments/(\d+)" uri))
+      (let [[_ repo cid-s] (re-matches #"/api/v3/repos/([\w.-]+/[\w.-]+)/issues/comments/(\d+)" uri)
+            cid (parse-long cid-s)
             comment (get-in @state [:comments cid])]
-        (if comment
+        (if (and comment (= repo (:repo comment)))
           [200 (if (:note-verify-fail? @state)
                  (assoc comment :body "DIFFERENT BODY")
                  comment)]
@@ -144,17 +150,47 @@
                   :journals (vec (:journals @state))}}]
 
     (and (= method :put) (= uri "/issues/42.json"))
-    (do
-      (swap! state update :note-posts (fnil inc 0))
-      (let [jid (or (:next-journal-id @state) 10)]
-        (swap! state #(-> %
-                          (assoc :next-journal-id (inc jid))
-                          (update :journals (fnil conj [])
-                                  {:id jid
-                                   :notes (get-in json [:issue :notes])
-                                   :user {:id 1 :name "alice"}
-                                   :created_on "2026-12-31T10:00:00Z"})))
-        [204 {}]))
+    (let [attempt (swap! state update :note-posts (fnil inc 0))
+          n (:note-posts attempt)
+          mode (:note-post-mode @state)]
+      (cond
+        (= :429-once mode)
+        (if (= 1 n)
+          [429 {:error "rate limited"} {"Retry-After" "0"}]
+          (let [jid (or (:next-journal-id @state) 10)]
+            (swap! state #(-> %
+                              (assoc :next-journal-id (inc jid))
+                              (update :journals (fnil conj [])
+                                      {:id jid
+                                       :notes (get-in json [:issue :notes])
+                                       :user {:id 1 :name "alice"}
+                                       :created_on "2026-12-31T10:00:00Z"})))
+            [204 {}]))
+
+        (= :503-after-apply mode)
+        (let [jid (or (:next-journal-id @state) 10)]
+          ;; Simulate a proxy returning 503 with Retry-After even though Redmine applied the note.
+          (swap! state #(-> %
+                            (assoc :next-journal-id (inc jid))
+                            (update :journals (fnil conj [])
+                                    {:id jid
+                                     :notes (get-in json [:issue :notes])
+                                     :user {:id 1 :name "alice"}
+                                     :created_on "2026-12-31T10:00:00Z"})))
+          (if (= 1 n)
+            [503 {:error "Service Unavailable"} {"Retry-After" "0"}]
+            [204 {}]))
+
+        :else
+        (let [jid (or (:next-journal-id @state) 10)]
+          (swap! state #(-> %
+                            (assoc :next-journal-id (inc jid))
+                            (update :journals (fnil conj [])
+                                    {:id jid
+                                     :notes (get-in json [:issue :notes])
+                                     :user {:id 1 :name "alice"}
+                                     :created_on "2026-12-31T10:00:00Z"})))
+          [204 {}])))
 
     :else
     [404 {:error (str "unhandled " method " " uri)}]))
@@ -251,14 +287,16 @@
             _ (add! root "Plain MR without ticket" "--checkout" "app" "-q")
             draft (fn [& args] (apply command root "run" "draft" "codex" args))]
 
-        (testing "single ticket in Related: succeeds and previews TICKET-NOTE column and JSON"
+        (testing "single ticket in Related: succeeds and previews qualified TICKET-NOTE column and JSON"
           (let [r (draft "--branch-per-item" "--items" "T1" "--grant" "commit,push,open-mr,ticket-note")
                 j (json/parse-string (:out (draft "--branch-per-item" "--items" "T1"
                                                   "--grant" "commit,push,open-mr,ticket-note" "--json")) true)]
             (is (zero? (:exit r)) r)
             (is (str/includes? (:out r) "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  TICKET-NOTE  END-STATE  TITLE"))
-            (is (str/includes? (:out r) "#46"))
-            (is (= "#46" (get-in j [:items :T1 :ticket-note-target])))))
+            (is (str/includes? (:out r) "owner/repo#46"))
+            (is (= "owner/repo#46" (get-in j [:items :T1 :ticket-note-target])))
+            (is (= {:adapter "github" :base-url "https://example.com/api/v3"}
+                   (:ticket-tracker j)))))
 
         (testing "refuses when Related: has 0 tickets (even if title or extra fields name a ticket) in both draft and run"
           (doseq [sub [["run" "draft" "codex"] ["run" "codex"]]]
@@ -281,14 +319,30 @@
           (let [r (draft "--branch-per-item" "--items" "T4" "--grant" "commit,push,open-mr,ticket-note")]
             (is (zero? (:exit r)) r)))
 
-        (testing "--ticket override resolves 0-ticket and multi-ticket items and previews target"
+        (testing "--ticket override resolves 0-ticket and multi-ticket items and previews qualified target"
           (let [r (draft "--branch-per-item" "--items" "T2,T3"
                          "--grant" "commit,push,open-mr,ticket-note"
                          "--ticket" "T2=46" "--ticket" "T3=owner/repo#20" "--json")
                 j (json/parse-string (:out r) true)]
             (is (zero? (:exit r)) r)
-            (is (= "#46" (get-in j [:items :T2 :ticket-note-target])))
+            (is (= "owner/repo#46" (get-in j [:items :T2 :ticket-note-target])))
             (is (= "owner/repo#20" (get-in j [:items :T3 :ticket-note-target])))))
+
+        (testing "GitLab bare #N ref resolves to fully qualified project#N offline"
+          (let [gl-root (tu/make-ws {:config {:resources {:git-repos-under [repos-dir]}
+                                              :gates {:grantable [:commit :push :open-mr :ticket-note]}
+                                              :git-host {:adapter :github :base-url "https://example.com/api/v3"}
+                                              :tickets {:adapter :gitlab
+                                                        :base-url "https://gitlab.example.com/"
+                                                        :project "group/sub/proj"}}})
+                _ (add! gl-root "GitLab item" "--checkout" "app" "--ticket" "#42" "-q")
+                r (command gl-root "run" "draft" "codex" "--branch-per-item" "--items" "T1"
+                           "--grant" "commit,push,open-mr,ticket-note" "--json")
+                j (json/parse-string (:out r) true)]
+            (is (zero? (:exit r)) r)
+            (is (= "group/sub/proj#42" (get-in j [:items :T1 :ticket-note-target])))
+            (is (= {:adapter "gitlab" :base-url "https://gitlab.example.com"}
+                   (:ticket-tracker j)))))
 
         (testing "mixed batch: T1 has post-MR ticket note, T5 has open-mr only"
           (let [r (draft "--branch-per-item" "--items" "T1,T5"
@@ -840,3 +894,250 @@
                     (is (= 10 (get-in ckpt [:items "T1" :publication :ticket-note :comment-id])))
                     (is (nil? (get-in rep [:items :T1 :publication :ticket-note :journal-ids])))
                     (is (nil? (get-in rep [:items :T1 :publication :ticket-note :note-digest])))))))))))))
+
+;; ------------------------------------------------------------- 10. Redmine 503 no-retry (prevent duplicate notes)
+
+(deftest post-mr-ticket-note-redmine-503-never-retries
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [gh-state (atom {})
+            rm-state (atom {:journals [{:id 5 :notes "Earlier note"}]
+                            :note-post-mode :503-after-apply})]
+        (tu/with-fake-server [gh-srv (partial fake-github-server gh-state)]
+          (tu/with-fake-server [rm-srv (partial fake-redmine-server rm-state)]
+            (let [{:keys [root clone fake-url]}
+                  (make-batch-env! (:url gh-srv)
+                                   {:tickets {:adapter :redmine
+                                              :base-url (:url rm-srv)
+                                              :token-env "PATH"}})
+                  _ (add! root "Redmine 503 note" "--checkout" "app" "--ticket" "#42" "-q")
+                  _ (add! root "Redmine 429 note" "--checkout" "app" "--ticket" "#42" "-q")
+                  _ (swap! gh-state assoc :head-sha (fn [b] (git-in clone "rev-parse" b)))]
+              (with-redefs [bplan/mr-remote-urls! (fn [_ base-remote]
+                                                    {:push-url fake-url
+                                                     :fetch-url (when base-remote fake-url)})
+                            worker/run
+                            (fn [{:keys [id item repo]} _]
+                              (let [sha (commit-in! repo (str item ".txt") (str item "\n") (str "Commit " item))]
+                                (spit (str (bstore/ticket-note-draft-path id item)) (str "Note " item " {{MR_URL}}"))
+                                (str "READY " sha " [tests=passed] ok")))]
+                (testing "503 with Retry-After on Redmine PUT is not retried and triggers uncertain reconciliation"
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                   "--grant" "commit,push,open-mr,ticket-note")
+                        run-id (:id (newest root))
+                        ckpt (read-checkpoint run-id)]
+                    (is (= 4 (:exit r)) r)
+                    (is (= 1 (:note-posts @rm-state)))
+                    ;; Only the single applied note exists (plus the earlier note #5); no duplicate.
+                    (is (= 2 (count (:journals @rm-state))))
+                    (is (= :note-posting (get-in ckpt [:items "T1" :publication :stage])))
+                    (is (some #(and (= "T1" (:item %))
+                                    (= "note" (get-in % [:change :op]))
+                                    (true? (get-in % [:change :unconfirmed])))
+                              (audit-entries root)))))
+
+                (testing "429 with Retry-After on Redmine PUT still retries cleanly"
+                  (swap! rm-state assoc :note-posts 0 :note-post-mode :429-once)
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T2"
+                                   "--grant" "commit,push,open-mr,ticket-note")]
+                    (is (zero? (:exit r)) r)
+                    (is (= 2 (:note-posts @rm-state)))
+                    (is (= 3 (count (:journals @rm-state))))
+                    (is (= :done (:state (files/get-item! {:root (fs/path root)} "T2"))))))))))))))
+
+;; ------------------------------------------------------------- 11. draft symlink rejection
+
+(deftest post-mr-ticket-note-rejects-symlinks
+  (testing "fsx/read-regular-text-nofollow rejects symlinks and directories"
+    (let [dir (tu/temp-dir)
+          secret (fs/path dir "secret.txt")
+          link (fs/path dir "link.md")
+          dangling (fs/path dir "dangling.md")
+          subdir (fs/path dir "subdir")]
+      (spit (str secret) "TOP_SECRET_DATA")
+      (fs/create-dirs subdir)
+      (fs/create-sym-link link secret)
+      (fs/create-sym-link dangling (fs/path dir "nonexistent.txt"))
+      (is (= "TOP_SECRET_DATA" (fsx/read-regular-text-nofollow secret)))
+      (is (nil? (fsx/read-regular-text-nofollow (fs/path dir "missing.md"))))
+      (doseq [[label p sym?] [["symlink to file" link true]
+                              ["dangling symlink" dangling true]
+                              ["directory" subdir false]]]
+        (let [ex (try (fsx/read-regular-text-nofollow p) nil (catch Exception e e))]
+          (is (some? ex) label)
+          (is (true? (:fsx/not-regular-file (ex-data ex))) label)
+          (is (= sym? (:fsx/symlink? (ex-data ex))) label)))))
+
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [state (atom {:issues {46 {:title "Issue 46"}
+                                  47 {:title "Issue 47"}
+                                  48 {:title "Issue 48"}}})]
+        (tu/with-fake-server [srv (partial fake-github-server state)]
+          (let [{:keys [root clone fake-url]} (make-batch-env! (:url srv))
+                outside-dir (tu/temp-dir)
+                secret-file (fs/path outside-dir "credentials.txt")
+                _ (spit (str secret-file) "TOP_SECRET_OUTSIDE_FILE")
+                spoof-dir (fs/path outside-dir "spoof-scratch")
+                _ (fs/create-dirs spoof-dir)
+                _ (spit (str (fs/path spoof-dir "ticket-note.md")) "SPOOFED_SCRATCH_DIR_CONTENT")
+                _ (add! root "Symlink file draft" "--checkout" "app" "--ticket" "#46" "-q")
+                _ (add! root "Dangling symlink draft" "--checkout" "app" "--ticket" "#47" "-q")
+                _ (add! root "Symlinked scratch dir" "--checkout" "app" "--ticket" "#48" "-q")
+                _ (swap! state assoc :head-sha (fn [b] (git-in clone "rev-parse" b)))]
+            (with-redefs [bplan/mr-remote-urls! (fn [_ base-remote]
+                                                  {:push-url fake-url
+                                                   :fetch-url (when base-remote fake-url)})]
+              (testing "symlinked ticket-note.md is rejected without exposing target file; replacing with regular file allows resume"
+                (with-redefs [worker/run
+                              (fn [{:keys [id item repo]} _]
+                                (let [sha (commit-in! repo "s1.txt" "s1\n" "Commit S1")]
+                                  (fs/create-sym-link (bstore/ticket-note-draft-path id item) secret-file)
+                                  (str "READY " sha " [tests=passed] ok")))]
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                   "--grant" "commit,push,open-mr,ticket-note")
+                        run-id (:id (newest root))
+                        draft-path (bstore/ticket-note-draft-path run-id "T1")
+                        ckpt (read-checkpoint run-id)]
+                    (is (= 1 (:exit r)) r)
+                    (is (str/includes? (:err r) "symbolic link"))
+                    (is (not (str/includes? (:err r) "TOP_SECRET_OUTSIDE_FILE")))
+                    (is (= 1 (:pr-posts @state)))
+                    (is (= 0 (or (:note-posts @state) 0)))
+                    (is (= :verified (get-in ckpt [:items "T1" :publication :stage])))
+                    (is (= "T1: unreadable ticket note draft" (:failure ckpt)))
+                    ;; Replace symlink with a regular file and resume; target file stays intact.
+                    (fs/delete draft-path)
+                    (is (= "TOP_SECRET_OUTSIDE_FILE" (slurp (str secret-file))))
+                    (spit (str draft-path) "Legit note for {{MR_URL}}")
+                    (let [res (command root "resume" run-id)]
+                      (is (zero? (:exit res)) res)
+                      (is (= 1 (:note-posts @state)))
+                      (is (= "Legit note for https://example.com/owner/repo/pull/12"
+                             (:body (first (vals (:comments @state))))))))))
+
+              (testing "dangling symlink at ticket-note.md is rejected and --skip-item removes it cleanly"
+                (with-redefs [worker/run
+                              (fn [{:keys [id item repo]} _]
+                                (let [sha (commit-in! repo "s2.txt" "s2\n" "Commit S2")]
+                                  (fs/create-sym-link (bstore/ticket-note-draft-path id item)
+                                                      (fs/path outside-dir "does-not-exist.txt"))
+                                  (str "READY " sha " [tests=passed] ok")))]
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T2"
+                                   "--grant" "commit,push,open-mr,ticket-note")
+                        run-id (:id (newest root))
+                        draft-path (bstore/ticket-note-draft-path run-id "T2")]
+                    (is (= 1 (:exit r)) r)
+                    (is (str/includes? (:err r) "symbolic link"))
+                    (is (= 1 (:note-posts @state)))
+                    (is (fs/sym-link? draft-path))
+                    (let [skip (command root "resume" run-id "--skip-item" "T2")]
+                      (is (zero? (:exit skip)) skip)
+                      (is (not (fs/exists? draft-path {:nofollow-links true})))))))
+
+              (testing "symlinked item scratch directory is rejected without reading target directory"
+                (with-redefs [worker/run
+                              (fn [{:keys [id item repo]} _]
+                                (let [sha (commit-in! repo "s3.txt" "s3\n" "Commit S3")
+                                      sdir (bstore/scratch-dir id item)]
+                                  (fs/delete-tree sdir)
+                                  (fs/create-sym-link sdir spoof-dir)
+                                  (str "READY " sha " [tests=passed] ok")))]
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T3"
+                                   "--grant" "commit,push,open-mr,ticket-note")
+                        run-id (:id (newest root))]
+                    (is (= 1 (:exit r)) r)
+                    (is (str/includes? (:err r) "regular directory"))
+                    (is (= 1 (:note-posts @state)))
+                    (let [skip (command root "resume" run-id "--skip-item" "T3")]
+                      (is (zero? (:exit skip)) skip)
+                      ;; Unlinking symlinked scratch dir must never delete the spoofed target directory.
+                      (is (fs/exists? (fs/path spoof-dir "ticket-note.md"))))))))))))))
+
+;; ------------------------------------------------------------- 12. pinned ticket target & tracker identity on resume
+
+(deftest post-mr-ticket-note-pins-target-and-tracker-on-resume
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [state (atom {:issues {["owner/repo" 46] {:title "Original repo issue 46"}
+                                  ["other/repo" 46] {:title "Other repo issue 46"}
+                                  ["owner/repo" 47] {:title "Original repo issue 47"}}})]
+        (tu/with-fake-server [srv (partial fake-github-server state)]
+          (let [{:keys [root clone fake-url]} (make-batch-env! (:url srv))
+                _ (add! root "Bare ref pinned across default repo change" "--checkout" "app" "--ticket" "#46" "-q")
+                _ (add! root "Tracker change mid-run" "--checkout" "app" "--ticket" "#47" "-q")
+                _ (swap! state assoc :head-sha (fn [b] (git-in clone "rev-parse" b)))
+                cfile (str (fs/path root "config.edn"))
+                orig-cfg (config/read-edn-file cfile)]
+            (with-redefs [bplan/mr-remote-urls! (fn [_ base-remote]
+                                                  {:push-url fake-url
+                                                   :fetch-url (when base-remote fake-url)})]
+              ;; Run T1 with missing draft so it stops at :note-missing after MR verification.
+              (with-redefs [worker/run
+                            (fn [{:keys [repo]} _]
+                              (let [sha (commit-in! repo "pin1.txt" "1\n" "Pin commit 1")]
+                                (str "READY " sha " [tests=passed] ok")))]
+                (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                 "--grant" "commit,push,open-mr,ticket-note")
+                      run-id (:id (newest root))
+                      ckpt (read-checkpoint run-id)]
+                  (is (= 1 (:exit r)) r)
+                  (is (= "owner/repo#46" (get-in ckpt [:items "T1" :ticket-note-target])))
+                  (is (= {:adapter :github :base-url (str (:url srv) "/api/v3")}
+                         (:ticket-tracker ckpt)))
+                  (spit (str (bstore/ticket-note-draft-path run-id "T1"))
+                        "Pinned note for {{MR_URL}}")
+
+                  (testing "changing :tickets :base-url before resume is rejected with exit 4"
+                    (spit cfile (pr-str (assoc-in orig-cfg [:tickets :base-url] "https://other-host.example.com/api/v3")))
+                    (let [bad (command root "resume" run-id)]
+                      (is (= 4 (:exit bad)) bad)
+                      (is (str/includes? (:err bad) "workspace :tickets configuration changed"))
+                      (is (= 0 (or (:note-posts @state) 0)))))
+
+                  (testing "changing :tickets :adapter before resume is rejected with exit 4"
+                    (spit cfile (pr-str (assoc orig-cfg :tickets {:adapter :redmine
+                                                                  :base-url (:url srv)
+                                                                  :token-env "PATH"})))
+                    (let [bad (command root "resume" run-id)]
+                      (is (= 4 (:exit bad)) bad)
+                      (is (str/includes? (:err bad) "workspace :tickets configuration changed"))
+                      (is (= 0 (or (:note-posts @state) 0)))))
+
+                  (testing "a checkpoint with an unqualified #46 on GitHub is rejected on resume"
+                    (spit cfile (pr-str orig-cfg))
+                    (bstore/save! (assoc-in ckpt [:items "T1" :ticket-note-target] "#46"))
+                    (let [bad (command root "resume" run-id)]
+                      (is (= 4 (:exit bad)) bad)
+                      (is (str/includes? (:err bad) "not fully qualified"))
+                      (is (= 0 (or (:note-posts @state) 0))))
+                    (bstore/save! ckpt))
+
+                  (testing "changing default :tickets :repo on the same tracker still posts to the original owner/repo#46"
+                    (spit cfile (pr-str (assoc-in orig-cfg [:tickets :repo] "other/repo")))
+                    (let [res (command root "resume" run-id)
+                          comments (vals (:comments @state))]
+                      (is (zero? (:exit res)) res)
+                      (is (= 1 (count comments)))
+                      (is (= "owner/repo" (:repo (first comments))))
+                      (is (= 46 (:issue-num (first comments))))
+                      (is (= "owner/repo#46"
+                             (get-in (read-checkpoint run-id) [:items "T1" :publication :ticket-note :ref])))))
+
+                  ;; Restore original config for T2.
+                  (spit cfile (pr-str orig-cfg))))
+
+              (testing "changing :tickets :base-url mid-run while worker executes is rejected before posting"
+                (with-redefs [worker/run
+                              (fn [{:keys [id item repo]} _]
+                                (let [sha (commit-in! repo "pin2.txt" "2\n" "Pin commit 2")]
+                                  (spit (str (bstore/ticket-note-draft-path id item)) "Mid-run note {{MR_URL}}")
+                                  (spit cfile (pr-str (assoc-in orig-cfg [:tickets :base-url]
+                                                                "https://moved.example.com/api/v3")))
+                                  (str "READY " sha " [tests=passed] ok")))]
+                  (let [r (command root "run" "codex" "--branch-per-item" "--items" "T2"
+                                   "--grant" "commit,push,open-mr,ticket-note")]
+                    (is (= 4 (:exit r)) r)
+                    (is (str/includes? (:err r) "workspace :tickets configuration changed"))
+                      ;; Only T1's note was ever posted.
+                    (is (= 1 (:note-posts @state)))))))))))))

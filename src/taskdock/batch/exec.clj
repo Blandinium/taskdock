@@ -938,17 +938,30 @@
 
 (defn- read-rendered-ticket-note!
   "Read the worker-written ticket note draft outside the checkout and render it with mr-url.
-  Returns {:path string :text rendered-or-nil}. Fails with a checkpoint-safe reason if the
-  draft path exists as a non-regular file or cannot be read."
+  Returns {:path string :text rendered-or-nil}. Rejects symbolic links (on either the scratch
+  directory or draft file) and non-regular files, opening the draft without following links."
   [run-id id mr-url]
-  (let [draft-path (bstore/ticket-note-draft-path run-id id)
+  (let [scratch (bstore/scratch-dir run-id id)
+        draft-path (bstore/ticket-note-draft-path run-id id)
         path-str (str draft-path)]
-    (when (and (fs/exists? draft-path) (not (fs/regular-file? draft-path)))
+    (when (and (fs/exists? scratch {:nofollow-links true})
+               (not (fs/directory? scratch {:nofollow-links true})))
       (u/fail! u/exit-error
-               (str id ": ticket note draft path is not a regular file: " path-str)
+               (str id ": ticket note draft directory must be a regular directory: " scratch)
                {::policy/safe-reason "unreadable ticket note draft"}))
     (let [raw (try
-                (fsx/read-text draft-path)
+                (fsx/read-regular-text-nofollow draft-path)
+                (catch clojure.lang.ExceptionInfo e
+                  (let [d (ex-data e)]
+                    (if (:fsx/not-regular-file d)
+                      (u/fail! u/exit-error
+                               (str id ": ticket note draft path "
+                                    (if (:fsx/symlink? d) "must not be a symbolic link: " "is not a regular file: ")
+                                    path-str)
+                               {::policy/safe-reason "unreadable ticket note draft"})
+                      (u/fail! u/exit-error
+                               (str id ": could not read ticket note draft at " path-str)
+                               {::policy/safe-reason "unreadable ticket note draft"}))))
                 (catch Exception _
                   (u/fail! u/exit-error
                            (str id ": could not read ticket note draft at " path-str)
@@ -1089,12 +1102,18 @@
   "Advance runner-owned post-MR ticket note publication after MR verification:
   :verified | :note-missing | :note-failed -> :note-posting -> (:note-failed | :note-posted) -> :note-verified."
   [{:keys [ws]} run-atom save-lock id]
-  (let [item-facts (get-in @run-atom [:items id])]
+  (let [run @run-atom
+        item-facts (get-in run [:items id])]
     (when (policy/post-mr-ticket-note? (:grants item-facts))
-      (let [tcfg (get-in ws [:config :tickets])
-            adapter-delay (delay (bplan/ticket-adapter! ws))]
+      (let [fresh-ws (config/load-workspace (:root ws) {} nil)
+            tcfg (get-in fresh-ws [:config :tickets])
+            _ (bplan/check-ticket-tracker! (:ticket-tracker run) tcfg)
+            _ (bplan/check-planned-ticket-target! tcfg id (:ticket-note-target item-facts))
+            _ (when-let [note-ref (get-in item-facts [:publication :ticket-note :ref])]
+                (bplan/check-planned-ticket-target! tcfg id note-ref))
+            adapter-delay (delay (bplan/ticket-adapter! fresh-ws))]
         (when (#{:verified :note-missing :note-failed} (get-in item-facts [:publication :stage]))
-          (post-ticket-note-step! ws tcfg adapter-delay run-atom save-lock id item-facts))
+          (post-ticket-note-step! fresh-ws tcfg adapter-delay run-atom save-lock id item-facts))
         (let [after-post (get-in @run-atom [:items id])]
           (when (= :note-posted (get-in after-post [:publication :stage]))
             (verify-ticket-note-step! adapter-delay run-atom save-lock id after-post)))))))

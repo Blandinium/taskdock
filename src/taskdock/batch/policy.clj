@@ -15,6 +15,7 @@
      :no-mr           boolean
      :branch-prefix   string-or-nil
      :mr-options      {:draft? bool :target str :reviewers [...] :assignees [...]} (optional)
+     :ticket-tracker  {:adapter kw :base-url str} (optional)
      :order           [item-id ...]
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)

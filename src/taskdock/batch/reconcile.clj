@@ -10,6 +10,7 @@
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
+            [taskdock.config :as config]
             [taskdock.githost.write :as mr-write]
             [taskdock.store.files :as files]
             [taskdock.util :as u]
@@ -329,7 +330,13 @@
           :note-verified nil
 
           :note-posted
-          (bexec/verify-ticket-note-step! (delay (bplan/ticket-adapter! ws)) run-atom save-lock id cur-facts)
+          (let [fresh-ws (config/load-workspace (:root ws) {} nil)
+                tcfg (get-in fresh-ws [:config :tickets])]
+            (bplan/check-ticket-tracker! (:ticket-tracker @run-atom) tcfg)
+            (bplan/check-planned-ticket-target! tcfg id (:ticket-note-target cur-facts))
+            (when-let [note-ref (get-in cur-facts [:publication :ticket-note :ref])]
+              (bplan/check-planned-ticket-target! tcfg id note-ref))
+            (bexec/verify-ticket-note-step! (delay (bplan/ticket-adapter! fresh-ws)) run-atom save-lock id cur-facts))
 
           :note-posting
           (u/fail! u/exit-manual

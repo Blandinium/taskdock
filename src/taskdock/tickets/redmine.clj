@@ -641,8 +641,11 @@
                      :status (when-not same-status? {:status_id status-id})
                      :set (:issue-fields plan)
                      :assign {:assigned_to_id assignee-id})]
-        (http/json! c {:method :put :path (issue-path ref) :error-hint hint
-                       :body {:issue (merge fields custom)}})
+        ;; Redmine appends a journal entry on every PUT with :notes, so retrying a 503 could
+        ;; create a duplicate note even though the HTTP method is PUT.
+        (http/json! c (cond-> {:method :put :path (issue-path ref) :error-hint hint
+                               :body {:issue (merge fields custom)}}
+                        (= :note op) (assoc :retry-503? false)))
         {:ref ref :journal-ids journal-ids}))))
 
 (defn- unsaved-defaults [defaults current]

@@ -439,10 +439,29 @@
 
 ;; ------------------------------------------------------------- post-MR ticket note config & targeting
 
+(def ^:private github-default-api-base "https://api.github.com")
+
+(defn- normalize-tracker-url
+  "Normalize an HTTP(S) tracker base URL for identity comparison: lowercase scheme and host,
+  omit default ports (80/443), and strip trailing slashes."
+  [raw-url]
+  (let [uri (try (URI. (str/trim (str raw-url))) (catch Exception _ nil))
+        scheme (some-> uri .getScheme str/lower-case)
+        host (some-> uri .getHost str/lower-case)]
+    (policy/check! (and (#{"http" "https"} scheme) (seq host))
+                   ":tickets :base-url must be a valid http(s) URL")
+    (let [port (.getPort uri)
+          default-port? (or (neg? port)
+                            (and (= "http" scheme) (= 80 port))
+                            (and (= "https" scheme) (= 443 port)))
+          path (str/replace (or (.getRawPath uri) "") #"/+$" "")]
+      (str scheme "://" host (when-not default-port? (str ":" port)) path))))
+
 (defn parse-tickets-config!
-  "Offline-validate workspace :tickets config for runner-owned post-MR ticket notes.
+  "Offline-validate workspace :tickets config for runner-owned post-MR ticket notes and return
+  the normalized tracker identity `{:adapter kind :base-url url}`.
   Requires a supported ticket adapter (:jira, :redmine, :github or :gitlab) and a valid
-  http(s) :base-url (optional for :github)."
+  http(s) :base-url (optional for :github, which defaults to https://api.github.com)."
   [tcfg]
   (let [kind (:adapter tcfg)]
     (policy/check! (#{:jira :redmine :github :gitlab} kind)
@@ -450,13 +469,48 @@
     (when (not= :github kind)
       (policy/check! (and (string? (:base-url tcfg)) (not (str/blank? (:base-url tcfg))))
                      ":tickets needs :base-url"))
-    (when-let [raw-url (:base-url tcfg)]
-      (let [uri (try (URI. (str/trim raw-url)) (catch Exception _ nil))
-            scheme (some-> uri .getScheme str/lower-case)
-            host (some-> uri .getHost str/lower-case)]
-        (policy/check! (and (#{"http" "https"} scheme) (seq host))
-                       ":tickets :base-url must be a valid http(s) URL")))
-    {:kind kind}))
+    (let [base-url (if-let [raw-url (:base-url tcfg)]
+                     (normalize-tracker-url raw-url)
+                     (normalize-tracker-url github-default-api-base))]
+      {:adapter kind :base-url base-url})))
+
+(defn check-ticket-tracker!
+  "Verify live :tickets config matches the planned :ticket-tracker identity ({:adapter :base-url}).
+  Fails with exit 4 if the checkpoint is missing :ticket-tracker or the workspace tracker changed."
+  [expected tcfg]
+  (let [live (parse-tickets-config! tcfg)]
+    (when-not (and (map? expected) (= expected live))
+      (u/fail! u/exit-manual
+               (if (map? expected)
+                 (str "workspace :tickets configuration changed since this run was planned "
+                      "(expected " (name (:adapter expected)) " " (:base-url expected)
+                      ", got " (name (:adapter live)) " " (:base-url live)
+                      "). Restore :tickets config or skip affected items with --skip-item")
+                 "run checkpoint is missing planned :ticket-tracker identity; cannot resume post-MR ticket note")
+               {::policy/safe-reason "ticket tracker configuration changed"}))
+    live))
+
+(defn check-planned-ticket-target!
+  "Verify a checkpointed :ticket-note-target is valid for tcfg and fully qualified on
+  GitHub/GitLab (never a bare #N that could redirect when the default :repo/:project changes)."
+  [tcfg id target]
+  (when (str/blank? target)
+    (u/fail! u/exit-manual
+             (str id ": missing post-MR ticket note target")
+             {::policy/safe-reason "missing ticket note target"}))
+  (when (and (#{:github :gitlab} (:adapter tcfg))
+             (re-matches #"#\d+" (str/trim (str target))))
+    (u/fail! u/exit-manual
+             (str id ": ticket note target " target
+                  " is not fully qualified for " (name (:adapter tcfg))
+                  "; cannot safely resume without a qualified repository/project target")
+             {::policy/safe-reason "unqualified ticket note target"}))
+  (when-not (tickets/valid-ref? tcfg target)
+    (u/fail! u/exit-manual
+             (str id ": planned ticket note target " target
+                  " is incompatible with the workspace :tickets configuration")
+             {::policy/safe-reason "incompatible ticket note target"}))
+  target)
 
 (defn ticket-adapter!
   "Build the configured ticket adapter for ws, failing if not configured or if it cannot post notes."
@@ -471,18 +525,33 @@
       a)))
 
 (defn- check-ticket-ref-offline!
-  "Validate a ticket ref offline against workspace :tickets config, also refusing bare #N
-  refs on GitHub/GitLab when no default :repo/:project is configured."
+  "Validate a ticket ref offline against workspace :tickets config and resolve bare #N refs
+  to fully qualified targets on GitHub/GitLab so checkpoints never depend on a mutable default
+  :repo/:project."
   [tcfg raw-ref]
   (let [ref (tickets/check-ref! tcfg (str/trim (str raw-ref)))]
-    (when (and (#{:github :gitlab} (:adapter tcfg))
-               (re-matches #"#\d+" ref)
-               (nil? (tickets/default-project tcfg)))
-      (u/fail! u/exit-error
-               (str "bare ticket ref " ref " requires :tickets :"
-                    (if (= :github (:adapter tcfg)) "repo" "project")
-                    " in config.edn or a qualified ref")))
-    ref))
+    (cond
+      (and (#{:github :gitlab} (:adapter tcfg))
+           (re-matches #"#\d+" ref))
+      (if-let [dp (tickets/default-project tcfg)]
+        (let [qualified (str dp ref)]
+          (when-not (tickets/valid-ref? tcfg qualified)
+            (u/fail! u/exit-error
+                     (str "qualified ticket ref " qualified
+                          " does not match :tickets :ref-regex; allow qualified refs for post-MR ticket notes")))
+          qualified)
+        (u/fail! u/exit-error
+                 (str "bare ticket ref " ref " requires :tickets :"
+                      (if (= :github (:adapter tcfg)) "repo" "project")
+                      " in config.edn or a qualified ref")))
+
+      (= :redmine (:adapter tcfg))
+      (if-let [[_ n] (re-matches #"#0*(\d+)" ref)]
+        (str "#" n)
+        ref)
+
+      :else
+      ref)))
 
 (defn- canonical-ticket-key-offline
   "Offline canonical comparison key for deduplicating ticket refs within one tracker config."
@@ -858,8 +927,8 @@
                      "--ticket requires open-mr and ticket-note in --grant"))
         host-info (when any-open-mr?
                     (parse-git-host-config! (get-in ws [:config :git-host])))
-        _ (when any-ticket-note?
-            (parse-tickets-config! (get-in ws [:config :tickets])))
+        ticket-tracker (when any-ticket-note?
+                         (parse-tickets-config! (get-in ws [:config :tickets])))
         ticket-overrides (if has-ticket-opt?
                            (resolve-ticket-overrides! ws order resolved-grants (:ticket opts))
                            {})
@@ -929,7 +998,8 @@
       any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
                                         target-opt (assoc :target target-opt)
                                         (seq reviewers) (assoc :reviewers reviewers)
-                                        (seq assignees) (assoc :assignees assignees))))))
+                                        (seq assignees) (assoc :assignees assignees)))
+      ticket-tracker (assoc :ticket-tracker ticket-tracker))))
 
 ;; ------------------------------------------------------------- draft formatting & warnings
 

@@ -38,8 +38,10 @@
   "Clean and recreate an item's private scratch directory fresh before a worker starts."
   [run-id item-id]
   (let [d (scratch-dir run-id item-id)]
-    (when (fs/exists? d)
-      (fs/delete-tree d))
+    (when (fs/exists? d {:nofollow-links true})
+      (if (fs/sym-link? d)
+        (fs/delete-if-exists d)
+        (fs/delete-tree d)))
     (fsx/ensure-dir! d)
     (str d)))
 
@@ -47,20 +49,30 @@
   "Idempotently remove an item's private scratch directory on completion or skip."
   [run-id item-id]
   (let [d (scratch-dir run-id item-id)]
-    (when (fs/exists? d)
-      (fs/delete-tree d))))
+    (when (fs/exists? d {:nofollow-links true})
+      (if (fs/sym-link? d)
+        (fs/delete-if-exists d)
+        (fs/delete-tree d)))))
 
 (defn cleanup-ticket-note-draft!
   "Idempotently delete the post-MR ticket note draft file and remove the item's scratch folder
-  if it is now empty."
+  if it is now empty. Never follows a symlinked scratch folder or draft path."
   [run-id item-id]
   (when (and run-id item-id)
-    (let [f (ticket-note-draft-path run-id item-id)
-          d (scratch-dir run-id item-id)]
-      (when (fs/exists? f)
-        (fs/delete-tree f))
-      (when (and (fs/directory? d) (empty? (fs/list-dir d)))
-        (try (fs/delete-if-exists d) (catch Exception _ nil))))))
+    (let [d (scratch-dir run-id item-id)
+          f (ticket-note-draft-path run-id item-id)]
+      (cond
+        (fs/sym-link? d)
+        (fs/delete-if-exists d)
+
+        (fs/directory? d {:nofollow-links true})
+        (do
+          (when (fs/exists? f {:nofollow-links true})
+            (if (fs/sym-link? f)
+              (fs/delete-if-exists f)
+              (fs/delete-tree f)))
+          (when (empty? (fs/list-dir d))
+            (try (fs/delete-if-exists d) (catch Exception _ nil))))))))
 
 (defn remove-empty-run-scratch-dir!
   "Remove empty <runs>/<run-id>/work and <runs>/<run-id> folders once no workers are active."
