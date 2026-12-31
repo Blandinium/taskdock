@@ -159,7 +159,8 @@
       (bstore/swap-save! run-atom save-lock
                          (fn [r]
                            (cond-> (-> r
-                                       (bstore/append-item-attempt id {:by (:by execution) :started now :ended now :outcome :skipped})
+                                       (bstore/append-item-attempt id {:by (:by execution) :started now :ended now
+                                                                       :outcome :skipped :kind :skip})
                                        (assoc-in [:items id :completion]
                                                  (cond-> {:stage :skipped :target-state nil}
                                                    explicit-skip? (assoc :explicit-skip? true))))
@@ -370,11 +371,13 @@
         open-mr? (contains? grants :open-mr)
         push-needed? (and (or (contains? grants :push) (:push? cursor))
                           (not (and (policy/pushed-or-beyond-stages (:stage publication))
-                                    (= sha (:pushed-sha publication)))))]
+                                    (= sha (:pushed-sha publication)))))
+        rec-kind (policy/recovery-kind item-facts cursor)]
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
                          (bstore/append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
-                                                           :sha sha :verification "reused verified result"})))
+                                                           :kind rec-kind :sha sha
+                                                           :verification "reused verified result"})))
     ;; Finish any pending verified Git push first (Git does not need an active Taskdock claim).
     (when (or (not open-mr?) push-needed?)
       (bexec/check-result! ready live-item)
@@ -462,7 +465,8 @@
       (bstore/swap-save! run-atom save-lock
                          (fn [r]
                            (bstore/append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
-                                                             :sha sha :verification "resumed completion"}))))
+                                                             :kind :completion :sha sha
+                                                             :verification "resumed completion"}))))
     ;; Verify Git state before acquiring files/with-item-write (and without unlocked branch switches).
     (when (and (not= :no-repo mode)
                (= :state-1-ready (policy/classify-completing item-facts pre-live pre-digest)))

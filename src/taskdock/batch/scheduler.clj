@@ -203,7 +203,7 @@
                                                  (cond-> (-> r
                                                              (assoc-in [:items id :execution :by] owner)
                                                              (assoc-in [:items id :locks] needed)
-                                                             (bstore/append-item-attempt id {:by owner :started (u/epoch-ms) :outcome :running}))
+                                                             (bstore/append-item-attempt id {:by owner :started (u/epoch-ms) :outcome :running :kind :setup}))
                                                    bad-marker?
                                                    (-> (assoc-in [:items id :execution :stage] :worker-started)
                                                        (update-in [:items id :execution :ready] dissoc :work-digest)))))
@@ -510,28 +510,31 @@
 (defn- record-item-failure!
   "Apply failure isolation and append/close the failed attempt in checkpoint history.
   Returns the failure record for failed-in-pass."
-  [ctx run-atom save-lock id ^Throwable e]
-  (let [saved @run-atom
-        item-facts (get-in saved [:items id])
-        reason (reconcile/safe-failure-reason e item-facts)]
-    (apply-failure-isolation! ctx saved item-facts)
-    (bstore/swap-save! run-atom save-lock
-                       (fn [r]
-                         (let [attempts (get-in r [:items id :history])]
-                           (if (= :running (:outcome (peek attempts)))
-                             (bstore/update-item-attempt r id {:outcome :failed
-                                                               :ended (u/epoch-ms)
-                                                               :failure reason})
-                             (let [now (u/epoch-ms)]
-                               (bstore/append-item-attempt r id {:by (get-in item-facts [:execution :by])
-                                                                 :started now
-                                                                 :ended now
-                                                                 :outcome :failed
-                                                                 :failure reason}))))))
-    {:item-id id
-     :exception e
-     :reason reason
-     :exit (or (u/exit-code e) u/exit-error)}))
+  ([ctx run-atom save-lock id ^Throwable e]
+   (record-item-failure! ctx run-atom save-lock id e :check))
+  ([ctx run-atom save-lock id ^Throwable e fallback-kind]
+   (let [saved @run-atom
+         item-facts (get-in saved [:items id])
+         reason (reconcile/safe-failure-reason e item-facts)]
+     (apply-failure-isolation! ctx saved item-facts)
+     (bstore/swap-save! run-atom save-lock
+                        (fn [r]
+                          (let [attempts (get-in r [:items id :history])]
+                            (if (= :running (:outcome (peek attempts)))
+                              (bstore/update-item-attempt r id {:outcome :failed
+                                                                :ended (u/epoch-ms)
+                                                                :failure reason})
+                              (let [now (u/epoch-ms)]
+                                (bstore/append-item-attempt r id {:by (get-in item-facts [:execution :by])
+                                                                  :started now
+                                                                  :ended now
+                                                                  :outcome :failed
+                                                                  :kind fallback-kind
+                                                                  :failure reason}))))))
+     {:item-id id
+      :exception e
+      :reason reason
+      :exit (or (u/exit-code e) u/exit-error)})))
 
 (defn- apply-completion
   [[active failed-in-pass] {:keys [item-id err]}]
@@ -593,6 +596,8 @@
                                          (bstore/append-item-attempt acc fid
                                                                      {:by by :started now :ended now
                                                                       :outcome :failed
+                                                                      ;; A blocked resume never attempted publication.
+                                                                      :kind :check
                                                                       :failure (reconcile/safe-obligation-reason ob)})))
                                      r derived-only-ids)))))
     ;; Surface any secondary failures on stderr before failing with the primary one.
@@ -790,7 +795,14 @@
                             (run-reconcile-action! ctx run-atom save-lock action item-id live-item d)
                             nil
                             (catch Throwable e
-                              (record-item-failure! ctx run-atom save-lock item-id e)))]
+                              (let [fk (case action
+                                         (:reconcile-opening :reconcile-note-posting) :publication
+                                         :finish-completing :completion
+                                         :finish-verified-closed (let [cursor (when (= :shared-branch (:mode it))
+                                                                                (get-in run [:shared-branches (:repo it)]))]
+                                                                   (policy/recovery-kind it cursor))
+                                         :check)]
+                                (record-item-failure! ctx run-atom save-lock item-id e fk))))]
                   {:resume-opts ro' :active act
                    :failed-in-pass (if err (assoc fip item-id err) fip)
                    :active-locks al :active-dirs ad :progressed? true :stopped? false}))

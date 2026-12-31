@@ -2147,7 +2147,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Show each item's attempts, agents, sessions, timing, verification, outcome and retained scratch directories.
+Summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents and retained scratch directories.
 
 ```text
 taskdock agent report RUN [--json]
@@ -3318,11 +3318,31 @@ taskdock agent stop RUN
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
-Use the run ID printed at startup. `agent report` reads only the local checkpoint. It lists
-items in run order, with a row for each attempt (showing `CHECKOUT`, `BRANCH`, `WORKTREE` when
-used, `MR`, retry count, worker `AGENT`, owner `BY`, worker `SESSION`, UTC timestamps, SHA, verification and
-failure). A retry that reuses a verified result launches no worker. The report omits free-form
-worker replies and logs. Missing values appear as `-` or JSON `null`.
+Use the run ID printed at startup. `agent report` reads only the local checkpoint. It shows
+run totals, the five slowest workers, a summary for each item in run order and the full
+attempt history. Use `--json` for `summary`, `item-summaries` and `attempts`, with durations
+in milliseconds. The report omits worker replies and logs.
+
+- **Elapsed** runs from batch start to the last checkpoint, including waits and pauses. For
+  an item it spans the first attempt's start through the last attempt's end, including gaps.
+- **Active** counts time covered by closed attempts, including setup and recovery. Overlapping
+  attempts under `--parallel N` count once. Missing end times leave the totals partial.
+- **Worker** adds up worker durations, so it can exceed elapsed time. The ranking uses the
+  same durations, excluding publication and completion. For older checkpoints that lack
+  separate worker timestamps, the whole worker attempt serves as an estimate.
+- **Worker retries** count launches after the first for each item. Reusing verified work to
+  finish a push, MR or ticket note counts as publication recovery. Resuming the final
+  `done` or `block` step counts as completion recovery. Neither launches another worker.
+  The attempt table's `RETRY` remains the zero-based index across all kinds of attempts.
+- **Verified commits** cover each shared branch item since its previous checkpointed HEAD,
+  or each `--branch-per-item` branch since its base. The runner records the commit IDs at
+  verification. The run total counts each ID once, even across overlapping branches.
+  An unchanged HEAD adds zero. A changed HEAD with no recorded range shows `1+` for that
+  item. Partial runs and incomplete ranges leave the exact run total unknown.
+  Commits are inapplicable for `--no-repo`.
+
+Attempt rows include checkout, branch, worktree when used, MR, retry count, worker agent, owner, session, UTC timestamps,
+SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
 reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.

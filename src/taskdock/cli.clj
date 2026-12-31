@@ -466,7 +466,7 @@
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
-      :desc "show each item's attempts, agents, sessions, timing, verification, outcome and retained scratch directories" :run batch/report :spec {}}
+      :desc "summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents and retained scratch directories" :run batch/report :spec {}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress" :run batch/resume

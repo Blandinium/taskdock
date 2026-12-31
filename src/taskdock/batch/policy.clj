@@ -23,7 +23,7 @@
      :updated         epoch-ms
      :failure         checkpoint-safe-string (only when :failed)
      :shared-branches {canonical-repo {:repo path :branch name :push? bool
-                                       :order [item-id ...] :head sha :upstream sha-or-nil}}
+                                       :order [item-id ...] :head sha :initial-head sha :upstream sha-or-nil}}
      :items           {item-id item-facts}}
 
   Per-item fact map and state transitions:
@@ -31,7 +31,7 @@
                   :by session-id :worker-proc {:pid :start :host :pid-ns} :worker-exited? bool
                   :writes-log-offset int :first-writes-log-offset int
                   :base-sha sha :before-sha sha :verify-failed safe-string
-                  :ready {:sha sha-or-nil :summary text :verification safe-string :work-digest b64}}
+                  :ready {:sha sha-or-nil :commit-shas [sha ...] :summary text :verification safe-string :work-digest b64}}
     :publication {:stage :pending -> :pushed -> :opening -> (:open-failed | :opened) -> :linked -> :verified
                          [-> (:note-missing | :note-posting) -> (:note-failed | :note-posted) -> :note-verified]
                   :pushed-sha sha :post-link-digest b64
@@ -39,7 +39,7 @@
                   :ticket-note {:ref :comment-id :url :journal-ids :note-digest}}
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
-    :history     [{:agent :reasoning :by :session :started :ended :outcome :sha :verification :failure} ...]
+    :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure} ...]
 
   Gate and side-effect categories for unattended workers:
   - Runner-owned gates (:push, :open-mr, plus :ticket-note when combined with :open-mr):
@@ -508,6 +508,27 @@
   (let [g (set grants)]
     (and (contains? g :open-mr)
          (contains? g :ticket-note))))
+
+(defn recovery-kind
+  "Classify a non-worker resume attempt on an already-verified item as :publication
+  (pending Git push, MR open/link/verify, or post-MR ticket note) or :completion."
+  [item-facts cursor]
+  (let [{:keys [mode grants execution publication]} item-facts
+        sha (get-in execution [:ready :sha])
+        pub-stage (:stage publication)
+        push-needed? (and (not= :no-repo mode)
+                          (or (contains? grants :push) (:push? cursor))
+                          (not (and (pushed-or-beyond-stages pub-stage)
+                                    (= sha (:pushed-sha publication)))))
+        mr-needed? (and (contains? grants :open-mr)
+                        (not (contains? #{:verified :note-missing :note-posting
+                                          :note-failed :note-posted :note-verified}
+                                        pub-stage)))
+        note-needed? (and (post-mr-ticket-note? grants)
+                          (not= :note-verified pub-stage))]
+    (if (or push-needed? mr-needed? note-needed?)
+      :publication
+      :completion)))
 
 (defn worker-grants
   "The subset of an item's resolved grants that the worker itself may exercise.
@@ -1124,7 +1145,7 @@
              :status status
              :pid (:pid batch)
              :started created
-             :updated created
+             :updated (:updated batch)
              :items items-map
              :shared-branches (if repo
                                 {repo {:repo repo :branch branch :push? (boolean push)

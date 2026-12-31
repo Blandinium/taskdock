@@ -783,10 +783,12 @@
                     (is (= 4 (:exit plain)))
                     (is (= posts-before (:note-posts @state)))
                     (is (str/includes? (:err plain) "--retry-item T2"))
+                    (is (= 0 (get-in (report root run-id) [:summary :retries :publication-recoveries])))
                     ;; Explicit --retry-item T2 retries only the note and completes.
                     (swap! state assoc :note-post-mode nil)
                     (let [retried (command root "resume" run-id "--retry-item" "T2")]
                       (is (zero? (:exit retried)) retried)
+                      (is (= 1 (get-in (report root run-id) [:summary :retries :publication-recoveries])))
                       (is (= 1 @worker-calls))
                       (is (= 1 (:pr-posts @state)))
                       (is (= (inc posts-before) (:note-posts @state)))
