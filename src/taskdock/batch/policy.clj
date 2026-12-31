@@ -154,11 +154,22 @@
   "Instruction to clear Needs from the user, matching the item's current state."
   [{:keys [id state path]}]
   (str id " has questions under \"Needs from the user\". Answer them (taskdock answer " id
-       "), then "
+       " --text \"...\"), then "
        ;; `edit` only takes open items.
        (if (= :open state)
          (str "clear the field: taskdock edit " id " --needs \"None known\"")
          (str "set the field to \"None known\" in " path))))
+
+(defn check-questions!
+  "Report all unanswered questions in selection order before starting the batch."
+  [items]
+  (when-let [blocked (seq (filter :needs items))]
+    ;; The item reader joins bullet values with newlines. Keep question text out
+    ;; of the messages saved for live readiness failures during a run.
+    (u/fail! u/exit-error
+             (str/join "\n" (for [it blocked]
+                              (str (needs-message it) "\n  - "
+                                   (str/replace (:needs it) "\n" "\n  - ")))))))
 
 (defn check-ready!
   "Refuse deferred items and open questions. An answer can be older than the question,

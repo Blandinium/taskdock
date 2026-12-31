@@ -174,7 +174,15 @@
                                             {"T1" {:status :failed :exit u/exit-error} "T2" {:status :waiting}} true)))
       (is (= {:status :failed :exit u/exit-manual}
              (policy/derive-terminal-status ["T1" "T2"]
-                                            {"T1" {:status :failed :exit u/exit-manual} "T2" {:status :waiting}} false))))))
+                                            {"T1" {:status :failed :exit u/exit-manual} "T2" {:status :waiting}} false))))
+
+    (testing "live readiness failures keep question text out of recovery messages"
+      (let [it {:id "T1" :state :in-progress :path (str (fs/path "in-progress" "T1.md"))
+                :needs "Which port?"}
+            message (policy/needs-message it)]
+        (is (str/includes? message "taskdock answer T1 --text"))
+        (is (str/includes? message (str "set the field to \"None known\" in " (:path it))))
+        (is (not (str/includes? message (:needs it))))))))
 
 (deftest externally-blocked-then-unblocked-preserves-obligations
   (when (fs/which "git")

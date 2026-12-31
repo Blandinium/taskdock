@@ -329,6 +329,8 @@
         (is (zero? (:exit (run-cli "answer" "--root" root "T2" "--text" "v2" "--by" "alice"))))
         (let [r (start root "codex" "--grant" "commit")]
           (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "Which API version?"))
+          (is (str/includes? (:err r) "taskdock answer T2 --text"))
           (is (str/includes? (:err r) "taskdock edit T2 --needs \"None known\"")))
         (edit! "None known")
         (with-redefs [worker/run (fn [_ _]
@@ -344,6 +346,54 @@
           (edit! "None known")
           (is (zero? (:exit (command root "resume" (run-id)))))
           (is (= [2 "done"] [@workers (:status (latest root))])))))))
+
+(deftest unanswered-questions-in-selection-order
+  (when (fs/which "git")
+    (doseq [[selection order] [[["--items" "T4,T1,T3,T2"] ["T4" "T1" "T3" "T2"]]
+                               [["--where" "Batch=alpha"] ["T3" "T1" "T2" "T4"]]]]
+      (testing (first selection)
+        (tu/with-isolated-config
+          (git-init!)
+          (bare-origin!)
+          (let [root (tu/make-ws {:config {:resources {:static ["repo"]}}})
+                workers (atom 0)
+                args (into ["codex" "--branch" "feature" "--grant" "commit,push"] selection)
+                draft #(apply command root "run" "draft" (conj args "--json"))
+                run! #(apply command root "run" args)
+                add-item! #(apply add! root %1 "--resources" "repo" "--field" "Batch=alpha" %&)]
+            ;; T2's high priority only takes effect once T1 has been placed.
+            (add-item! "base" "--needs" "Use streaming?")
+            (add-item! "dependent" "--field" "priority=high" "--waits-on" "T1" "--needs" "Which timeout?")
+            (add-item! "first by priority" "--field" "priority=high"
+                       "--needs" "Target schema?" "--needs" "Backfill old rows?")
+            (add-item! "ready")
+            (add-item! "deferred" "--needs" "Deferred question?")
+            (is (zero? (:exit (run-cli "set" "--root" root "T5" "not-before" "2099-01-01"))))
+            (add! root "other batch" "--field" "Batch=beta" "--needs" "Other batch question?")
+            (with-redefs [worker/run (fn [_ _] (swap! workers inc) (ready))]
+              (let [{:keys [exit out err]} (draft)
+                    started (run!)]
+                (is (= 1 exit (:exit started)))
+                (is (str/blank? out))
+                (is (= err (:err started)))
+                (is (= (remove #{"T4"} order) (map second (re-seq #"(T\d+) has questions" err))))
+                (doseq [question ["Use streaming?" "Which timeout?" "Target schema?\n  - Backfill old rows?"]]
+                  (is (str/includes? err question)))
+                (is (zero? @workers))
+                (is (nil? (latest root)))
+                (is (str/blank? (git "ls-remote" "origin")))
+                (doseq [id order]
+                  (is (fs/exists? (fs/path root "open" (str id ".md")))))
+                (doseq [id ["T1" "T2" "T3"]]
+                  (is (str/includes? err (str "taskdock answer " id " --text")))
+                  (is (str/includes? err (str "taskdock edit " id " --needs \"None known\"")))
+                  (is (zero? (:exit (run-cli "answer" "--root" root id "--text" "Resolved" "--by" "alice"))))
+                  (is (zero? (:exit (run-cli "edit" "--root" root id "--needs" "None known" "--by" "alice"))))))
+              (let [preview (draft)]
+                (is (zero? (:exit preview)) preview)
+                (is (= order (:order (json/parse-string (:out preview) true)))))
+              (is (zero? (:exit (run!))))
+              (is (= 4 @workers)))))))))
 
 (deftest question-on-a-claimed-item
   (when (fs/which "git")
