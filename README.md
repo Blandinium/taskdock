@@ -693,6 +693,15 @@ your answers), `waiting-items` (its waits are not met yet), `waiting-locks`, `wo
 `approval` (waiting for your yes). `asking` and `approval` put the item under NEEDS YOU in
 `taskdock status`, and run `:notify-cmd` if you set one.
 
+When ready items have questions, `taskdock status` lists their count and IDs in the
+`NEEDS YOU` heading. Their rows stay in `READY` because `claim` and `next` can still pick
+them for interactive work. In `--json`, `ready-needs-answers` gives the `count` and `ids`
+in claim order. Both summaries also appear with `--section needs-you` or `--section ready`.
+
+Unattended `agent run` refuses items with questions in `Needs from the user`. Recording
+an answer with `taskdock answer` leaves that field intact. Once the questions are resolved,
+clear the field on the open item with `taskdock edit T1 --needs ""` or set it to `None known`.
+
 ### Agent sessions
 
 A session id says who acts: every command that changes something takes `--by`. An agent gets
@@ -1152,7 +1161,7 @@ taskdock unset ID NAME
 
 #### `status`
 
-The overview to read when you come back.
+NEEDS YOU shows claimed items awaiting answers or approval and flags ready items with open questions. These stay in READY for interactive claim and next, but questions block unattended agent run.
 
 ```text
 taskdock status [--section S] [--all-workspaces]
@@ -2047,7 +2056,7 @@ taskdock agent docs AGENT
 
 #### `agent run draft`
 
-Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs.
+Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
 
 ```text
 taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2077,7 +2086,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2115,7 +2124,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Summarize run timing, slowest workers, retries, verified commits and per-item attempts.
+Summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents and retained scratch directories.
 
 ```text
 taskdock agent report RUN [--json]
@@ -2126,11 +2135,13 @@ taskdock agent report RUN [--json]
 Continue a stopped, waiting or failed batch from its saved progress.
 
 ```text
-taskdock agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent) |
+| `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
 | `--retry-item` | item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable |
 | `--skip-item` | item ids or ranges to drop from this run without changing workspace state; comma list; repeatable |
@@ -3134,9 +3145,15 @@ Antigravity take `--reasoning`.
 `--items` keeps the order you give; a range includes every ID between its endpoints.
 `--where Batch=search` selects matching open items in dependency order (ready items by
 priority `high`, `normal`, `low`, then numeric ID). `agent resume` keeps the saved order even
-if priorities change. Items with unanswered questions are refused. Record your
-answers with `taskdock answer T1 --text "..."` and clear the field with
-`taskdock edit T1 --needs "None known"`. `--where` skips deferred items (`Not before`); with
+if priorities change.
+
+If any selected items have questions under `Needs from the user`, both `agent run draft` and
+`agent run` list them in selection order and exit 1 before claiming any item or starting a
+worker. Each entry shows the questions and the commands to resolve them. Record the answers
+with `taskdock answer T1 --text "..."`, then clear the field with
+`taskdock edit T1 --needs "None known"`.
+
+`--where` skips deferred items (`Not before`). With
 `--items`, a single deferred item stops the batch before it starts. Unfinished dependencies
 must be in the selection (and earlier in `--items`), and dependent items wait for their
 prerequisites' completion and requested publication. A dependency orders work. It does
@@ -3154,6 +3171,18 @@ Each item gets a fresh session. Install the CLI on PATH and set up its model and
 before you start. The batch uses the CLI directly. The `:agents` launch settings apply to
 `agent spawn`.
 
+The runner tells repository workers, including replacements, to use `git status` for changes
+and `git rev-parse` for metadata. Reading `.git` directly can trigger a permission prompt,
+even when it is a file in a linked worktree.
+
+Repository workers get a fresh directory at `<state>/runs/<run-id>/work/<item-id>` for
+logs, temporary scripts and drafts. The runner names it in the prompt and adds just that
+directory with `--add-dir` (OpenCode uses a per-process permission rule). Install a CLI
+that supports these options. Existing sandbox and organization policies still apply.
+Only the runner posts a post-MR `ticket-note.md` draft. `agent report` lists retained
+directories after failure or blocking. A replacement worker starts with an empty folder.
+Completion or skipping removes the folder. Repo-free workers already start there.
+
 - **Codex**: `codex exec --approve-for-me` requires a CLI with automatic approval review (adds
   `--skip-git-repo-check` for repo-free items). Use `--reasoning` to set the effort for the
   batch.
@@ -3166,15 +3195,15 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   checks and commit. The run loads your user and project settings, hooks, MCP servers and
   `CLAUDE.md` without a trust dialog, so only run it in a checkout you trust. Your Claude
   `attribution` setting decides whether commits name Claude; taskdock does not override it.
-- **GitHub Copilot CLI** runs `copilot -s --output-format json --no-ask-user --allow-all --trust-folder`.
-  Taskdock also passes `--deny-tool='shell(git push)'`, which wins over `--allow-all`. This
-  guards against mistakes and is not a sandbox: other commands can still write to remotes.
-  Taskdock sends the prompt on stdin and reads the final assistant message from the JSON
-  events after Copilot reports success. Copilot can use other
-  tools, paths and URLs without asking. It trusts the checkout's hooks, MCP servers and
-  plugin settings for that session. Review them first and use an isolated environment.
-  See [GitHub's programmatic reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference).
+- **GitHub Copilot CLI** runs `copilot -s --output-format json --no-ask-user --trust-folder`
+  with read, write and shell tools allowed and `--deny-tool='shell(git push)'`. Path checks
+  remain enabled. Other tools and URLs may require prior permission. Shell commands can
+  still write to remotes. Review checkout hooks, MCP servers and plugins before running
+  in an isolated environment. See [GitHub’s programmatic reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference).
 - **OpenCode**: use OpenCode v2 with `opencode run --standalone --format json`. The private
+  server uses `OPENCODE_CONFIG_CONTENT` to allow `external_directory` for the item’s files.
+  For repository runs, move inline settings to a config file and unset that variable.
+  The state path cannot contain `?`, `*`, `{` or `}` because rules use patterns. The
   server needs access to your provider credentials. Taskdock sends the item on stdin and
   reads the final answer from the JSON events. It never passes `--auto`. OpenCode rejects
   permission prompts in a noninteractive run. Check that your
@@ -3255,7 +3284,7 @@ of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 taskdock agent runs
 taskdock agent report RUN [--json]
 taskdock agent stop RUN
-taskdock agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
 Use the run ID printed at startup. `agent report` reads only the local checkpoint. It shows
@@ -3281,11 +3310,20 @@ in milliseconds. The report omits worker replies and logs.
   item. Partial runs and incomplete ranges leave the exact run total unknown.
   Commits are inapplicable for `--no-repo`.
 
-Attempt rows include checkout, branch, worktree when used, MR, owner, session, UTC timestamps,
+Attempt rows include checkout, branch, worktree when used, MR, retry count, worker agent, owner, session, UTC timestamps,
 SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
-reuses the saved agent, strategy, checkouts and grants on the same machine and workspace:
+reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.
+
+If the saved CLI is unavailable, use `taskdock agent resume RUN --agent codex`. The chosen
+CLI must be on PATH. The override applies only to fresh workers on this invocation. A later
+plain resume uses the original agent again. Switching agents uses the new CLI’s default
+reasoning unless you pass `--reasoning LEVEL`. Keeping the same agent preserves its saved
+effort unless overridden. Each launch starts a fresh CLI session, even when the item keeps
+its existing claim owner. The report header shows the run default. Older attempts without
+a recorded agent show that default only when a CLI session was recorded. Recovery flags
+are still required where applicable, and verified publication steps are reused.
 
 - **Failure isolation (`--parallel N`):** A failed `--branch` item pauses only that checkout's
   shared branch while independent checkouts keep running. In `--branch-per-item` or `--no-repo`

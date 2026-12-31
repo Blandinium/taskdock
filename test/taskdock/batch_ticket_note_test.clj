@@ -751,7 +751,7 @@
                   (is (= :note-failed (get-in (read-checkpoint run-id) [:items "T1" :publication :stage])))
                   (is (empty? (filter #(= "note" (get-in % [:change :op])) (audit-entries root))))
                   (swap! state assoc :note-post-mode nil)
-                  (let [res (command root "resume" run-id)]
+                  (let [res (with-redefs [worker/check-available! (constantly true)] (command root "resume" run-id "--agent" "claude"))]
                     (is (zero? (:exit res)) res)
                     (is (= 1 @worker-calls))
                     (is (= 1 (:pr-posts @state)))
@@ -1141,3 +1141,46 @@
                     (is (str/includes? (:err r) "workspace :tickets configuration changed"))
                       ;; Only T1's note was ever posted.
                     (is (= 1 (:note-posts @state)))))))))))))
+
+(deftest switch-agent-in-linked-worktree
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [state (atom {:issues {46 {:title "Issue 46"}}})]
+        (tu/with-fake-server [srv (partial fake-github-server state)]
+          (let [{:keys [root clone fake-url]} (make-batch-env! (:url srv))
+                _ (add! root "Switch provider" "--checkout" "app" "--ticket" "#46" "-q")
+                _ (swap! state assoc :head-sha (fn [b] (git-in clone "rev-parse" b)))
+                calls (atom [])]
+            (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url fake-url :fetch-url fake-url})
+                          worker/check-available! #(is (= "codex" %))
+                          worker/run
+                          (fn [{:keys [id item repo agent reasoning on-session]} _]
+                            (is (= agent (:agent (peek (get-in (read-checkpoint id) [:items item :history])))))
+                            (swap! calls conj [agent reasoning])
+                            (on-session (str "session-" (count @calls)))
+                            (case (count @calls)
+                              1 (do (spit (str (fs/path repo "wip.txt")) "wip") "BLOCKED interrupted")
+                              2 (let [sha (commit-in! repo "wip.txt" "finished" "Finish work")]
+                                  (spit (str (bstore/ticket-note-draft-path id item)) "Draft {{MR_URL}}")
+                                  (str "READY " sha " [tests=passed] ok"))))]
+              (let [r (command root "run" "antigravity" "--reasoning" "max" "--branch-per-item"
+                               "--worktrees" "--items" "T1" "--grant" "commit,push,open-mr,ticket-note")
+                    id (:id (latest root))
+                    resume #(apply command root "resume" id "--agent" "codex" %&)]
+                (is (= 1 (:exit r)) r)
+                (let [cfile (str (fs/path root "config.edn"))
+                      cfg (config/read-edn-file cfile)
+                      before (read-checkpoint id)]
+                  (spit cfile (pr-str (assoc-in cfg [:gates :forbidden] [:ticket-note])))
+                  (is (str/includes? (:err (resume)) "ticket-note"))
+                  (is (= before (read-checkpoint id)))
+                  (spit cfile (pr-str cfg)))
+                (let [dirty (resume)]
+                  (is (= 1 (:exit dirty)) dirty)
+                  (is (str/includes? (:err dirty) "--recover-worktree T1")))
+                (is (= 1 (count @calls)))
+                (let [res (resume "--recover-worktree" "T1")]
+                  (is (zero? (:exit res)) res))
+                (is (= 1 (:exit (resume))))
+                (is (= [["antigravity" "max"] ["codex" nil]] @calls))
+                (is (= [1 1] ((juxt :pr-posts :note-posts) @state)))))))))))

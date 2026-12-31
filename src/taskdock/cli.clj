@@ -336,7 +336,7 @@
       :run cmd/unset-field :id-arg true :spec {}}
    ;; views
      {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
-      :desc "the overview to read when you come back"
+      :desc "NEEDS YOU shows claimed items awaiting answers or approval and flags ready items with open questions. These stay in READY for interactive claim and next, but questions block unattended agent run"
       :run (fn [ctx] (cmd/status (assoc ctx :blocked-hook views/blocked-mrs)))
       :spec {:section (s "only one section: needs-you, in-progress, ready, waiting, blocked, locks")
              :all-workspaces (b "every registered workspace")}}
@@ -453,18 +453,20 @@
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
       :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
-      :desc "preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs" :run batch/draft :spec batch-spec}
+      :desc "preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order" :run batch/draft :spec batch-spec}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
       :usage "agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
-      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository" :run batch/start :spec batch-spec}
+      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
-      :desc "summarize run timing, slowest workers, retries, verified commits and per-item attempts" :run batch/report :spec {}}
+      :desc "summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents and retained scratch directories" :run batch/report :spec {}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
-      :usage "agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
+      :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress" :run batch/resume
-      :spec {:recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
+      :spec {:agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent)")
+             :reasoning (:reasoning batch-spec)
+             :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
              :retry-item (many "item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable")
              :skip-item (many "item ids or ranges to drop from this run without changing workspace state; comma list; repeatable")}}
      {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"

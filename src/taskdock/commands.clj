@@ -1359,11 +1359,11 @@
     (if-not all?
       (let [sections (second (first per))]
         {:text (report/status-text sections only)
-         :data (if only {only (get sections only)} sections)})
+         :data (report/status-data sections only)})
       {:text (str/join "\n\n" (for [[ws sections] per]
                                 (str "== " (:name ws) " (" (:root ws) ")\n" (report/status-text sections only))))
        :data (let [merged (apply merge-with into (map second per))]
-               (if only {only (get merged only [])} merged))})))
+               (report/status-data merged only))})))
 
 ;; ------------------------------------------------------------- locks and resources
 

@@ -27,7 +27,7 @@
 (defn scratch-dir
   "Private per-attempt scratch directory for an item."
   [run-id item-id]
-  (fs/path (folder) run-id "work" item-id))
+  (fs/absolutize (fs/path (folder) run-id "work" item-id)))
 
 (defn ticket-note-draft-path
   "Path to the worker-written post-MR ticket note draft inside the item's private scratch folder."
@@ -208,13 +208,13 @@
       :else
       :check)))
 
-(defn- attempt-rows [item-facts]
+(defn- attempt-rows [run item-facts]
   (let [{:keys [id checkout branch worktree publication history]} item-facts
         mr-ref (get-in publication [:mr :ref])
         attempts (seq history)
         known? (:started (first attempts))]
     (map-indexed
-     (fn [n {:keys [by session started ended outcome sha verification failure] :as attempt}]
+     (fn [n {:keys [agent reasoning by session started ended outcome sha verification failure] :as attempt}]
        (let [kind (classify-attempt item-facts attempt)
              duration (attempt-duration-ms attempt)]
          {:item id
@@ -228,6 +228,9 @@
                        (if (:worker-started attempt)
                          (attempt-duration-ms {:started (:worker-started attempt) :ended (:worker-ended attempt)})
                          duration))
+          ;; A session identifies a worker launch in older checkpoints.
+          :agent (or agent (when session (:agent run)))
+          :reasoning (if agent reasoning (when session (:reasoning run)))
           :by by
           :session session
           :started started
@@ -357,7 +360,7 @@
         {:keys [summaries rows]}
         (reduce (fn [{:keys [summaries rows shared-state]} id]
                   (let [it (get-in run [:items id])
-                        item-rows (vec (attempt-rows it))
+                        item-rows (vec (attempt-rows run it))
                         outcome (item-outcome it status)
                         timing (summarize-timing item-rows (:started (first item-rows)) (:ended (peek item-rows))
                                                  (policy/run-finished-stages outcome))
@@ -579,7 +582,7 @@
 
 (defn format-report
   "Render a structured report map produced by `report-data` into stable text output."
-  [{:keys [id agent strategy parallel status items summary item-summaries attempts]}]
+  [{:keys [id agent strategy parallel status items summary item-summaries attempts scratch order]}]
   (let [{:keys [counts timing retries commits slowest-workers]} summary
         {:keys [finished total]} counts
         has-worktrees? (boolean (some :worktree (vals items)))
@@ -603,15 +606,15 @@
                                 (or (:sha commits) "-")
                                 (or mr "-")]))
         attempt-header (if has-worktrees?
-                         "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND"
-                         "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND")
-        attempt-lines (for [{:keys [item checkout branch worktree mr retry kind by session
+                         "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND"
+                         "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND")
+        attempt-lines (for [{:keys [item checkout branch worktree mr retry kind agent by session
                                     started ended duration-ms outcome sha verification failure]} attempts]
                         (let [cols (if has-worktrees?
-                                     [item checkout branch worktree mr retry (some-> outcome name) by session
+                                     [item checkout branch worktree mr retry (some-> outcome name) agent by session
                                       (timestamp started) (timestamp ended) sha verification failure
                                       (fmt-dur duration-ms) (name kind)]
-                                     [item checkout branch mr retry (some-> outcome name) by session
+                                     [item checkout branch mr retry (some-> outcome name) agent by session
                                       (timestamp started) (timestamp ended) sha verification failure
                                       (fmt-dur duration-ms) (name kind)])]
                           (str/join "  " (map #(or % "-") cols))))]
@@ -628,12 +631,19 @@
                       [""
                        "Attempts:"
                        attempt-header]
-                      attempt-lines))))
+                      attempt-lines
+                      (for [item order :when (get scratch item)]
+                        (str item "  scratch  " (get scratch item)))))))
 
 (defn report
   "Read one workspace checkpoint without consulting Git, items or worker logs."
   [ctx]
-  (let [data (report-data (load-run ctx))]
+  (let [run (load-run ctx)
+        scratch (into {} (for [id (:order run)
+                               :let [dir (scratch-dir (:id run) id)]
+                               :when (fs/directory? dir {:nofollow-links true})]
+                           [id (str dir)]))
+        data (assoc (report-data run) :scratch scratch)]
     {:data data
      :text (format-report data)}))
 

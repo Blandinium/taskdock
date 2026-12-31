@@ -150,11 +150,9 @@
   a :skipped completion (advancing the shared-branch cursor when new-head is non-nil)."
   [ctx run-atom save-lock id item-facts warning explicit-skip? new-head new-upstream]
   (let [run @run-atom
-        {:keys [mode repo execution]} item-facts]
+        {:keys [repo execution]} item-facts]
     (bexec/release-item-session! ctx (:by execution))
-    (if (= :no-repo mode)
-      (bstore/cleanup-scratch-dir! (:id run) id)
-      (bstore/cleanup-ticket-note-draft! (:id run) id))
+    (bstore/cleanup-scratch-dir! (:id run) id)
     (bgit/cleanup-worktree! run item-facts)
     (u/warn! warning)
     (let [now (u/epoch-ms)]
@@ -172,7 +170,7 @@
 
 (defn execute-skip-item!
   "Drop an item from the run via --skip-item without changing its workspace state.
-  Releases locks held by the item's session, removes any :no-repo scratch dir, and on
+  Releases locks held by the item's session, removes the scratch dir, and on
   :shared-branch verifies clean tree and cursor HEAD consistency."
   [ctx run-atom save-lock id live-item]
   (let [run @run-atom
@@ -222,13 +220,11 @@
   [ctx run-atom save-lock id live-item]
   (let [run @run-atom
         item-facts (get-in run [:items id])
-        {:keys [mode execution]} item-facts
+        {:keys [execution]} item-facts
         by (:by execution)
         stage (if (= :done (:state live-item)) :done :skipped)]
     (bexec/release-item-session! ctx by)
-    (if (= :no-repo mode)
-      (bstore/cleanup-scratch-dir! (:id run) id)
-      (bstore/cleanup-ticket-note-draft! (:id run) id))
+    (bstore/cleanup-scratch-dir! (:id run) id)
     (bgit/cleanup-worktree! run item-facts)
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
@@ -350,7 +346,7 @@
                         " (MR " ref " is open). Post the note manually or pass --skip-item " id)
                    {::policy/safe-reason "manual closure before ticket note"}))))
     (bexec/release-item-session! ctx by)
-    (bstore/cleanup-ticket-note-draft! (:id @run-atom) id)
+    (bstore/cleanup-scratch-dir! (:id @run-atom) id)
     (bgit/cleanup-worktree! @run-atom (get-in @run-atom [:items id]))
     (bexec/advance-cursor-and-finish! run-atom save-lock id
                                       {:stage :done :sha sha :upstream nil :outcome :done})))
@@ -393,8 +389,7 @@
     (if-not open-mr?
       (do
         (bexec/release-item-session! ctx by)
-        (when (= :no-repo mode)
-          (bstore/cleanup-scratch-dir! (:id run) id))
+        (bstore/cleanup-scratch-dir! (:id run) id)
         (bgit/cleanup-worktree! @run-atom (get-in @run-atom [:items id]))
         (bexec/advance-cursor-and-finish! run-atom save-lock id
                                           {:stage :done :sha sha :upstream (when (:push? cursor) sha) :outcome :done}))

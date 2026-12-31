@@ -95,11 +95,11 @@
   "Attempt non-blocking, all-or-nothing lock acquisition for item id. Reuses already-held
   locks (refusing partial holds and self-held locks from other items in this run), updates
   waiters-atom on contention, and returns {:ok :taken :take-id :owner :needed :needed-set}."
-  [ws run id item-facts it waiters-atom since-counter]
+  [ws run id item-facts it waiters-atom since-counter agent]
   (let [locks-dir (:locks-dir ws)
         existing-owner (get-in item-facts [:execution :by])
         waiter (get @waiters-atom id)
-        owner (or existing-owner (:by waiter) (str (:agent run) "-" (random-uuid)))
+        owner (or existing-owner (:by waiter) (str agent "-" (random-uuid)))
         needed (item-locks-for ws run item-facts it)
         all-locks (lock/list-locks locks-dir)
         ;; Never wait on a lock held by another item in this same run.
@@ -195,7 +195,7 @@
               (lock/release-taken! locks-dir taken take-id))
             {:status :retry-acquire})
           (let [_ (when fresh-owner?
-                    (policy/check! (session/create! owner (:agent run))
+                    (policy/check! (session/create! owner (get-in ctx [:worker-settings :agent]))
                                    (str "session id already exists: " owner))
                     (reset! created-session? true))
                 current-run (bstore/swap-save! run-atom save-lock
@@ -283,7 +283,8 @@
       :open nil
       :in-progress (policy/check! (= existing-owner (:claimed-by it)) (str id " claimed elsewhere"))
       (u/fail! u/exit-conflict (str id " is " (name (:state it)))))
-    (let [{:keys [ok taken take-id] :as acq} (try-acquire-locks! ws run id item-facts it waiters-atom since-counter)]
+    (let [{:keys [ok taken take-id] :as acq} (try-acquire-locks! ws run id item-facts it waiters-atom since-counter
+                                                                 (get-in ctx [:worker-settings :agent]))]
       (cond
         (not ok)
         {:status :waiting}
@@ -667,14 +668,20 @@
 (defn- validate-run-for-execute!
   "Validate loaded checkpoint, worker settings, resume flags, live workspace gates,
   :git-host config (when any active item opens an MR), and shared-branch push policies.
-  Returns {:parallel n :resume-opts ... :refreshed run}."
+  Returns {:parallel n :resume-opts ... :worker-settings ... :refreshed run}."
   [ctx ws loaded]
   (policy/check! (not= :done (:status loaded)) "run already complete")
   (policy/check! (not (get-in ctx [:opts :q])) "agent execution requires network access")
   (let [parallel (or (:parallel loaded) 1)
         _ (policy/check! (and (integer? parallel) (<= 1 parallel 20))
                          "--parallel must be an integer from 1 to 20")
-        _ (worker/validate! loaded)
+        {:keys [agent reasoning]} (:opts ctx)
+        ;; Provider-specific effort levels need not transfer to another CLI.
+        settings {:agent (or agent (:agent loaded))
+                  :reasoning (or reasoning (when (or (nil? agent) (= agent (:agent loaded)))
+                                             (:reasoning loaded)))}
+        _ (worker/validate! settings)
+        _ (when agent (worker/check-available! agent))
         resume-opts (reconcile/parse-resume-opts! ws loaded (:opts ctx))
         live-before (cmd/lookup-fn (files/load-all ws))
         active-for-run? (fn [[item-id it]]
@@ -698,6 +705,7 @@
     (bgit/check-shared-branch-push-collisions! (:shared-branches loaded))
     {:parallel parallel
      :resume-opts resume-opts
+     :worker-settings settings
      :refreshed (rederive-pending-locks! ws loaded)}))
 
 (defn- prune-waiters!
@@ -806,6 +814,10 @@
 
               :else
               (let [res (try
+                          ;; Reconciliation and publication can finish without a CLI.
+                          ;; A retry reset clears the verified result before this pass.
+                          (when-not (policy/ready-verified? it)
+                            (worker/validate-scratch! (get-in ctx [:worker-settings :agent]) [it]))
                           (try-acquire-and-claim! ctx run-atom save-lock item-id waiters-atom since-counter)
                           (catch Throwable e
                             {:status :failed
@@ -943,7 +955,8 @@
     (let [ctx (assoc ctx :args [id])
           ws (:ws ctx)
           loaded (bstore/load-run ctx)
-          {:keys [parallel resume-opts refreshed]} (validate-run-for-execute! ctx ws loaded)
+          {:keys [parallel resume-opts refreshed worker-settings]} (validate-run-for-execute! ctx ws loaded)
+          ctx (assoc ctx :worker-settings worker-settings)
           stop-file (bstore/path id ".stop")
           _ (fsx/delete! stop-file)
           locks-dir (:locks-dir ws)

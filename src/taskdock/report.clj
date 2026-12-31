@@ -154,7 +154,8 @@
                                                                   (get locks-by-holder (:by r))))))))
                         (remove needs? in-prog))
      :ready (mapv (fn [it] (assoc (base it)
-                                  :needs (json-field it "Needs from the user" (:needs it))
+                                  :needs (when (:needs it)
+                                           (json-field it "Needs from the user" (:needs it)))
                                   :resources (:resources it)))
                   (deps/ready-items items lookup now))
      :waiting (vec (keep (fn [it]
@@ -223,12 +224,31 @@
                              rows)
              (mapv #(or (:waiters %) []) rows))))
 
+(defn- ready-questions [sections]
+  ;; Count each item once, even when its questions are a bullet list.
+  (let [ids (mapv :id (filter :needs (:ready sections)))]
+    {:count (count ids) :ids ids}))
+
+(defn status-data
+  "Status JSON. Derive the summary after merging workspaces, before filtering sections."
+  [sections only]
+  (cond-> (if only {only (get sections only [])} sections)
+    (or (nil? only) (#{:needs-you :ready} only))
+    (assoc :ready-needs-answers (ready-questions sections))))
+
 (defn status-text
   "The status screen. only: a section key, or nil for all."
   [sections only]
-  (str/join "\n"
-            (mapcat (fn [[k title]]
-                      (when (or (nil? only) (= only k))
-                        (let [rows (get sections k)]
-                          (cons (str title " (" (count rows) ")") (section-lines k rows)))))
-                    section-titles)))
+  (let [{ids :ids n :count} (ready-questions sections)
+        ;; Show the summary once, even when both sections are visible.
+        summary-key (if (= only :ready) :ready :needs-you)]
+    (str/join "\n"
+              (mapcat (fn [[k title]]
+                        (when (or (nil? only) (= only k))
+                          (let [rows (get sections k)
+                                summary (when (and (pos? n) (= k summary-key))
+                                          (str (when (= k :needs-you) " claimed")
+                                               ", " n " ready with questions: " (str/join ", " ids)))]
+                            (cons (str title " (" (count rows) summary ")")
+                                  (section-lines k rows)))))
+                      section-titles))))

@@ -600,12 +600,12 @@
       (run-cli "block" "--root" root b "--reason" "waits on review of server!2700")
       (run-cli "lock" "take" "staging-1" "--item" "T3" "--root" root "--by" "s-1")
       (let [out (:out (run-cli "status" "--root" root "-q"))]
-        (is (str/includes? out "NEEDS YOU (1)"))
+        (is (str/includes? out "NEEDS YOU (1 claimed, 1 ready with questions: T1)"))
         (is (str/includes? out "needs you: which limit"))
         (is (str/includes? out "waits on T1 (open)"))
         (is (str/includes? out "waits on review of server!2700"))
         (is (re-find #"staging-1\s+T3" out)))
-      (is (= "NEEDS YOU (1)" (first (str/split-lines (:out (run-cli "status" "--root" root "--section" "needs-you")))))))))
+      (is (= "NEEDS YOU (1 claimed, 1 ready with questions: T1)" (first (str/split-lines (:out (run-cli "status" "--root" root "--section" "needs-you")))))))))
 
 (deftest status-dependency-phases
   (tu/with-isolated-config
@@ -629,6 +629,59 @@
           (is (str/includes? out "waits on T1 (asking), T2 (in-progress), T3 (open)"))
           (is (not (str/includes? out "T4 (")))
           (is (= expected (:waits (first (filter #(= id (:id %)) rows))))))))))
+
+(deftest status-ready-questions
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          first-q (add! root "limits" "--needs" "Retries?" "--needs" "Timeout?")
+          clean (add! root "clean" "--needs" "None known")
+          urgent (add! root "target" "--needs" "Which host?" "--field" "priority=high")
+          waiting (add! root "waiting" "--waits-on" first-q "--needs" "When?")
+          blocked (add! root "blocked" "--needs" "Why?")
+          claimed (add! root "claimed" "--needs" "Which branch?")
+          status #(apply run-cli "status" "--root" root "-q" %&)
+          data #(json/parse-string (:out (apply status "--json" %&)) true)
+          summary {:count 2 :ids [urgent first-q]}]
+      (is (zero? (:exit (run-cli "block" "--root" root blocked "--reason" "pending review"))))
+      (is (zero? (:exit (run-cli "claim" "--root" root claimed "--by" "s-1"))))
+      (testing "only ready items count, in claim order, even with no asking sessions"
+        (let [out (:out (status))
+              rows (data)]
+          (is (str/starts-with? out "NEEDS YOU (0 claimed, 2 ready with questions: T3, T1)") out)
+          (is (str/includes? out "READY (3)"))
+          (is (= summary (:ready-needs-answers rows)))
+          (is (= [urgent first-q clean] (mapv :id (:ready rows))))
+          (is (= [claimed] (mapv :id (:in-progress rows))))
+          (is (= [waiting] (mapv :id (:waiting rows))))
+          (is (= [blocked] (mapv :id (:blocked rows))))
+          (is (empty? (:needs-you rows)))))
+      (testing "filtered sections"
+        (is (= {:needs-you [] :ready-needs-answers summary} (data "--section" "needs-you")))
+        (is (= summary (:ready-needs-answers (data "--section" "ready"))))
+        (is (str/starts-with? (:out (status "--section" "ready"))
+                              "READY (3, 2 ready with questions: T3, T1)"))
+        (is (= {:locks []} (data "--section" "locks"))))
+      (testing "interactive selection still picks the highest priority question"
+        (is (= urgent (:id (first (json/parse-string (:out (run-cli "next" "--root" root "--json")) true)))))
+        (is (str/includes? (:out (run-cli "claim" "--root" root "--by" "s-2")) (str urgent ".md"))))
+      (testing "recording an answer leaves the question open until the field is cleared"
+        (is (zero? (:exit (run-cli "answer" "--root" root first-q "--by" "s-1" "--text" "Twice, 10s"))))
+        (is (= {:count 1 :ids [first-q]} (:ready-needs-answers (data))))
+        (is (zero? (:exit (run-cli "edit" "--root" root first-q "--needs" ""))))
+        (is (= {:count 0 :ids []} (:ready-needs-answers (data))))
+        (is (str/starts-with? (:out (status)) "NEEDS YOU (0)\n"))))))
+
+(deftest status-ready-questions-across-workspaces
+  (tu/with-isolated-config
+    (let [a (tu/make-ws {:name "app"})
+          b (tu/make-ws {:prefix "OPS" :name "ops"})
+          t (add! a "port" "--needs" "Which port?")
+          ops (add! b "host" "--needs" "Which host?")
+          out (:out (run-cli "status" "--root" a "--all-workspaces" "-q"))
+          data (json/parse-string (:out (run-cli "status" "--root" a "--all-workspaces" "-q" "--json")) true)]
+      (doseq [id [t ops]]
+        (is (str/includes? out (str "1 ready with questions: " id ")"))))
+      (is (= {:count 2 :ids [t ops]} (:ready-needs-answers data))))))
 
 (deftest import-copies-or-nothing
   (tu/with-isolated-config
