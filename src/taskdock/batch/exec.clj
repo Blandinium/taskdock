@@ -16,6 +16,7 @@
             [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.store.files :as files]
+            [taskdock.tickets.write :as ticket-write]
             [taskdock.util :as u]
             [taskdock.worker :as worker]
             [taskdock.writes :as writes]))
@@ -92,20 +93,25 @@
              (str "Authorized external gates: " ext-str ". "))
            "The runner owns Taskdock item lifecycle (claim, grant, done, block, release). "
            "Do not change Taskdock item state. ")
-      (str "The runner owns the claim, locks, grants, push, open-mr and Taskdock item lifecycle "
-           "(claim, grant, done, block, release). Do not push, open or edit MRs, or change Taskdock item state. "
-           (if (seq extra)
-             (str "Authorized worker gates for this item: local commit, "
-                  (str/join ", " (sort (map name extra))) ". ")
-             "Only local scoped commits are authorized for you. No other remote writes. ")
-           (when (seq audited-g)
-             (str "For Taskdock-mediated writes (" audited-str "), always pass --item " id ". "))
-           (when (seq ext-g)
-             (str "Authorized external gates: " ext-str ". "))))))
+      (let [post-mr-note? (policy/post-mr-ticket-note? grants)]
+        (str "The runner owns the claim, locks, grants, push, open-mr"
+             (when post-mr-note? ", post-MR ticket-note")
+             " and Taskdock item lifecycle (claim, grant, done, block, release). "
+             "Do not push, open or edit MRs"
+             (when post-mr-note? ", post ticket notes")
+             ", or change Taskdock item state. "
+             (if (seq extra)
+               (str "Authorized worker gates for this item: local commit, "
+                    (str/join ", " (sort (map name extra))) ". ")
+               "Only local scoped commits are authorized for you. No other remote writes. ")
+             (when (seq audited-g)
+               (str "For Taskdock-mediated writes (" audited-str "), always pass --item " id ". "))
+             (when (seq ext-g)
+               (str "Authorized external gates: " ext-str ". ")))))))
 
 (defn- prompt
   "Build the full prompt sent to the worker CLI on stdin for one item attempt."
-  [{:keys [workspace]} {:keys [mode branch] :as item-facts} {:keys [by]}
+  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by]}
    cursor-head it current-head found retry-ctx]
   (let [id (:id it)
         work-dir (bgit/item-work-dir item-facts)]
@@ -125,8 +131,16 @@
            (str "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
                 (worker-grants-prompt item-facts)
                 "Do not include taskdock item IDs in commit messages or MR text. "
-                (when (contains? (:grants item-facts) :open-mr)
+                (when (contains? grants :open-mr)
                   "Make one clean commit whose subject and body will be used as the merge request title and description. ")
+                (when (policy/post-mr-ticket-note? grants)
+                  (let [draft-path (str (bstore/ticket-note-draft-path run-id id))]
+                    (str "Write the ticket note draft for " ticket-note-target " to " draft-path
+                         " (outside the Git checkout) instead of calling `taskdock ticket note`. "
+                         "Use " policy/mr-url-placeholder " where the merge request link should appear "
+                         "(if omitted, the runner prepends the MR URL at the top). "
+                         "Do not add test results or the commit SHA (the MR already shows them). "
+                         "The runner posts this note after verifying the MR; leaving the draft file missing or blank fails the item. ")))
                 "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
                 ;; The clean-tree check does not see these files, so a stray `git add -A` would commit and
                 ;; push the item's state without any warning.
@@ -540,6 +554,8 @@
         (if (nil? (:base-sha execution))
           (prepare-own-branch-fresh! run-atom save-lock id run item-facts wt-path push?)
           (prepare-own-branch-retry! run-atom save-lock id run item-facts wt-path push? recover?))]
+    (when (policy/post-mr-ticket-note? grants)
+      (bstore/reset-scratch-dir! (:id run) id))
     (run-worker-attempt!
      ctx run-atom save-lock id it
      {:work-dir work-dir
@@ -557,7 +573,7 @@
             ;; Preserve any prior :pushed-sha and :mr so publish! accepts pushes
             ;; on top of this run's own earlier push and reuses any existing MR.
             (assoc-in [:items id :publication :stage] :pending)
-            (update-in [:items id :publication] dissoc :post-link-digest)))})))
+            (update-in [:items id :publication] dissoc :post-link-digest :ticket-note)))})))
 
 (defn- work-shared-branch!
   "Verify shared-branch cursor HEAD and remote consistency, then run a worker attempt."
@@ -653,6 +669,26 @@
                    (= :in-progress (:state current))
                    (= by (:claimed-by current)))]
       [{:gate :open-mr
+        :basis (when ok? :approval)
+        :granted ok?
+        :forbidden forbidden?}])))
+
+(defn runner-ticket-note-check-gates
+  "Custom check-gates callback for runner-owned post-MR ticket note posting via :approval basis.
+  Rechecks live workspace :gates (:ticket-note must be in :grantable and :approval, and not
+  in :forbidden) and live item state (:in-progress claimed by `by`). Never relies on
+  ticket-note appearing in Granted: on the item."
+  [by]
+  (fn [w current]
+    (let [{:keys [approval forbidden grantable]} (policy/effective-gate-sets w)
+          forbidden? (contains? forbidden :ticket-note)
+          ok? (and (not forbidden?)
+                   (contains? grantable :ticket-note)
+                   (contains? approval :ticket-note)
+                   (some? current)
+                   (= :in-progress (:state current))
+                   (= by (:claimed-by current)))]
+      [{:gate :ticket-note
         :basis (when ok? :approval)
         :granted ok?
         :forbidden forbidden?}])))
@@ -900,11 +936,177 @@
           (when (= :linked (get-in after-link [:publication :stage]))
             (verify-mr-step! host-delay run-atom save-lock id after-link)))))))
 
+(defn- read-rendered-ticket-note!
+  "Read the worker-written ticket note draft outside the checkout and render it with mr-url.
+  Returns {:path string :text rendered-or-nil}. Fails with a checkpoint-safe reason if the
+  draft path exists as a non-regular file or cannot be read."
+  [run-id id mr-url]
+  (let [draft-path (bstore/ticket-note-draft-path run-id id)
+        path-str (str draft-path)]
+    (when (and (fs/exists? draft-path) (not (fs/regular-file? draft-path)))
+      (u/fail! u/exit-error
+               (str id ": ticket note draft path is not a regular file: " path-str)
+               {::policy/safe-reason "unreadable ticket note draft"}))
+    (let [raw (try
+                (fsx/read-text draft-path)
+                (catch Exception _
+                  (u/fail! u/exit-error
+                           (str id ": could not read ticket note draft at " path-str)
+                           {::policy/safe-reason "unreadable ticket note draft"})))]
+      {:path path-str
+       :text (policy/render-ticket-note raw mr-url)})))
+
+(defn- post-ticket-note-step!
+  "Step 1 of runner-owned post-MR ticket note publication:
+  :verified | :note-missing | :note-failed -> :note-posting -> (:note-failed | :note-posted).
+  Leaves :note-posting on uncertain network outcomes so resume never double-posts."
+  [ws tcfg adapter-delay run-atom save-lock id cur-facts]
+  (let [run-id (:id @run-atom)
+        {:keys [ticket-note-target execution publication]} cur-facts
+        {:keys [by ready]} execution
+        mr (:mr publication)
+        mr-ref (:ref mr)
+        mr-url (:url mr)
+        live-it (check-owner! ws cur-facts)
+        _ (check-result! ready live-it)
+        _ (policy/check! (not (str/blank? ticket-note-target))
+                         (str id ": missing post-MR ticket note target"))
+        _ (policy/check! (not (str/blank? mr-url))
+                         (str id ": verified MR " (or mr-ref "") " has no URL for ticket note"))
+        {:keys [path text]} (read-rendered-ticket-note! run-id id mr-url)]
+    (when (nil? text)
+      (bstore/swap-save! run-atom save-lock
+                         assoc-in [:items id :publication :stage] :note-missing)
+      (u/fail! u/exit-error
+               (str id ": missing or blank ticket note draft at " path
+                    "; MR " mr-ref " (" mr-url ") was kept and no note was posted to " ticket-note-target
+                    ". Write the draft there and run taskdock agent resume " run-id
+                    ", or post manually and run taskdock agent resume " run-id " --skip-item " id)
+               {::policy/safe-reason "missing ticket note draft"}))
+    (let [note-digest (policy/text-digest text)
+          adapter @adapter-delay
+          plan (try
+                 (ticket-write/plan-note adapter tcfg ticket-note-target text)
+                 (catch Exception e
+                   (bstore/swap-save! run-atom save-lock
+                                      assoc-in [:items id :publication :stage] :note-failed)
+                   (u/fail! (or (u/exit-code e) u/exit-error)
+                            (str "MR " mr-ref " is open, but planning ticket note for " ticket-note-target
+                                 " failed: " (ex-message e))
+                            {::policy/safe-reason "ticket note planning failed"})))
+          resolved-ref (or (:ref plan) ticket-note-target)
+          fresh-ws (assoc-in ws [:config :gates]
+                             (get-in (config/load-workspace (:root ws) {} nil) [:config :gates]))
+          check-gates (runner-ticket-note-check-gates by)
+          checks (check-gates fresh-ws live-it)
+          _ (try
+              (writes/require-gates! checks)
+              (catch Exception e
+                (bstore/swap-save! run-atom save-lock
+                                   assoc-in [:items id :publication :stage] :note-failed)
+                (u/fail! (or (u/exit-code e) u/exit-error)
+                         (str "MR " mr-ref " is open, but posting ticket note to " resolved-ref
+                              " was refused: " (ex-message e))
+                         {::policy/safe-reason "ticket note gate refused"})))
+          approved "agent run --grant ticket-note"
+          env {:ws ws :adapter adapter :check-gates check-gates}]
+      ;; Checkpoint :note-posting immediately before sending the HTTP write so a crash or
+      ;; timeout never causes a blind double-post on resume. Never store note prose.
+      (bstore/swap-save! run-atom save-lock
+                         (fn [r]
+                           (-> r
+                               (assoc-in [:items id :publication :stage] :note-posting)
+                               (assoc-in [:items id :publication :ticket-note]
+                                         {:ref resolved-ref :note-digest note-digest}))))
+      (let [{:keys [ref receipt]}
+            (try
+              (ticket-write/post-note! env by live-it approved checks plan)
+              (catch Exception e
+                (if (true? (:http/outcome-unknown? (ex-data e)))
+                  ;; Leave :publication :stage as :note-posting so resume never blindly retries.
+                  (u/fail! u/exit-manual
+                           (str "ticket note posting outcome uncertain for " id " on " resolved-ref
+                                " (MR " mr-ref " is open): " (ex-message e)
+                                ". Inspect " resolved-ref " and writes.log before resuming")
+                           {::policy/safe-reason "ticket note outcome uncertain"})
+                  (do
+                    ;; Confirmed rejection (4xx or pre-send refusal): safe for plain resume to retry.
+                    (bstore/swap-save! run-atom save-lock
+                                       assoc-in [:items id :publication :stage] :note-failed)
+                    (u/fail! (or (u/exit-code e) u/exit-error)
+                             (str "MR " mr-ref " is open, but posting ticket note to " resolved-ref
+                                  " failed: " (ex-message e))
+                             {::policy/safe-reason "ticket note failed"})))))]
+        (bstore/swap-save! run-atom save-lock
+                           (fn [r]
+                             (-> r
+                                 (assoc-in [:items id :publication :stage] :note-posted)
+                                 (assoc-in [:items id :publication :ticket-note]
+                                           (cond-> {:ref ref :note-digest note-digest}
+                                             (some? (:comment-id receipt)) (assoc :comment-id (:comment-id receipt))
+                                             (some? (:journal-ids receipt)) (assoc :journal-ids (:journal-ids receipt)))))))))))
+
+(defn verify-ticket-note-step!
+  "Step 2 of runner-owned post-MR ticket note publication: :note-posted -> :note-verified
+  (read-back against the ticket tracker, followed by draft file cleanup)."
+  [adapter-delay run-atom save-lock id cur-facts]
+  (let [run-id (:id @run-atom)
+        pub (:publication cur-facts)
+        mr-url (get-in pub [:mr :url])
+        note (:ticket-note pub)
+        {:keys [ref comment-id journal-ids note-digest]} note
+        {:keys [text]} (read-rendered-ticket-note! run-id id mr-url)]
+    (when (or (nil? text)
+              (and (some? note-digest) (not= note-digest (policy/text-digest text))))
+      (u/fail! u/exit-manual
+               (str id ": ticket note draft changed or vanished before read-back verification for "
+                    (or ref "the ticket") ". Inspect the tracker before resuming or pass --skip-item " id)
+               {::policy/safe-reason "ticket note draft changed before verification"}))
+    (let [adapter @adapter-delay
+          plan {:op :note :ref ref :text text}
+          receipt (cond-> {:ref ref}
+                    (some? comment-id) (assoc :comment-id comment-id)
+                    (some? journal-ids) (assoc :journal-ids (set journal-ids)))
+          verified (try
+                     (ticket-write/verify-note! adapter plan receipt)
+                     (catch Exception e
+                       (u/fail! u/exit-manual
+                                (str "ticket note verification failed on " ref ": " (ex-message e))
+                                {::policy/safe-reason "ticket note verification failed"})))]
+      (bstore/swap-save! run-atom save-lock
+                         (fn [r]
+                           (-> r
+                               (assoc-in [:items id :publication :stage] :note-verified)
+                               (assoc-in [:items id :publication :ticket-note]
+                                         (cond-> {:ref ref}
+                                           (some? (or (:comment-id verified) comment-id))
+                                           (assoc :comment-id (or (:comment-id verified) comment-id))
+                                           (some? (:url verified))
+                                           (assoc :url (:url verified)))))))
+      (bstore/cleanup-ticket-note-draft! run-id id))))
+
+(defn- publish-ticket-note!
+  "Advance runner-owned post-MR ticket note publication after MR verification:
+  :verified | :note-missing | :note-failed -> :note-posting -> (:note-failed | :note-posted) -> :note-verified."
+  [{:keys [ws]} run-atom save-lock id]
+  (let [item-facts (get-in @run-atom [:items id])]
+    (when (policy/post-mr-ticket-note? (:grants item-facts))
+      (let [tcfg (get-in ws [:config :tickets])
+            adapter-delay (delay (bplan/ticket-adapter! ws))]
+        (when (#{:verified :note-missing :note-failed} (get-in item-facts [:publication :stage]))
+          (post-ticket-note-step! ws tcfg adapter-delay run-atom save-lock id item-facts))
+        (let [after-post (get-in @run-atom [:items id])]
+          (when (= :note-posted (get-in after-post [:publication :stage]))
+            (verify-ticket-note-step! adapter-delay run-atom save-lock id after-post)))))))
+
 (defn- publish!
-  "Push verified commits (when requested) and run runner-owned MR publication (when granted)."
+  "Push verified commits (when requested), run runner-owned MR publication (when granted),
+  and post the worker-drafted ticket note after MR verification (when both open-mr and
+  ticket-note are granted)."
   [ctx run-atom save-lock id]
   (publish-git! run-atom save-lock id)
-  (publish-mr! ctx run-atom save-lock id))
+  (publish-mr! ctx run-atom save-lock id)
+  (publish-ticket-note! ctx run-atom save-lock id))
 
 ;; ------------------------------------------------------------- completion & item runner
 
@@ -940,8 +1142,9 @@
         by (:by execution)
         sha (get-in execution [:ready :sha])]
     (release-item-session! ctx by)
-    (when (= :no-repo mode)
-      (bstore/cleanup-scratch-dir! (:id run) id))
+    (if (= :no-repo mode)
+      (bstore/cleanup-scratch-dir! (:id run) id)
+      (bstore/cleanup-ticket-note-draft! (:id run) id))
     (bgit/cleanup-worktree! run item-facts)
     (advance-cursor-and-finish! run-atom save-lock id
                                 {:stage final-stage

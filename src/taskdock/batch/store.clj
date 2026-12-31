@@ -25,12 +25,17 @@
   (fs/path (folder) (str id suffix)))
 
 (defn scratch-dir
-  "Private per-attempt scratch directory for a :no-repo item."
+  "Private per-attempt scratch directory for an item."
   [run-id item-id]
   (fs/path (folder) run-id "work" item-id))
 
+(defn ticket-note-draft-path
+  "Path to the worker-written post-MR ticket note draft inside the item's private scratch folder."
+  [run-id item-id]
+  (fs/path (scratch-dir run-id item-id) "ticket-note.md"))
+
 (defn reset-scratch-dir!
-  "Clean and recreate a :no-repo item's private scratch directory fresh before a worker starts."
+  "Clean and recreate an item's private scratch directory fresh before a worker starts."
   [run-id item-id]
   (let [d (scratch-dir run-id item-id)]
     (when (fs/exists? d)
@@ -39,11 +44,23 @@
     (str d)))
 
 (defn cleanup-scratch-dir!
-  "Idempotently remove a :no-repo item's private scratch directory on completion or skip."
+  "Idempotently remove an item's private scratch directory on completion or skip."
   [run-id item-id]
   (let [d (scratch-dir run-id item-id)]
     (when (fs/exists? d)
       (fs/delete-tree d))))
+
+(defn cleanup-ticket-note-draft!
+  "Idempotently delete the post-MR ticket note draft file and remove the item's scratch folder
+  if it is now empty."
+  [run-id item-id]
+  (when (and run-id item-id)
+    (let [f (ticket-note-draft-path run-id item-id)
+          d (scratch-dir run-id item-id)]
+      (when (fs/exists? f)
+        (fs/delete-tree f))
+      (when (and (fs/directory? d) (empty? (fs/list-dir d)))
+        (try (fs/delete-if-exists d) (catch Exception _ nil))))))
 
 (defn remove-empty-run-scratch-dir!
   "Remove empty <runs>/<run-id>/work and <runs>/<run-id> folders once no workers are active."
@@ -139,15 +156,19 @@
   (when ms (str (java.time.Instant/ofEpochMilli ms))))
 
 (defn sanitize-item-for-report
-  "Strip :history (reported separately in :attempts) and free-form worker :ready :summary
-  and :publication :mr :fields so private prose never leaks into report or runs JSON."
+  "Strip :history (reported separately in :attempts), free-form worker :ready :summary,
+  :publication :mr :fields, and internal ticket-note recovery fields so private prose never
+  leaks into report or runs JSON."
   [item-facts]
   (cond-> (dissoc item-facts :history)
     (some? (get-in item-facts [:execution :ready]))
     (update-in [:execution :ready] dissoc :summary)
 
     (some? (get-in item-facts [:publication :mr]))
-    (update-in [:publication :mr] dissoc :fields)))
+    (update-in [:publication :mr] dissoc :fields)
+
+    (some? (get-in item-facts [:publication :ticket-note]))
+    (update-in [:publication :ticket-note] dissoc :journal-ids :note-digest)))
 
 (defn report
   "Read one workspace checkpoint without consulting Git, items or worker logs."

@@ -15,6 +15,7 @@
     taskdock.batch-recovery-test
     taskdock.batch-scheduler-test
     taskdock.batch-branch-mr-test
+    taskdock.batch-ticket-note-test
     taskdock.phase2-test
     taskdock.adapters-test
     taskdock.adf-test

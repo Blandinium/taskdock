@@ -32,15 +32,17 @@
                   :base-sha sha :before-sha sha :verify-failed safe-string
                   :ready {:sha sha-or-nil :summary text :verification safe-string :work-digest b64}}
     :publication {:stage :pending -> :pushed -> :opening -> (:open-failed | :opened) -> :linked -> :verified
+                         [-> (:note-missing | :note-posting) -> (:note-failed | :note-posted) -> :note-verified]
                   :pushed-sha sha :post-link-digest b64
-                  :mr {:repo :source :target :sha :fields :ref :url :people-error}}
+                  :mr {:repo :source :target :sha :fields :ref :url :people-error}
+                  :ticket-note {:ref :comment-id :url :journal-ids :note-digest}}
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:by :session :started :ended :outcome :sha :verification :failure} ...]
 
   Gate and side-effect categories for unattended workers:
-  - Runner-owned gates (:push, :open-mr): exercised exclusively by the runner; never written to
-    Granted: on the item.
+  - Runner-owned gates (:push, :open-mr, plus :ticket-note when combined with :open-mr):
+    exercised exclusively by the runner; never written to Granted: on the item.
   - Local-only worker gate (:commit): observable in Git; auto-retriable when working tree is clean.
   - Audited remote-write gates (gates/taskdock-write-gates: :mr-comment, :ticket-create,
     :ticket-note, :ticket-update): exercised by workers via Taskdock CLI commands that append to
@@ -73,11 +75,22 @@
   "Completion stages that count as finished for the run as a whole."
   #{:done :skipped})
 
+(def mr-opened-or-beyond-stages
+  "Publication stages at or beyond MR creation."
+  #{:opened :linked :verified :note-missing :note-posting :note-failed :note-posted :note-verified})
+
 (def pushed-or-beyond-stages
   "Publication stages at which :pushed-sha has already been pushed and verified on origin."
-  #{:pushed :opening :open-failed :opened :linked :verified})
+  (into #{:pushed :opening :open-failed} mr-opened-or-beyond-stages))
 
 ;; ------------------------------------------------------------- digest, text & readiness
+
+(defn text-digest
+  "Base64 SHA-256 digest of arbitrary text (never exposes prose)."
+  [text]
+  (.encodeToString (java.util.Base64/getEncoder)
+                   (.digest (java.security.MessageDigest/getInstance "SHA-256")
+                            (.getBytes (str text) "UTF-8"))))
 
 (defn work-digest
   "Hash the rendered item bytes with Phase and Result removed so work, claim or grant changes
@@ -86,8 +99,22 @@
   ;; Hash exactly the worker's snapshot, including the claim UUID and grants.
   ;; A retry refreshes Phase and a manual close adds Result. Neither changes the work.
   (let [text (-> doc (item/remove-field "Phase") (item/remove-field "Result") item/render)]
-    (.encodeToString (java.util.Base64/getEncoder)
-                     (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes text "UTF-8")))))
+    (text-digest text)))
+
+(def mr-url-placeholder
+  "Placeholder replaced with the verified MR URL in a worker-drafted post-MR ticket note."
+  "{{MR_URL}}")
+
+(defn render-ticket-note
+  "Render a worker-drafted post-MR ticket note with the verified MR URL.
+  Returns nil when draft-text is nil or blank. Replaces {{MR_URL}} literally when present,
+  otherwise prepends mr-url at the top of the note."
+  [draft-text mr-url]
+  (when-not (str/blank? draft-text)
+    (let [trimmed (str/trim draft-text)]
+      (if (str/includes? trimmed mr-url-placeholder)
+        (str/replace trimmed mr-url-placeholder mr-url)
+        (str mr-url "\n\n" trimmed)))))
 
 (defn test-outcome
   "Parse the optional [tests=passed|failed|not-run] marker from a worker's READY summary.
@@ -462,11 +489,23 @@
      :forbidden (set (map :id forbidden))
      :grantable (set grantable)}))
 
+(defn post-mr-ticket-note?
+  "True when an item's resolved grants include both :open-mr and :ticket-note, activating
+  runner-owned post-MR ticket note publication."
+  [grants]
+  (let [g (set grants)]
+    (and (contains? g :open-mr)
+         (contains? g :ticket-note))))
+
 (defn worker-grants
   "The subset of an item's resolved grants that the worker itself may exercise.
-  Runner-owned gates (:push, :open-mr) are never written to Granted: on the item."
+  Runner-owned gates (:push, :open-mr, and :ticket-note when combined with :open-mr)
+  are never written to Granted: on the item."
   [grants]
-  (set/difference (set grants) runner-owned-gates))
+  (let [g (set grants)]
+    (set/difference g (if (post-mr-ticket-note? g)
+                        (conj runner-owned-gates :ticket-note)
+                        runner-owned-gates))))
 
 (defn audited-worker-grants
   "Taskdock-mediated remote write gates exercisable by the worker for this item."
@@ -669,13 +708,15 @@
         {:status :runnable :reason nil :action :reconcile-external-finish :obligations [] :exit nil}))))
 
 (defn- derive-publication-status
-  "Check in-flight MR publication recovery obligations (:opening, :opened with :post-link-digest,
-  or already-opened MR whose claim or item digest changed unexpectedly). Returns nil if none apply."
-  [{:keys [id item-facts live-state live-digest ready ready-ok? retry?]}]
+  "Check in-flight MR and post-MR ticket-note publication recovery obligations (:opening,
+  :note-posting, :opened with :post-link-digest, or already-opened MR whose claim or item
+  digest changed unexpectedly). Returns nil if none apply."
+  [{:keys [run-id id item-facts live-state live-digest ready ready-ok? retry?]}]
   (let [publication (:publication item-facts)
         pub-stage (:stage publication)
         post-link-digest (:post-link-digest publication)
         mr-ref (get-in publication [:mr :ref])
+        ticket-ref (or (get-in publication [:ticket-note :ref]) (:ticket-note-target item-facts))
         post-link-match? (and (= :opened pub-stage)
                               (some? post-link-digest)
                               (= post-link-digest live-digest))]
@@ -691,6 +732,37 @@
                       :message (str id " was opening an MR but is now " (name live-state)
                                     ". Inspect the git host before resuming or pass --skip-item " id)}))
 
+      ;; In-flight post-MR ticket note with uncertain outcome: never blindly double-post.
+      (= :note-posting pub-stage)
+      (cond
+        (not= :in-progress live-state)
+        (fail-result :manual-reconciliation u/exit-manual
+                     {:type :manual-reconciliation
+                      :message (str id " was posting a ticket note to " (or ticket-ref "(unknown)")
+                                    " but is now " (name live-state)
+                                    ". Inspect the tracker before resuming or pass --skip-item " id)})
+
+        (and ready-ok? (not= (:work-digest ready) live-digest))
+        (fail-result :manual-reconciliation u/exit-manual
+                     {:type :manual-reconciliation
+                      :message (str id " changed unexpectedly while posting a ticket note to "
+                                    (or ticket-ref "(unknown)")
+                                    ". Inspect the item and tracker before resuming or pass --skip-item " id)})
+
+        retry?
+        {:status :runnable :reason nil :action :reconcile-note-posting :obligations [] :exit nil}
+
+        :else
+        (fail-result :uncertain-ticket-note u/exit-manual
+                     {:type :uncertain-ticket-note
+                      :message (str id ": ticket note posting to " (or ticket-ref "(unknown)")
+                                    " had an uncertain outcome"
+                                    (when mr-ref (str " (MR " mr-ref " is open)"))
+                                    ". Inspect " (or ticket-ref "the ticket") " and writes.log: "
+                                    "if the note was not posted, run taskdock agent resume "
+                                    run-id " --retry-item " id
+                                    "; if it was posted, pass --skip-item " id)}))
+
       ;; In-flight MR linking recovery: disk must match either pre-link ready digest
       ;; or saved :post-link-digest; any other digest is an unrelated concurrent edit.
       (and (= :opened pub-stage) (some? post-link-digest)
@@ -701,8 +773,9 @@
                     :message (str id " changed unexpectedly while linking MR " (or mr-ref "(unknown)")
                                   ". Inspect the item before resuming or pass --skip-item " id)})
 
-      ;; Already-opened/linked/verified MR whose claim was lost or item edited concurrently.
-      (and (#{:opened :linked :verified} pub-stage)
+      ;; Already-opened/linked/verified MR (or post-MR ticket-note stage) whose claim was lost
+      ;; or item edited concurrently.
+      (and (mr-opened-or-beyond-stages pub-stage)
            (or (not= :in-progress live-state)
                (and ready-ok? (not= (:work-digest ready) live-digest) (not post-link-match?))))
       (fail-result :manual-reconciliation u/exit-manual
