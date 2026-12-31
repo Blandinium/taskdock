@@ -381,6 +381,37 @@
            vec)
       [])))
 
+(defn check-shared-amends!
+  "Reject amendments recorded on the shared branch since the last completed item."
+  [repo branch cursor-head sha]
+  ;; Amending a new commit preserves the starting SHA, so ancestry alone cannot
+  ;; distinguish that rewrite from an ordinary commit. Include interrupted attempts.
+  (when (not= cursor-head sha)
+    (let [entries (str/split-lines (git repo "reflog" "show" "--format=%H %gs" (str "refs/heads/" branch)))
+          recent (take-while #(not (str/starts-with? % cursor-head)) entries)]
+      (policy/check! (seq recent) "cannot verify shared branch changes without a reflog")
+      (policy/check! (not-any? #(re-find #"^[0-9a-f]+ commit \(amend\):" %) recent)
+                     "worker amended a commit on a shared branch"))))
+
+(defn check-own-history!
+  "Require the attempt start and published history to survive in sha. Return the live
+  branch tip so publication can also check whether this run owns the remote branch."
+  [{:keys [repo branch execution publication grants]} sha]
+  (let [{:keys [before-sha base-sha]} execution
+        pushed (:pushed-sha publication)]
+    (policy/check! (and base-sha (descends? repo base-sha sha))
+                   (str "branch " branch " no longer descends from base " base-sha))
+    (policy/check! (and before-sha (descends? repo before-sha sha))
+                   "worker rewrote earlier commits")
+    ;; A deleted remote ref must not erase evidence of an earlier push on retry.
+    (when pushed
+      (policy/check! (descends? repo pushed sha) "HEAD lost a previously pushed commit"))
+    (when (or (contains? grants :push) (some #{"origin"} (git-remotes repo)))
+      (let [current (remote {:repo repo :branch branch :push? true})]
+        (policy/check! (or (str/blank? current) (descends? repo current sha))
+                       "HEAD lost commits on the remote branch")
+        current))))
+
 (defn remote-tracking-ref
   "If base names a remote-tracking ref (<remote>/<branch> or refs/remotes/<remote>/<branch>)
   for a configured remote in repo, return {:remote r :branch b :tracking-ref ...}.

@@ -617,6 +617,65 @@
                 (is (= (git-in backend "rev-parse" "refs/heads/second-feature")
                        (git-in remote "rev-parse" "refs/heads/second-feature")))))))))))
 
+(deftest own-branch-amend-boundaries
+  (when (fs/which "git")
+    (doseq [scenario [:resume :rewrite-start :rewrite-pushed :commit-only]]
+      (testing (name scenario)
+        (tu/with-isolated-config
+          (let [parent (tu/temp-dir)
+                remote (tu/temp-dir)
+                repo (init-bare-and-clone! remote (fs/path parent "backend"))
+                root (tu/make-ws {:config {:resources {:git-repos-under [parent]}}})
+                _ (add! root "feature" "--checkout" "backend")
+                pushed? (#{:rewrite-pushed :commit-only} scenario)
+                grants (if (= :commit-only scenario) "commit" "commit,push")
+                original (atom nil)]
+            (binding [config/*cwd* (tu/temp-dir)]
+              (with-redefs [worker/run
+                            (fn [_ prompt]
+                              (is (str/includes? prompt "only an unpushed commit you made in this attempt"))
+                              (is (not (str/includes? prompt "No amend or empty commits.")))
+                              (spit (fs/file repo "feature.txt") "feature")
+                              (git-in repo "add" "feature.txt")
+                              (git-in repo "commit" "-qm" "draft")
+                              (reset! original (git-in repo "rev-parse" "HEAD"))
+                              (when pushed?
+                                (git-in repo "push" "-q" "origin" "feature"))
+                              (git-in repo "commit" "--amend" "-qm" "final")
+                              (if pushed?
+                                (ready-in repo)
+                                "BLOCKED cannot verify"))]
+                (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1" "--grant" grants)]
+                  (is (= 1 (:exit r)) r)
+                  (when pushed?
+                    (is (str/includes? (:err r) "HEAD lost commits on the remote branch") r))))
+              (let [run-id (:id (latest root))
+                    amended (git-in repo "rev-parse" "HEAD")]
+                (is (not= @original amended))
+                (with-redefs [worker/run
+                              (fn [_ _]
+                                (when (= :rewrite-start scenario)
+                                  (git-in repo "commit" "--amend" "-qm" "rewrite previous attempt"))
+                                (ready-in repo))]
+                  (let [r (command root "resume" run-id)]
+                    (case scenario
+                      :resume
+                      (do (is (zero? (:exit r)) r)
+                          (is (= amended (git-in remote "rev-parse" "refs/heads/feature"))))
+                      (:rewrite-pushed :commit-only)
+                      (do (is (= 1 (:exit r)) r)
+                          (is (= @original (git-in remote "rev-parse" "refs/heads/feature"))))
+                      :rewrite-start
+                      (do
+                        (is (= 1 (:exit r)) r)
+                        (is (str/includes? (:err r) "worker rewrote earlier commits") r)
+                        ;; A second resume must not adopt the rewritten start as its own.
+                        (with-redefs [worker/run (fn [& _] (is false "must refuse before launch"))]
+                          (let [again (command root "resume" run-id)]
+                            (is (= 1 (:exit again)) again)
+                            (is (str/includes? (:err again) "worker rewrote earlier commits") again)))
+                        (is (empty? (git-in repo "ls-remote" "origin" "refs/heads/feature")))))))))))))))
+
 (deftest branch-per-item-ancestry-verification-and-amended-resume
   (when (fs/which "git")
     (testing "strict ancestry checks: sha == base-sha rejected, rebase off base rejected, own-path commit rejected"
@@ -1724,7 +1783,8 @@
                                                (do
                                                  (spit (str (fs/path repo "one.txt")) "hello\n")
                                                  (git-in repo "add" "one.txt")
-                                                 (git-in repo "commit" "-qm" "Add single commit feature\n\nDetailed body line.")
+                                                 (git-in repo "commit" "-qm" "draft")
+                                                 (git-in repo "commit" "--amend" "-qm" "Add single commit feature\n\nDetailed body line.")
                                                  (ready-in repo))
 
                                                "T2"

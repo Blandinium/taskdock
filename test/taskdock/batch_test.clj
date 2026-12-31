@@ -222,6 +222,21 @@
         (is (nil? (latest root)))
         (is (fs/exists? (fs/path root "open" "T1.md")))))))
 
+(deftest shared-branch-refuses-amend
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (bare-origin!)]
+        (with-redefs [worker/run (fn [batch prompt]
+                                   (is (str/includes? prompt "No amend or empty commits."))
+                                   (commit-work! batch prompt)
+                                   (git "commit" "--amend" "-qm" "changed")
+                                   (ready))]
+          (let [r (start root "codex" "--grant" "commit,push")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "worker amended a commit on a shared branch") r)
+            (is (empty? (git-in remote "branch" "--list")))))))))
+
 (deftest pause-resume
   (when (fs/which "git")
     (doseq [agent ["codex" "claude" "copilot" "opencode" "antigravity"]]

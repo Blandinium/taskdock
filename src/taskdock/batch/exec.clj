@@ -141,7 +141,12 @@
                          "(if omitted, the runner prepends the MR URL at the top). "
                          "Do not add test results or the commit SHA (the MR already shows them). "
                          "The runner posts this note after verifying the MR; leaving the draft file missing or blank fails the item. ")))
-                "Verify existing behavior, implement, test, review the public diff and commit. No amend or empty commits. "
+                "Verify existing behavior, implement, test, review the public diff and commit. "
+                (if (= :own-branch mode)
+                  (str "On this item's branch you may amend only an unpushed commit you made in this attempt. "
+                       "Never amend a pushed commit, a commit from before this attempt (including an earlier attempt), "
+                       "or another item's commit. No empty commits. ")
+                  "No amend or empty commits. ")
                 ;; The clean-tree check does not see these files, so a stray `git add -A` would commit and
                 ;; push the item's state without any warning.
                 "Stage the files you commit by name, never with git add -A, git add . or git commit -a. "
@@ -534,8 +539,8 @@
     (bgit/ensure-own-branch-checked-out! target)
     (let [cur-head (bgit/branch-head target)
           found (found-changes! (:id run) facts-for-changes target recover?)]
-      (policy/check! (bgit/descends? work-dir existing-base-sha cur-head)
-                     (str "branch " branch " no longer descends from base " existing-base-sha))
+      ;; Check the interrupted attempt before the next launch replaces :before-sha.
+      (bgit/check-own-history! item-facts cur-head)
       [work-dir existing-base-sha cur-head found])))
 
 (defn- work-own-branch!
@@ -723,6 +728,7 @@
              sha (get-in execution [:ready :sha])
              target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
          (policy/check! (= sha (bgit/head target)) "local HEAD changed before completion")
+         (bgit/check-shared-amends! repo branch (:head cursor) sha)
          (when (and (:push? cursor)
                     (not (and (policy/pushed-or-beyond-stages (:stage publication))
                               (= sha (:pushed-sha publication)))))
@@ -751,29 +757,27 @@
            (do
              (bgit/ensure-own-branch-checked-out! target)
              (policy/check! (= sha (bgit/head target)) "local HEAD changed before completion")))
-         (when base-sha
-           (policy/check! (and (bgit/descends? work-dir base-sha sha) (not= sha base-sha))
-                          "local HEAD no longer descends from base"))
-         (when (and push?
-                    (not (and (policy/pushed-or-beyond-stages (:stage publication))
-                              (= sha (:pushed-sha publication)))))
-           (let [current (bgit/remote target)
-                 prior-pushed (:pushed-sha publication)]
+         (policy/check! (not= sha base-sha) "no new commits over base")
+         (let [current (bgit/check-own-history! item-facts sha)
+               prior-pushed (:pushed-sha publication)]
+           (when (and push?
+                      (not (and (policy/pushed-or-beyond-stages (:stage publication))
+                                (= sha prior-pushed))))
              (when-not (= sha current)
                (policy/check! (or (str/blank? current)
                                   (and (some? prior-pushed) (= current prior-pushed)))
                               "remote branch changed before push")
                (bgit/push-branch! work-dir sha branch))
-             (policy/check! (= sha (bgit/remote target)) "remote HEAD verification failed"))
-           (bstore/swap-save! run-atom save-lock
-                              (fn [r]
-                                (let [has-mr? (some? (get-in r [:items id :publication :mr :ref]))]
-                                  (cond-> (-> r
-                                              (assoc-in [:items id :publication :pushed-sha] sha)
-                                              (assoc-in [:items id :publication :stage]
-                                                        (if has-mr? :opened :pushed)))
-                                    has-mr?
-                                    (assoc-in [:items id :publication :mr :sha] sha)))))))))))
+             (policy/check! (= sha (bgit/remote target)) "remote HEAD verification failed")
+             (bstore/swap-save! run-atom save-lock
+                                (fn [r]
+                                  (let [has-mr? (some? (get-in r [:items id :publication :mr :ref]))]
+                                    (cond-> (-> r
+                                                (assoc-in [:items id :publication :pushed-sha] sha)
+                                                (assoc-in [:items id :publication :stage]
+                                                          (if has-mr? :opened :pushed)))
+                                      has-mr?
+                                      (assoc-in [:items id :publication :mr :sha] sha))))))))))))
 
 (defn- open-mr-step!
   "Step 1 of runner-owned MR publication: :pushed | :open-failed -> :opening -> :opened

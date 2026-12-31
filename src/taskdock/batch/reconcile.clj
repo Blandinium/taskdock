@@ -380,6 +380,8 @@
                          (bstore/append-item-attempt r id {:by by :started (u/epoch-ms) :outcome :running
                                                            :sha sha :verification "reused verified result"})))
     ;; Finish any pending verified Git push first (Git does not need an active Taskdock claim).
+    (when (and (= :own-branch mode) (not push-needed?))
+      (bgit/check-own-history! item-facts sha))
     (when (or (not open-mr?) push-needed?)
       (bexec/check-result! ready live-item)
       (if push-needed?
@@ -477,11 +479,13 @@
           (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing"))
 
         :own-branch
-        (if (and worktree (fs/exists? worktree))
-          (let [wt-target {:repo worktree :branch branch :workspace (:workspace run)}]
-            (policy/check! (= sha (bgit/head wt-target)) "local HEAD changed while completing"))
-          ;; In-place or deleted worktree: verify refs/heads/<branch> without switching branches.
-          (policy/check! (= sha (bgit/local-branch-sha repo branch)) "local HEAD changed while completing"))
+        (do
+          (bgit/check-own-history! item-facts sha)
+          (if (and worktree (fs/exists? worktree))
+            (let [wt-target {:repo worktree :branch branch :workspace (:workspace run)}]
+              (policy/check! (= sha (bgit/head wt-target)) "local HEAD changed while completing"))
+            ;; In-place or deleted worktree: verify refs/heads/<branch> without switching branches.
+            (policy/check! (= sha (bgit/local-branch-sha repo branch)) "local HEAD changed while completing")))
 
         nil))
     (let [final-stage

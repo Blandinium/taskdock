@@ -3229,6 +3229,14 @@ commits to origin's single push URL without force, checks the remote head, links
 any requested MR, and posts and verifies any requested post-MR ticket note. Workers follow
 their instructions on trust.
 
+With `--branch-per-item`, a worker may amend only an unpushed commit it made in the
+current attempt. Commits from earlier attempts or other items are off limits. Workers
+may never amend on a shared branch. The runner uses the branch reflog to check new
+shared-branch commits for amendments. Before publishing and on resume, the runner checks
+that the item's branch still contains the attempt's starting commit and the remote
+branch tip. If either is missing, the runner stops the item without pushing. This check
+reads origin's push URL even for commit-only runs when origin is configured.
+
 The runner performs all requested publication steps before applying the workspace's current
 `:done-at` setting. Check `END-STATE` in the preview. A blocked item holds up its dependents.
 
