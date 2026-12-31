@@ -452,7 +452,14 @@
                 (is (= 0 (:exit r)) (:err r))
                 (is (not (str/includes? (:out r) "Labels")))
                 (is (not (str/includes? (:out r) "Warning:"))))
-              (is (= 1 (:exit (apply draft "create" "--type" "Task" args))))
+              (let [no-default (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                               :create {:project "proj"}}}})]
+                (doseq [[opts message] [[[] "Redmine tracker is required"]
+                                        [["--type" "Task"] "unknown Redmine tracker: Task"]]]
+                  (let [r (run-ticket no-default ["draft" "create"] (concat args opts))]
+                    (is (= 1 (:exit r)))
+                    (is (str/includes? (:err r) (str message ": give --type NAME; valid trackers: Bug, Feature"))
+                        (:err r)))))
               (is (= 1 (:exit (apply draft "create" "--project" "missing" args))))
               (is (zero? (write-count)))
               (is (= 0 (:exit (apply apply! "create" "--type" "bug" args))))

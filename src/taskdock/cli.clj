@@ -114,7 +114,7 @@
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
     :write-desc "create a ticket"
     :spec (merge ticket-text-spec
-                 {:title (s "ticket title") :project (s "project") :type (s "ticket type")
+                 {:title (s "ticket title") :project (s "project") :type (s "ticket type (Redmine tracker name, required unless configured)")
                   :label (many "labels, comma list; repeatable")
                   :component (many "components, comma list; repeatable (Jira)")
                   :mention (many "related ticket refs, named in the description, comma list; repeatable")
@@ -524,6 +524,7 @@
 
 (def ^:private command-aliases {"pr" "mr" "prs" "mrs"})
 (def ^:private alias-help "Aliases: pr for mr, prs for mrs.")
+(def ^:private suggestion-help "Usage errors may suggest a command or flag. Taskdock never runs a suggestion.")
 
 (defn main-help
   "`taskdock -h`: every command by group, the global flags and the exit codes."
@@ -531,7 +532,7 @@
   (str "taskdock: a todo queue for parallel coding agents\n\n"
        "Usage: taskdock <command> [flags]   (taskdock <command> -h for its flags)\n"
        "       taskdock --version             (" (:desc version-command) ")\n"
-       alias-help "\n"
+       alias-help "\n" suggestion-help "\n"
        (str/join "" (for [cs (partition-by :group commands)]
                       (str "\n" (:group (first cs)) ":\n"
                            (str/join "" (map #(format "  %-20s %s\n" (str/join " " (:cmd %)) (:desc %)) cs)))))
@@ -589,7 +590,7 @@
   "The README command reference, in Markdown: global flags, exit codes, then each group of
   `taskdock -h` with each command's description, usage line and flags."
   []
-  (str alias-help "\n\n"
+  (str alias-help "\n\n" suggestion-help "\n\n"
        "`taskdock --version`: " (:desc version-command) ".\n\n"
        "Global flags work with every command, before, inside or after it:\n\n"
        (flag-table global-spec)
@@ -748,6 +749,67 @@
         (seq more) (recur (rest more) (conj pre (str t "=" (first more))) words)
         :else (no-value! t)))))
 
+(defn- edit-distance
+  "Levenshtein distance. Each row holds the distances to all prefixes of b."
+  [a b]
+  (peek
+   (reduce (fn [prev x]
+             (reduce-kv (fn [row i y]
+                          (conj row (min (inc (peek row))
+                                         (inc (prev (inc i)))
+                                         (+ (prev i) (if (= x y) 0 1)))))
+                        [(inc (first prev))] (vec b)))
+           (vec (range (inc (count b)))) a)))
+
+(defn- nearest [word names]
+  ;; Allow a transposition on longer names. Skip distant lengths before computing
+  ;; distances, since a stray argument can be arbitrarily long.
+  (let [limit (if (< (count word) 4) 1 2)
+        matches (for [n (distinct names)
+                      :when (<= (abs (- (count n) (count word))) limit)
+                      :let [d (edit-distance word n)]
+                      :when (<= d limit)]
+                  [d n])
+        [[best choice] [runner-up]] (sort-by first matches)]
+    (when (not= best runner-up) choice)))
+
+(defn- suggestion [choice]
+  (when choice (str ". Did you mean " choice "?")))
+
+(defn- help-hint [cmd hint]
+  (str (or hint ".") " Run taskdock " (when (seq cmd) (str (str/join " " cmd) " ")) "-h"))
+
+(defn- flag-hint [spec flag]
+  (let [names (map name (concat (keys spec) (keep :alias (vals spec))))
+        match (or (when (and (= flag "tracker") (:type spec)) "type")
+                  (nearest flag names))]
+    (if match
+      (suggestion (flag-name (keyword match) nil))
+      (str ". Valid flags: " (str/join ", " (for [[k v] (sort-by key spec)]
+                                              (flag-name k (:alias v)))) "."))))
+
+(def ^:private synonyms
+  {["ticket" "update"] ["status" "set" "edit"]
+   ["mr" "comment"] ["note"]
+   ["lock" "drop"] ["release"]})
+
+(defn- command-hint [group word]
+  ;; Keep the full prefix, especially draft, even when the synonym is shared.
+  (let [names (map #(nth (:cmd %) (count group)) (group-commands group))
+        choices (or (seq (filter (set names) (synonyms [(first group) word])))
+                    (when-let [n (nearest word names)] [n]))]
+    (when choices
+      (suggestion (str/join " or " (map #(str/join " " (conj group %)) choices))))))
+
+(defn- extra-hint [{:keys [cmd usage]} pargs extra]
+  (case cmd
+    ["tickets"] (command-hint ["ticket"] (first extra))
+    ["mrs"] (suggestion "mr show --brief REF...")
+    ;; A misspelled draft can occupy the ID or agent slot, pushing the real value into extra.
+    (or (command-hint cmd (first pargs))
+        (command-hint cmd (first extra))
+        (suggestion usage))))
+
 (defn- no-command!
   "Exit for argv that names no command. Only the words read for a command are shown, never
   flags: the longest group the words start with and the word after it, else the first word."
@@ -756,7 +818,10 @@
     ;; Only global flags may come before the command (`taskdock --wait start` is refused): say
     ;; which flag, unless a word that is no command came first.
     (and stop (flag-token? stop) (not= stop "--") (or (empty? words) (group? words)))
-    (u/fail! u/exit-error (str "unknown flag before the command: " (first (str/split stop #"=" 2)) ". Run taskdock -h"))
+    (let [flag (first (str/split stop #"=" 2))
+          spec (cond-> global-spec (empty? words) (assoc :version version-command))]
+      (u/fail! u/exit-error (str "unknown flag before the command: " flag
+                                 (help-hint [] (flag-hint spec (str/replace flag #"^--?" ""))))))
 
     (empty? words)
     (u/fail! u/exit-error "no command given. Run taskdock -h")
@@ -771,9 +836,9 @@
                                  ". Run taskdock " g " -h")))
 
     :else
-    (let [g (some #(when (group? %) %) (map #(subvec words 0 %) (range (dec (count words)) 0 -1)))]
+    (let [g (some #(when (group? %) %) (map #(subvec words 0 %) (range (dec (count words)) -1 -1)))]
       (u/fail! u/exit-error (str "unknown command: " (str/join " " (take (inc (count g)) words))
-                                 ". Run taskdock " (when g (str (str/join " " g) " ")) "-h")))))
+                                 (help-hint g (command-hint g (nth words (count g)))))))))
 
 (defn fs-error-message
   "A plain-language line for a java.nio.file error (an IOException whose message is `FILE` or
@@ -838,9 +903,9 @@
           (cond
             (:h opts) (do (print (command-help c)) (flush) u/exit-ok)
             (seq unknown) (u/fail! u/exit-error (str "unknown flag: " (str/join ", " (map #(str "--" (name %)) unknown))
-                                                     ". Run taskdock " (str/join " " (:cmd c)) " -h"))
+                                                     (help-hint (:cmd c) (flag-hint spec (name (first unknown))))))
             (seq extra) (u/fail! u/exit-error (str "unexpected argument: " (str/join " " extra)
-                                                   ". Run taskdock " (str/join " " (:cmd c)) " -h"))
+                                                   (help-hint (:cmd c) (extra-hint c pargs extra))))
             :else
             (let [ucfg (when-not (:no-user-config c) (config/user-config))
                   found (when-not (:no-ws c) (config/find-workspace opts ucfg))

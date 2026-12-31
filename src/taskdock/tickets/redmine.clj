@@ -417,7 +417,7 @@
     (when-not tracker
       (u/fail! u/exit-error
                (str (if type (str "unknown Redmine tracker: " type) "Redmine tracker is required")
-                    "; valid trackers: " (str/join ", " (map :name trackers)))))
+                    ": give --type NAME; valid trackers: " (str/join ", " (map :name trackers)))))
     ;; Redmine has no labels: drop the key so the draft leaves out its Labels line.
     (cond-> (-> (dissoc req :labels)
                 (assoc :type (:name tracker) :project-id (:id live) :tracker-id (:id tracker))
