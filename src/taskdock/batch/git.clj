@@ -381,6 +381,70 @@
            vec)
       [])))
 
+(defn- branch-log [repo branch]
+  (let [log (git repo "reflog" "show" "--format=%H %gs" (str "refs/heads/" branch))]
+    (if (str/blank? log) [] (str/split-lines log))))
+
+(defn- log-sha [entry]
+  (first (str/split entry #" " 2)))
+
+(defn- log-boundary [entries]
+  {:size (count entries) :digest (policy/text-digest (str/join "\n" entries))})
+
+(defn shared-log-boundary
+  "Pin the pre-worker log without saving commit subjects in the checkpoint."
+  [repo branch head]
+  (assoc (log-boundary (branch-log repo branch)) :head head))
+
+(defn check-shared-amends!
+  "Verify each shared branch update since the first attempt, including interrupted work."
+  [{:keys [repo branch execution]} cursor-head sha]
+  (let [boundary (:reflog-boundary execution)]
+    (when (or (not= cursor-head sha) (pos? (:size boundary 0)))
+      (let [entries (branch-log repo branch)
+            ;; Old checkpoints lack a saved log. Only a unique cursor is unambiguous.
+            offset (if boundary
+                     (- (count entries) (:size boundary))
+                     (let [matches (keep-indexed #(when (= cursor-head (log-sha %2)) %1) entries)]
+                       (when (= 1 (count matches)) (first matches))))
+            prior (when (nat-int? offset) (subvec entries offset))]
+        (policy/check! (and (seq prior) (= cursor-head (log-sha (first prior)))
+                            (= sha (log-sha (first entries)))
+                            (or (nil? boundary) (= (dissoc boundary :head) (log-boundary prior))))
+                       "cannot verify shared branch changes without a reflog covering the checkpoint")
+        ;; Recovery can restore an earlier tip after unrelated work. Keep comparing
+        ;; from the last in-scope tip across excursions outside the checkpoint.
+        ;; An amend replaces a tip with a sibling even with a custom action label.
+        (reduce (fn [older entry]
+                  (let [newer (log-sha entry)]
+                    (policy/check! (not (re-find #"^[0-9a-f]+ commit \(amend\):" entry))
+                                   "worker amended a commit on a shared branch")
+                    (cond
+                      (descends? repo older newer) newer
+                      (not (descends? repo cursor-head newer)) older
+                      (descends? repo newer older) newer
+                      :else (policy/check! false "worker amended a commit on a shared branch or rewrote its history"))))
+                cursor-head (rseq (subvec entries 0 offset)))))))
+
+(defn check-own-history!
+  "Require the attempt start and published history to survive in sha. Return the live
+  branch tip so publication can also check whether this run owns the remote branch."
+  [{:keys [repo branch execution publication grants]} sha]
+  (let [{:keys [before-sha base-sha]} execution
+        pushed (:pushed-sha publication)]
+    (policy/check! (and base-sha (descends? repo base-sha sha))
+                   (str "branch " branch " no longer descends from base " base-sha))
+    (policy/check! (and before-sha (descends? repo before-sha sha))
+                   "worker rewrote earlier commits")
+    ;; A deleted remote ref must not erase evidence of an earlier push on retry.
+    (when pushed
+      (policy/check! (descends? repo pushed sha) "HEAD lost a previously pushed commit"))
+    (when (or (contains? grants :push) (some #{"origin"} (git-remotes repo)))
+      (let [current (remote {:repo repo :branch branch :push? true})]
+        (policy/check! (or (str/blank? current) (descends? repo current sha))
+                       "HEAD lost commits on the remote branch")
+        current))))
+
 (defn remote-tracking-ref
   "If base names a remote-tracking ref (<remote>/<branch> or refs/remotes/<remote>/<branch>)
   for a configured remote in repo, return {:remote r :branch b :tracking-ref ...}.

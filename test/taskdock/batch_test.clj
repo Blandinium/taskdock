@@ -222,6 +222,95 @@
         (is (nil? (latest root)))
         (is (fs/exists? (fs/path root "open" "T1.md")))))))
 
+(deftest shared-branch-refuses-amend
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            remote (bare-origin!)]
+        (with-redefs [worker/run (fn [batch prompt]
+                                   (is (str/includes? prompt "No amend or empty commits."))
+                                   (commit-work! batch prompt)
+                                   (git "commit" "--amend" "-qm" "changed")
+                                   (ready))]
+          (let [r (start root "codex" "--grant" "commit,push")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "worker amended a commit on a shared branch") r)
+            (is (empty? (git-in remote "branch" "--list")))))))))
+
+(deftest shared-branch-detects-hidden-amends
+  (when (fs/which "git")
+    (doseq [scenario [:custom-action :reset :reset-before-resume]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              remote (bare-origin!)
+              initial (git "rev-parse" "HEAD")
+              retry? (= scenario :reset-before-resume)]
+          (with-redefs [worker/run
+                        (fn [batch prompt]
+                          (commit-work! batch prompt)
+                          (p/shell {:dir config/*cwd* :extra-env {"GIT_REFLOG_ACTION" "custom"}}
+                                   "git" "commit" "--amend" "-qm" "changed")
+                          (when-not (= scenario :custom-action)
+                            (let [amended (git "rev-parse" "HEAD")]
+                              (git "reset" "--hard" initial)
+                              (git "reset" "--hard" amended)))
+                          (if retry? "BLOCKED tests failed" (ready)))]
+            (let [first-run (start root "codex" "--grant" "commit,push")
+                  r (if retry?
+                      (with-redefs [worker/run (fn [& _] (ready))]
+                        (command root "resume" (:id (latest root))))
+                      first-run)]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "worker amended a commit") r)
+              (is (empty? (git-in remote "branch" "--list"))))))))))
+
+(deftest shared-branch-requires-reflog-coverage
+  (when (fs/which "git")
+    (doseq [disabled? [true false]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              remote (bare-origin!)]
+          (git "reflog" "expire" "--expire=all" "--all")
+          (when disabled?
+            ;; Existing log files keep receiving entries even after disabling logs.
+            (fs/delete (fs/path config/*cwd* ".git" "logs" "refs" "heads" "feature"))
+            (git "config" "core.logAllRefUpdates" "false"))
+          (with-redefs [worker/run (fn [batch prompt]
+                                     (commit-work! batch prompt)
+                                     (git "commit" "--amend" "-qm" "changed")
+                                     (ready))]
+            (let [r (start root "codex" "--grant" "commit,push")]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) "without a reflog") r)
+              (is (empty? (git-in remote "branch" "--list"))))))))))
+
+(deftest shared-amend-after-manual-closure
+  (when (fs/which "git")
+    (doseq [legacy? [false true]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              check bgit/check-shared-amends!
+              calls (atom 0)
+              message "worker amended a commit on a shared branch"]
+          ;; Older runs first checked at publication, after saving :verified.
+          (with-redefs [bgit/check-shared-amends! (fn [& args]
+                                                    (when-not (and legacy? (= 1 (swap! calls inc)))
+                                                      (apply check args)))
+                        worker/run (fn [batch prompt]
+                                     (commit-work! batch prompt)
+                                     (git "commit" "--amend" "-qm" "changed")
+                                     (ready))]
+            (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1" "--grant" "commit")]
+              (is (str/includes? (:err r) message) r)))
+          (let [run (latest root)
+                execution (get-in run [:items :T1 :execution])]
+            (is (= legacy? (= "verified" (:stage execution))) execution)
+            (is (zero? (:exit (run-cli "done" "--root" root "--by" (:by execution) "T1" "--result" "closed by hand"))))
+            (let [r (command root "resume" (:id run))]
+              (is (= 1 (:exit r)) r)
+              (is (str/includes? (:err r) message) r)
+              (is (zero? (finished-count (latest root)))))))))))
+
 (deftest pause-resume
   (when (fs/which "git")
     (doseq [agent ["codex" "claude" "copilot" "opencode" "antigravity"]]
