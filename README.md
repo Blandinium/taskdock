@@ -601,6 +601,13 @@ An id is the workspace prefix and a number: `T26`, `OPS7`. The prefix is set by
 even when its item is dropped. You may type an id without the prefix or in any case (`26`,
 `t26`).
 
+To share a batch across sessions, run `taskdock claim --items T3-T12,T15 --start` in each
+session. Each picks a ready item by priority then numeric id, skipping held resources.
+Use `next --items` to preview ready items or `list --items` to see the usual list within
+the set. Repeat `--items` to include more ids and combine it with `--skip`, `--where` or
+`--skip-version` to narrow the set. Unknown ids produce a warning. If nothing qualifies,
+`claim` and `next` exit 2 and explain why each requested item was passed over.
+
 ### Waits
 
 `Waits on` lists the items that must be done or dropped before this one can start: `T52, T53`
@@ -907,11 +914,12 @@ taskdock add --title T [--ticket REF]... [--mr REF]... [--produced-mr REF]... [-
 Claim the first ready item by priority then ID. Naming an open ID without --start allows an early claim with a warning. Prints its path.
 
 ```text
-taskdock claim [ID] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]
+taskdock claim [ID | --items IDS] [--start] [--wait] [--timeout D] [--skip IDS] [--skip-version V] [--where N=V] [--why T]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--items` | keep only these ids or ranges (T1,T3-T5), comma list; repeatable |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
 | `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--start` | also lock its resources (start) in the same call |
@@ -1177,13 +1185,14 @@ taskdock status [--section S] [--all-workspaces]
 One line per item.
 
 ```text
-taskdock list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]
+taskdock list [--items IDS] [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--all` | add done and dropped |
 | `--all-workspaces` | every registered workspace |
+| `--items` | keep only these ids or ranges (T1,T3-T5), comma list; repeatable |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
 | `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |
 | `--state` | only these states, comma list; repeatable |
@@ -1194,12 +1203,13 @@ taskdock list [--state S,...] [--all] [--skip IDS] [--skip-version V] [--where N
 The next N ready items in claim order, without claiming.
 
 ```text
-taskdock next [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]
+taskdock next [--items IDS] [-n N] [--skip IDS] [--skip-version V] [--where N=V] [--all-workspaces]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--all-workspaces` | every registered workspace |
+| `--items` | keep only these ids or ranges (T1,T3-T5), comma list; repeatable |
 | `-n` | how many (default 1) |
 | `--skip` | leave out these ids or ranges (T52,T53 or T73-T80); repeatable |
 | `--skip-version` | leave out items whose release lines are all these, comma list; repeatable |

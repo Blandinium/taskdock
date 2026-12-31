@@ -115,6 +115,38 @@
   [ws]
   (get-in ws [:config :versions]))
 
+(defn- select-items
+  "Restrict candidates, preserving each workspace's full dependency lookup. Check unknown
+  ids across the whole view so an id in another workspace is only reported if absent there too."
+  [workspaces opts]
+  (if-let [values (:items opts)]
+    (let [requested (into #{} (mapcat #(id-list (:ws %) values)) workspaces)
+          selected (mapv #(update % :items (fn [items] (filterv (comp requested :id) items))) workspaces)
+          found (into #{} (map :id) (mapcat :items selected))]
+      (when (empty? requested)
+        (u/fail! u/exit-error "--items needs an id or range"))
+      (doseq [id (ids/sort-ids (remove found requested))]
+        (u/warn! (str id ": unknown item")))
+      selected)
+    workspaces))
+
+(defn- unavailable-reason [it lookup now]
+  (case (:state it)
+    :in-progress (str "in progress by " (:claimed-by it))
+    :open (if (deps/deferred? it now)
+            (str "not before " (:not-before it))
+            (when-let [waits (seq (deps/unmet-waits it lookup))]
+              (str "waits on " (report/waits-text waits))))
+    (report/state-name (:state it))))
+
+(defn- explain-unavailable!
+  "Explain items that never reached the ready queue. Lock failures are reported at start."
+  [items lookup now]
+  (doseq [it items
+          :let [why (unavailable-reason it lookup now)]
+          :when why]
+    (u/warn! (str (:id it) ": " why))))
+
 (defn- locks-dir [ws] (:locks-dir ws))
 
 ;; ------------------------------------------------------------- extra fields
@@ -641,6 +673,17 @@
     (when (and timeout-ms (not (:wait opts))) (u/fail! u/exit-error "--timeout only with --wait"))
     {:wait (:wait opts) :timeout-ms timeout-ms :why (:why opts)}))
 
+(defn- try-claim! [ws id by opts lookup now]
+  (try
+    (claim-one! ws id by u/exit-conflict)
+    (catch clojure.lang.ExceptionInfo e
+      (when-not (= u/exit-conflict (u/exit-code e)) (throw e))
+      ;; The snapshot still says open. Read the winner's claim for the diagnostic.
+      (when (:items opts)
+        (let [why (some-> (files/find-item ws id) (unavailable-reason lookup now))]
+          (u/warn! (str id ": " (or why "changed during claim")))))
+      nil)))
+
 (defn claim
   "Claim the given open ID, or the first ready item that passes the
   filters. Without an ID, losing a race for one candidate just moves on to the next.
@@ -651,6 +694,8 @@
         {:keys [opts]} ctx
         start? (:start opts)
         wo (wait-opts ctx)]
+    (when (and (:items opts) (first (:args ctx)))
+      (u/fail! u/exit-error "use either a claim ID or --items"))
     (when (and (:wait opts) (not (and start? (first (:args ctx)))))
       (u/fail! u/exit-error "--wait only with --start and an ID"))
     (let [items (files/load-all ws)
@@ -684,14 +729,16 @@
                     (:timeout r) (not-locked id r (str "\nthe claim stays: run taskdock start " id " --wait --timeout ..."))
                     :else (not-locked id r (str "\ngave " id " back"))))))))
         (let [fl (filters ws opts)
-              cands (remove #(deps/skip-reason % fl (versions-cfg ws)) (deps/ready-items items lk (u/now)))]
+              now (u/now)
+              selected (:items (first (select-items [{:ws ws :items items}] opts)))
+              ready (deps/ready-items selected lk now)
+              skip #(deps/skip-reason % fl (versions-cfg ws))
+              cands (remove skip ready)]
           ;; Another session may claim a candidate between our read and our rename; that is
           ;; exit 3 from transition!, and we try the next one. With --start, a candidate whose
           ;; resources are held is given back, and we try the next one too.
           (or (some (fn [c]
-                      (when-let [it (try (claim-one! ws (:id c) by u/exit-conflict)
-                                         (catch clojure.lang.ExceptionInfo e
-                                           (if (= u/exit-conflict (u/exit-code e)) nil (throw e))))]
+                      (when-let [it (try-claim! ws (:id c) by opts lk now)]
                         (if-not start?
                           (ok it nil)
                           (let [r (start-claim! ws it by (dissoc wo :wait :timeout-ms))]
@@ -700,7 +747,12 @@
                               (do (u/warn! (str "skip " (:id it) ": " (lock/wait-line r)))
                                   nil))))))
                     cands)
-              (u/fail! u/exit-unavailable (if start? "nothing ready to claim and start" "nothing ready to claim"))))))))
+              (do
+                (when (:items opts)
+                  (explain-unavailable! selected lk now)
+                  (doseq [it ready :let [why (skip it)] :when why]
+                    (u/warn! (str (:id it) ": " why))))
+                (u/fail! u/exit-unavailable (if start? "nothing ready to claim and start" "nothing ready to claim")))))))))
 
 (defn- in-progress-of!
   "The item named by arg 0, checked to be in progress and held by by (or the user)."
@@ -1299,7 +1351,7 @@
                  (set (map #(or (files/parse-state %) (u/fail! u/exit-error (str "bad state: " %)))
                            (u/split-lists s)))
                  (if (:all opts) (set files/states) deps/live-states))
-        rows (vec (for [{:keys [ws items lookup]} (scope ctx)
+        rows (vec (for [{:keys [ws items lookup]} (select-items (scope ctx) opts)
                         :let [_ (cycle-warnings! items lookup)
                               fl (filters ws opts)]
                         it items
@@ -1317,7 +1369,8 @@
         all? (:all-workspaces opts)
         now (u/now)
         n (let [n (or (:n opts) 1)] (if (and (integer? n) (pos? n)) n (u/fail! u/exit-error "-n must be a positive number")))
-        cands (for [{:keys [ws items lookup]} (scope ctx)
+        selected (select-items (scope ctx) opts)
+        cands (for [{:keys [ws items lookup]} selected
                     :let [_ (cycle-warnings! items lookup)
                           fl (filters ws opts)]
                     it (deps/ready-items items lookup now)]
@@ -1329,7 +1382,11 @@
                      (do (u/warn! (str "skip " (:id it) ": " why)) (recur more acc))
                      (recur more (conj acc [it lk])))))]
     (if (empty? picked)
-      {:text "nothing ready" :data [] :exit u/exit-unavailable :to-err true}
+      (do
+        (when (:items opts)
+          (doseq [{:keys [items lookup]} selected]
+            (explain-unavailable! items lookup now)))
+        {:text "nothing ready" :data [] :exit u/exit-unavailable :to-err true})
       {:text (str/join "\n" (report/table (mapv (fn [[it lk]] (report/item-row it lk all?)) picked) ""))
        :data (mapv (fn [[it lk]] (report/item-data it lk now)) picked)})))
 

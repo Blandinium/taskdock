@@ -145,6 +145,20 @@
       (is (= 1 (:exit (run-cli "claim" "--start" "--wait" "--root" root "--by" "s-2"))) "--wait needs an ID")
       (is (= 2 (:exit (run-cli "claim" "--start" "--root" root "--by" "s-2"))) "nothing ready and free"))))
 
+(deftest claim-start-with-items
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          claim #(run-cli "claim" "--start" "--items" % "--root" root "--by" "alice-1")]
+      (add! root "outside")
+      (add! root "held" "--resources" "staging-1")
+      (add! root "free")
+      (run-cli "lock" "take" "staging-1" "--root" root "--by" "other-1")
+      (let [r (claim "T2")]
+        (is (= 2 (:exit r)))
+        (is (str/includes? (:err r) "T2: staging-1")))
+      (is (str/includes? (:out (claim "T2-T3")) "T3.md"))
+      (is (fs/exists? (fs/path root "open" "T2.md"))))))
+
 (deftest stale-claim-start-leaves-new-claim-alone
   (tu/with-isolated-config
     (doseq [resource-stays-held? [true false]]

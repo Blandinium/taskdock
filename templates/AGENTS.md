@@ -47,8 +47,11 @@ claim.
 1. Claim it, then read the file it prints:
 
    ```sh
-   taskdock claim [--skip T5,T7] [--where Area=infra]
+   taskdock claim [--items T3-T12] [--skip T5,T7] [--where Area=infra]
    ```
+
+   When given a set of ids or ranges, use `--items T3-T12,T15` with `claim`, `next` or
+   `list`. This keeps the usual priority and id order for picking the next ready item.
 
    To claim an open item with unfinished dependencies, name it with `taskdock claim ID`.
    The command prints its path and reports the unfinished IDs. Ask your questions as usual.
@@ -368,7 +371,7 @@ says it is allowed.
 ## Quick reference
 
 ```text
-taskdock claim [ID] [--start] [--skip IDS] [--skip-version V] [--where N=V]
+taskdock claim [ID | --items IDS] [--start] [--skip IDS] [--skip-version V] [--where N=V]
 taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
