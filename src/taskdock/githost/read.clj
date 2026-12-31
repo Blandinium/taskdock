@@ -282,10 +282,15 @@
       (u/fail! u/exit-error "--tail needs --log and a positive line count"))
     (let [[ref adapter] (target! ctx)
           all (lookup! adapter :mr-checks ref)
+          {:keys [statuses-unavailable? pipeline-unverified?]} (meta all)
           rows (if failed (filterv #(host/failed-check-states (:state %)) all) all)]
+      (when pipeline-unverified?
+        (u/warn! "Warning: could not verify the pipeline against the head. Checks may be incomplete."))
+      (when statuses-unavailable?
+        (u/warn! "Warning: could not read source commit statuses. Checks may be incomplete."))
       (if (nil? log)
         {:data rows
-         :text (if (empty? all)
+         :text (if (and (empty? all) (not statuses-unavailable?) (not pipeline-unverified?))
                  "No checks reported yet for the head."
                  (str/join "\n" (map check-line rows)))}
         (let [check (selected-check rows log)
@@ -314,17 +319,16 @@
 ;; after the merge request opens, so that is pending, not a result. A state that is in
 ;; neither set is final and not a pass (failure, error, failed, canceled, skipped, manual).
 (def ^:private pending-checks
-  #{nil "pending" "expected" "created" "waiting_for_resource" "preparing" "running"
+  #{nil "none yet" "unknown" "pending" "expected" "created" "waiting_for_resource" "preparing" "running"
     "scheduled" "canceling"})
 (def ^:private passed-checks #{"success"})
 
 (defn- checks-state
   "What a detail says about the checks: :pending, :passed or :failed. A final GitLab
   status of an older head pipeline is pending: the pipeline of the new head comes next."
-  [adapter ref {:keys [checks] :as detail}]
+  [{:keys [checks]}]
   (cond
     (contains? pending-checks checks) :pending
-    (and (:checks-at-head? adapter) (not ((:checks-at-head? adapter) ref detail))) :pending
     (contains? passed-checks checks) :passed
     :else :failed))
 
@@ -354,7 +358,7 @@
         line (fn [{:keys [checks url]}] (str "Checks: " (display checks) "  " (display url)))]
     (loop [shown nil]
       (let [{:keys [state] :as mr} (poll! adapter ref)
-            result (checks-state adapter ref mr)
+            result (checks-state mr)
             waited (- (*clock*) start)]
         (cond
           (= :passed result) {:data mr :text (line mr)}

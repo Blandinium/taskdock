@@ -36,6 +36,7 @@
 (deftest gitlab-checks
   (tu/with-isolated-config
     (let [head (atom "current")
+          warning "Warning: could not read source commit statuses. Checks may be incomplete."
           status-code (atom 200)]
       (tu/with-fake-server
         [srv (fn [{:keys [uri query method]}]
@@ -44,7 +45,8 @@
                  (case uri
                    "/api/v4/projects/group%2Frepo/merge_requests/12"
                    [200 {:sha @head :source_branch "feature" :source_project_id 8 :target_project_id 9
-                         :head_pipeline {:id 90 :project_id 9 :sha "current"}}]
+                         :head_pipeline (when-not (= "fork" @head)
+                                          {:id 90 :project_id 9 :sha "current"})}]
                    "/api/v4/projects/9/pipelines/90/jobs"
                    (if (= "1" (get (tu/query-params query) "page"))
                      [200 [{:id 21 :name "build" :status "success"}] {"X-Next-Page" "2"}]
@@ -60,6 +62,7 @@
                                                  :target_url "https://ci.example.com/23"}]]
                      :else [@status-code {}])
                    "/api/v4/projects/8/repository/commits/new/statuses" [200 []]
+                   "/api/v4/projects/8/repository/commits/fork/statuses" [@status-code []]
                    [404 {}])))]
         (let [token-file (str (fs/path (tu/temp-dir) "token"))
               _ (spit token-file "fake-ci-token\n")
@@ -76,7 +79,7 @@
                  (:out (cli "--log" "23"))))
           (doseq [status [403 404]]
             (reset! status-code status)
-            (is (= {:exit 0 :out "22  test suite  failed  https://example.com/jobs/22" :err ""}
+            (is (= {:exit 0 :out "22  test suite  failed  https://example.com/jobs/22" :err warning}
                    (cli "--failed"))))
           (reset! status-code 429)
           (is (str/includes? (:err (cli)) "HTTP 429"))
@@ -85,7 +88,15 @@
               (is (= 1 (:exit (apply cli args)))))
             (is (= n (count @(:requests srv)))))
           (reset! head "new")
+          (reset! status-code 200)
           (is (= {:exit 0 :out "No checks reported yet for the head." :err ""} (cli)))
+          (reset! head "fork")
+          (is (= {:exit 0 :out "No checks reported yet for the head." :err ""} (cli)))
+          (doseq [status [403 404]]
+            (reset! status-code status)
+            (is (= {:exit 0 :out "" :err warning} (cli)))
+            (is (= {:exit 0 :out "[]" :err warning} (cli "--json"))))
+          (reset! status-code 200)
           (is (= {:exit 0 :out "[]" :err ""} (cli "--json"))))))))
 
 (deftest github-checks
@@ -1104,7 +1115,7 @@
              private-fork (assoc :source_project_id 99 :target_project_id 12)
              (not= :missing check-data)
              (assoc :head_pipeline (when-not (= :none check-data)
-                                     {:status checks :sha (or pipeline-sha sha) :ref pipeline-ref})))]
+                                     {:id 90 :status checks :sha (or pipeline-sha sha) :ref pipeline-ref})))]
 
       (= uri (str gitlab-path "/approvals"))
       [200 (case ce
@@ -1118,7 +1129,7 @@
             :remove_source_branch_after_merge false}]
 
       (= uri "/api/v4/projects/group%2Fproject/repository/commits/merge-result")
-      [200 {:parent_ids pipeline-parents}]
+      (if (= :hidden pipeline-parents) [404 {}] [200 {:parent_ids pipeline-parents}])
 
       (= uri (str "/api/v4/projects/group%2Fproject/repository/commits/" sha "/statuses"))
       [200 (or commit-statuses [])]
@@ -1253,7 +1264,15 @@
           (is (str/includes? (:out (show)) "Checks: none yet\n"))
           (is (str/includes? (:out (show "--brief")) "  main  none yet  "))
           (swap! state assoc :pipeline-sha "merge-result" :pipeline-ref "refs/merge-requests/12/merge"
-                 :pipeline-parents ["target-head" merge-head])
+                 :pipeline-parents :hidden)
+          (is (str/includes? (:out (show)) "Checks: unknown\n"))
+          (is (str/includes? (:out (show "--brief")) "  main  unknown  "))
+          (doseq [flags [[] ["--json"]]]
+            (let [r (apply run-cli "--root" root "mr" "checks" "group/project!12" flags)]
+              (is (= 0 (:exit r)))
+              (is (= (if (seq flags) "[]" "") (:out r)))
+              (is (str/includes? (:err r) "could not verify the pipeline"))))
+          (swap! state assoc :pipeline-parents ["target-head" merge-head])
           (is (str/includes? (:out (show)) "Checks: success\n"))
           (is (str/includes? (:out (show "--brief")) "  main  success  ")))))))
 
@@ -2915,6 +2934,14 @@
                 (is (str/includes? (:err r) "rate-limits"))
                 (is (empty? @sleeps))))
             (when (= :gitlab adapter)
+              (doseq [status ["success" "failed" "running"]]
+                (let [rs [{:checks status :pipeline-sha "previous-head"}]
+                      r (wait rs "--timeout" "1")
+                      j (wait rs "--timeout" "1" "--json")]
+                  (is (= 2 (:exit r) (:exit j)))
+                  (is (str/includes? (:err r) "group/project!12: none yet"))
+                  (is (str/includes? (:out r) "Checks: none yet"))
+                  (is (= "none yet" (:checks (json/parse-string (:out j) true))))))
               (testing "a passed pipeline of an older head is pending"
                 (let [r (wait [{:checks "success" :pipeline-sha "previous-head"} {:checks "success"}])]
                   (is (= 0 (:exit r)) (pr-str r))
