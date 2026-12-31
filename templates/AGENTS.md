@@ -268,7 +268,9 @@ Posting line comments requires `--sha REVIEWED_SHA` for both `mr note REF --file
 from the last line of the draft.
 
 On GitLab, `--comments-file F` can replace `--text` or `--text-file` when the file contains at
-least one line comment. GitHub requires overall review text.
+least one line comment. With `--request-changes` alone, GitLab sets the token owner's review
+state without posting a comment. The token owner must be a reviewer. GitHub requires overall
+review text.
 
 Push the branch before `mr open`. `mr merge` requires host readiness, all required approvals,
 and passing checks. In a repository without CI, use `--no-checks` on the draft and the approved

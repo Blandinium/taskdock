@@ -1665,7 +1665,8 @@
               ref "group/project!12"
               args [ref "--request-changes" "--text" "Please revise"]]
           ;; The agent name matches a reviewer, but the GitLab token belongs to alice.
-          (doseq [result [(apply cli "draft" "review" args)
+          (doseq [result [(cli "draft" "review" ref "--request-changes")
+                          (apply cli "draft" "review" args)
                           (apply cli "review" "--approved" "post review" args)]]
             (is (= 1 (:exit result)))
             (is (str/includes? (:err result) "alice is not a reviewer"))
@@ -2696,6 +2697,44 @@
       (is (= sent (writes)))
       (is (= 0 (:exit (write "--draft-hash" hash))))
       (is (< sent (writes))))))
+
+(deftest gitlab-request-changes-without-comments
+  (tu/with-isolated-config
+    (let [state (atom {:supported true})
+          args ["review" "group/project!12" "--request-changes"]]
+      (tu/with-fake-server [srv (partial gitlab-reviews state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
+              draft (apply cli "draft" args)
+              write #(apply cli (concat args ["--approved" "request changes"]))
+              writes #(filter remote-write? @(:requests srv))]
+          (is (str/includes? (:out draft) "No comment will be posted."))
+          (is (str/includes? (:out draft) "mr-comment: not granted"))
+          (is (= 1 (:exit (apply cli args))))
+          (is (= 1 (:exit (apply cli "draft" (conj args "--thread")))))
+          (is (empty? (writes)))
+          (check-draft-hash root srv args (into args ["--text" "Please revise"]))
+          (is (:requested @state))
+          (is (= ["/api/graphql"] (map :uri (writes))))
+          (doseq [status ["REVIEWED" :unavailable]]
+            (swap! state assoc :reviewer-fallback status)
+            (is (= 4 (:exit (write)))))
+          (swap! state assoc :supported false)
+          (doseq [result [(apply cli "draft" args) (write)]]
+            (is (= 1 (:exit result)))
+            (is (str/includes? (:err result) "unavailable on this GitLab")))
+          (is (= 3 (count (writes)))))))))
+
+(deftest github-request-changes-requires-text
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv (partial github-reviews (atom {}))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :github :base-url (str (:url srv) "/api/v3")}}})
+            cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
+            args ["review" "owner/repo/pull/12" "--request-changes"]]
+        (doseq [result [(apply cli "draft" args) (apply cli (into args ["--approved" "request changes"]))]]
+          (is (= 1 (:exit result)))
+          (is (str/includes? (:err result) "GitHub requires overall review text")))
+        (is (not-any? remote-write? @(:requests srv)))))))
 
 (deftest mr-writes-need-the-hash-of-the-approved-draft
   (doseq [[adapter ref thread writes-handler reviews-handler]
