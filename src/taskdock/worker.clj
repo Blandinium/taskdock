@@ -32,6 +32,13 @@
       (u/fail! u/exit-error (str "--reasoning is not supported for " agent)))
     (u/fail! u/exit-error "agent run supports codex, claude, copilot, opencode and antigravity")))
 
+(defn check-available!
+  "Check an explicit replacement CLI before changing the run or its items."
+  [agent]
+  (let [exe (if (= agent "antigravity") "agy" agent)]
+    (when-not (fs/which exe)
+      (u/fail! u/exit-error (str exe " not found on PATH")))))
+
 (defn- failure!
   "Fail with a runner-generated message safe to record in checkpoint history."
   [message]

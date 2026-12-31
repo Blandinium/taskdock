@@ -141,19 +141,22 @@
   (reduce (fn [r id] (update-item-attempt r id {:outcome :interrupted}))
           run (:order run)))
 
-(defn- attempt-rows [item-facts]
+(defn- attempt-rows [run item-facts]
   (let [{:keys [id checkout branch worktree publication history]} item-facts
         mr-ref (get-in publication [:mr :ref])
         attempts (seq history)
         known? (:started (first attempts))]
     (map-indexed
-     (fn [n {:keys [by session started ended outcome sha verification failure]}]
+     (fn [n {:keys [agent reasoning by session started ended outcome sha verification failure]}]
        {:item id
         :checkout checkout
         :branch branch
         :worktree worktree
         :mr mr-ref
         :retry (when known? n)
+        ;; Older rows may represent runner-only recovery. A CLI session proves a launch.
+        :agent (or agent (when session (:agent run)))
+        :reasoning (if agent reasoning (when session (:reasoning run)))
         :by by
         :session session
         :started started
@@ -189,15 +192,15 @@
         status (visible-status run)
         run (if (= :interrupted status) (interrupt-running-attempts run) run)
         has-worktrees? (boolean (some :worktree (vals (:items run))))
-        rows (vec (mapcat #(attempt-rows (get-in run [:items %])) (:order run)))
+        rows (vec (mapcat #(attempt-rows run (get-in run [:items %])) (:order run)))
         header (if has-worktrees?
-                 "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"
-                 "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE")
-        lines (for [{:keys [item checkout branch worktree mr retry by session started ended outcome sha verification failure]} rows]
+                 "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"
+                 "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE")
+        lines (for [{:keys [item checkout branch worktree mr retry agent by session started ended outcome sha verification failure]} rows]
                 (let [cols (if has-worktrees?
-                             [item checkout branch worktree mr retry (name outcome) by session
+                             [item checkout branch worktree mr retry (name outcome) agent by session
                               (timestamp started) (timestamp ended) sha verification failure]
-                             [item checkout branch mr retry (name outcome) by session
+                             [item checkout branch mr retry (name outcome) agent by session
                               (timestamp started) (timestamp ended) sha verification failure])]
                   (str/join "  " (map #(or % "-") cols))))]
     {:data {:id (:id run)

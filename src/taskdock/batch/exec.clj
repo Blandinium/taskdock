@@ -409,11 +409,13 @@
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
            update-before-launch]}]
-  (let [log-offset (writes/audit-offset ws)
+  (let [settings (:worker-settings ctx)
+        log-offset (writes/audit-offset ws)
         updated (bstore/swap-save!
                  run-atom save-lock
                  (fn [r]
                    (let [r' (-> r
+                                (bstore/update-item-attempt id settings)
                                 (assoc-in [:items id :execution :stage] :worker-started)
                                 (assoc-in [:items id :execution :worker-exited?] false)
                                 (assoc-in [:items id :execution :worker-proc] nil)
@@ -434,8 +436,8 @@
                                                (assoc-in [:items id :execution :worker-proc] nil)
                                                (assoc-in [:items id :execution :worker-exited?] true))))
         worker-ctx (cond-> {:id (:id updated)
-                            :agent (:agent updated)
-                            :reasoning (:reasoning updated)
+                            :agent (:agent settings)
+                            :reasoning (:reasoning settings)
                             :workspace (:workspace updated)
                             :workspace-name (registered-workspace-name ctx ws)
                             :grants (:grants updated-item)

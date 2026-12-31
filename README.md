@@ -2115,7 +2115,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Show each item's attempts, sessions, timing, verification and outcome.
+Show each item's attempts, agents, sessions, timing, verification and outcome.
 
 ```text
 taskdock agent report RUN [--json]
@@ -2126,11 +2126,13 @@ taskdock agent report RUN [--json]
 Continue a stopped, waiting or failed batch from its saved progress.
 
 ```text
-taskdock agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent) |
+| `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
 | `--retry-item` | item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable |
 | `--skip-item` | item ids or ranges to drop from this run without changing workspace state; comma list; repeatable |
@@ -3255,17 +3257,26 @@ of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 taskdock agent runs
 taskdock agent report RUN [--json]
 taskdock agent stop RUN
-taskdock agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
 Use the run ID printed at startup. `agent report` reads only the local checkpoint. It lists
 items in run order, with a row for each attempt (showing `CHECKOUT`, `BRANCH`, `WORKTREE` when
-used, `MR`, retry count, owner `BY`, worker `SESSION`, UTC timestamps, SHA, verification and
+used, `MR`, retry count, worker `AGENT`, owner `BY`, worker `SESSION`, UTC timestamps, SHA, verification and
 failure). A retry that reuses a verified result launches no worker. The report omits free-form
 worker replies and logs. Missing values appear as `-` or JSON `null`.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
-reuses the saved agent, strategy, checkouts and grants on the same machine and workspace:
+reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.
+
+If the saved CLI is unavailable, use `taskdock agent resume RUN --agent codex`. The chosen
+CLI must be on PATH. The override applies only to fresh workers on this invocation. A later
+plain resume uses the original agent again. Switching agents uses the new CLI’s default
+reasoning unless you pass `--reasoning LEVEL`. Keeping the same agent preserves its saved
+effort unless overridden. Each launch starts a fresh CLI session, even when the item keeps
+its existing claim owner. The report header shows the run default. Older attempts without
+a recorded agent show that default only when a CLI session was recorded. Recovery flags
+are still required where applicable, and verified publication steps are reused.
 
 - **Failure isolation (`--parallel N`):** A failed `--branch` item pauses only that checkout's
   shared branch while independent checkouts keep running. In `--branch-per-item` or `--no-repo`

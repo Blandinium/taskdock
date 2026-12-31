@@ -1381,8 +1381,9 @@
                                         (assoc-in [:items "T1" :execution :worker-proc]
                                                   {:pid live-pid :start live-start
                                                    :host (u/hostname) :pid-ns (u/pid-namespace)}))))
-              (with-redefs [worker/run (fn [& _] (is false "must not start worker while old worker is alive"))]
-                (doseq [args [["resume" id]
+              (with-redefs [worker/check-available! (constantly true)
+                            worker/run (fn [& _] (is false "must not start worker while old worker is alive"))]
+                (doseq [args [["resume" id "--agent" "claude"] ["resume" id]
                               ["resume" id "--retry-item" "T1"]
                               ["resume" id "--recover-worktree" "T1"]
                               ["resume" id "--skip-item" "T1"]]]

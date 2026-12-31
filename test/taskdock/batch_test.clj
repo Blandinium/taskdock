@@ -483,7 +483,7 @@
           (is (str/includes? runs-text (str id "  done  2/2  feature  0/0/0")))
           ;; agent report columns without worktrees.
           (is (str/includes? report-text
-                             "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                             "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
           ;; agent report works strictly offline even if items and git repo are gone.
           (fs/delete-tree (fs/path root "done"))
           (let [r (command root "report" id "--json" "-q")]
@@ -496,7 +496,7 @@
             (spit (str ckpt-path) (pr-str (assoc-in saved [:items "T1" :worktree] "/tmp/wt/T1")))
             (let [wt-report (:out (command root "report" id))]
               (is (str/includes? wt-report
-                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
               (is (str/includes? wt-report "/tmp/wt/T1")))))))))
 
 (deftest workspace-inside-the-checkout
@@ -1228,3 +1228,33 @@
           ;; Push still succeeded via runner.
           (is (= (git "rev-parse" "HEAD")
                  (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))
+
+(deftest resume-agent-history
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom [])]
+        (with-redefs [worker/run (fn [{:keys [agent reasoning on-session]} _]
+                                   (swap! calls conj [agent reasoning])
+                                   (on-session (str "cli-" (count @calls)))
+                                   (if (< (count @calls) 3) "BLOCKED tests failed" (ready)))]
+          (is (= 1 (:exit (start root "antigravity" "--grant" "commit" "--reasoning" "max"))))
+          (let [id (:id (latest root))
+                path (str (fs/path (config/state-dir) "runs" (str id ".edn")))
+                legacy (update-in (config/read-edn-file path) [:items "T1" :history 0] dissoc :agent :reasoning)
+                resume #(apply command root "resume" id "--agent" "codex" %&)]
+            (spit path (pr-str legacy))
+            (with-redefs [fs/which (constantly nil)]
+              (is (str/includes? (:err (resume)) "codex not found")))
+            (is (str/includes? (:err (resume "--reasoning" "max")) "bad --reasoning"))
+            (is (= legacy (config/read-edn-file path)))
+            (with-redefs [worker/check-available! (constantly true)]
+              (is (= 1 (:exit (resume "--reasoning" "high")))))
+            (is (zero? (:exit (command root "resume" id))))
+            (let [{:keys [agent attempts]} (report root id)]
+              (is (= "antigravity" agent))
+              (is (= [["antigravity" "max"] ["codex" "high"] ["antigravity" "max"] ["antigravity" "max"]] @calls))
+              (is (= @calls (mapv (juxt :agent :reasoning) attempts)))
+              (is (= ["cli-1" "cli-2" "cli-3" "cli-4"] (mapv :session attempts)))
+              (is (= (get-in legacy [:items "T1" :history 0])
+                     (get-in (config/read-edn-file path) [:items "T1" :history 0]))))))))))

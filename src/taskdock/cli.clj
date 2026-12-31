@@ -460,11 +460,13 @@
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
-      :desc "show each item's attempts, sessions, timing, verification and outcome" :run batch/report :spec {}}
+      :desc "show each item's attempts, agents, sessions, timing, verification and outcome" :run batch/report :spec {}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
-      :usage "agent resume RUN [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
+      :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress" :run batch/resume
-      :spec {:recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
+      :spec {:agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent)")
+             :reasoning (:reasoning batch-spec)
+             :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
              :retry-item (many "item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable")
              :skip-item (many "item ids or ranges to drop from this run without changing workspace state; comma list; repeatable")}}
      {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"
