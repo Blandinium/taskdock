@@ -1,7 +1,8 @@
 (ns taskdock.report
   "Output of list, next, status, lock list and resources: text and data for --json. Pure,
   except that ages and readiness use the current time."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
             [taskdock.deps :as deps]
             [taskdock.item :as item]
             [taskdock.store.files :as files]
@@ -41,6 +42,21 @@
   "A state's display name; for a state from another store (a keyword this store does not
   know), its own name."
   [st] (files/state-names st (some-> st name)))
+
+(defn item-state-line
+  "The `State: ...` header line printed above an item's text in `show`.
+  Includes the archive subfolder (such as `2026-12`) for done/dropped items, and the phase
+  and holder for items in progress."
+  [{:keys [state phase claimed-by path]}]
+  (let [details (case state
+                  :in-progress (keep identity [phase (when claimed-by (str "by " claimed-by))])
+                  ;; The store also accepts files directly under done/ or dropped/.
+                  (:done :dropped) (when-let [month (re-matches #"\d{4}-\d{2}" (fs/file-name (fs/parent path)))]
+                                     [month])
+                  nil)]
+    (str "State: " (state-name state)
+         (when (seq details)
+           (str " (" (str/join ", " details) ")")))))
 
 (defn waits-text
   "Format dependencies with their phase when available, falling back to their state."
