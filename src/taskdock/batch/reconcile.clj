@@ -60,12 +60,19 @@
 (defn- recovery-for
   "Keep explicit skips separate from consent to retry. An MR lookup can also give us
   information that local checkpoint and Git probes alone cannot supply."
-  [{:keys [status action input]} {:keys [exception]}]
+  [{:keys [status action input reason]} {:keys [exception]}]
   (let [facts (:item-facts input)]
     (cond
-      (= :skip-item action) (if exception {:manual? true} {:skip? true})
+      (or (= :skip-item action)
+          (and (= :waiting status)
+               (contains? (get-in input [:resume-opts :skip-item]) (:id facts))))
+      (if exception {:manual? true} {:skip? true})
       (::retry-open (ex-data exception)) {:retry? true}
       (::open-conflict (ex-data exception)) {:manual? true}
+
+      (and (= :reconcile-opening action)
+           (contains? (get-in input [:resume-opts :retry-item]) (:id facts)))
+      {:retry? true}
 
       ;; A partial resume may already have satisfied some checks. The user needs
       ;; those flags again, since no worker or reconciliation has consumed them.
@@ -73,9 +80,10 @@
       (and (= :runnable status) (#{:retry-item :reconcile-note-posting} action))
       (assoc (policy/recovery-requirements input) :retry? true)
 
-      (and (= :runnable status)
-           (or (#{:failed :interrupted} (:outcome (peek (:history facts))))
-               (policy/interrupted? facts)))
+      (or (and (or (= :runnable status) (= :waiting-on-dep reason))
+               (policy/interrupted? facts))
+          (and (= :runnable status)
+               (#{:failed :interrupted} (:outcome (peek (:history facts))))))
       (policy/recovery-requirements input))))
 
 (defn recovery-summary
@@ -555,39 +563,17 @@
                                 " in an unexpected state. Inspect before resuming or pass --skip-item " id))))))]
       (bexec/finish-completion-cleanup! ctx run-atom save-lock id final-stage))))
 
+(defn clear-retry-base?
+  "A reopened item can start fresh if its old private branch was removed."
+  [{:keys [mode repo branch completion]}]
+  (and (policy/shared-branch-finished-stages (:stage completion))
+       (= :own-branch mode)
+       (not (bgit/local-branch-exists? repo branch))))
+
 (defn apply-retry-reset!
-  "Clear stale :ready or state-drift obligations on an item when --retry-item ID was given,
-  keeping its claim owner if still claimed by it and preserving :pushed-sha so work! can
-  recognize this run's own earlier push."
+  "Save the retry transition checked during resume preflight."
   [run-atom save-lock id live-item]
   (bstore/swap-save! run-atom save-lock
-                     (fn [r]
-                       (let [item-facts (get-in r [:items id])
-                             exec (:execution item-facts)
-                             comp-stage (get-in item-facts [:completion :stage])
-                             keep-claim? (and (= :in-progress (:state live-item))
-                                              (some? (:by exec))
-                                              (= (:by exec) (:claimed-by live-item)))
-                             drifted? (policy/shared-branch-finished-stages comp-stage)
-                             clear-base? (and drifted?
-                                              (= :own-branch (:mode item-facts))
-                                              (not (bgit/local-branch-exists? (:repo item-facts) (:branch item-facts))))
-                             prev-sha (get-in exec [:ready :sha])]
-                         (cond-> (-> r
-                                     (assoc-in [:items id :completion] {:stage :pending :target-state nil})
-                                     (assoc-in [:items id :execution :stage] (if keep-claim? :acquired :pending))
-                                     (assoc-in [:items id :execution :by] (when keep-claim? (:by exec)))
-                                     (update-in [:items id :execution] dissoc :verify-failed)
-                                     (assoc-in [:items id :execution :ready]
-                                               (when (and (not drifted?) prev-sha) {:sha prev-sha})))
-                           clear-base?
-                           (-> (assoc-in [:items id :execution :base-sha] nil)
-                               (assoc-in [:items id :execution :before-sha] nil)
-                               (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))
-
-                           (not clear-base?)
-                           (-> (assoc-in [:items id :publication :stage] :pending)
-                               (update-in [:items id :publication] dissoc :post-link-digest :ticket-note))
-
-                           drifted?
-                           (update-in [:items id :execution] dissoc :first-writes-log-offset))))))
+                     #(update-in % [:items id]
+                                 (fn [facts]
+                                   (policy/retry-facts facts live-item (clear-retry-base? facts))))))

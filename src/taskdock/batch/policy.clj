@@ -1041,12 +1041,52 @@
             :else
             (derive-live-item-status dctx))))))
 
+(defn retry-facts
+  "Project the checkpoint after retry, keeping an existing claim and any reusable push."
+  [{:keys [execution completion] :as facts} live-item clear-base?]
+  (let [keep-claim? (and (= :in-progress (:state live-item))
+                         (some? (:by execution))
+                         (= (:by execution) (:claimed-by live-item)))
+        drifted? (shared-branch-finished-stages (:stage completion))
+        prev-sha (get-in execution [:ready :sha])]
+    (cond-> (-> facts
+                (assoc :completion {:stage :pending :target-state nil})
+                (update :execution dissoc :verify-failed)
+                (assoc-in [:execution :stage] (if keep-claim? :acquired :pending))
+                (assoc-in [:execution :by] (when keep-claim? (:by execution)))
+                (assoc-in [:execution :ready] (when (and (not drifted?) prev-sha) {:sha prev-sha})))
+      clear-base?
+      (-> (update :execution assoc :base-sha nil :before-sha nil)
+          (assoc :publication {:stage :pending :pushed-sha nil}))
+      (not clear-base?)
+      (-> (assoc-in [:publication :stage] :pending)
+          (update :publication dissoc :post-link-digest :ticket-note))
+      drifted? (update :execution dissoc :first-writes-log-offset))))
+
+(defn recovery-status
+  "Surface hidden failures without dispatching a waiting item or bypassing the reset.
+  A reset consumes retry permission before the next pass."
+  ([input] (recovery-status input (derive-item-status input)))
+  ([{:keys [item-facts live-item clear-base?] :as input} d]
+   (let [id (:id item-facts)
+         checked (cond
+                   (= :retry-item (:action d))
+                   (let [facts (retry-facts item-facts live-item clear-base?)]
+                     (derive-item-status (-> input
+                                             (assoc :item-facts facts)
+                                             (assoc-in [:items id] facts)
+                                             (update-in [:resume-opts :retry-item] disj id))))
+
+                   (and (= :waiting-on-dep (:reason d)) (interrupted? item-facts))
+                   (derive-item-status (dissoc input :unmet-waits)))]
+     (if (= :failed (:status checked)) (merge d checked) d))))
+
 (defn recovery-requirements
   "Describe the next invocation using this pass's probes. Try the consent flags only in
   memory, so a higher-priority check cannot hide another requirement or a hard blocker."
   [{:keys [item-facts audit-state] :as input}]
   (let [{:keys [id grants]} item-facts
-        derive #(derive-item-status (assoc input :resume-opts %))
+        derive #(recovery-status (assoc input :resume-opts %))
         plain (derive {})
         retry? (contains? #{:uncertain-liveness :uncertain-side-effects :verify-failed
                             :stale-ready :state-drift :uncertain-ticket-note} (:reason plain))

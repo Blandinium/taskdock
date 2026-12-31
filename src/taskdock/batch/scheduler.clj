@@ -375,14 +375,19 @@
                                                         :state (or (:state w-live) :in-progress)}))))
                                                (:waits live-item))]
                                (into base-unmet extra)))
-                     git-state (when-not active? (git-for item-facts live-item))
+                     clear-base? (and (not active?) (#{:open :in-progress} (:state live-item))
+                                      (reconcile/clear-retry-base? item-facts))
+                     git-state (when-not active?
+                                 (git-for (if clear-base?
+                                            (policy/retry-facts item-facts live-item true)
+                                            item-facts) live-item))
                      audit-state (when-not active? (reconcile/probe-audit-state ws item-facts))
                      ;; Keep the snapshot for diagnostics even when an execution error
                      ;; overrides the scheduling decision. Never probe Git or the log twice.
                      input {:item-facts item-facts :items (:items run)
                             :shared-branches (:shared-branches run)
                             :live-item live-item :live-items local :unmet-waits unmet :now now
-                            :git-state git-state :audit-state audit-state
+                            :clear-base? clear-base? :git-state git-state :audit-state audit-state
                             :resume-opts resume-opts :active? active?}
                      d (policy/derive-item-status input)]
                  (assoc acc id (assoc d :live-item live-item :input input))))
@@ -993,7 +998,10 @@
                     (reset! waiters-atom {}))
                 run @run-atom
                 raw-derived (derive-all ctx ws run ro (set (keys active)) failed-in-pass)
-                derived (overlay-failed-in-pass raw-derived failed-in-pass)
+                derived (overlay-failed-in-pass (if validate-resume?
+                                                  (update-vals raw-derived #(policy/recovery-status (:input %) %))
+                                                  raw-derived)
+                                                failed-in-pass)
                 live-map (into {} (map (fn [[k v]] [k (:live-item v)])) raw-derived)
                 new-warned (reduce (fn [seen item-id]
                                      (if-let [w (and (not (contains? seen item-id))

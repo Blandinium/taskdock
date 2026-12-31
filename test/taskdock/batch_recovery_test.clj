@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone! init-git-repo!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -1245,6 +1246,8 @@
             wt #(get-in items [(keyword %) :worktree])
             prefix (str "taskdock --workspace example agent resume " id)
             expected (str prefix " --retry-item T4,T2,T6 --recover-worktree T3,T4,T6,T1")
+            ;; T5 must not restart while its dependent still needs consent.
+            _ (is (zero? (:exit (run-cli "depend" "--root" root "T4" "--on" "T5"))))
             snapshot #(mapv (fn [item] (slurp (str (fs/path root "in-progress" (str item ".md"))))) ids)
             before (snapshot)]
         (is (= 1 (:exit run)) run)
@@ -1252,6 +1255,7 @@
         (is (not (str/includes? failure "draft.txt")))
         (with-redefs [worker/run (fn [& _] (is false "no workers during resume validation"))]
           (doseq [r [run (command root "resume" id)
+                     (command root "resume" id "--recover-worktree" "T3,T6,T1" "--retry-item" "T2,T6")
                      (command root "resume" id "--recover-worktree" "T3,T4" "--retry-item" "T2,T4")]]
             (is (str/ends-with? (:err r) expected) r)
             (is (= 1 (count (re-seq #"agent resume " (:err r)))))
@@ -1906,3 +1910,35 @@
                 (is (zero? (:exit r2)) r2)
                 (is (= "done" (:status run2)))
                 (is (= "skipped" (get-in run2 [:items :T1 :completion :stage])))))))))))
+
+(deftest preflight-checks-retry-before-saving
+  (let [input {:item-facts {:id "T1" :mode :own-branch
+                            :execution {:stage :verified :ready {:work-digest "old" :sha "abc" :summary "Ready"}}}
+               :live-item {:state :open} :live-work-digest "new"
+               :git-state {:error "missing branch"}
+               :resume-opts {:retry-item #{"T1"}}}
+        summary (policy/recovery-requirements input)]
+    (is (:manual? summary))
+    (is (not (:retry? summary)))
+    (is (= :git-state (:reason (policy/recovery-status input))))
+    (is (= :retry-item (:action (policy/recovery-status (dissoc input :git-state)))))))
+
+(deftest recovery-command-keeps-pending-consents
+  (let [waiting {:item-facts {:id "T3" :mode :own-branch :grants #{:deploy}
+                              :execution {:stage :worker-started :worker-exited? true}}
+                 :live-item {:state :open} :unmet-waits [{:id "T4"}]
+                 :git-state {:dirty? true}}
+        consent {:retry-item #{"T3"} :recover-worktree #{"T3"}}
+        input (assoc waiting :resume-opts consent)
+        derived {"T1" {:status :waiting :reason :waiting-branch
+                       :input {:item-facts {:id "T1"} :resume-opts {:skip-item #{"T1"}}}}
+                 "T2" {:status :runnable :action :reconcile-opening
+                       :input {:item-facts {:id "T2"} :resume-opts {:retry-item #{"T2"}}}}
+                 "T3" (assoc (policy/recovery-status input) :input input)}
+        summary (reconcile/recovery-summary {} {:id "run" :workspace "example" :order ["T1" "T2" "T3"]}
+                                            derived {})]
+    (is (= :uncertain-side-effects (:reason (policy/recovery-status waiting))))
+    (is (= :dirty-worktree (:reason (policy/recovery-status
+                                     (assoc waiting :resume-opts (dissoc consent :recover-worktree))))))
+    (is (= :waiting-on-dep (get-in derived ["T3" :reason])))
+    (is (str/ends-with? (:command summary) " --retry-item T2,T3 --recover-worktree T3 --skip-item T1"))))
