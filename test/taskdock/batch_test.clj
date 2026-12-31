@@ -245,6 +245,7 @@
                           (swap! workers conj by)
                           (check-git-guidance prompt)
                           (is (str/includes? prompt "Granted:** commit ("))
+                          (is (not (re-find #"(?m)^State:" prompt)))
                           (is (str/includes? (:out (run-cli "lock" "list" "--root" root)) by))
                           (when (= 1 (count @workers))
                             (is (zero? (:exit (command root "stop" id)))))

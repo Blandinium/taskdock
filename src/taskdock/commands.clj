@@ -1040,14 +1040,14 @@
 ;; ------------------------------------------------------------- content
 
 (defn show
-  "The item's text as it is on disk; with --json, its parsed fields and prompt."
+  "Print the state above the item text. With --json, return parsed fields and prompt."
   [ctx]
   (let [ws (ws! ctx)
         id (canon! ws (arg! ctx 0 "ID"))
         items (files/load-all ws)
         lk (lookup ctx ws items)
         it (or (some #(when (= id (:id %)) %) items) (u/fail! u/exit-error (str "no item " id)))]
-    {:text (str/trimr (item/render (:doc it)))
+    {:text (str/trimr (str (report/item-state-line it) "\n\n" (item/render (:doc it))))
      :data (assoc (report/item-data it lk (u/now)) :prompt (item/prompt (:doc it)))}))
 
 (defn path

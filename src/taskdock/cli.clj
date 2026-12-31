@@ -309,8 +309,10 @@
       :desc "move an open or blocked item to another workspace (gate move-item: show move draft first)"
       :run move/move :id-arg true :spec {:to (s "target workspace")}}
    ;; items: content
-     {:cmd ["show"] :max-args 1 :group "Items: content" :usage "show ID" :desc "print the item" :run cmd/show :id-arg true :spec {}}
-     {:cmd ["path"] :max-args 1 :group "Items: content" :usage "path ID" :desc "the item's current file path" :run cmd/path :id-arg true :spec {}}
+     {:cmd ["show"] :max-args 1 :group "Items: content" :usage "show ID"
+      :desc "print the item's state and text. Use taskdock path ID for the raw file path" :run cmd/show :id-arg true :spec {}}
+     {:cmd ["path"] :max-args 1 :group "Items: content" :usage "path ID"
+      :desc "print the path to the raw item file" :run cmd/path :id-arg true :spec {}}
      {:cmd ["edit"] :max-args 1 :group "Items: content" :usage "edit ID [--title T] [--prompt-file F] [--needs T]... [--done T]..."
       :desc "replace an open item's title, prompt, questions or checks (give at least one)" :run cmd/edit :id-arg true
       :spec {:title (s "new title, one line") :prompt-file (s "file with the new prompt, or - for stdin")

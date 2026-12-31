@@ -44,7 +44,7 @@
           (is (zero? (:exit r)) (:err r))))
       (is (zero? (:exit (apply run-cli claim))) "retry after the edit can claim the item")
       (is (empty? (fs/list-dir (fs/path root "open"))))
-      (let [text (:out (run-cli "show" "--root" root id))]
+      (let [text (str/trimr (slurp (:out (run-cli "path" "--root" root id))))]
         (is (str/starts-with? text (str "### " id " - After")))
         (is (str/ends-with? text "> Updated prompt"))))))
 

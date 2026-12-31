@@ -135,7 +135,7 @@
                  r))]
       (testing "before, between and after the command words"
         (is (= id (get (first (json/parse-string (:out (ok "--by" "alice" "--root" root "list" "--json")))) "id")))
-        (is (str/starts-with? (:out (ok "--root" root "show" "--by" "alice" id)) (str "### " id " - a")))
+        (is (str/starts-with? (:out (ok "--root" root "show" "--by" "alice" id)) (str "State: open\n\n### " id " - a")))
         (is (str/includes? (:out (ok (str "--root=" root) "-q" "path" id)) (str id ".md")) "--root=DIR form")
         (ok "--root" root "lock" "--by" "alice" "take" "staging-1" "--item" id)
         (is (str/includes? (:out (ok "lock" "--root" root "list")) "staging-1"))
@@ -233,6 +233,29 @@
       (is (zero? (:exit (run-cli "done" "--root" root id "--result" "ok"))))
       (is (= 3 (:exit (change "--add" "device-b")))))))
 
+(deftest show-state-is-only-in-text-output
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "Example")
+          run #(apply run-cli %1 %2 "--root" root "--by" "alice" %&)
+          check (fn [item-id state details]
+                  (let [path (:out (run "path" item-id))
+                        raw (slurp path)]
+                    (is (= (str "State: " state details "\n\n" (str/trimr raw)) (:out (run "show" item-id))))
+                    (is (= raw (slurp path)))
+                    (is (= state (:state (json/parse-string (:out (run "show" item-id "--json")) true))))))]
+      (check id "open" nil)
+      (is (zero? (:exit (run "edit" id "--title" "Edited"))))
+      (is (not (re-find #"(?m)^State:" (slurp (:out (run "path" id))))))
+      (is (zero? (:exit (run "claim" id "--start"))))
+      (check id "in-progress" " (working, by alice)")
+      (is (zero? (:exit (run "block" id "--reason" "waiting"))))
+      (check id "blocked" nil)
+      (doseq [[item-id verb state] [[id "done" "done"] [(add! root "Other") "drop" "dropped"]]]
+        (with-redefs [u/month-str (constantly "2025-03")]
+          (is (zero? (:exit (run verb item-id "--result" "closed")))))
+        (check item-id state " (2025-03)")))))
+
 (deftest edit-questions-and-checks
   (tu/with-isolated-config
     (let [root (tu/make-ws)
@@ -328,7 +351,7 @@
         (is (= 3 (:exit (edit "--by" "alice" "--title" "Changed" "--prompt-file" prompt-file))))
         (is (zero? (:exit (run-cli "block" "--root" root id "--by" "alice" "--reason" "pending"))))
         (is (= 3 (:exit (edit "--title" "Changed" "--prompt-file" prompt-file))))
-        (is (str/starts-with? (:out (run-cli "show" "--root" root id)) (str "### " id " - New title")))))))
+        (is (str/starts-with? (:out (run-cli "show" "--root" root id)) (str "State: blocked\n\n### " id " - New title")))))))
 
 (deftest result-and-reason-files
   (tu/with-isolated-config

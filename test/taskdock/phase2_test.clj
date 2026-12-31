@@ -729,6 +729,8 @@
       (let [new (slurp (str (fs/path infra "open" "OPS1.md")))
             old-path (:out (run-cli "path" "T1" "--root" me))]
         (is (str/starts-with? new "### OPS1 - movable"))
+        (is (not (re-find #"(?m)^State:" new)))
+        (is (not (re-find #"(?m)^State:" (slurp old-path))))
         (is (str/includes? new "Moved from:** T1"))
         (is (str/includes? new "Needs from the user:** nothing"))
         (is (str/includes? old-path "dropped"))

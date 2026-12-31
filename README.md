@@ -488,10 +488,13 @@ The item now names both tickets:
 
 ```sh
 $ taskdock show T1
+State: in-progress (working, by claude-20261210-1608-a744)
+
 ### T1 - Fix login timeout (9.0)
 
 - **Added:** 2026-12-10
 - **Claimed:** claude-20261210-1608-a744, 2026-12-10 16:08
+- **Phase:** working, 2026-12-10 16:09
 - **Granted:** ticket-update, ticket-note (2026-12-10: alice: you may move and comment on PROJ-123)
 - **Related:** PROJ-123, PROJ-126
 ...
@@ -593,6 +596,10 @@ full tickets are unavailable with `-q`.
 The folder an item is in is its state: `open/`, `in-progress/`, `blocked/`, `done/YYYY-MM/` or
 `dropped/YYYY-MM/`. Each change of state is one atomic rename, so when two sessions claim one
 item, exactly one wins; the other gets exit 3.
+
+`taskdock show ID` prints the state above the item text. It includes the phase and holder
+for an item in progress and the archive month for finished items, as in `State: done (2026-12)`.
+This line appears only in text output. `taskdock path ID` prints the path to the raw file.
 
 ### Ids
 
@@ -1078,7 +1085,7 @@ taskdock move ID --to WORKSPACE
 
 #### `show`
 
-Print the item.
+Print the item's state and text. Use taskdock path ID for the raw file path.
 
 ```text
 taskdock show ID
@@ -1086,7 +1093,7 @@ taskdock show ID
 
 #### `path`
 
-The item's current file path.
+Print the path to the raw item file.
 
 ```text
 taskdock path ID
