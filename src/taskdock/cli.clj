@@ -336,7 +336,7 @@
       :run cmd/unset-field :id-arg true :spec {}}
    ;; views
      {:cmd ["status"] :group "Views" :usage "status [--section S] [--all-workspaces]"
-      :desc "the overview to read when you come back"
+      :desc "NEEDS YOU shows claimed items awaiting answers or approval and flags ready items with open questions. These stay in READY for interactive claim and next, but questions block unattended agent run"
       :run (fn [ctx] (cmd/status (assoc ctx :blocked-hook views/blocked-mrs)))
       :spec {:section (s "only one section: needs-you, in-progress, ready, waiting, blocked, locks")
              :all-workspaces (b "every registered workspace")}}
