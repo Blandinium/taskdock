@@ -8,7 +8,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
-            [taskdock.batch-test-util :refer [git git-init! setup! command start latest finished-count report ready write! bare-origin! set-done-at! init-git-repo! git-in ready-in]]
+            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest finished-count report ready write! bare-origin! set-done-at! init-git-repo! git-in ready-in]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.item :as item]
@@ -243,6 +243,7 @@
                                 row (first (filter #(= by (:id %)) rows))]
                             (is (= [agent "live"] [(:agent row) (:state row)])))
                           (swap! workers conj by)
+                          (check-git-guidance prompt)
                           (is (str/includes? prompt "Granted:** commit ("))
                           (is (str/includes? (:out (run-cli "lock" "list" "--root" root)) by))
                           (when (= 1 (count @workers))
@@ -926,6 +927,18 @@
                        (git-in remote-shared "rev-parse" "refs/heads/feature")))
                 (is (= (git-in clone-b "rev-parse" "HEAD")
                        (git-in remote-other "rev-parse" "refs/heads/feature")))))))))))
+
+(deftest repo-free-worker-without-git
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          seen (atom nil)]
+      (add! root "audit" "--checkout" "none")
+      (with-redefs [bgit/git-sh (fn [& _] (is false "Unexpected Git probe"))
+                    worker/run (fn [_ prompt] (reset! seen prompt) "READY audited")]
+        (let [r (command root "run" "codex" "--items" "T1" "--grant" "none")]
+          (is (zero? (:exit r)) r)
+          (is (string? @seen))
+          (is (not (re-find #"\.git\b|git status|git rev-parse" (str @seen)))))))))
 
 (deftest no-repo-and-mixed-runs
   (when (fs/which "git")

@@ -131,6 +131,8 @@
                 "If blocked reply BLOCKED <reason>. Choose one exact reason: "
                 (str/join ", " blockers) ". Never include credentials.\n")
            (str "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
+                "Do not read the .git file or directory directly. Use git status for changes and "
+                "git rev-parse for repository metadata (e.g. git rev-parse HEAD). "
                 (worker-grants-prompt item-facts)
                 "Do not include taskdock item IDs in commit messages or MR text. "
                 (when (contains? grants :open-mr)

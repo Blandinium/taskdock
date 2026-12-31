@@ -6,7 +6,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.policy :as policy]
-            [taskdock.batch-test-util :refer [git git-init! setup! command start latest newest finished-count item-by report ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone!]]
+            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -201,8 +201,9 @@
             (is (str/includes? (:err r) "working tree has changes"))
             (is (str/includes? (:err r) "--recover-worktree T1"))))
         ;; Passing --recover-worktree T1 recovers the dirty files and completes the run.
-        (with-redefs [worker/run (fn [{:keys [item]} _]
+        (with-redefs [worker/run (fn [{:keys [item]} prompt]
                                    (when (= "T1" item)
+                                     (check-git-guidance prompt)
                                      (apply git "add" partial-paths)
                                      (git "commit" "-qm" "recovered"))
                                    (ready))]

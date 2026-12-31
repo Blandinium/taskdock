@@ -3156,6 +3156,10 @@ Each item gets a fresh session. Install the CLI on PATH and set up its model and
 before you start. The batch uses the CLI directly. The `:agents` launch settings apply to
 `agent spawn`.
 
+The runner tells repository workers, including replacements, to use `git status` for changes
+and `git rev-parse` for metadata. Reading `.git` directly can trigger a permission prompt,
+even when it is a file in a linked worktree.
+
 Repository workers get a fresh directory at `<state>/runs/<run-id>/work/<item-id>` for
 logs, temporary scripts and drafts. The runner names it in the prompt and adds just that
 directory with `--add-dir` (OpenCode uses a per-process permission rule). Install a CLI

@@ -9,7 +9,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [command latest newest finished-count item-by report set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
+            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.write :as mr-write]
@@ -1220,6 +1220,7 @@
                                        (swap! worker-dirs assoc item repo)
                                        (is (= item (str (fs/file-name scratch))))
                                        (is (str/includes? prompt scratch))
+                                       (check-git-guidance prompt)
                                        (spit (str (fs/path scratch "ticket-note.md")) item)
                                        ;; Neither worker runs in the main checkout!
                                        (is (not= backend (str (fs/canonicalize repo))))
