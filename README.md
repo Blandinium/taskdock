@@ -2077,7 +2077,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2115,7 +2115,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Show each item's attempts, agents, sessions, timing, verification and outcome.
+Show each item's attempts, agents, sessions, timing, verification, outcome and retained scratch directories.
 
 ```text
 taskdock agent report RUN [--json]
@@ -3156,6 +3156,14 @@ Each item gets a fresh session. Install the CLI on PATH and set up its model and
 before you start. The batch uses the CLI directly. The `:agents` launch settings apply to
 `agent spawn`.
 
+Repository workers get a fresh directory at `<state>/runs/<run-id>/work/<item-id>` for
+logs, temporary scripts and drafts. The runner names it in the prompt and adds just that
+directory with `--add-dir` (OpenCode uses a per-process permission rule). Install a CLI
+that supports these options. Existing sandbox and organization policies still apply.
+Only the runner posts a post-MR `ticket-note.md` draft. `agent report` lists retained
+directories after failure or blocking. A replacement worker starts with an empty folder.
+Completion or skipping removes the folder. Repo-free workers already start there.
+
 - **Codex**: `codex exec --approve-for-me` requires a CLI with automatic approval review (adds
   `--skip-git-repo-check` for repo-free items). Use `--reasoning` to set the effort for the
   batch.
@@ -3168,15 +3176,15 @@ before you start. The batch uses the CLI directly. The `:agents` launch settings
   checks and commit. The run loads your user and project settings, hooks, MCP servers and
   `CLAUDE.md` without a trust dialog, so only run it in a checkout you trust. Your Claude
   `attribution` setting decides whether commits name Claude; taskdock does not override it.
-- **GitHub Copilot CLI** runs `copilot -s --output-format json --no-ask-user --allow-all --trust-folder`.
-  Taskdock also passes `--deny-tool='shell(git push)'`, which wins over `--allow-all`. This
-  guards against mistakes and is not a sandbox: other commands can still write to remotes.
-  Taskdock sends the prompt on stdin and reads the final assistant message from the JSON
-  events after Copilot reports success. Copilot can use other
-  tools, paths and URLs without asking. It trusts the checkout's hooks, MCP servers and
-  plugin settings for that session. Review them first and use an isolated environment.
-  See [GitHub's programmatic reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference).
+- **GitHub Copilot CLI** runs `copilot -s --output-format json --no-ask-user --trust-folder`
+  with read, write and shell tools allowed and `--deny-tool='shell(git push)'`. Path checks
+  remain enabled. Other tools and URLs may require prior permission. Shell commands can
+  still write to remotes. Review checkout hooks, MCP servers and plugins before running
+  in an isolated environment. See [GitHub’s programmatic reference](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-programmatic-reference).
 - **OpenCode**: use OpenCode v2 with `opencode run --standalone --format json`. The private
+  server uses `OPENCODE_CONFIG_CONTENT` to allow `external_directory` for the item’s files.
+  For repository runs, move inline settings to a config file and unset that variable.
+  The state path cannot contain `?`, `*`, `{` or `}` because rules use patterns. The
   server needs access to your provider credentials. Taskdock sends the item on stdin and
   reads the final answer from the JSON events. It never passes `--auto`. OpenCode rejects
   permission prompts in a noninteractive run. Check that your

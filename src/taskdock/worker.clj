@@ -6,6 +6,7 @@
             [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str]
+            [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.gates :as gates]
             [taskdock.util :as u])
@@ -18,6 +19,16 @@
   {"codex" ["low" "medium" "high" "xhigh"]
    "claude" ["low" "medium" "high" "xhigh" "max"]
    "antigravity" ["low" "medium" "high" "xhigh" "max"]})
+
+(defn validate-scratch!
+  "Check external directory support before a repository batch starts or resumes."
+  [agent items]
+  ;; OpenCode takes a pattern, so a wildcard in the state path could grant siblings.
+  (when (and (= agent "opencode") (some #(not= :no-repo (:mode %)) items))
+    (when (System/getenv "OPENCODE_CONFIG_CONTENT")
+      (u/fail! u/exit-error "OpenCode scratch access needs OPENCODE_CONFIG_CONTENT unset. Move your settings to an OpenCode config file."))
+    (when (re-find #"[?*{}]" (str (fs/absolutize (config/state-dir))))
+      (u/fail! u/exit-error "OpenCode scratch access requires a state path without ?, *, { or }"))))
 
 (defn validate!
   "Check both new plans and saved settings before the runner claims an item."
@@ -162,11 +173,21 @@
                  :host (u/hostname)
                  :pid-ns (u/pid-namespace)}))))
 
+(defn- extra-dir [{:keys [scratch no-repo?]}]
+  ;; Repo-free workers already start in their private directory.
+  (when (and scratch (not no-repo?)) ["--add-dir" scratch]))
+
 (defn- spawn!
   "Start the worker CLI with a sanitized :env and record its process identity via :on-start
   before reading stdout/events."
   [opts batch args]
-  (let [proc (apply p/process (assoc opts :env (build-env batch)) args)]
+  (let [env (cond-> (build-env batch)
+              (and (= "opencode" (:agent batch)) (extra-dir batch))
+              (assoc "OPENCODE_CONFIG_CONTENT"
+                     (json/generate-string
+                      {:permission {:external_directory
+                                    {(str (fs/unixify (:scratch batch)) "/*") "allow"}}})))
+        proc (apply p/process (assoc opts :env env) args)]
     (try
       (record-start! proc batch)
       (catch Exception _
@@ -180,6 +201,7 @@
   (let [out (fs/create-temp-file)]
     (try
       (let [args (concat ["codex" "exec" "--approve-for-me"]
+                         (extra-dir batch)
                          (when no-repo? ["--skip-git-repo-check"])
                          (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                          ["-o" (str out) "--json" "-"])
@@ -285,11 +307,13 @@
   "Run one noninteractive GitHub Copilot CLI worker and return its trimmed final answer."
   [{:keys [repo] :as batch} prompt]
   ;; Piped stdin selects prompt mode and keeps the item off argv. The runner owns the push.
-  ;; A deny rule wins over --allow-all, but it only matches the command: it is no sandbox.
+  ;; Keep path checks enabled. The push deny rule only matches the command.
   (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                      batch
-                     ["copilot" "-s" "--output-format" "json" "--no-ask-user" "--allow-all"
-                      "--deny-tool=shell(git push)" "--trust-folder"])
+                     (concat ["copilot" "-s" "--output-format" "json" "--no-ask-user"
+                              "--allow-tool=read" "--allow-tool=write" "--allow-tool=shell"
+                              "--deny-tool=shell(git push)" "--trust-folder"]
+                             (extra-dir batch)))
         result (events proc copilot-event batch copilot-session-id uuid-pattern)]
     (final-answer! "copilot" proc
                    ;; Without a result event, an earlier error is the best explanation.
@@ -345,6 +369,7 @@
                      batch
                      (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
                               "--permission-mode" "auto" "--permission-prompts" "none"]
+                             (extra-dir batch)
                              (when reasoning ["--effort" reasoning])))]
     (final-answer! "claude" proc (events proc claude-event batch :session_id uuid-pattern))))
 
@@ -428,6 +453,7 @@
                      batch
                      (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
                               "--mode" "auto" "--disable-slash-commands"]
+                             (extra-dir batch)
                              (when reasoning ["--effort" reasoning])))
         auto-unavailable (antigravity-stderr! proc)
         result (events proc antigravity-event batch antigravity-session-id uuid-pattern)]

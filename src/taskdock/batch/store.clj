@@ -27,7 +27,7 @@
 (defn scratch-dir
   "Private per-attempt scratch directory for an item."
   [run-id item-id]
-  (fs/path (folder) run-id "work" item-id))
+  (fs/absolutize (fs/path (folder) run-id "work" item-id)))
 
 (defn ticket-note-draft-path
   "Path to the worker-written post-MR ticket note draft inside the item's private scratch folder."
@@ -191,6 +191,10 @@
   (let [run (load-run ctx)
         status (visible-status run)
         run (if (= :interrupted status) (interrupt-running-attempts run) run)
+        scratch (into {} (for [id (:order run)
+                               :let [dir (scratch-dir (:id run) id)]
+                               :when (fs/directory? dir {:nofollow-links true})]
+                           [id (str dir)]))
         has-worktrees? (boolean (some :worktree (vals (:items run))))
         rows (vec (mapcat #(attempt-rows run (get-in run [:items %])) (:order run)))
         header (if has-worktrees?
@@ -215,10 +219,11 @@
             :order (:order run)
             :shared-branches (:shared-branches run)
             :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
-            :attempts rows}
+            :attempts rows :scratch scratch}
      :text (str/join "\n" (concat [(str (:id run) "  " (:agent run) "  " (name status))
                                    header]
-                                  lines))}))
+                                  lines (for [id (:order run) :when (scratch id)]
+                                          (str id "  scratch  " (scratch id)))))}))
 
 (defn- target-summary [{:keys [strategy shared-branches items legacy-branch branch-prefix]}]
   (let [modes (set (map :mode (vals items)))

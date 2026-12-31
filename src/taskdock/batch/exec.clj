@@ -119,6 +119,8 @@
          " and RULES.md if present"
          (when (not= :no-repo mode) ", plus the repository instructions")
          ".\n"
+         "Use your private scratch directory " (bstore/scratch-dir run-id id)
+         " for build logs, message drafts and temporary scripts. Keep them out of Git.\n"
          (if (= :no-repo mode)
            (str "The user chose unattended repo-free execution in an isolated scratch directory (not a Git checkout). No questions. "
                 (worker-grants-prompt item-facts)
@@ -410,6 +412,7 @@
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
            update-before-launch]}]
   (let [settings (:worker-settings ctx)
+        scratch (if no-repo? work-dir (bstore/reset-scratch-dir! (:id @run-atom) id))
         log-offset (writes/audit-offset ws)
         updated (bstore/swap-save!
                  run-atom save-lock
@@ -436,6 +439,7 @@
                                                (assoc-in [:items id :execution :worker-proc] nil)
                                                (assoc-in [:items id :execution :worker-exited?] true))))
         worker-ctx (cond-> {:id (:id updated)
+                            :scratch scratch
                             :agent (:agent settings)
                             :reasoning (:reasoning settings)
                             :workspace (:workspace updated)
@@ -556,8 +560,6 @@
         (if (nil? (:base-sha execution))
           (prepare-own-branch-fresh! run-atom save-lock id run item-facts wt-path push?)
           (prepare-own-branch-retry! run-atom save-lock id run item-facts wt-path push? recover?))]
-    (when (policy/post-mr-ticket-note? grants)
-      (bstore/reset-scratch-dir! (:id run) id))
     (run-worker-attempt!
      ctx run-atom save-lock id it
      {:work-dir work-dir
@@ -1153,7 +1155,7 @@
 
 (defn finish-completion-cleanup!
   "Idempotent post-transition cleanup: release remaining locks and end the item's session,
-  remove any :no-repo scratch dir or clean private worktree, advance the shared-branch
+  clean up scratch directories and private worktrees, advance the shared-branch
   cursor (for both :done and :blocked), and record final completion."
   [ctx run-atom save-lock id final-stage]
   (let [run @run-atom
@@ -1163,9 +1165,8 @@
         by (:by execution)
         sha (get-in execution [:ready :sha])]
     (release-item-session! ctx by)
-    (if (= :no-repo mode)
-      (bstore/cleanup-scratch-dir! (:id run) id)
-      (bstore/cleanup-ticket-note-draft! (:id run) id))
+    (when (or (= :no-repo mode) (= :done final-stage))
+      (bstore/cleanup-scratch-dir! (:id run) id))
     (bgit/cleanup-worktree! run item-facts)
     (advance-cursor-and-finish! run-atom save-lock id
                                 {:stage final-stage
