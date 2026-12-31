@@ -527,6 +527,115 @@
       (git repo "rev-parse" "--verify" (str tracking-ref "^{commit}")))
     (git repo "rev-parse" "--verify" (str base "^{commit}"))))
 
+;; ------------------------------------------------------------- advisory target checks
+
+(defn- target-git
+  "Read the MR destination via origin's push URL, or the base via its fetch remote."
+  [repo {:keys [remote mr?]} command options ref]
+  (let [args (concat options ["--" :remote ref])]
+    (if mr?
+      (apply run-git-push-remote repo command args)
+      (apply git repo command (replace {:remote remote} args)))))
+
+(defn- remote-target [repo base mr-target]
+  (if mr-target
+    {:remote "origin" :branch mr-target :mr? true}
+    (when-let [{:keys [branch tracking-ref] :as tracking} (remote-tracking-ref repo base)]
+      (if (= "HEAD" branch)
+        (remote-tracking-ref repo (symbolic-ref repo tracking-ref))
+        tracking))))
+
+(def ^:private object-id #"[0-9a-f]{40}|[0-9a-f]{64}")
+
+(defn- live-target-sha [repo {:keys [branch] :as target}]
+  ;; ls-remote patterns can also match a suffix. Only accept the exact branch.
+  (let [ref (str "refs/heads/" branch)]
+    (try
+      (some (fn [line]
+              (let [[sha found] (str/split line #"\t")]
+                (when (and (= ref found) (re-matches object-id sha)) sha)))
+            (str/split-lines (target-git repo target "ls-remote" ["--refs"] ref)))
+      (catch Exception _ nil))))
+
+(defn- observe-target [repo base mr-target]
+  (let [label (if mr-target (str "origin/" mr-target) base)]
+    (try
+      (if-let [{:keys [remote branch] :as target} (remote-target repo base mr-target)]
+        (let [name (str remote "/" branch)
+              cached (try (git repo "rev-parse" "--verify" (str "refs/remotes/" name "^{commit}"))
+                          (catch Exception _ nil))
+              live (live-target-sha repo target)]
+          {:label name :target target :sha (or live cached) :live live :cached cached})
+        (let [sha (git repo "rev-parse" "--verify" "--end-of-options" (str base "^{commit}"))
+              ;; A tracking ref can outlive its remote configuration.
+              ref (git repo "rev-parse" "--symbolic-full-name" "--verify" "--end-of-options" base)]
+          (cond-> {:label label :sha sha}
+            (str/starts-with? ref "refs/remotes/") (assoc :cached sha))))
+      (catch Exception _ {:label label}))))
+
+(defn- simulate-merge [repo {:keys [target sha live]} candidate]
+  (try
+    ;; Fetch only the observed object, never update tracking refs or FETCH_HEAD.
+    ;; If the target moves again, don't silently simulate a different revision.
+    (when (and live (not (git-commit-exists? repo sha)))
+      (with-git-meta-lock repo
+        #(target-git repo target "fetch" ["--no-write-fetch-head" "--refmap=" "--no-tags"
+                                          "--no-recurse-submodules" "--no-prune" "--no-auto-maintenance"] sha)))
+    (let [{:keys [exit out]} (git-sh repo ["merge-tree" "--write-tree" "--name-only"
+                                           "--no-messages" "-z" sha candidate])
+          ;; The first field is the result tree, followed by the unmerged paths.
+          [tree & paths] (str/split out #"\u0000")]
+      (when (re-matches object-id tree)
+        (case exit
+          0 :clean
+          1 (vec paths)
+          nil)))
+    ;; Old Git, missing objects or unrelated histories cannot establish a conflict.
+    (catch Exception _ nil)))
+
+(defn- target-description [{:keys [sha live cached]}]
+  (cond
+    live (str live " (live" (when (and cached (not= cached live))
+                              (str ", stale tracking ref " cached)) ")")
+    cached (str "unavailable (using possibly stale tracking ref " cached ")")
+    sha (str sha " (local)")
+    :else "unavailable"))
+
+(defn- warn-target! [{:keys [id repo execution]} {:keys [label sha live cached] :as observation} candidate]
+  (let [base (:base-sha execution)
+        drift? (and sha (not= base sha))
+        stale? (and cached (not live))
+        result (when (and sha candidate) (simulate-merge repo observation candidate))]
+    (when (or drift? stale? (nil? sha) (and candidate (not= :clean result)))
+      (u/warn!
+       (str "warning: " id (if candidate " before publication" " on resume")
+            " saved base " base (when candidate (str " candidate " candidate))
+            " target " label " " (target-description observation)
+            (when drift? " differs from saved base")
+            (when candidate
+              (cond
+                (= :clean result) ", clean merge"
+                (vector? result) (str ", merge conflicts" (when (seq result)
+                                                            (str " in " (str/join ", " (map pr-str result)))))
+                :else ", merge simulation unavailable")))))))
+
+(defn warn-resume-targets!
+  "Compare saved bases once per resume, even if dirty recovery prevents a worker launch.
+  Share observations for siblings but never reuse them for publication."
+  [{:keys [items order]} {:keys [skip-item retry-item]}]
+  (let [observe (memoize observe-target)]
+    (doseq [id order
+            :let [{:keys [mode repo base mr-config execution completion] :as item} (items id)]
+            :when (and (= :own-branch mode) (:base-sha execution)
+                       (not (contains? skip-item id))
+                       (or (= :pending (:stage completion)) (contains? retry-item id)))]
+      (warn-target! item (observe repo base (:target mr-config)) nil))))
+
+(defn warn-publication-target!
+  "Simulate merging the verified commit into a fresh target without changing the checkout."
+  [{:keys [repo base mr-config] :as item} candidate]
+  (warn-target! item (observe-target repo base (:target mr-config)) candidate))
+
 (defn checkout-clean?
   "True when repo's working tree has no uncommitted changes (ignoring taskdock own-paths).
   Returns false on git errors so callers err on the side of retaining locks."
