@@ -250,7 +250,10 @@
       :else "no unanswered comments")))
 
 (defn- author-text [{:keys [checks] :as m}]
-  (str (author-reason m) (when (= "unknown" checks) ", checks unknown")))
+  (str (author-reason m) (case checks
+                           "unknown" ", checks unknown"
+                           "none yet" ", no checks yet"
+                           nil)))
 
 (defn- unreadable-lines
   "MRs whose details the host refused, so nobody can tell from here who has to act."

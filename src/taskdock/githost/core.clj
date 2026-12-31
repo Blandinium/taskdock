@@ -15,7 +15,7 @@
   matching the source branch and/or title and description search, with :all for any state.
   `(:mr-list a) repo state` lists MRs for :opened or :all, adding :source and :description
   for ticket searches.
-  `(:mr-detail a) ref` returns the status and merge fields used by `mr wait`. Pass a second
+  `(:mr-detail a) ref` returns the current head status and merge fields used by `mr wait`. Pass a second
   argument `:merge` for merge plans so GitLab can retry a pending mergeability check.
   `(:confirm-no-checks! a) ref detail` refuses if the head has checks outside the rollup or
   pipeline, or if the adapter cannot confirm that there are none.
@@ -39,8 +39,6 @@
   `:source`, `:target`, `:sha`, `:title`, `:text`, `:draft`, `:assignees`, and `:reviewers`.
   `:apply-write` sends a validated plan and returns a receipt identifying the write.
   `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.
-  `:checks-at-head?` (optional) takes the MR ref and its `:mr-detail` and says whether the
-  reported checks belong to the current head; GitLab needs it, GitHub's rollup always does.
   The adapters live in taskdock.githost.{gitlab,github}."
   (:require [clojure.string :as str]
             [taskdock.http :as http]))

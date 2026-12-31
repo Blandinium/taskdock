@@ -210,7 +210,37 @@
             mr))
         mr))))
 
-(defn- mr-status [c mr]
+(defn- pipeline-match
+  "Distinguish a stale pipeline from one whose synthetic commit cannot be verified."
+  [c project-path num head {:keys [sha ref] :as pipeline}]
+  (cond
+    (nil? pipeline) :absent
+    (or (str/blank? head) (str/blank? sha)) :unknown
+    (= head sha) :current
+    (#{(str "refs/merge-requests/" num "/merge")
+       (str "refs/merge-requests/" num "/train")} ref)
+    (try
+      (let [commit (http/json! c {:path (str project-path "/repository/commits/" (http/enc sha))
+                                  :omit-error-detail? true})]
+        (if-let [parents (:parent_ids commit)]
+          (if (some #{head} parents) :current :stale)
+          :unknown))
+      (catch Exception e
+        (if (#{403 404} (http/status-of e)) :unknown (throw e))))
+    :else :stale))
+
+(defn- displayed-checks
+  "GitLab can still point at the previous pipeline while CI queues the new head."
+  [c path {:keys [sha head_pipeline] :as mr}]
+  (when (contains? mr :head_pipeline)
+    (let [[project-path num] (str/split path #"/merge_requests/")
+          pipeline-path (if-let [id (:project_id head_pipeline)] (str "/projects/" id) project-path)]
+      (case (pipeline-match c pipeline-path num sha head_pipeline)
+        :current (:status head_pipeline)
+        :unknown "unknown"
+        "none yet"))))
+
+(defn- mr-status [c mr checks]
   (let [m (->mr mr c)
         status (:detailed_merge_status mr)]
     (assoc m
@@ -220,7 +250,7 @@
                     "merged" :merged
                     :unknown)
            :target (:target_branch mr)
-           :checks (get-in mr [:head_pipeline :status])
+           :checks checks
            :mergeability (cond
                            (or (:has_conflicts mr) (= "conflict" status)) "conflicts"
                            status status
@@ -245,7 +275,11 @@
         approval-basis (when (and approved? (not (number? approvals_left))
                                   (not (number? approvals_required)))
                          (if (true? approved) "approved flag" (str "merge status " status)))
-        fields (assoc (mr-status c mr)
+        ;; Merge validates the raw pipeline separately. Wait must also display only head results.
+        checks (cond
+                 (= :merge purpose) (get-in mr [:head_pipeline :status])
+                 (or (= :show purpose) (:head_pipeline mr)) (displayed-checks c path mr))
+        fields (assoc (mr-status c mr checks)
                       :source (:source_branch mr)
                       :author (get-in mr [:author :username])
                       :approvals (when approval
@@ -264,20 +298,6 @@
                            (and (nil? status) (= "can_be_merged" (:merge_status mr))))
                :squash (:squash mr) :delete-default (:should_remove_source_branch mr)
                :force-delete (:force_remove_source_branch mr)}})))
-
-(defn- pipeline-at-head?
-  "Match the tested SHA to the source head, including GitLab's synthetic merge commits."
-  [c project-path num head {:keys [sha ref]}]
-  (or (= head sha)
-      (when (and (not (str/blank? sha))
-                 (#{(str "refs/merge-requests/" num "/merge")
-                    (str "refs/merge-requests/" num "/train")} ref))
-        (try
-          (let [commit (http/json! c {:path (str project-path "/repository/commits/" (http/enc sha))
-                                      :omit-error-detail? true})]
-            (some #{head} (:parent_ids commit)))
-          (catch Exception e
-            (when-not (http/not-found? e) (throw e)))))))
 
 (defn- commit-statuses
   "Read commit statuses from the source project, or return nil if the source commit is not visible."
@@ -301,9 +321,8 @@
       mr
       (let [project-path (str "/projects/" (http/enc project))
             pipeline-path (str "/projects/" (or (:project_id head_pipeline) (http/enc project)))
-            pipeline (when (and sha (:id head_pipeline)
-                                (pipeline-at-head? c pipeline-path num sha head_pipeline))
-                       head_pipeline)
+            match (pipeline-match c pipeline-path num sha head_pipeline)
+            pipeline (when (and (= :current match) (:id head_pipeline)) head_pipeline)
             jobs (when pipeline
                    (tg/paged c (str pipeline-path "/pipelines/" (:id pipeline) "/jobs") {}))
             statuses (commit-statuses c project-path mr {"stage" "external" "ref" (:source_branch mr)})
@@ -315,11 +334,14 @@
                        (for [{:keys [id name status target_url]} statuses
                              :when (not (job-ids id))]
                          ;; Another service's own link, which can share GitLab's host name.
-                         {:id (str id) :name name :state status :url target_url}))]
-        (if (and pipeline (empty? rows))
-          [{:id (str "pipeline:" (:id pipeline)) :name "pipeline"
-            :state (:status pipeline) :url (tg/web-url c (:web_url pipeline))}]
-          rows)))))
+                         {:id (str id) :name name :state status :url target_url}))
+            checks (if (and pipeline (empty? rows))
+                     [{:id (str "pipeline:" (:id pipeline)) :name "pipeline"
+                       :state (:status pipeline) :url (tg/web-url c (:web_url pipeline))}]
+                     rows)]
+        ;; Keep partial results in the usual array format even when the fork is private.
+        (with-meta checks {:statuses-unavailable? (nil? statuses)
+                           :pipeline-unverified? (= :unknown match)})))))
 
 (defn- confirm-no-checks!
   "Check for commit statuses outside the merge request pipeline."
@@ -337,7 +359,7 @@
         project-path (str "/projects/" (http/enc project))
         {:keys [sha pipeline squash delete-default force-delete]} (:merge (meta detail))
         ;; The asynchronous pipeline pointer can still refer to the previous branch head.
-        _ (when-not (or (:no-checks opts) (pipeline-at-head? c project-path num sha pipeline))
+        _ (when-not (or (:no-checks opts) (= :current (pipeline-match c project-path num sha pipeline)))
             (u/fail! u/exit-error "the passing pipeline does not match the merge request head"))
         {:keys [merge_method squash_option remove_source_branch_after_merge]}
         (http/json! c {:path project-path :omit-error-detail? true})
@@ -890,10 +912,12 @@
   (let [path (mr-path {:project project_id :num iid})
         mr (if (contains? hit :head_pipeline) hit (merge hit (http/json! c {:path path})))]
     (when (= "opened" (:state mr))
-      (merge (->mr mr c)
-             (review/author-summary (get-in mr [:author :id])
-                                    (reviewers c path mr #(approvals c path))
-                                    (discussions c path mr) (mr-status c mr))))))
+      (let [checks (displayed-checks c path mr)]
+        (merge (->mr mr c)
+               {:checks checks}
+               (review/author-summary (get-in mr [:author :id])
+                                      (reviewers c path mr #(approvals c path))
+                                      (discussions c path mr) (mr-status c mr checks)))))))
 
 (defn- reviewer-state
   "Some GitLab installations hide reviewer states but still expose approvals."
@@ -913,7 +937,8 @@
         id (:id @viewer)
         assigned? (some #(= id (:id %)) (:reviewers mr))
         state (reviewer-state c path id (and id (or assigned? (nil? (:reviewers mr)))))]
-    (assoc (select-keys (mr-status c mr) [:ref :state :target :checks :mergeability :title])
+    (assoc (select-keys (mr-status c mr (displayed-checks c path mr))
+                        [:ref :state :target :checks :mergeability :title])
            :review-state (cond
                            state (keyword (str/replace state "_" "-"))
                            (or (nil? id) assigned?) :unknown))))
@@ -986,12 +1011,6 @@
                                       {:approved? approved :approved-head? approved})))
      :merge-options (fn [ref detail opts] (merge-options @c cfg ref detail opts))
      :confirm-no-checks! (fn [ref detail] (confirm-no-checks! @c (parse-ref cfg ref) detail))
-     ;; The head pipeline pointer lags a push: until it moves, its status is the old head's.
-     :checks-at-head? (fn [ref detail]
-                        (let [{:keys [project num]} (parse ref)
-                              {:keys [sha pipeline]} (:merge (meta detail))]
-                          (boolean (pipeline-at-head? @c (str "/projects/" (http/enc project))
-                                                      num sha pipeline))))
      :mr-threads (fn [ref]
                    (read-ref ref #(mapv thread (tg/paged @c (str % "/discussions") {}))))
      :viewer (fn [] (select-keys @viewer [:id :username]))
