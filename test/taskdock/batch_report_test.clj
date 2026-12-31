@@ -673,3 +673,24 @@
     (is (= 30000 (get-in summary [:timing :active-ms])))
     (is (nil? (get-in (bstore/report-data (update-in run [:items "T1" :execution :ready] dissoc :commit-shas))
                       [:summary :commits :commit-count])))))
+
+(deftest closed-attempt-with-missing-worker-time
+  (doseq [[timestamps expected-ms complete?] [[{:worker-started 10} 90 false]
+                                              [{:worker-ended 90} 90 false]
+                                              [{} 190 true]]]
+    (testing (str "First attempt worker timestamps " timestamps)
+      (let [history [(merge {:kind :worker :started 0 :ended 100 :outcome :failed} timestamps)
+                     {:kind :worker :started 100 :ended 200 :outcome :done
+                      :worker-started 110 :worker-ended 200}]
+            run {:order ["T1"] :status :done :started 0 :updated 200
+                 :items {"T1" {:id "T1" :mode :no-repo :completion {:stage :done}
+                               :history history}}}
+            {:keys [summary item-summaries] :as data} (bstore/report-data run)
+            row (first (filter #(str/starts-with? % "T1  no-repo  ")
+                               (str/split-lines (bstore/format-report data))))]
+        (is (str/ends-with? row (if complete? "  complete" "  partial")))
+        (doseq [timing (map :timing [summary (first item-summaries)])]
+          (is (= 2 (:closed-attempts timing)))
+          (is (= expected-ms (:worker-ms timing)))
+          (is (= complete? (:complete? timing)))
+          (is (= (not complete?) (:partial? timing))))))))

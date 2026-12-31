@@ -225,7 +225,8 @@
           :retry (when known? n)
           :kind kind
           :worker-ms (when (= :worker kind)
-                       (if (:worker-started attempt)
+                       ;; Only legacy attempts without either timestamp use the full duration.
+                       (if (or (:worker-started attempt) (:worker-ended attempt))
                          (attempt-duration-ms {:started (:worker-started attempt) :ended (:worker-ended attempt)})
                          duration))
           ;; A session identifies a worker launch in older checkpoints.
@@ -270,7 +271,8 @@
         incomplete (- (count recorded) (count closed))
         elapsed (attempt-duration-ms {:started start :ended end})
         total #(when (seq %) (reduce + %))
-        complete? (boolean (and finished? elapsed (seq closed) (zero? incomplete)))]
+        complete? (boolean (and finished? elapsed (seq closed) (zero? incomplete)
+                                (not-any? #(and (= :worker (:kind %)) (nil? (:worker-ms %))) recorded)))]
     {:elapsed-ms elapsed
      :active-ms (merge-intervals-ms (map (juxt :started :ended) closed))
      :attempt-total-ms (total (map :duration-ms closed))
@@ -590,7 +592,7 @@
                         (when strategy (str "  " (name strategy)))
                         "  parallel=" parallel
                         "  " finished "/" total)
-        item-header "ITEM  MODE  OUTCOME  ELAPSED  ACTIVE  WORKER  WORKER-RETRIES  PUB-RECOVERIES  COMP-RECOVERIES  COMMITS  SHA  MR"
+        item-header "ITEM  MODE  OUTCOME  ELAPSED  ACTIVE  WORKER  WORKER-RETRIES  PUB-RECOVERIES  COMP-RECOVERIES  COMMITS  SHA  MR  TIMING"
         item-lines (for [{:keys [item mode outcome timing retries commits mr]} item-summaries]
                      (str/join "  "
                                [item
@@ -604,7 +606,8 @@
                                 (if (:complete? retries) (str (:completion-recoveries retries)) "-")
                                 (format-item-commits-col commits)
                                 (or (:sha commits) "-")
-                                (or mr "-")]))
+                                (or mr "-")
+                                (if (:partial? timing) "partial" "complete")]))
         attempt-header (if has-worktrees?
                          "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND"
                          "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND")

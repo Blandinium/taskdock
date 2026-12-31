@@ -596,9 +596,8 @@
                                          (bstore/append-item-attempt acc fid
                                                                      {:by by :started now :ended now
                                                                       :outcome :failed
-                                                                      :kind (if (= :uncertain-ticket-note (:type ob))
-                                                                              :publication
-                                                                              :check)
+                                                                      ;; A blocked resume never attempted publication.
+                                                                      :kind :check
                                                                       :failure (reconcile/safe-obligation-reason ob)})))
                                      r derived-only-ids)))))
     ;; Surface any secondary failures on stderr before failing with the primary one.
