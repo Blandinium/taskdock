@@ -1045,7 +1045,7 @@
         lk (lookup ctx ws items)
         it (or (some #(when (= id (:id %)) %) items) (u/fail! u/exit-error (str "no item " id)))]
     {:text (str/trimr (str (report/item-state-line it) "\n\n" (item/render (:doc it))))
-     :data (assoc (report/item-data it lk (u/now)) :prompt (item/prompt (:doc it)))}))
+     :data (merge (report/item-data it lk (u/now)) (item/content (:doc it)))}))
 
 (defn path
   "The item's file path, wherever it is now."

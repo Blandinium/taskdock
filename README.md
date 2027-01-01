@@ -627,6 +627,12 @@ link on a completed item stops the selection before any changes.
 for an item in progress and the archive month for finished items, as in `State: done (2026-12)`.
 This line appears only in text output. `taskdock path ID` prints the path to the raw file.
 
+In `taskdock show ID --json`, `prompt` holds just the unquoted prompt, or `null` if the
+item has no prompt marker. You can edit that text and pass it to `taskdock edit ID
+--prompt-file F` without copying the history. The `answers` and `status-notes` arrays
+each list dated blocks in file order, with `at` (`YYYY-MM-DD HH:MM`) and multiline
+`text`. Both arrays are present even when empty.
+
 ### Ids
 
 An id is the workspace prefix and a number: `T26`, `OPS7`. The prefix is set by
@@ -1115,7 +1121,7 @@ taskdock move ID --to WORKSPACE
 
 #### `show`
 
-Print the item's state and text. Use taskdock path ID for the raw file path.
+Print the item's state and text. --json separates prompt, answers and status-notes. Use taskdock path ID for the raw file path.
 
 ```text
 taskdock show ID

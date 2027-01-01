@@ -321,7 +321,7 @@
       :run move/move :id-arg true :spec {:to (s "target workspace")}}
    ;; items: content
      {:cmd ["show"] :max-args 1 :group "Items: content" :usage "show ID"
-      :desc "print the item's state and text. Use taskdock path ID for the raw file path" :run cmd/show :id-arg true :spec {}}
+      :desc "print the item's state and text. --json separates prompt, answers and status-notes. Use taskdock path ID for the raw file path" :run cmd/show :id-arg true :spec {}}
      {:cmd ["path"] :max-args 1 :group "Items: content" :usage "path ID"
       :desc "print the path to the raw item file" :run cmd/path :id-arg true :spec {}}
      {:cmd ["edit"] :max-args 1 :group "Items: content" :usage "edit ID [--title T] [--prompt-file F] [--needs T]... [--done T]..."
