@@ -951,13 +951,17 @@
       {:text (released-text (:path it') released)
        :data {:id id :path (:path it') :state (report/state-name to) :released released}})))
 
-(defn done-update
-  "Pure doc transform for `done`: write `Result: YYYY-MM-DD: result` and remove `Phase`."
+(defn- result-update
   [result]
   (fn [doc]
     (-> doc
         (item/set-field "Result" (str (u/date-str) ": " result))
         (item/remove-field "Phase"))))
+
+(defn done-update
+  "Record the dated result and clear Phase and Blocked by on completion."
+  [result]
+  (comp #(item/remove-field % "Blocked by") (result-update result)))
 
 (defn done
   "Move an item to done/ with `Result: date: text`. A batch can check the verified
@@ -973,7 +977,7 @@
   [ctx]
   (let [text (one-line-source! ctx :result)]
     (finish! ctx {:from #{:open :in-progress :blocked} :to :dropped :verb "drop" :text text
-                  :update done-update})))
+                  :update result-update})))
 
 (defn block-update
   "Pure doc transform for `block`: write `Blocked by: YYYY-MM-DD: reason` and remove `Phase`,

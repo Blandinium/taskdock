@@ -603,6 +603,9 @@ The folder an item is in is its state: `open/`, `in-progress/`, `blocked/`, `don
 `dropped/YYYY-MM/`. Each change of state is one atomic rename, so when two sessions claim one
 item, exactly one wins; the other gets exit 3.
 
+`taskdock done ID --result TEXT` records the result and removes the `Blocked by` field.
+You can close a blocked item directly without running `unblock` first.
+
 `taskdock show ID` prints the state above the item text. It includes the phase and holder
 for an item in progress and the archive month for finished items, as in `State: done (2026-12)`.
 This line appears only in text output. `taskdock path ID` prints the path to the raw file.

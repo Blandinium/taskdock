@@ -399,6 +399,37 @@
         (is (= 3 (:exit (edit "--title" "Changed" "--prompt-file" prompt-file))))
         (is (str/starts-with? (:out (run-cli "show" "--root" root id)) (str "State: blocked\n\n### " id " - New title")))))))
 
+(deftest done-clears-blockers
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)]
+      (doseq [[reason mr] [["Open the MR manually" "widget!42"]
+                           ["Waiting for a review" nil]
+                           [nil nil]]]
+        (let [id (add! root "Completion" "--field" "Area=tools")
+              run (fn [verb & args] (apply run-cli verb "--root" root id args))]
+          (is (zero? (:exit (run "answer" "--by" "alice" "--text" "Keep  this note about Blocked by."))))
+          (when reason
+            (is (zero? (:exit (run "block" "--reason" reason))))
+            (is (str/includes? (:out (run "show")) reason)))
+          (when mr
+            (cmd/add-related! (config/load-workspace root) id [mr] {:produced [mr]}))
+          (let [before (item/parse (slurp (:out (run "path"))))
+                closed (run "done" "--result" "Finished")
+                stored (slurp (:out closed))
+                doc (item/parse stored)
+                shown (:out (run "show"))
+                result (str (u/date-str) ": Finished")]
+            (is (zero? (:exit closed)))
+            (is (= result (item/field doc "Result")))
+            (is (nil? (item/field doc "Blocked by")))
+            (when mr
+              (is (= mr (item/field doc "Related")))
+              (is (= [mr] (item/produced-mrs doc))))
+            (is (= (item/render (item/remove-field before "Blocked by"))
+                   (item/render (item/remove-field doc "Result"))))
+            (is (str/starts-with? shown "State: done ("))
+            (is (str/ends-with? shown (str "\n\n" (str/trimr stored))))))))))
+
 (deftest result-and-reason-files
   (tu/with-isolated-config
     (let [root (tu/make-ws)
