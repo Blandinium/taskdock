@@ -164,8 +164,9 @@
                          {:keys [source after] :as vars} (:variables json)
                          second-page? (if gitlab? (= "2" (get params "page")) (= "next" after))
                          selected (if gitlab? (get params "state") (first (:states vars)))
+                         requested (if gitlab? (get params "source_branch") source)
                          rows (cond
-                                (not= branch (if gitlab? (get params "source_branch") source)) []
+                                (and requested (not= branch requested)) []
                                 (or (nil? selected) (= "all" selected)) rows
                                 :else (filterv #(= selected (:state %)) rows))
                          more? (and (not second-page?) (> (count rows) 1))
@@ -206,11 +207,49 @@
                               (and (= :post method) (= "/api/graphql" uri)
                                    (= ["owner" "repo"] ((juxt :owner :repo) params)))))
                           @calls))
+              (is (= {:exit 0 :out (str (ref 1) "  opened  main  Docs update") :err ""}
+                     (cli "--state" "opened")))
+              (let [n (count @calls)
+                    {:keys [exit out err]} (cli "--json")]
+                (is (= 0 exit))
+                (is (= [(first expected)] (json/parse-string out true)))
+                (is (str/includes? err "owner/repo: listing truncated"))
+                (is (= (inc n) (count @calls))))
               (let [n (count @calls)]
                 (is (= 1 (:exit (cli "--source" branch "--state" "open"))))
                 (is (= 1 (:exit (cli "--source" branch "-q"))))
-                (is (= 1 (:exit (cli))))
+                (is (= 1 (:exit (run-cli "--root" root "mr" "find" "--state" "opened"))))
                 (is (= n (count @calls)))))))))))
+
+(deftest find-stops-on-refused-token
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [401 {:message "invalid_token"}])]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
+                                                  :token-env "PATH"
+                                                  :project-aliases {"a" "team/a" "b" "team/b" "c" "team/c"}}}})
+            {:keys [exit out err]} (run-cli "--root" root "mr" "find" "--search" "widget")]
+        (is (= 1 exit))
+        (is (= "" out))
+        (is (= (str (.getHost (java.net.URI. (:url srv))) ": HTTP 401 (check token variable PATH)") err))
+        (is (= 1 (count @(:requests srv))))))))
+
+(deftest find-keeps-results-before-refused-token
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri]}]
+             (if (str/includes? uri "docs")
+               [200 [{:iid 7 :state "opened" :title "Update docs" :target_branch "main"}]]
+               [401 {:message "fake-token"}]))]
+      (let [file (str (fs/path (tu/temp-dir) "token"))
+            _ (spit file "fake-token\n")
+            root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv) :token-file file}}})
+            {:keys [exit out err]} (run-cli "--root" root "mr" "find" "--json"
+                                            "--repo" "team/docs,team/tools,team/widget")]
+        (is (= 1 exit))
+        (is (= ["team/docs!7"] (mapv :ref (json/parse-string out true))))
+        (is (= (str (.getHost (java.net.URI. (:url srv))) ": HTTP 401 (check token file " file ")") err))
+        (is (= 2 (count @(:requests srv))))))))
 
 (deftest find-across-gitlab-projects
   (tu/with-isolated-config
@@ -231,6 +270,8 @@
                                                   :project-aliases {"docs" "team/docs" "empty" "team/empty"}}}})
             cli #(apply run-cli "--root" root "mr" "find" %&)
             row "team/docs!7  opened  main  Update docs"]
+        (is (= {:exit 0 :out "no merge requests in empty (state: all)" :err ""}
+               (cli "--repo" "empty")))
         (is (= {:exit 0 :out (str "searched: team/docs, team/empty\n" row) :err ""}
                (cli "--source" "fix")))
         (is (= row (:out (cli "--repo" "docs" "--search" "retry + delay" "--source" "fix" "--state" "opened"))))

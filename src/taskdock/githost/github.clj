@@ -149,10 +149,10 @@
                (pr-row path pr)))))))
 
 (defn- by-branch
-  "Read PRs by head branch, including PRs from forks with that branch name."
+  "Read one page of PRs, or all matches for an exact head branch including forks."
   [c repo source state]
   (let [[owner project] (str/split repo #"/")
-        query "query($owner:String!,$repo:String!,$source:String!,$states:[PullRequestState!],$after:String) {
+        query "query($owner:String!,$repo:String!,$source:String,$states:[PullRequestState!],$after:String) {
                  repository(owner:$owner,name:$repo) {
                    nameWithOwner
                    pullRequests(first:100,after:$after,headRefName:$source,states:$states) {
@@ -165,9 +165,13 @@
         page (fn [cursor]
                (:repository (graphql! c query {:owner owner :repo project :source source
                                                :states states :after cursor})))
-        first-page (or (page nil) (u/fail! u/exit-error (str "repository not found: " repo)))]
-    (mapv #(pr-row (:nameWithOwner first-page) %)
-          (collect-pages (:pullRequests first-page) #(:pullRequests (page %))))))
+        first-page (or (page nil) (u/fail! u/exit-error (str "repository not found: " repo)))
+        prs (:pullRequests first-page)
+        nodes (if source (collect-pages prs #(:pullRequests (page %))) (:nodes prs))
+        rows (mapv #(pr-row (:nameWithOwner first-page) %) nodes)]
+    (if (and (nil? source) (get-in prs [:pageInfo :hasNextPage]))
+      (with-meta rows {:truncated? true})
+      rows)))
 
 (defn- find-mrs
   "Use the repository's branch index unless text search is needed."

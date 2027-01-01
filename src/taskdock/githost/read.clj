@@ -91,12 +91,41 @@
          (map #(if gitlab? (get aliases % %) (str/lower-case %)))
          distinct sort vec)))
 
+(defn- refused-token
+  "Name the host and credential source without echoing command arguments or server text."
+  [{:keys [base-url token-file token-env token-cmd]}]
+  (str (.getHost (java.net.URI. (or base-url "https://api.github.com")))
+       ": HTTP 401 (check "
+       (cond token-file (str "token file " (display token-file))
+             token-env (str "token variable " (display token-env))
+             (seq token-cmd) ":token-cmd"
+             :else "the token")
+       ")"))
+
+(defn- find-in-repos
+  "All repositories in this workspace share one host and token. Start each lookup
+  only after the previous one so a 401 stops requests immediately."
+  [cfg lookup repos]
+  (reduce (fn [acc repo]
+            (try
+              (let [rows (lookup repo)]
+                (when (:truncated? (meta rows))
+                  (u/warn! (str (display repo) ": listing truncated after " (count rows) " merge requests")))
+                (update acc :rows into rows))
+              (catch Exception e
+                (if (= 401 (http/status-of e))
+                  (do (u/warn! (refused-token cfg))
+                      (reduced (assoc acc :failed? true :refused? true)))
+                  (do (u/warn! (str (display repo) ": " (display (ex-message e))))
+                      (assoc acc :failed? true))))))
+          {:rows []} repos))
+
 (defn find-mrs
-  "Search by exact branch and/or text. Keep matches even when another repo fails."
+  "List explicit repositories or search by branch and/or text. Keep partial matches."
   [{:keys [opts] :as ctx}]
   (let [{:keys [source search repo state] :or {state "all"}} opts]
-    (when (or (not (or source search)) (and source (str/blank? source)) (and search (str/blank? search)))
-      (u/fail! u/exit-error "give --source BRANCH or --search TEXT or both"))
+    (when (or (not (or source search repo)) (and source (str/blank? source)) (and search (str/blank? search)))
+      (u/fail! u/exit-error "give --source BRANCH, --search TEXT or --repo R"))
     (when (and repo (empty? (u/split-lists repo)))
       (u/fail! u/exit-error "give a repository with --repo"))
     (when-not (#{"opened" "merged" "closed" "all"} state)
@@ -106,20 +135,16 @@
     (let [adapter (adapter! ctx)
           {:keys [git-host tickets]} (:config (cmd/ws! ctx))
           repos (search-repos git-host tickets nil repo)
-          results (http/pmap-pool #((:mr-find adapter) % source (keyword state) search) repos)
-          failed? (some http/failed? results)
-          rows (into [] cat (remove http/failed? results))
+          {:keys [rows failed? refused?]} (find-in-repos git-host #((:mr-find adapter) % source (keyword state) search) repos)
           scope (str/join ", " repos)
-          heading (when (or (nil? repo) (> (count repos) 1)) (str "searched: " scope))]
-      (doseq [[r result] (map vector repos results) :when (http/failed? result)]
-        (u/warn! (str (display r) ": " (display (:error result)))))
+          heading (when (and (not refused?) (or (nil? repo) (> (count repos) 1))) (str "searched: " scope))]
       (when (and heading (:json opts)) (u/warn! heading))
       {:data rows
        :exit (when failed? u/exit-error)
        :text (cond
                (seq rows) (str (when heading (str heading "\n")) (:text (mr-table rows)))
                failed? heading
-               :else (str "no merge requests for "
+               :else (str "no merge requests" (when (or source search) " for ")
                           (str/join " and " (keep identity [(when source (str "source " (display source)))
                                                             (when search (str "text " (display search)))]))
                           " in " (display (if heading scope (first (u/split-lists repo))))

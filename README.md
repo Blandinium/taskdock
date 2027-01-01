@@ -1298,7 +1298,7 @@ taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
 
 #### `mr find`
 
-Find merge requests by text, exact source branch or both. Exit 1 if any repository fails.
+Find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails.
 
 ```text
 taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
@@ -2885,10 +2885,13 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   for that exact branch name, including requests from forks. Use `--search TEXT` alone
   or with `--source` to search titles and descriptions. GitHub limits text searches
   to 1,000 matches per repository. Repeat `--repo` or give a comma list. Without it,
-  the command lists and searches the GitLab `:project-aliases` projects or the GitHub
+  a branch or text search checks the GitLab `:project-aliases` projects or the GitHub
   `:tickets :repo`. With `--json`, the repository list goes to stderr. If a repository
   fails, the command reports the error on stderr, keeps other results and exits 1.
-  It searches all states by default. If none match, it exits 0 and prints
+  HTTP 401 stops further requests to that host and reports the token source once.
+  Use `taskdock mr find --repo R --state opened` to list open requests. Without a
+  branch or text filter, each named repository contributes up to 100 requests, with
+  a warning on stderr if more remain. The default state is all. If none match, it exits 0 and prints
   `no merge requests for source BRANCH in R (state: all)` or `[]` with `--json`.
 - `taskdock ticket mrs REF` checks merge request titles, descriptions and source branches
   for ticket refs such as `PROJ-123`, `#123` or `owner/repo#123`, even when no item

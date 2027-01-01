@@ -486,18 +486,19 @@
                     {:scope "all" :state "all" :source_branch source :target_branch target}))))
 
 (defn- list-mrs
-  "Read all merge request pages for a GitLab project, with optional filters."
-  [c cfg repo params]
+  "Read merge requests for a GitLab project, preserving pagination metadata."
+  [c cfg repo params & [opts]]
   (let [project (or (project-path cfg repo)
                     (u/fail! u/exit-error "give --repo as a GitLab project path or configured alias"))
-        path (str "/projects/" (http/enc project) "/merge_requests")]
-    (mapv (fn [mr]
-            (assoc (select-keys (->mr mr c) [:state :title])
-                   :ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
-                   :target (:target_branch mr)
-                   :source (:source_branch mr)
-                   :description (:description mr)))
-          (tg/paged c path (assoc params :scope "all")))))
+        path (str "/projects/" (http/enc project) "/merge_requests")
+        mrs (tg/paged c path (assoc params :scope "all") opts)]
+    (with-meta (mapv (fn [mr]
+                       (assoc (select-keys (->mr mr c) [:state :title])
+                              :ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
+                              :target (:target_branch mr)
+                              :source (:source_branch mr)
+                              :description (:description mr)))
+                     mrs) (meta mrs))))
 
 (defn- find-mrs
   "Filter a project's merge requests by branch and/or title and description."
@@ -508,8 +509,9 @@
                repo)
         params (cond-> {:state (name state)}
                  source (assoc :source_branch source)
-                 search (assoc :search search))]
-    (mapv #(dissoc % :source :description) (list-mrs c cfg repo params))))
+                 search (assoc :search search))
+        mrs (list-mrs c cfg repo params (when-not (or source search) {:max-pages 1}))]
+    (with-meta (mapv #(dissoc % :source :description) mrs) (meta mrs))))
 
 (defn- title-body
   "Encode GitLab draft state only when the title or draft state changes."

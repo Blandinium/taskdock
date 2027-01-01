@@ -373,7 +373,7 @@
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
      {:cmd ["mr" "find"] :group "Merge requests"
       :usage "mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]"
-      :desc "find merge requests by text, exact source branch or both. Exit 1 if any repository fails"
+      :desc "find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails"
       :run mr-read/find-mrs
       :spec {:repo (many "paths or aliases, comma list; repeatable (default: GitLab alias projects or GitHub ticket repository)")
              :search (s "text in the title or description")
