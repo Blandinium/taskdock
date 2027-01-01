@@ -496,12 +496,13 @@
       :desc "preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again"
       :run batch/resume-draft :spec {} :read-only-fs true}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
-      :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
+      :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
       :spec {:agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent)")
              :reasoning (:reasoning batch-spec)
              :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
              :retry-item (many "item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable")
+             :accept-commit (many "accept a reviewed commit after a worker reports BLOCKED. Use ID=full-SHA, comma list, repeatable. Reuse the saved grants without rerunning the worker")
              :skip-item (many "item ids or ranges to drop from this run without changing workspace state; comma list; repeatable")}}
      {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"
       :desc "request a pause before the next item" :run batch/stop :spec {}}

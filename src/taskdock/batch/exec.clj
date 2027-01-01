@@ -174,8 +174,12 @@
                 (str/join ", " (map pr-str (bgit/own-paths {:repo work-dir :workspace workspace}))) ". "
                 "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
                 "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
-                "Use [tests=not-run] instead if you skipped the tests. "))
-         "If any test failed reply BLOCKED tests failed. "
+                "Use [tests=not-run] instead if you skipped the tests. "
+                "If tests fail, reply READY <full HEAD SHA> [tests=baseline-failures] <comma-separated test identifiers> "
+                "only if you ran the same tests on the unchanged base commit " cursor-head
+                " and every failure occurred there in the same way. List all failing tests by name, without spaces or prose. "
+                "[tests=passed] is wrong in this case. For any new, different or unconfirmed failure reply BLOCKED tests failed. "))
+         (when (= :no-repo mode) "If any test failed reply BLOCKED tests failed. ")
          "If blocked reply BLOCKED <reason>. Put the reason first, before any explanation. "
          "Choose one exact reason from this list (" (str/join ", " blockers) "). Never include credentials.\n"
          (when (and cursor-head (not= cursor-head current-head))
@@ -410,13 +414,37 @@
         (bgit/warn-paths! "not in the worker's commits" missing)
         (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
 
+(defn- verify-commits! [target base-sha before sha found]
+  (let [own-branch? (= :own-branch (:mode target))]
+    (try
+      (policy/check! (= sha (bgit/head target)) "reported SHA differs from HEAD")
+      (when own-branch?
+        (policy/check! (bgit/descends? (:repo target) base-sha sha) "HEAD does not descend from base"))
+      (policy/check! (bgit/descends? (:repo target) before sha) "worker rewrote earlier commits")
+      (when own-branch?
+        (policy/check! (not= sha base-sha) "no new commits over base")
+        (when (not= before base-sha)
+          (bgit/check-no-own-paths-committed! target base-sha sha)))
+      (bgit/check-no-own-paths-committed! target before sha)
+      (check-recovered! (:repo target) before sha found)
+      ;; Preserve identities so a report can deduplicate overlapping branches offline.
+      ;; A missing statistic must never cause a verified worker to be rerun.
+      (when base-sha
+        (if (= base-sha sha)
+          []
+          (try
+            (str/split-lines (bgit/git (:repo target) "rev-list" (str base-sha ".." sha)))
+            (catch Exception _ nil))))
+      (catch Exception e
+        (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
+                      "Inspect the branch, commits and working tree")))))
+
 (defn- worker-result
   "Parse READY/BLOCKED and [tests=...] markers and verify Git state
   (HEAD, ancestry, own-paths, and recovered paths) for repository items."
   [{:keys [answer attempt]} target base-sha before found]
   (let [mode (:mode target)
         no-repo? (= :no-repo mode)
-        own-branch? (= :own-branch mode)
         [_ sha summary] (if no-repo?
                           (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
                             [answer nil (str/trim s)])
@@ -427,7 +455,7 @@
                         (re-find #"^BLOCKED ." (or answer ""))
                         (or (second (re-find blocker-pattern answer)) "other blocker"))]
       (stop-worker! (str "BLOCKED: " reason) (transcript-hint attempt)))
-    (when (= :malformed tests)
+    (when (or (= :malformed tests) (and no-repo? (= :baseline-failures tests)))
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (if no-repo?
       {:sha nil
@@ -437,33 +465,13 @@
                             :passed "; worker: tests passed"
                             :not-run "; worker: tests not run"
                             nil))}
-      (let [commit-shas
-            (try
-              (policy/check! (= sha (bgit/head target)) "reported SHA differs from HEAD")
-              (when own-branch?
-                (policy/check! (bgit/descends? (:repo target) base-sha sha) "HEAD does not descend from base"))
-              (policy/check! (bgit/descends? (:repo target) before sha) "worker rewrote earlier commits")
-              (when own-branch?
-                (policy/check! (not= sha base-sha) "no new commits over base")
-                (bgit/check-no-own-paths-committed! target base-sha sha))
-              (bgit/check-no-own-paths-committed! target before sha)
-              (check-recovered! (:repo target) before sha found)
-              ;; Preserve identities so a report can deduplicate overlapping branches offline.
-              ;; A missing statistic must never cause a verified worker to be rerun.
-              (when base-sha
-                (if (= base-sha sha)
-                  []
-                  (try
-                    (str/split-lines (bgit/git (:repo target) "rev-list" (str base-sha ".." sha)))
-                    (catch Exception _ nil))))
-              (catch Exception e
-                (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
-                              "Inspect the branch, commits and working tree")))]
+      (let [commit-shas (verify-commits! target base-sha before sha found)]
         ;; Keep free-form prose out of history.
         (cond-> {:sha sha
                  :summary summary
                  :verification (str "clean HEAD"
                                     (case tests
+                                      :baseline-failures "; worker: baseline failures"
                                       :passed "; worker: tests passed"
                                       :not-run "; worker: tests not run"
                                       nil))}
@@ -509,9 +517,8 @@
 
 ;; ------------------------------------------------------------- unified worker execution
 
-(defn- run-worker-attempt!
-  "Shared worker launch, checkpointing, and post-worker verification pipeline used by all
-  three execution modes (:no-repo, :own-branch, :shared-branch)."
+(defn- launch-and-verify!
+  "Launch the worker and verify its reply against the checkout and item."
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
            update-before-launch]}]
@@ -537,6 +544,7 @@
                                 (update-in [:items id :execution :first-writes-log-offset]
                                            #(if (some? %) % log-offset))
                                 (update-in [:items id :execution] dissoc :verify-failed)
+                                (assoc-in [:items id :execution :worker-digest] (policy/work-digest it))
                                 (assoc-in [:items id :execution :before-sha] before)
                                 (assoc-in [:items id :execution :ready] nil))]
                      (if update-before-launch (update-before-launch r') r'))))
@@ -562,6 +570,33 @@
         reply (invoke-worker! run-atom save-lock worker-ctx p)
         result (worker-result reply target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
+    (assoc result :work-digest verified-digest)))
+
+(defn- accept-commit!
+  "Recheck the reviewed commit under the item's locks. Preserve the worker's test outcome."
+  [facts it {:keys [target base-sha before retry-ctx]}]
+  (let [sha (:accept-sha retry-ctx)
+        digest (policy/work-digest it)
+        execution (:execution facts)]
+    (policy/check! (= sha before) "reviewed SHA differs from branch tip")
+    (policy/check! (not= sha base-sha) "no new commits over base")
+    ;; Older checkpoints predate the worker snapshot. Acceptance there covers
+    ;; the current item and the exact commit the user supplied.
+    (when-let [original (:worker-digest execution)]
+      (policy/check! (= original digest) "item changed since worker launch"))
+    {:sha sha :work-digest digest :accepted? true
+     :commit-shas (verify-commits! target base-sha (or (:before-sha execution) base-sha) sha [])
+     :summary "Accepted existing commit after worker blocker"
+     :verification "accepted existing commit"}))
+
+(defn- run-worker-attempt!
+  "Checkpoint verified work from a new worker or an explicitly accepted branch tip."
+  [{:keys [ws] :as ctx} run-atom save-lock id it {:keys [retry-ctx prompt-cursor-head] :as setup}]
+  (let [accept? (:accept-sha retry-ctx)
+        result (if accept?
+                 (accept-commit! (get-in @run-atom [:items id]) it setup)
+                 (launch-and-verify! ctx run-atom save-lock id it setup))
+        updated-item (get-in @run-atom [:items id])]
     (when (= :shared-branch (:mode updated-item))
       (when (:shared-mr updated-item)
         (policy/check! (not= prompt-cursor-head (:sha result)) "no new commits for shared MR item"))
@@ -570,11 +605,11 @@
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
                          (-> r
-                             (bstore/update-item-attempt id (select-keys result [:sha :verification]))
+                             (bstore/update-item-attempt id (cond-> (select-keys result [:sha :verification])
+                                                              accept? (assoc :kind :accept)))
                              (assoc-in [:items id :execution :stage] :verified)
                              (update-in [:items id :execution] dissoc :verify-failed :first-writes-log-offset)
-                             (assoc-in [:items id :execution :ready]
-                                       (assoc result :work-digest verified-digest)))))))
+                             (assoc-in [:items id :execution :ready] result))))))
 
 (defn- work-no-repo!
   "Prepare a clean scratch directory and run a :no-repo worker attempt."

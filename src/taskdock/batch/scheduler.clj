@@ -877,7 +877,8 @@
                                 (update :retry-item disj item-id))
                         fut (launch-worker! ctx run-atom save-lock completion-q current-watch
                                             it (:owner res) (:claimed res) recover?
-                                            {:side-effect-retry? side-effect-retry?
+                                            {:accept-sha (get-in ro [:accept-commit item-id])
+                                             :side-effect-retry? side-effect-retry?
                                              :audit-entries audit-entries})
                         act' (assoc act item-id {:future fut
                                                  :locks (:locks res)

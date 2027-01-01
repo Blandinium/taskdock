@@ -219,7 +219,7 @@
       (reduce (fn [total [s e]] (+ total (- e s))) 0 merged))))
 
 (defn- classify-attempt
-  "Classify one history entry as :worker, :publication, :completion, :check, :skip,
+  "Classify one history entry as :worker, :accept, :publication, :completion, :check, :skip,
   :pending, or :unknown. Uses explicit :kind when recorded; infers from structured fields
   for older checkpoints."
   [item-facts attempt]
@@ -444,6 +444,7 @@
   (let [stage (:stage execution)]
     (cond
       (:verify-failed execution) :failed
+      (get-in execution [:ready :accepted?]) :failed
       (= :verified stage) (if (#{:failed :malformed} tests) :failed :verified)
       ;; A retry can reset execution while retaining a previous SHA and history.
       (and (#{:pending :acquired} stage) (= :pending (:stage completion))) :pending
@@ -535,6 +536,8 @@
                                                   :worker (item-worker-outcome it worker tests)
                                                   :completion (or (get-in it [:completion :stage]) :unknown))
                                  :tests tests
+                                 :baseline-tests (when (= :baseline-failures tests)
+                                                   (policy/baseline-tests (get-in it [:execution :ready :summary])))
                                  :failure (:failure (peek item-rows))
                                  :publication-error error
                                  :external-grants (vec (sort (policy/external-worker-grants (:grants it))))
@@ -899,6 +902,14 @@
                              :when publication-error]
                          (str item (when (some? retry) (str " retry=" retry)) "  "
                               (pubdiag/describe publication-error)))
+                       (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
+                         (str item "  baseline-failures  " (str/join ", " baseline-tests)))
+                       (for [{:keys [item branch blocked-sha]} item-summaries :when blocked-sha]
+                         (str item "  unverified commit  " branch "  " blocked-sha))
+                       (for [item order
+                             :let [ready (get-in data [:items item :execution :ready])]
+                             :when (:accepted? ready)]
+                         (str item "  accepted commit  " (:sha ready)))
                        (live-lines item-summaries)
                        (for [{:keys [item outcome]} item-summaries :when (= :done outcome)]
                          (str "Worker reply in Result: taskdock show " item))
@@ -931,8 +942,15 @@
         (mapv (fn [{:keys [item mode] :as summary}]
                 (let [dir (when-not (= :no-repo mode) (bgit/item-work-dir (get-in run [:items item])))
                       tree (if (= :no-repo mode) {:state :no-repo} (observe dir))
-                      input (get-in derived [item :input])]
-                  (merge summary {:live-worktree (assoc tree :path dir)}
+                      input (get-in derived [item :input])
+                      facts (get-in run [:items item])
+                      ;; Read the named branch even if a sibling now owns the checkout.
+                      tip (when (policy/blocked-commit? facts)
+                            (try (bgit/local-branch-sha (:repo facts) (:branch facts))
+                                 (catch Exception _ nil)))]
+                  (merge summary (when (and tip (not= tip (get-in facts [:execution :base-sha])))
+                                   {:blocked-sha tip})
+                         {:live-worktree (assoc tree :path dir)}
                          (recovery-fields check? input tree))))
               item-summaries)))))
 

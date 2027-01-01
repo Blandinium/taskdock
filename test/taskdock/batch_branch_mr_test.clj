@@ -1102,6 +1102,70 @@
                 (is (= 2 (get @calls "T2")) "T2 must run its recovery attempt")
                 (is (= "done" (get-in run2 [:items :T2 :completion :stage])))))))))))
 
+(deftest publish-baseline-or-reviewed-commit
+  (when (fs/which "git")
+    (doseq [blocked? [false true]]
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              state (atom {:mrs [] :next-num 55
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  _ (add! root "Reviewed change" "--checkout" "backend")
+                  attempt (atom 0)]
+              (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            worker/run (fn [_ prompt]
+                                         (swap! attempt inc)
+                                         (is (str/includes? prompt "unchanged base commit"))
+                                         (is (str/includes? prompt "[tests=passed] is wrong"))
+                                         (spit (str (fs/path repo "app.txt")) "change")
+                                         (git-in repo "add" "app.txt")
+                                         (git-in repo "commit" "-qm" "Update app")
+                                         (if blocked?
+                                           "BLOCKED tests failed"
+                                           (str "READY " (git-in repo "rev-parse" "HEAD")
+                                                " [tests=baseline-failures] suite/a,suite/b")))]
+                (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                 "--grant" "commit,push,open-mr")
+                      id (:id (latest root))
+                      sha (git-in repo "rev-parse" "HEAD")
+                      summary (first (:item-summaries (report root id)))
+                      text (:out (command root "report" id))]
+                  (if blocked?
+                    (do
+                      (is (= 1 (:exit r)) r)
+                      (is (= "failed" (:tests summary)))
+                      (is (= sha (:blocked-sha summary)))
+                      (is (str/includes? text sha))
+                      (is (empty? (:mrs @state)))
+                      (is (= 1 (:exit (command root "resume" id "--accept-commit"
+                                               (str "T1=" (apply str (repeat 40 "0")))))))
+                      (let [file (str (fs/path root "config.edn"))
+                            cfg (config/read-edn-file file)]
+                        (spit file (pr-str (assoc-in cfg [:gates :grantable] [:commit :push])))
+                        (is (str/includes? (:err (command root "resume" id "--accept-commit" (str "T1=" sha)))
+                                           "not grantable: open-mr"))
+                        (is (empty? (:mrs @state)))
+                        (spit file (pr-str cfg)))
+                      (let [res (command root "resume" id "--accept-commit" (str "T1=" sha))]
+                        (is (zero? (:exit res)) res))
+                      (is (str/includes? (:out (command root "report" id)) (str "accepted commit  " sha)))
+                      (is (= "failed" (-> (report root id) :item-summaries first :tests))))
+                    (do
+                      (is (zero? (:exit r)) r)
+                      (is (= "baseline-failures" (:tests summary)))
+                      (is (= ["suite/a" "suite/b"] (:baseline-tests summary)))
+                      (is (str/includes? text "baseline-failures  suite/a, suite/b"))))
+                  (is (= 1 @attempt))
+                  (is (= 1 (count (:mrs @state))))
+                  (is (= sha (git-in remote "rev-parse" (str "refs/heads/" (:branch summary))))))))))))))
+
 (deftest retry-reopened-own-branch-preserves-publication-history
   (when (fs/which "git")
     (testing "retrying an unblocked :own-branch item preserves :pushed-sha and existing MR, pushes follow-up commit, and verifies existing MR without duplicating it"

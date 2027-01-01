@@ -2233,11 +2233,12 @@ taskdock agent resume draft RUN [-q] [--json]
 Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
-taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
 ```
 
 | Flag | What it does |
 |---|---|
+| `--accept-commit` | accept a reviewed commit after a worker reports BLOCKED. Use ID=full-SHA, comma list, repeatable. Reuse the saved grants without rerunning the worker |
 | `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
@@ -3531,7 +3532,7 @@ taskdock agent report RUN [--full] [--json]
 taskdock agent stop RUN
 taskdock agent reconcile RUN [--json]
 taskdock agent resume draft RUN [-q] [--json]
-taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
 ```
 
 Use the run ID printed at startup. Both `agent runs` and `agent report` are read-only and
@@ -3589,6 +3590,29 @@ can leave a verified item `blocked`.
 The **Items** table gives the overall outcome, elapsed duration, MR, worker-reported
 test status and the latest attempt's failure. A dash under `TESTS` means the worker
 reported no test status. Long MR references and failure messages are shortened to fit.
+
+A repository worker may report `READY <full HEAD SHA> [tests=baseline-failures] suite/a,suite/b`
+only after running the same tests on the unchanged base commit and confirming that every
+failure occurs there in the same way. The runner relies on the worker for this comparison.
+Use comma-separated test identifiers without spaces or commentary. The report lists them
+under `baseline-failures` (`baseline-tests` in JSON). Reporting `[tests=passed]` would be
+incorrect. Any new, different or unconfirmed failure requires `BLOCKED tests failed`.
+
+When a worker reports `BLOCKED`, the report shows the current local branch tip if it differs
+from the base. This **unverified commit** (`blocked-sha` in JSON) is excluded from verified
+commit counts. Review the item, the full diff and the test failures before accepting it.
+Substitute the full SHA from the report in this command.
+
+```sh
+taskdock agent resume RUN --accept-commit T1=FULL_SHA
+```
+
+Resume checks the clean branch and exact SHA under the item's locks. It skips the worker
+for T1 and continues publication and completion using the original grants and current
+workspace gates. A failed test result stays visible. Other items resume as usual.
+Repeat the flag for additional items. If resume requires `--retry-item`, inspect the
+reported effects and include that flag too. You cannot combine acceptance with
+`--skip-item` or `--recover-worktree` for the same item.
 
 The **live worktree** lines show what is on disk now. Items sharing a checkout share
 one line. The path is the private worktree when assigned, otherwise the checkout.

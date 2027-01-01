@@ -20,8 +20,8 @@
 ;; ------------------------------------------------------------- resume opts, audit & safe failure text
 
 (defn parse-resume-opts!
-  "Parse and validate --recover-worktree, --retry-item and --skip-item against the run's :order."
-  [ws {:keys [id order]} opts]
+  "Validate recovery flags against the run and pin each accepted branch to a reviewed SHA."
+  [ws {:keys [id order items]} opts]
   (let [order-set (set order)
         parse (fn [k]
                 (let [v (get opts k)]
@@ -31,7 +31,14 @@
         recover (parse :recover-worktree)
         retry (parse :retry-item)
         skip (parse :skip-item)
-        unknown (sort (set/difference (set/union recover retry skip) order-set))]
+        accept (reduce (fn [m entry]
+                         (let [[_ item sha] (re-matches #"([^=]+)=([a-f0-9]{40}|[a-f0-9]{64})" entry)]
+                           (policy/check! sha "--accept-commit requires ID=full-SHA")
+                           (policy/check! (not (contains? m item)) (str "duplicate --accept-commit for " item))
+                           (assoc m item sha)))
+                       {} (u/split-lists (:accept-commit opts)))
+        unknown (sort (set/difference (set/union recover retry skip (set (keys accept))) order-set))]
+    (policy/check! (or (empty? (:accept-commit opts)) (seq accept)) "--accept-commit requires ID=full-SHA")
     (policy/check! (empty? unknown) (str "not in run " id ": " (str/join ", " unknown)))
     (let [skip-retry (sort (set/intersection skip retry))]
       (policy/check! (empty? skip-retry)
@@ -39,7 +46,14 @@
     (let [skip-recover (sort (set/intersection skip recover))]
       (policy/check! (empty? skip-recover)
                      (str "cannot combine --skip-item with --recover-worktree for: " (str/join ", " skip-recover))))
-    {:recover-worktree recover :retry-item retry :skip-item skip}))
+    (doseq [[item sha] accept
+            :let [{:keys [repo branch execution] :as facts} (items item)]]
+      (policy/check! (not (or (skip item) (recover item)))
+                     (str item ": cannot combine --accept-commit with --skip-item or --recover-worktree"))
+      (policy/check! (policy/blocked-commit? facts) (str item ": expected a blocked repository worker"))
+      (policy/check! (not= sha (:base-sha execution)) (str item ": no new commits over base"))
+      (policy/check! (= sha (bgit/local-branch-sha repo branch)) (str item ": reviewed SHA differs from branch tip")))
+    {:recover-worktree recover :retry-item retry :skip-item skip :accept-commit accept}))
 
 (defn probe-audit-state
   "Read structured writes.log audit metadata since the item's earliest recorded writes.log

@@ -122,21 +122,39 @@
         (str/replace trimmed mr-url-placeholder mr-url)
         (str mr-url "\n\n" trimmed)))))
 
+(defn baseline-tests
+  "Return the comma-separated test identifiers from a baseline failure marker."
+  [summary]
+  (when-let [[_ names] (re-matches #"\[tests=baseline-failures\] +(.+)" (or summary ""))]
+    (let [tests (str/split names #", *" -1)]
+      (when (every? #(re-matches #"(?U)(?=.*\w)[\w./:$#?!<>+\[\]()-]+" %) tests)
+        tests))))
+
+(defn blocked-commit?
+  "Whether the last worker reported a blocker and left repository work pending review."
+  [{:keys [execution completion history mode]}]
+  (and (#{:own-branch :shared-branch} mode)
+       (= :pending (:stage completion))
+       (= :worker-started (:stage execution))
+       (:base-sha execution)
+       (str/starts-with? (or (:failure (last (filter #(= :worker (:kind %)) history))) "") "BLOCKED:")))
+
 (defn test-outcome
-  "Parse the optional [tests=passed|failed|not-run] marker from a worker's READY summary.
-  Returns :passed, :not-run, :failed, :malformed, or nil for a legacy summary with no marker."
+  "Parse the optional [tests=passed|failed|not-run|baseline-failures] marker from a worker's READY summary.
+  Returns :baseline-failures, :passed, :not-run, :failed, :malformed, or nil for a legacy summary with no marker."
   [summary]
   ;; Legacy replies without a marker confirm HEAD only. Never infer a pass
   ;; from prose, or treat a failed or malformed marker as a legacy reply.
   ;; Recognize whitespace mistakes before checking the exact spelling. A [tests]
   ;; heading in the prose after a marker is still ordinary text.
-  (let [markers (re-seq #"(?iU)^\s*(?:\[\s*tests\b|tests\s*=)|\[\s*tests\s*(?:[=:]|(?:passed|failed|not-run)\b)"
+  (let [markers (re-seq #"(?iU)^\s*(?:\[\s*tests\b|tests\s*=)|\[\s*tests\s*(?:[=:]|(?:passed|failed|not-run|baseline-failures)\b)"
                         (or summary ""))]
     (cond
       (str/blank? summary) :malformed
       (empty? markers) nil
       (re-find #"(?iU)\[\s*tests\s*=\s*failed\s*\]" summary) :failed
       (next markers) :malformed
+      (baseline-tests summary) :baseline-failures
       :else (if-let [[_ outcome] (re-matches #"\[tests=(passed|not-run)\] +\S.*" summary)]
               (keyword outcome)
               :malformed))))
