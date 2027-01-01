@@ -567,7 +567,9 @@
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
         p (if phase
-            (str (review/prompt updated updated-item worker-ctx phase before) (item/render (:doc it)))
+            (str (review/prompt updated updated-item worker-ctx phase before
+                                (workspace-instructions (:workspace updated) (:agent worker-ctx)))
+                 (item/render (:doc it)))
             (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
         reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)

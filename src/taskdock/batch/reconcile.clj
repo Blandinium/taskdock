@@ -170,15 +170,19 @@
 
 ;; ------------------------------------------------------------- skip & external finish
 
+(defn- closed-head! [facts cursor target]
+  (let [sha (bgit/head target)]
+    (policy/check! (bgit/descends? (:repo facts) (:head cursor) sha) "local HEAD changed since checkpoint")
+    (bgit/check-shared-amends! facts (:head cursor) sha)
+    sha))
+
 (defn- check-closed-shared-branch!
   "Verify HEAD ancestry and remote consistency on a shared branch whose item was closed
   outside this run. Returns [sha remote-sha]."
   [{:keys [repo branch] :as item-facts} workspace cursor id live-item]
   (let [target {:repo repo :branch branch :workspace workspace :push? (:push? cursor)}
-        sha (bgit/head target)
+        sha (closed-head! item-facts cursor target)
         current (bgit/remote target)]
-    (policy/check! (bgit/descends? repo (:head cursor) sha) "local HEAD changed since checkpoint")
-    (bgit/check-shared-amends! item-facts (:head cursor) sha)
     (when (:push? cursor)
       (policy/check! (or (= sha current) (and (= sha (:head cursor)) (= (:upstream cursor) current)))
                      (str id " is " (name (:state live-item))
@@ -256,9 +260,24 @@
                           (str id " is already " (name (:state live-item)) ", skipped")
                           false sha current)))
 
+(defn- archived-cursor [{:keys [items shared-branches workspace]} {:keys [repo branch id mode] :as facts} closed]
+  (let [cursor (get shared-branches repo)]
+    ;; Only an interrupted head can leave commits for an unfinished successor.
+    ;; Already blocked items advanced their cursor during normal completion.
+    (when (and (= :shared-branch mode) cursor (policy/has-prior-attempt? facts)
+               (= id (policy/shared-branch-head-id items cursor))
+               (some #(and (not (contains? closed %))
+                           (not (policy/shared-branch-finished-stages (get-in items [% :completion :stage]))))
+                     (:order cursor)))
+      (let [sha (bgit/with-local-reads #(closed-head! facts cursor {:repo repo :branch branch :workspace workspace}))]
+        ;; Reconcile is offline. Resume must find any new commits already on
+        ;; the remote before it can launch a successor with push permission.
+        (cond-> (assoc cursor :head sha)
+          (and (:push? cursor) (not= sha (:head cursor))) (assoc :upstream sha))))))
+
 (defn- finish-archived!
   "Clean up before saving so an interruption leaves the item eligible for another pass."
-  [ctx run-atom save-lock id live-item cleanup-worktree?]
+  [ctx run-atom save-lock id live-item cleanup-worktree? cursor]
   (let [run @run-atom
         item-facts (get-in run [:items id])
         {:keys [execution]} item-facts
@@ -269,17 +288,19 @@
     (when cleanup-worktree? (bgit/cleanup-worktree! run item-facts))
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
-                         (-> r
-                             (bstore/update-item-attempt id {:outcome :interrupted})
-                             (assoc-in [:items id :completion] {:stage stage :target-state (when (= :done stage) :done)}))))))
+                         (cond-> (-> r
+                                     (bstore/update-item-attempt id {:outcome :interrupted})
+                                     (assoc-in [:items id :completion] {:stage stage :target-state (when (= :done stage) :done)}))
+                           cursor (assoc-in [:shared-branches (:repo item-facts)] cursor))))))
 
 (defn execute-reconcile-blocked-finished!
   "An item previously moved to :blocked by the runner is now live :done or :dropped."
   [ctx run-atom save-lock id live-item]
-  (finish-archived! ctx run-atom save-lock id live-item true))
+  (finish-archived! ctx run-atom save-lock id live-item true nil))
 
 (defn reconcile!
-  "Accept external closures under the runner lock. Leave Git and publication facts alone."
+  "Accept external closures under the runner lock. Advance shared cursors offline
+  without modifying Git or recording publication."
   [{:keys [ws] :as ctx}]
   (let [id (:id (bstore/load-run ctx))]
     (with-open [_ (bstore/acquire-run-lock! id)]
@@ -287,7 +308,8 @@
       (let [run (bstore/load-run ctx)
             run-atom (atom run)
             save-lock (Object.)
-            ids (bstore/reconciliation-items run (bstore/closed-items ws))]
+            closed (bstore/closed-items ws)
+            ids (bstore/reconciliation-items run closed)]
         ;; A worker can outlive a crashed runner. Never release its session or scratch.
         (doseq [item-id ids
                 :let [execution (get-in run [:items item-id :execution])]]
@@ -298,7 +320,8 @@
             (fn []
               (let [live (files/find-item ws item-id)]
                 (when (files/archived (:state live))
-                  (finish-archived! ctx run-atom save-lock item-id live false))))))
+                  (finish-archived! ctx run-atom save-lock item-id live false
+                                    (archived-cursor @run-atom (get-in @run-atom [:items item-id]) closed)))))))
         (bstore/remove-empty-run-scratch-dir! id)
         ;; The last item save and the terminal run save can be separated by a crash.
         (when (and (not= :done (:status run)) (bstore/all-finished? @run-atom))

@@ -3707,8 +3707,9 @@ has merge conflicts. Neither form creates a commit, pushes or opens a new MR.
 With `--existing-mr` alone, the runner checks for conflicts with
 `git merge-tree --write-tree`. With both `commit,push`, a worker can resolve conflicts
 by merging the pinned target into the source. The runner verifies both parents and
-pushes only the merge commit to the source, without force. Without both grants a conflict
-stops that item. A clean merge check goes straight to review without a commit or push.
+pushes only a fast-forward to the source. Git checks the pinned source SHA at push time
+so a deletion or rewind stops the push. Without both grants a conflict stops that item.
+A clean merge check goes straight to review without a commit or push.
 The target branch stays untouched.
 
 A fresh worker reviews the diff only after Git and the open MR agree on the source head.
@@ -3832,7 +3833,11 @@ You can repeat the command after an interruption or after closing more items.
 
 Reconciliation leaves unresolved items, Git worktrees and publication history intact.
 It never starts workers, pushes commits, opens MRs or posts ticket notes. A manual link
-does not count as a runner-verified MR. Use `agent resume` to continue unfinished work.
+does not count as a runner-verified MR. If an interrupted worker left commits on a
+shared branch with more work queued, reconciliation checks the local history and
+records the new head offline. For runs with push permission, review and push those
+commits yourself before resuming. `agent resume` checks the remote before starting
+the next worker on that branch.
 
 `agent runs` lists activity below each running batch in item order, including all
 parallel workers. `lock-wait` measures time waiting for external locks while a slot is

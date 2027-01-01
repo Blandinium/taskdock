@@ -1187,6 +1187,36 @@
             (is (str/starts-with? (first @prompts) "Handle only T2"))
             (is (not (str/includes? (first @prompts) "left commits after")))))))))
 
+(deftest reconcile-interrupted-shared-branch
+  (when (fs/which "git")
+    (doseq [push? [false true]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              calls (atom [])]
+          (when push? (bare-origin!))
+          (with-redefs [worker/run (fn [_ _]
+                                     (git "commit" "--allow-empty" "-qm" "partial")
+                                     "BLOCKED needs a decision")]
+            (is (= 1 (:exit (start root "codex" "--grant" (if push? "commit,push" "commit"))))))
+          (let [run (latest root)
+                id (:id run)]
+            (is (zero? (:exit (run-cli "done" "--root" root "--by" (item-by run "T1")
+                                       "T1" "--result" "closed by hand"))))
+            (is (zero? (:exit (command root "reconcile" id "-q"))))
+            (with-redefs [worker/run (fn [{:keys [item]} _]
+                                       (swap! calls conj item)
+                                       (git "commit" "--allow-empty" "-qm" "second")
+                                       (ready))]
+              (when push?
+                (is (not (zero? (:exit (command root "resume" id)))))
+                (is (empty? @calls))
+                (is (empty? (git "ls-remote" "origin" "refs/heads/feature")))
+                (git "push" "-q" "origin" "feature"))
+              (let [r (command root "resume" id)]
+                (is (zero? (:exit r)) r))
+              (is (= ["T2"] @calls))
+              (is (= 2 (finished-count (latest root)))))))))))
+
 (deftest finished-by-hand-with-unpushed-commits
   (when (fs/which "git")
     (tu/with-isolated-config

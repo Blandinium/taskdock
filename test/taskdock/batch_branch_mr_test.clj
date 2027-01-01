@@ -2959,6 +2959,28 @@
                     (is (nil? (:reviewed-sha summary)))
                     (is (not= "done" (get-in summary [:outcomes :completion]))))))))))))
 
+(deftest pinned-source-push
+  (when (fs/which "git")
+    (let [remote (tu/temp-dir)
+          repo (init-bare-and-clone! remote (fs/path (tu/temp-dir) "backend"))
+          base (git-in repo "rev-parse" "HEAD")
+          commit! (fn [msg]
+                    (git-in repo "commit" "--allow-empty" "-qm" msg)
+                    (git-in repo "rev-parse" "HEAD"))
+          source (commit! "source")
+          tip (commit! "candidate")
+          ref "refs/heads/feature"]
+      (git-in repo "push" "-q" "origin" (str source ":" ref))
+      ;; The lease alone would allow a rewind. Ancestry must still hold.
+      (is (thrown-with-msg? Exception #"does not descend" (bgit/push-branch! repo base "feature" source)))
+      (is (= source (git-in remote "rev-parse" ref)))
+      (git-in remote "update-ref" ref base)
+      (is (thrown-with-msg? Exception #"git push failed" (bgit/push-branch! repo tip "feature" source)))
+      (is (= base (git-in remote "rev-parse" ref)))
+      (git-in remote "update-ref" "-d" ref)
+      (is (thrown-with-msg? Exception #"git push failed" (bgit/push-branch! repo tip "feature" source)))
+      (is (empty? (git-in repo "ls-remote" "origin" ref))))))
+
 (deftest existing-mr-review
   (when (fs/which "git")
     (doseq [conflict? [false true]]
@@ -2988,13 +3010,20 @@
                   add-review! #(add! root % "--checkout" "backend" "--related" "owner/repo/pull/12" "--resources" "device")
                   _ (add-review! "Review changes")
                   _ (add-review! "Duplicate")
+                  agent (if conflict? "copilot" "codex")
                   draft #(command root "run" "draft" "codex" "--existing-mr" "--items" % "--grant" "none")]
+              (spit (fs/file root "AGENTS.md") "Workspace review instructions")
+              (spit (fs/file root "RULES.md") "Workspace review rules")
               (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
                             bgit/push-branch! (fn [& args]
+                                                (is (= source (nth args 3)))
                                                 (apply push! args)
                                                 (throw (ex-info "lost push response" {})))
                             worker/run
                             (fn [{:keys [repo scratch grants]} prompt]
+                              (when (= agent "copilot")
+                                (is (str/includes? prompt "Workspace review instructions"))
+                                (is (str/includes? prompt "Workspace review rules")))
                               (is (= "" (git-in repo "branch" "--show-current")))
                               (is (not (contains? grants :mr-comment)))
                               (if (str/includes? prompt "Resolve conflicts only")
@@ -3018,7 +3047,7 @@
                   (is (not (zero? (:exit (draft "T1")))))
                   (swap! state dissoc (first (keys bad))))
                 (is (nil? (latest root)))
-                (let [r (command root "run" "codex" "--existing-mr" "--items" "T1"
+                (let [r (command root "run" agent "--existing-mr" "--items" "T1"
                                  "--grant" "commit,push,mr-comment")
                       id (:id (latest root))]
                   (is (not (zero? (:exit r))) r)

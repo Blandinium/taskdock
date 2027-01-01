@@ -15,10 +15,10 @@
 
 (defn prompt
   "Give each worker one role and keep public review text separate from the summary."
-  [{:keys [workspace instructions]} {:keys [id existing-mr publish-review?]} {:keys [by scratch]} phase head]
+  [{:keys [instructions]} {:keys [id existing-mr publish-review?]} {:keys [by scratch]} phase head workspace-instructions]
   (let [{:keys [ref target-sha]} existing-mr]
-    (str "Handle only " id (when ref (str " (" ref ")")) " as " by " in this detached worktree at " head ". Read " workspace
-         " workspace and repository instructions. Use " scratch " for temporary files. "
+    (str "Handle only " id (when ref (str " (" ref ")")) " as " by " in this detached worktree at " head ". "
+         workspace-instructions "Read the repository instructions. Use " scratch " for temporary files. "
          "Do not read .git directly. Use git status and git rev-parse. No questions, branch changes, pushes, remote writes or Taskdock state changes. The runner owns publication. "
          (if (= :resolve phase)
            (str "Resolve conflicts only. Merge " target-sha " into HEAD with git merge --no-ff --no-commit "
@@ -127,7 +127,7 @@
         (check-live! ws facts owner! sha)
         (policy/check! (= merge-sha (git/head target)) "merge HEAD changed")
         (store/swap-save! run-atom save-lock assoc-in [:items id :publication :push-intent] merge-sha)
-        (git/push-branch! repo merge-sha branch))
+        (git/push-branch! repo merge-sha branch sha))
       (check-live! ws facts owner! tip)
       (policy/check! (= tip (git/head target)) "review HEAD changed")
       (when merge-sha

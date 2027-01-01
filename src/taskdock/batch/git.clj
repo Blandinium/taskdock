@@ -271,9 +271,18 @@
       (first (str/split rows #"\s+")))))
 
 (defn push-branch!
-  "Push sha to refs/heads/<branch> via origin's single push URL, without tags or force."
-  [repo sha branch]
-  (str/trim (run-git-push-remote repo "push" "--no-follow-tags" :remote (str sha ":refs/heads/" branch))))
+  "Push a fast-forward via origin's single push URL. For a pinned source, also
+  require the remote ref to still point at the reviewed commit."
+  ([repo sha branch]
+   (str/trim (run-git-push-remote repo "push" "--no-follow-tags" :remote (str sha ":refs/heads/" branch))))
+  ([repo sha branch expected]
+   ;; An explicit lease protects against deletion and rewind, but by itself
+   ;; permits non-fast-forwards. Verify ancestry before using it.
+   (policy/check! (descends? repo expected sha) "push does not descend from pinned source")
+   (let [ref (str "refs/heads/" branch)]
+     (str/trim (run-git-push-remote repo "push" "--no-follow-tags"
+                                    (str "--force-with-lease=" ref ":" expected)
+                                    :remote (str sha ":" ref))))))
 
 ;; ------------------------------------------------------------- shared .git metadata & worktrees
 
