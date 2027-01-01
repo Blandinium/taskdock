@@ -40,7 +40,8 @@
                   :ticket-note {:ref :comment-id :url :journal-ids :note-digest}}
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
-    :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure} ...]
+    :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
+                   :provider-error {:category :http-status :reset-at} (optional on worker failure)} ...]
 
   Gate and side-effect categories for unattended workers:
   - Runner-owned gates (:push, :open-mr, plus :ticket-note when combined with :open-mr):

@@ -1,6 +1,6 @@
 (ns taskdock.worker
   "Noninteractive CLIs for agent run. Each invocation gets a fresh session and returns
-  only the worker's final answer. The batch runner verifies that answer against Git."
+  the worker's final answer or safe failure facts. The batch runner verifies answers against Git."
   (:require [babashka.fs :as fs]
             [babashka.process :as p]
             [cheshire.core :as json]
@@ -9,7 +9,8 @@
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.gates :as gates]
-            [taskdock.util :as u])
+            [taskdock.util :as u]
+            [taskdock.worker.failure :as failure])
   (:import [java.io InputStreamReader]
            [java.nio.charset StandardCharsets]
            [java.util.concurrent TimeUnit]))
@@ -58,27 +59,30 @@
 
 (defn- failure!
   "Fail with a runner-generated message safe to record in checkpoint history."
-  [message]
-  ;; Only runner-generated messages may cross the process boundary into run state.
-  (u/fail! u/exit-error message {::failure message}))
+  ([message] (failure! message nil))
+  ([message facts]
+   (u/fail! u/exit-error message {::failure message
+                                  ::provider-error (or facts {:category :unknown})})))
 
 (def ^:private uuid-pattern #"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
-(defn- codex-session!
-  "Read all of Codex's stdout and save the session ID. The answer comes from the -o file, so
+(defn- codex-events!
+  "Save the session ID and retain only safe failure facts. The answer comes from the -o file, so
   a line that is not JSON must never stop a running worker."
   [proc {:keys [on-session]}]
   (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
-    (reduce (fn [recorded? line]
-              ;; Once the ID is saved, only drain: a full pipe would block Codex.
-              (or recorded?
-                  (let [event (try (json/parse-string line true) (catch Exception _ nil))
-                        id (when (and (map? event) (= "thread.started" (:type event))) (:thread_id event))]
-                    (when (and on-session (string? id)
-                               (re-matches uuid-pattern id))
-                      (on-session id)
-                      true))))
-            false (line-seq reader))))
+    (reduce (fn [state line]
+              (let [event (try (json/parse-string line true) (catch Exception _ nil))
+                    id (:thread_id event)]
+                (case (:type event)
+                  "thread.started"
+                  (if (and on-session (not (:recorded? state)) (string? id) (re-matches uuid-pattern id))
+                    (do (on-session id) (assoc state :recorded? true))
+                    state)
+                  ("error" "turn.failed") (assoc state :provider-error (failure/facts event))
+                  "turn.completed" (dissoc state :provider-error)
+                  state)))
+            {} (line-seq reader))))
 
 (defn- events
   "Fold step over the JSON events on stdout, to the end. session-id finds the native session
@@ -212,14 +216,15 @@
                          (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                          ["-o" (str out) "--json" "-"])
             proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} batch args)
-            _ (try (codex-session! proc batch)
-                   ;; Without a reader or a checkpoint the run cannot continue. Do not
-                   ;; leave Codex running behind it.
-                   (catch Exception _
-                     (destroy-and-wait! proc)
-                     (failure! "could not read codex output or save its session")))
+            result (try (codex-events! proc batch)
+                        ;; Without a reader or a checkpoint the run cannot continue.
+                        ;; Do not leave Codex running behind it.
+                        (catch Exception _
+                          (destroy-and-wait! proc)
+                          (failure! "could not read codex output or save its session")))
             exit (:exit @proc)]
-        (when-not (zero? exit) (failure! (str "codex exec failed with exit " exit)))
+        (when-not (zero? exit)
+          (failure! (str "codex exec failed with exit " exit) (:provider-error result)))
         (str/trim (fsx/read-text out)))
       (finally (fsx/delete! out)))))
 
@@ -248,7 +253,8 @@
       "step_finish" (when (and (:text step) (= (:message step) (:messageID part))
                                (= "stop" (:reason part)))
                       {:answer (:text step)})
-      "error" {:failure (or (opencode-errors (:type error)) "unknown error")}
+      "error" {:failure (or (opencode-errors (:type error)) "unknown error")
+               :provider-error (failure/facts error)}
       nil)))
 
 (defn- final-answer!
@@ -261,7 +267,8 @@
     (when (or failure (not (zero? exit)))
       (failure! (str agent " run failed"
                      (when-not (zero? exit) (str " with exit " exit))
-                     (when failure (str ": " failure)))))
+                     (when failure (str ": " failure)))
+                (:provider-error result)))
     (str/trim (:answer result))))
 
 (defn- copilot-message
@@ -292,10 +299,13 @@
       "assistant.message" (copilot-message state data)
       ;; Copilot can recover, for example from a failed hook or model call. Its result says
       ;; whether the run failed; the error only explains a failure.
-      "session.error" (assoc state :error? true)
+      "session.error" (assoc state :provider-error (if (#{"hook" "tool"} (:errorType data))
+                                                     {:category :unknown}
+                                                     (failure/facts data)))
       "result" (if (= 0 exitCode)
                  {:answer (get-in state [:message :text])}
-                 {:failure (if (:error? state) "session error" "unsuccessful result")})
+                 {:failure (if (:provider-error state) "session error" "unsuccessful result")
+                  :provider-error (:provider-error state)})
       state)))
 
 (defn- copilot-session-id
@@ -324,7 +334,7 @@
     (final-answer! "copilot" proc
                    ;; Without a result event, an earlier error is the best explanation.
                    (cond-> result
-                     (and (:error? result) (not (:failure result))) (assoc :failure "session error")))))
+                     (and (:provider-error result) (not (:failure result))) (assoc :failure "session error")))))
 
 (defn- opencode
   "Run one noninteractive OpenCode CLI worker and return its trimmed final answer."
@@ -340,7 +350,7 @@
 
 (defn- claude-event
   "Reduce one Claude Code stream-json event, enforcing auto permission mode."
-  [state {:keys [type subtype is_error api_error_status result permissionMode]}]
+  [state {:keys [type subtype is_error result permissionMode rate_limit_info] :as event}]
   (cond
     ;; When auto mode is unavailable, Claude goes on in manual mode, which honors broad
     ;; permission rules that auto mode ignores. The first init can still say auto, with the
@@ -350,19 +360,28 @@
       (assoc state :auto? true)
       {:failure (or (:failure state) "auto mode is unavailable") :stop? true})
 
+    ;; Warnings about approaching a limit are routine even on successful turns.
+    (and (= "rate_limit_event" type) (not (:failure state)))
+    (if (= "rejected" (:status rate_limit_info))
+      ;; Claude can exit without a result. Save safe facts now in case it does.
+      (let [limit {:errorType "rate_limit" :resetsAt (:resetsAt rate_limit_info)}]
+        (assoc state :limit limit :provider-error (failure/facts limit)))
+      (dissoc state :limit :provider-error))
+
     ;; Claude can end a turn while a background command runs, then continue with a new
     ;; turn and another result. The last result is the answer, but a later success must not
     ;; hide an error. Assistant text and tool output can quote READY, so they never count.
     (and (= "result" type) (not (:failure state)))
     (cond
       ;; An API error can say subtype "success", so is_error must be false as well. The
-      ;; result text of an error is the provider's message. Keep only the status.
+      ;; result text of an error is the provider's message.
       (not (and (false? is_error) (= "success" subtype)))
-      (assoc state :failure (if (integer? api_error_status)
-                              (str "API status " api_error_status)
-                              "error result"))
+      (let [facts (failure/facts (merge (:limit state) event {:message result}))
+            status (:http-status facts)]
+        (assoc state :failure (if status (str "API status " status) "error result")
+               :provider-error facts))
       (not (:auto? state)) (assoc state :failure "auto mode was not confirmed")
-      :else (assoc state :answer (when (string? result) result)))
+      :else (assoc (dissoc state :limit :provider-error) :answer (when (string? result) result)))
 
     :else state))
 
@@ -417,7 +436,9 @@
                             (get-in state [:response :text]))}
                  {:failure (if-let [s (antigravity-statuses (:status result))]
                              (str "status " s)
-                             "unsuccessful result")})
+                             "unsuccessful result")
+                  :provider-error (when (= "ERROR" (:status result))
+                                    (failure/facts result))})
       state)))
 
 (defn- antigravity-session-id

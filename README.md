@@ -2163,7 +2163,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents and retained scratch directories.
+Summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents, provider failures, quota reset times and retained scratch directories.
 
 ```text
 taskdock agent report RUN [--json]
@@ -3427,6 +3427,20 @@ in milliseconds. The report omits worker replies and logs.
 
 Attempt rows include checkout, branch, worktree when used, MR, retry count, worker agent, owner, session, UTC timestamps,
 SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
+
+When a worker process fails, the failure line includes a category and a session to check.
+Use the worker's native session ID when available. Otherwise the line names the taskdock
+session. In `agent report RUN --json`, each failed worker launch has a `provider-error`
+object in `attempts`. `agent runs --json` shows it on the item if its latest attempt had one.
+
+- `category` is `quota-exhausted`, `throttled`, `authentication`, `permission` or `unknown`.
+  HTTP 429 alone indicates throttling. Quota exhaustion requires a more specific signal.
+- `http-status` and `reset-at` appear when available. Reset times are absolute UTC
+  timestamps such as `2030-01-02T03:04:05Z`. The runner doesn't estimate a reset from a
+  retry delay, query the account or schedule a retry.
+
+The runner keeps the failure string for older checkpoints. It records no raw provider
+messages, request or response bodies, or worker stderr in failure reports.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
 reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.

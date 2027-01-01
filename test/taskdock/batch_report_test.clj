@@ -288,6 +288,17 @@
       (is (= 1 (get-in data [:summary :commits :commit-count]))))))
 
 (deftest report-legacy-incomplete-checkpoints-and-repeated-shas
+  (testing "legacy failure strings are preserved without guessing provider facts"
+    (let [reason "worker process failed: antigravity run failed with exit 3: status ERROR"
+          run (policy/normalize-run {:id "00000000-0000-0000-0000-000000000009"
+                                     :agent "antigravity" :items ["T1"] :status :failed :failure reason
+                                     :history {"T1" [{:outcome :failed :failure reason}]}})
+          data (bstore/report-data run)
+          attempt (first (:attempts data))]
+      (is (= reason (:failure attempt) (:failure (bstore/run-summary run))))
+      (is (nil? (:provider-error attempt)))
+      (is (str/includes? (bstore/format-report data) reason))))
+
   (testing "v1 legacy checkpoint without timestamps or history never invents timing, retries or commit counts"
     (let [v1-no-ts (policy/normalize-run
                     {:workspace "/tmp/ws" :id "00000000-0000-0000-0000-000000000010"
