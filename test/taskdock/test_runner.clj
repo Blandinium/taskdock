@@ -14,6 +14,7 @@
     taskdock.quota-test
     taskdock.preflight-test
     taskdock.worker-test
+    taskdock.hooks-test
     taskdock.batch-test
     taskdock.batch-report-test
     taskdock.batch-recovery-test

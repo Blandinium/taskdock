@@ -323,8 +323,11 @@
             (when (= root (bgit/canonicalize-existing-prefix p)) n))
           (config/registry (:user-config ctx)))))
 
-(defn- stop-worker! [reason recovery]
-  (u/fail! u/exit-error reason {::policy/failure (str reason ". " recovery)}))
+(defn- stop-worker! [reason recovery & [blocker]]
+  ;; Keep the parsed category separate from the transcript hint. Only a
+  ;; fresh worker reply can raise an attention event, never saved prose.
+  (u/fail! u/exit-error reason (cond-> {::policy/failure (str reason ". " recovery)}
+                                 blocker (assoc ::blocker blocker))))
 
 (defn- transcript-hint [{:keys [agent session by]}]
   (if session
@@ -451,7 +454,7 @@
                         (= :failed tests) "tests failed"
                         (re-find #"^BLOCKED ." (or answer ""))
                         (or (second (re-find blocker-pattern answer)) "other blocker"))]
-      (stop-worker! (str "BLOCKED: " reason) (transcript-hint attempt)))
+      (stop-worker! (str "BLOCKED: " reason) (transcript-hint attempt) reason))
     (when (or (= :malformed tests) (and no-repo? (= :baseline-failures tests)))
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (if no-repo?

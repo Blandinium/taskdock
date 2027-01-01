@@ -26,6 +26,7 @@
             [taskdock.commands :as cmd]
             [taskdock.deps :as deps]
             [taskdock.fsx :as fsx]
+            [taskdock.hooks :as hooks]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.queue :as queue]
@@ -656,6 +657,16 @@
                     (when worker-reason (str ". " hint)))]
       (bstore/swap-save! run-atom save-lock
                          #(-> % (assoc :status :failed :failure safe) (dissoc :pid)))
+      ;; The failed checkpoint is durable and save-lock is free. Only this
+      ;; invocation's worker failures count, including parallel siblings.
+      ;; Rechecking a saved blocker on resume must never replay the hook.
+      (doseq [fid failed-ids
+              :let [blocker (::bexec/blocker (ex-data (get-in failed-in-pass [fid :exception])))]
+              :when (= "needs a decision" blocker)]
+        (hooks/invoke! (:user-config ctx) :attention-cmd
+                       {:event "attention" :workspace (get-in ctx [:ws :name])
+                        :run (:id run) :item fid :reason blocker
+                        :inspect (str "taskdock agent report " (:id run))}))
       (doseq [fid (:order run)
               :let [r (requirements fid)]
               :when r]

@@ -2390,6 +2390,7 @@ Windows). `taskdock init --name` writes it for you.
 |---|---|---|
 | `:workspaces` | `{}` | registered workspaces: `{"demo" "~/todo"}`. A relative path is relative to your home folder. Registered workspaces must have different id prefixes. |
 | `:default-workspace` | none | the workspace to use when nothing else picks one. `init --name` sets it for the first workspace you register. |
+| `:attention-cmd` | `nil` | command vector for [worker decisions](#notifications-for-worker-decisions) across your workspaces. |
 
 Which workspace a command runs in: the first of `--root DIR`, `--workspace NAME`, env
 `TASKDOCK_ROOT`, env `TASKDOCK_WORKSPACE`, a `.taskdock.edn` in this folder or a parent, then
@@ -3802,6 +3803,43 @@ The runner performs all requested publication steps before applying the workspac
 | `:manual` | Never automatically. Check the item's completion criteria yourself. |
 
 Successful repo-free items close automatically except under `:manual`.
+
+#### Notifications for worker decisions
+
+To get a local notification when a worker replies `BLOCKED needs a decision`, add
+this entry to your [user config](#user-config). Only the user config can enable it.
+
+```clojure
+{:attention-cmd ["bb" "attention.clj"]}
+```
+
+Save this example as `attention.clj` next to that config. It appends a reminder to
+`attention.log` in the same folder.
+
+```clojure
+(require '[cheshire.core :as json])
+(let [{:keys [workspace item reason inspect]} (json/parse-string (slurp *in*) true)]
+  (spit "attention.log" (str workspace " " item " " reason "  " inspect "\n") :append true))
+```
+
+`agent run` and `agent resume` call the command once per new decision after saving the
+failed run checkpoint. A retried worker can request another decision. Rechecking an
+old failure, ordinary progress, other blockers, review completion, reports and drafts
+stay silent. The workspace's `:notify-cmd` for `ask` and `await-approval` is independent.
+
+The command runs directly in the user config folder, without a shell. It receives
+one UTF-8 JSON line on stdin. Run the inspection command in the named workspace.
+
+```json
+{"event":"attention","workspace":"demo","run":"12345678-1234-4321-8765-123456789abc","item":"T2","reason":"needs a decision","inspect":"taskdock agent report 12345678-1234-4321-8765-123456789abc"}
+```
+
+`workspace` is the registered name or the workspace folder name. Taskdock sends no
+prompt, transcript, session ID or worker explanation. It passes only basic path,
+home, temporary folder, locale and display environment variables. It discards both
+output streams. A launch failure, nonzero exit or three-second timeout gives a
+warning and leaves the exit code and recovery steps unchanged. Delivery is best
+effort, with no retries. Omit the key or set it to `nil` or `[]` to disable it.
 
 #### Monitoring and recovery
 
