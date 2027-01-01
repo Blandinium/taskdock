@@ -229,11 +229,12 @@
            :no-checks (b "allow merging only when the host confirms no pipeline or checks for the head")
            :squash (b "squash the source commits")
            :delete-source-branch (b "delete the source branch after merging")}}
-   {:verb "approve" :max-args 1 :args "REF [--unapprove | [--sha SHA] [--keep-threads]]"
-    :what "approve and resolve review threads, or withdraw approval (human only)"
-    :spec {:unapprove (b "withdraw your approval")
-           :sha (mr-sha-spec "approve")
-           :keep-threads (b "leave unresolved threads open")}}])
+   {:verb "approve" :max-args :many :args "REF [SHA] [REF [SHA]]... [--sha SHA] [--resolve | --unapprove]"
+    :what "approve merge requests as the configured user (--by USER). Accepts project !12. Omitted SHAs use the head just read"
+    :spec {:unapprove (b "withdraw one approval without a SHA")
+           :sha (s "single REF only. Here or after each REF, give 7 to 64 hex digits of the reviewed head")
+           :resolve (b "resolve open review threads after approval")
+           :keep-threads (b "deprecated, threads now stay open by default")}}])
 
 (def ^:private mr-write-commands
   (concat
@@ -247,9 +248,9 @@
      {:cmd ["mr" verb] :max-args max-args :group "Merge request writes"
       :usage (str "mr " verb " " (or write-args args) " [--item ID]"
                   (when-not (= "approve" verb) " [--draft-hash HASH]") " [--approved WORDS]")
-      :desc (str what "; checks the gates first")
+      :desc (if (= "approve" verb) what (str what "; checks the gates first"))
       :run (partial mr-write/run-write (keyword verb) :write)
-      ;; Only the user runs approve, and its --sha already pins what they reviewed.
+      ;; Only the user runs approve. Each approval sends its own full head SHA.
       :spec (merge spec ticket-write-spec (when-not (= "approve" verb) draft-hash-spec))})))
 
 ;; Every command, in help order. :cmd is the words that name it (one to three), :group its help

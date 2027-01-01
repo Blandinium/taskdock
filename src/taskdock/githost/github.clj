@@ -43,7 +43,10 @@
      :url (:html_url pr)
      :draft (boolean (:draft pr))
      :updated (:updated_at pr)}
-    {:sha (get-in pr [:head :sha])}))
+    {:sha (get-in pr [:head :sha])
+     :author-id (get-in pr [:user :id]) :author (get-in pr [:user :login])
+     :source (get-in pr [:head :ref]) :target (get-in pr [:base :ref])
+     :conflicts (or (false? (:mergeable pr)) (= "dirty" (:mergeable_state pr)))}))
 
 (defn- list-mrs
   "Read the PR titles, bodies and branches from the paged pulls endpoint."
@@ -982,6 +985,8 @@
   (let [c (delay (tg/client cfg))
         viewer (delay (core/viewer @c))]
     {:kind :github
+     :parse-ref parse-ref
+     :viewer (fn [] {:id (:id @viewer) :username (:login @viewer)})
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))

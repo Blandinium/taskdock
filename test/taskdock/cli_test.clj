@@ -121,7 +121,8 @@
         value? (map (fn [prev] (boolean (and prev (flag? prev) (not (re-find #"[\])]$" prev)))))
                     (cons nil ts))
         pos (keep (fn [[t v]] (when (and (not v) (not (flag? t))
-                                         (re-matches #"\[?[A-Z][A-Za-z:|]*\]?(\.\.\.)?" t))
+                                         ;; A repeated group can end in an optional word, as in [REF [SHA]]...
+                                         (re-matches #"\[?[A-Z][A-Za-z:|]*\]*(\.\.\.)?" t))
                                 t))
                   (map vector ts value?))]
     (if (some #(str/ends-with? % "...") pos) :many (count pos))))
@@ -978,6 +979,7 @@
             (is (str/includes? (:out ref) "-Code work is done when its commit is verified locally."))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
             (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA"))
+            (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' REVIEWED_SHA 'gadget!7' OTHER_REVIEWED_SHA --by alice"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
             (is (str/includes? (:out ref) "nothing written; run taskdock refresh to rewrite"))
             (is (= before (slurp agents-path)) "refresh draft writes nothing"))

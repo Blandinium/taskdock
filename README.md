@@ -1531,18 +1531,19 @@ taskdock mr draft merge REF [--sha SHA] [--no-checks] [--squash] [--delete-sourc
 
 #### `mr draft approve`
 
-Show a draft to approve and resolve review threads, or withdraw approval (human only).
+Show a draft to approve merge requests as the configured user (--by USER). Accepts project !12. Omitted SHAs use the head just read.
 
 ```text
-taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
+taskdock mr draft approve REF [SHA] [REF [SHA]]... [--sha SHA] [--resolve | --unapprove] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--item` | item whose grants the draft checks |
-| `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to approve |
-| `--unapprove` | withdraw your approval |
+| `--keep-threads` | deprecated, threads now stay open by default |
+| `--resolve` | resolve open review threads after approval |
+| `--sha` | single REF only. Here or after each REF, give 7 to 64 hex digits of the reviewed head |
+| `--unapprove` | withdraw one approval without a SHA |
 
 ### Merge request writes
 
@@ -1715,19 +1716,20 @@ taskdock mr merge REF --sha SHA [--no-checks] [--squash] [--delete-source-branch
 
 #### `mr approve`
 
-Approve and resolve review threads, or withdraw approval (human only); checks the gates first.
+Approve merge requests as the configured user (--by USER). Accepts project !12. Omitted SHAs use the head just read.
 
 ```text
-taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID] [--approved WORDS]
+taskdock mr approve REF [SHA] [REF [SHA]]... [--sha SHA] [--resolve | --unapprove] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
-| `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to approve |
-| `--unapprove` | withdraw your approval |
+| `--keep-threads` | deprecated, threads now stay open by default |
+| `--resolve` | resolve open review threads after approval |
+| `--sha` | single REF only. Here or after each REF, give 7 to 64 hex digits of the reviewed head |
+| `--unapprove` | withdraw one approval without a SHA |
 
 ### Tickets
 
@@ -3165,20 +3167,37 @@ When handing the user a shell command to run manually, prefer a single-quoted sh
 ref, including for approval. Check that the receiving command resolves it to the intended
 project in the user's workspace. Otherwise use the quoted full ref, e.g. `'example-group/widget!123'`.
 
+#### Approving merge requests
+
+Only the configured user can approve or withdraw approval. Supply `:user :by` through
+`--by` or `TASKDOCK_BY`. Taskdock refuses to approve the authenticated account's own MR.
+Agents may draft approvals and give you the final command with full reviewed SHAs.
+They must never run it.
+
 ```sh
-taskdock mr draft approve 'widget!123'
-# Only the user runs the next command, with their own ID and the reviewed head SHA.
+taskdock mr draft approve 'widget!123' c9f4d2e845 'gadget!7' a1b2c3d
 taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA
+alias approve='taskdock mr approve --by alice'
+approve widget !123 c9f4d2e845 gadget !7 a1b2c3d
 ```
 
-The draft shows the head SHA and lists unresolved review threads. Pass the SHA you reviewed
-as `--sha`. If the head changed, review the new head before approving. `mr approve`
-requires the human identity from `:user :by` via `--by` or `TASKDOCK_BY`. Agents can draft an approval and ask the user
-to run `mr approve`. Approval happens first, then taskdock resolves the listed threads.
-If resolution fails, the approval stands and the command exits nonzero and reports the
-threads still open. Use `--keep-threads` to leave threads open. Use `--unapprove` to withdraw
-your approval without resolving threads. On GitHub, withdrawal uses the review dismissal API
-and requires permission to dismiss your approving reviews.
+Use the draft as a dry run with the same arguments. It ends with one command for
+all actionable approvals, using the full heads. Replace `REVIEWED_SHA` in the
+single-MR example with the head you reviewed. Each positional SHA belongs to the
+preceding ref. A GitLab project and `!123` may be separate words. Quote `'!123'`
+if your shell expands history. Use `--sha` only with one ref.
+
+When approving by hand, you can omit a SHA to use the head just read. Taskdock
+still sends the full SHA and prints it. Review a changed head before retrying.
+All refs are parsed before any network call. After that each MR runs independently,
+and the command returns the highest exit code. With several refs, `--json` returns
+an array of results or errors in input order.
+
+**Changed default** — review threads now stay open. The old `--keep-threads` flag
+prints a notice and has no effect. Use `--resolve` to list open threads in the draft
+and resolve them after approval. If resolution fails, the approval stands and
+taskdock reports the remaining threads and exits nonzero. Use `--unapprove` with
+one ref and no SHA to withdraw approval. GitHub requires review dismissal permission.
 
 GitLab reports whether you’ve approved the MR, but omits the commit you approved.
 If the project keeps approvals after a push, `mr draft approve` can show “already approved”

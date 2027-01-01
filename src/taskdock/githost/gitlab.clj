@@ -110,7 +110,10 @@
      :url (tg/web-url c (:web_url mr))
      :draft (boolean (or (:draft mr) (:work_in_progress mr)))
      :updated (:updated_at mr)}
-    {:sha (:sha mr) :reviewers (:reviewers mr)}))
+    {:sha (:sha mr) :reviewers (:reviewers mr)
+     :author-id (get-in mr [:author :id]) :author (get-in mr [:author :username])
+     :source (:source_branch mr) :target (:target_branch mr)
+     :conflicts (or (:has_conflicts mr) (= "conflict" (:detailed_merge_status mr)))}))
 
 (defn- mr-path
   "The API path for a parsed merge request reference."
@@ -989,6 +992,7 @@
         parse #(resolve-ref cfg search %)
         read-ref (fn [ref f] (fetch (parse ref) ref f))]
     {:kind :gitlab
+     :parse-ref (partial parse-ref cfg)
      :validate-text tg/validate-text
      :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))

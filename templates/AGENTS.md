@@ -291,16 +291,19 @@ ref, including for approval. Check the full ref with `taskdock mr show 'widget!1
 Use the short ref only if the receiving command resolves it to the intended project in
 the user's workspace. Otherwise give the quoted full ref, e.g. `'example-group/widget!123'`.
 
-Never run `mr approve` yourself (`approve-mr` is forbidden). Show the user the output of
-`taskdock mr draft approve 'widget!123'`, then ask them to run this command themselves
-(in Claude Code, prefix it with `! `).
+Never run `mr approve` yourself (`approve-mr` is forbidden). Pass all approvable refs
+to one `taskdock mr draft approve`, each followed by the full SHA you reviewed.
+Show the draft and give the user its **one final command** to run themselves
+(in Claude Code, prefix it with `! `). For example,
 
 ```sh
 taskdock mr approve 'widget!123' --by {{approve-by}} --sha REVIEWED_SHA
+taskdock mr approve 'widget!123' REVIEWED_SHA 'gadget!7' OTHER_REVIEWED_SHA --by {{approve-by}}
 ```
 
-Substitute the actual ref, the head SHA from the draft the user reviewed for `REVIEWED_SHA`,
-and the user's configured `:user :by` for `<your id>` if shown.
+Always include the full reviewed SHA for every ref, even for one MR. Replace `<your id>`
+with the configured `:user :by` if shown. Review a changed head before including it.
+Leave threads open unless the user asks for `--resolve`.
 
 The identity check is advisory. It catches an agent running `mr approve` under its own ID.
 An agent that deliberately supplies the configured user ID can pass it. The user's tool
