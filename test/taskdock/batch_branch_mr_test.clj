@@ -2834,6 +2834,8 @@
                     resume #(command root "resume" id)]
                 (is (pos? (:exit r)) r)
                 (is (= ["T1" "T2"] @calls) r)
+                (is (str/includes? (:err r) "running  feature  verified-workers=1/2  commits=1  publication=pending  completed=0/2"))
+                (is (str/includes? (:err r) "failed  feature  verified-workers=1/2  commits=1  publication=pending  completed=0/2  failed=1"))
                 (is (zero? @pushes))
                 (let [path (str (fs/path root "config.edn"))
                       saved (config/read-edn-file path)]
@@ -2859,9 +2861,12 @@
                     (files/rewrite! ws "T1" {:update (constantly original)})))
                 (let [r (resume)]
                   (is (= 1 @pushes) r)
+                  (is (str/includes? (:err r) "running  feature  verified-workers=2/2  commits=2  publication=push-pending  completed=0/2"))
                   (is (pos? (:exit r))))
                 (let [r (resume)]
                   (is (= u/exit-manual (:exit r)) r)
+                  (is (str/includes? (:err r) "publication=pushed  completed=0/2"))
+                  (is (str/includes? (:err r) "failed  feature  verified-workers=2/2  commits=2  publication=open-uncertain  completed=0/2"))
                   (is (= 1 (count (:mrs @state))) r))
                 (with-redefs [mr-write/reconcile-open! (fn [& _] {:status :conflict :details "different target"})]
                   (let [r (resume)]
@@ -2895,6 +2900,8 @@
                   (is (pos? (:exit (resume)))))
                 (is (= "link-mr" (get-in (resume-draft root id) [:items 0 :action])))
                 (let [r (resume)]
+                  (is (str/includes? (:err r) "publication=verified  completed=1/2"))
+                  (is (str/includes? (:out r) "verified-workers=2/2  commits=2  publication=verified  completed=2/2"))
                   (is (zero? (:exit r)) r))
                 (is (= 1 @pushes))
                 (is (= ["T1" "T2" "T2"] @calls))

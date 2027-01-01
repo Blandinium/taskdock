@@ -3457,6 +3457,19 @@ Choose how to run the items.
   live `:done-at` policy. A failed worker leaves the batch unpublished. Resume the run
   to continue from verified commits. Shared MR runs do not support skipping items or
   post-MR ticket notes.
+
+  With `--shared-mr`, `agent run` and `agent resume` show progress during work and
+  again on failure. For example, if the nineteenth worker stops the batch, you might see
+  `verified-workers=18/23  commits=18  publication=pending  completed=0/23  failed=1`.
+  The runner counts each verified worker result once per item and each verified commit
+  once by SHA, even across retries. If the checkpoint lacks a verified commit range,
+  the count reads `unknown`.
+
+  Once all workers succeed, `publication` advances from `push-pending` to `pushed`
+  and then `verified` when the runner confirms the shared MR. If the host might have
+  created the MR but the request failed, the failure summary shows `open-uncertain`.
+  Only items marked `done` count toward `completed`, so it can still read `0/23`
+  when the MR is first verified.
 - **Review only** (`--review-only`) pins the checkout's committed HEAD in a private
   detached worktree. Add `--existing-mr` to review the linked MR head instead.
   The worker gets no write grants, even when the runner will post a comment.

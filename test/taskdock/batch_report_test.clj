@@ -226,6 +226,46 @@
         (is (not (str/includes? text "private"))))
       (is (= saved (slurp path))))))
 
+(deftest shared-mr-progress-across-resume
+  (let [order (mapv #(str "T" %) (range 1 24))
+        verified (fn [id]
+                   {:id id :mode :shared-branch :repo "repo" :shared-mr true
+                    :execution {:stage :verified :base-sha "base"
+                                :ready {:sha id :commit-shas [id] :work-digest "digest" :summary "verified"}}
+                    :publication {:stage :pending}
+                    :completion {:stage (if (= id "T23") :pending :awaiting-mr)}
+                    :history [{:kind :worker :outcome :verified :sha id :verification "clean HEAD"}]})
+        failed {:kind :worker :outcome :failed :failure "BLOCKED: tests failed"}
+        run {:id "demo" :status :failed :shared-mr true :strategy :shared-branch
+             :shared-branches {"repo" {:branch "feature"}} :order order
+             :items (zipmap order (concat (map verified (take 18 order))
+                                          (for [id (drop 18 order)]
+                                            {:id id :mode :shared-branch :repo "repo" :shared-mr true
+                                             :execution {:stage :pending} :publication {:stage :pending}
+                                             :completion {:stage :pending}
+                                             :history (if (= id "T19") [failed failed] [])})))}
+        resumed (assoc run :status :running
+                       :items (update-in (zipmap order (map verified order))
+                                         ["T19" :history] #(into [failed failed] %)))
+        published (-> resumed
+                      (assoc-in [:items "T23" :publication :stage] :verified)
+                      (update-in [:items "T23" :history] conj {:kind :publication :outcome :running}))
+        closed (-> published
+                   (assoc :status :done)
+                   (update :items update-vals #(-> %
+                                                   (assoc-in [:publication :stage] :verified)
+                                                   (assoc-in [:completion :stage] :done)
+                                                   (update :history conj {:kind :completion :outcome :done}))))]
+    (with-redefs [bstore/visible-status :status]
+      (is (= "demo  failed  feature  verified-workers=18/23  commits=18  publication=pending  completed=0/23  failed=1"
+             (bstore/describe-run run)))
+      (is (str/includes? (bstore/describe-run resumed) "verified-workers=23/23  commits=23  publication=push-pending  completed=0/23"))
+      (is (str/includes? (bstore/describe-run published) "commits=23  publication=verified  completed=0/23"))
+      (is (str/includes? (bstore/describe-run closed) "verified-workers=23/23  commits=23  publication=verified  completed=23/23"))
+      (let [path [:items "T19" :execution :ready :commit-shas]]
+        (is (str/includes? (bstore/describe-run (assoc-in resumed path ["T18" "extra" "T19"])) "commits=24 "))
+        (is (str/includes? (bstore/describe-run (assoc-in resumed path nil)) "commits=unknown "))))))
+
 (deftest publication-progress-requires-verification
   (let [outcomes (fn [stage completion]
                    (let [item {:id "T1" :mode :own-branch :grants #{:commit :push :open-mr :ticket-note}

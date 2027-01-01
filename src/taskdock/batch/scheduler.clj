@@ -657,6 +657,8 @@
                     (when worker-reason (str ". " hint)))]
       (bstore/swap-save! run-atom save-lock
                          #(-> % (assoc :status :failed :failure safe) (dissoc :pid)))
+      (when (:shared-mr run)
+        (u/warn! (bstore/describe-run @run-atom)))
       ;; The failed checkpoint is durable and save-lock is free. Only this
       ;; invocation's worker failures count, including parallel siblings.
       ;; Rechecking a saved blocker on resume must never replay the hook.

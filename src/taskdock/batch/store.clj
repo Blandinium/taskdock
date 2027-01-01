@@ -1130,10 +1130,34 @@
          (when failure (str "  " failure))
          (when-let [hint (reconcile-hint summary)] (str "  " hint)))))
 
+(defn- shared-publication-phase [{:keys [order items]} status]
+  ;; Only the last item publishes. Earlier items can still be linking their
+  ;; copies of the receipt after the combined MR has been verified.
+  (let [publisher (items (last order))
+        stage (get-in publisher [:publication :stage])]
+    (case stage
+      :pending (if (policy/ready-verified? publisher) :push-pending :pending)
+      :opening (if (= :failed status) :open-uncertain :opening)
+      (or stage :unknown))))
+
 (defn describe-run
-  "Format a one-line summary of a run for progress output."
+  "Format live and terminal progress. A shared MR defers all closures until publication."
   [run]
-  (format-run-summary (summary-fields run)))
+  (let [{:keys [id status target counts quota-pause] :as summary} (summary-fields run)]
+    (if-not (:shared-mr run)
+      (format-run-summary summary)
+      ;; Use the report's per-item results and distinct verified commit ranges.
+      ;; Worker retries and attempts to finish publication can repeat the same SHA.
+      (let [{:keys [item-summaries]} (build-item-summaries run status)
+            {:keys [worker-success completed]} (outcome-totals item-summaries)
+            {:keys [verified-items verified-commits]} (summarize-run-commits status item-summaries)
+            {:keys [total failed]} counts]
+        (str id "  " (name status) "  " target
+             "  verified-workers=" worker-success "/" total
+             "  commits=" (if (zero? verified-items) 0 (or verified-commits "unknown"))
+             "  publication=" (name (shared-publication-phase run status))
+             "  completed=" completed "/" total "  failed=" failed
+             (when quota-pause (str "  " (describe-quota-pause id quota-pause))))))))
 
 (def ^:private inactivity-ms (* 10 60 1000))
 

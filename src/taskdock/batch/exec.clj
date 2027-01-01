@@ -1368,14 +1368,22 @@
   "Only the final item pushes or creates. Recheck permissions after a slow push."
   [{:keys [ws] :as ctx} run-atom save-lock id target]
   (let [it (get-in @run-atom [:items id])
+        stage (get-in it [:publication :stage])
         sha (get-in it [:execution :ready :sha])]
+    ;; No new claim announces these transitions. Show the final worker's
+    ;; verification before the push and the MR receipt before closing items.
+    (when (= :pending stage)
+      (u/warn! (bstore/describe-run @run-atom)))
     (check-shared-publication! ws @run-atom)
-    (when (policy/pushed-or-beyond-stages (get-in it [:publication :stage]))
+    (when (policy/pushed-or-beyond-stages stage)
       (policy/check! (= sha (bgit/remote target)) "remote HEAD changed after push"))
     (publish-git! run-atom save-lock id)
+    (when (= :pending stage)
+      (u/warn! (bstore/describe-run @run-atom)))
     (let [live (config/load-workspace (:root ws))]
       (check-shared-publication! live @run-atom)
-      (publish-mr! (assoc ctx :ws live) run-atom save-lock id))))
+      (publish-mr! (assoc ctx :ws live) run-atom save-lock id)
+      (u/warn! (bstore/describe-run @run-atom)))))
 
 (defn- complete-published-item!
   "Apply the live completion policy after publication and record the transition before moving."
