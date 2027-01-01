@@ -515,6 +515,10 @@
                 orig-move fsx/move!
                 orig-rewrite @#'files/rewrite-path!
                 orig-end cmd/session-end
+                _ (when (= boundary :state-3)
+                    (files/rewrite! (config/load-workspace root {} nil) "T1"
+                                    {:states #{:open} :verb "prepare"
+                                     :update #(item/set-field % "Blocked by" "old (unblocked)")}))
                 worker-fn (fn [{:keys [item]} _]
                             (swap! calls conj item)
                             (git "commit" "--allow-empty" "-qm" item)
@@ -544,7 +548,7 @@
                   ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
                   ws (config/load-workspace root {} nil)
                   t1-before (files/get-item! ws "T1")]
-              (is (= {:stage :completing :target-state :done} (get-in ckpt [:items "T1" :completion])) boundary)
+              (is (= {:stage :completing :target-state :done} (dissoc (get-in ckpt [:items "T1" :completion]) :done-digest)) boundary)
               (case boundary
                 :state-1
                 (do

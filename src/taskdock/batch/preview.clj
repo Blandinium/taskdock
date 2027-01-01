@@ -146,9 +146,12 @@
         saved (get-in item-facts [:completion :target-state])]
     (case action
       :reconcile-blocked-finished (policy/archived-stage live)
-      :finish-completing (if (and (= :blocked saved) (#{:done :dropped} live))
-                           (policy/archived-stage live)
-                           (or saved :done))
+      :finish-completing (cond
+                           (and (#{:review-only :existing-mr} (:mode item-facts))
+                                (= :in-progress live))
+                           (policy/target-completion-state (policy/live-done-at ws) item-facts)
+                           (and (= :blocked saved) (#{:done :dropped} live)) (policy/archived-stage live)
+                           :else (or saved :done))
       :reconcile-external-finish :skipped
       :finish-verified-closed :done
       (or (when (not= :retry-item action) saved)

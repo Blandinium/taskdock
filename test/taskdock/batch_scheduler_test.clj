@@ -456,7 +456,8 @@
             reset-scratch bstore/reset-scratch-dir!
             preparing (promise)]
         ;; T2 has its claim and locks, but no worker launch checkpoint yet.
-        (with-redefs [bstore/reset-scratch-dir!
+        (with-redefs [plan/assignment (fn [_ _ turn] {:agent "codex" :turn-step (if (zero? turn) 1 2)})
+                      bstore/reset-scratch-dir!
                       (fn [id item]
                         (when (= "T2" item)
                           (deliver preparing true)
@@ -468,7 +469,9 @@
                                    (provider-failure! {:code "quota_exhausted"}))]
           (is (= 1 (:exit (if retry? (command root "resume" (:id previous)) (start))))))
         (let [run (latest root)
-              it (get-in (config/read-edn-file (bstore/path (:id run) ".edn")) [:items "T2"])]
+              checkpoint (config/read-edn-file (bstore/path (:id run) ".edn"))
+              it (get-in checkpoint [:items "T2"])]
+          (is (= 1 (:agent-turn checkpoint)))
           (is (empty? (lock/list-locks (:locks-dir ws))))
           (is (= (item-by previous "T2") (item-by run "T2")))
           (is (= (if retry? :in-progress :open) (:state (files/get-item! ws "T2"))))

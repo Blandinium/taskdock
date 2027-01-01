@@ -582,6 +582,8 @@
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
                          (cond-> (update-in r [:items id :history] pop)
+                           ;; Subtract only this reservation. Siblings may have reserved later turns.
+                           (:turn-step ctx) (update :agent-turn - (:turn-step ctx))
                            fresh? (update-in [:items id :execution] assoc :stage :pending :by nil))))))
 
 (defn- launch-worker!

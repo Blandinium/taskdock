@@ -926,7 +926,7 @@
 
 (deftest test-markers-allow-prose-about-tests
   (doseq [[outcome summary] [[:passed "[tests=passed] Fix the [tests] heading in the docs"]
-                             [:baseline-failures "[tests=baseline-failures] example.test/a, spec.py::test_b"]
+                             [:baseline-failures "[tests=baseline-failures] example.test/a, spec.py::test_b[status=200]"]
                              [:not-run "[tests=not-run] Rename [tests/unit]"]
                              [nil "Fix the [tests] heading"]
                              [:failed "[tests=passed] private [tests=failed]"]

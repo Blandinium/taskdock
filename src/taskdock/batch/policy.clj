@@ -140,7 +140,7 @@
   [summary]
   (when-let [[_ names] (re-matches #"\[tests=baseline-failures\] +(.+)" (or summary ""))]
     (let [tests (str/split names #", *" -1)]
-      (when (every? #(re-matches #"(?U)(?=.*\w)[\w./:$#?!<>+\[\]()-]+" %) tests)
+      (when (every? #(re-matches #"(?U)(?=.*\w)[\w./:$#?!<>=+\[\]()-]+" %) tests)
         tests))))
 
 (defn blocked-commit?
@@ -512,7 +512,7 @@
       (and (= :done target-state) (= :done live-state))
       (cond
         (and (= by (:claimed-by live-item))
-             (= ready-digest live-digest)
+             (= (or (get-in item-facts [:completion :done-digest]) ready-digest) live-digest)
              (some? (:result live-item))
              (nil? (:phase live-item)))
         :state-3-cleanup

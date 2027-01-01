@@ -1186,7 +1186,8 @@
 (deftest mr-close-and-reopen
   (doseq [[adapter handler ref path method opened]
           [[:gitlab gitlab-writes "group/project!12" "/api/v4/projects/group%2Fproject/merge_requests/12" :put "opened"]
-           [:github github-writes "owner/repo#12" "/api/v3/repos/owner/repo/pulls/12" :patch "open"]]]
+           [:github github-writes "owner/repo#12" "/api/v3/repos/owner/repo/pulls/12" :patch "open"]]
+          delayed? [false true]]
     (tu/with-isolated-config
       (let [state (atom {:state opened :reject true})
             change (fn [close?] (if (= adapter :gitlab)
@@ -1230,10 +1231,11 @@
             (swap! state assoc-in [:note :body] text)
             (swap! state assoc :reject false :ignore true)
             (is (= 4 (:exit (close))))
-            (swap! state assoc :ignore false)
+            ;; The change becomes visible after the failed read-back.
+            (swap! state assoc :ignore false :state (if delayed? "closed" opened))
             (is (zero? (:exit (close))))
             (is (str/includes? (:out (cli "mr" "close" ref "--text" text)) "already closed"))
-            (is (= [:post method method method] (mapv :method (writes))))
+            (is (= (if delayed? [:post method method] [:post method method method]) (mapv :method (writes))))
             (is (every? #(= (change true) (:json %)) (rest (writes))))
             (is (= ["mr-close"] (mapv :gate (:gates (as-json (cli "mr" "draft" "reopen" ref "--json"))))))
             (is (zero? (:exit (cli "mr" "reopen" ref "--item" item))))
@@ -1251,8 +1253,8 @@
             (doseq [verb ["close" "reopen"]]
               (is (str/includes? (:err (cli "mr" "draft" verb ref)) "merged"))
               (is (str/includes? (:err (cli "mr" verb ref "--text" text "--approved" "yes" "--draft-hash" hash)) "merged")))
-            (is (= 9 (count (writes))))
-            (is (= ["mr-comment" "mr-close" "mr-close" "mr-close"
+            (is (= (if delayed? 8 9) (count (writes))))
+            (is (= ["mr-comment" "mr-close" (when-not delayed? "mr-close") "mr-close"
                     "mr-comment" "mr-close" "mr-comment" "mr-close"]
                    (mapv :gate (writes/read-audit-since {:root root}))))))))))
 

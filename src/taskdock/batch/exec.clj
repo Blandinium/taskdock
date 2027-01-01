@@ -1380,24 +1380,29 @@
   (let [published-item (get-in @run-atom [:items id])
         published-ready (get-in published-item [:execution :ready])
         done-at (policy/live-done-at (if (or (:review-only? published-item) (:existing-mr published-item) (:shared-mr published-item)) (config/load-workspace (:root ws)) ws))
-        target-state (policy/target-completion-state done-at published-item)]
+        target-state (policy/target-completion-state done-at published-item)
+        live (check-owner! ws published-item)
+        ;; Only the final rewrite clears historical blocking metadata. Keep the
+        ;; original digest for all checks before the rewrite, including retries.
+        completion (cond-> {:stage :completing :target-state target-state}
+                     (:blocked-by live) (assoc :done-digest (policy/work-digest (update live :doc item/remove-field "Blocked by"))))]
     (policy/check-review-receipt! published-item)
     (when expected-head
       (policy/check! (= expected-head (bgit/head target)) "local HEAD changed while publishing"))
-    (check-result! published-ready (check-owner! ws published-item))
+    (check-result! published-ready live)
     ;; Checkpoint :completing before the item transition so any crash before move,
     ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
     (if (= :done target-state)
       (let [result-text (policy/done-result-text published-item)]
         (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
-                           {:stage :completing :target-state :done})
+                           completion)
         ;; Recheck under the item write lock in case an edit raced the push.
         (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
                           (partial check-result! published-ready))]
           (u/warn! (:text r))))
       (let [reason-text (policy/blocked-reason-text done-at published-item)]
         (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
-                           {:stage :completing :target-state :blocked :reason reason-text})
+                           (assoc completion :reason reason-text))
         (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
                            (partial check-result! published-ready))]
           (u/warn! (:text r)))))

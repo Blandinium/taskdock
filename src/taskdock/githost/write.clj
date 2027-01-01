@@ -1004,13 +1004,16 @@
                                              (resolution after))))
                  :data {:op :resolve :ref ref :after after :changed changed :skipped skipped}})))))
 
+(defn- last-transition [ws draft-hash]
+  (some #(when (= draft-hash (get-in % [:change :transition-hash])) (:change %))
+        (rseq (writes/read-audit-since ws))))
+
 (defn- transition-note!
   "Reuse the receipt for an unfinished draft, even across CLI invocations. Verify the
   exact note before proceeding. A missing receipt is unsafe to retry automatically."
   [{:keys [ws host check-gates] :as env} by it approved checks {:keys [ref text]} draft-hash]
   (let [note {:op :note :ref ref :text text}
-        prior (some #(when (= draft-hash (get-in % [:change :transition-hash])) (:change %))
-                    (rseq (writes/read-audit-since ws)))
+        prior (last-transition ws draft-hash)
         record! (fn [extra]
                   (lookups/forget-mr! env ref)
                   (writes/append-audit! ws (audit-entry by it approved (rest checks) note ref nil
@@ -1241,10 +1244,19 @@
                       (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan short)) required approved))
         checks (check-gates ws it)
         draft-hash (when-not (:noop? plan)
-                     (writes/draft-hash (:base-url hcfg) [(hashed-change env plan)]))]
+                     (writes/draft-hash (:base-url hcfg) [(hashed-change env plan)]))
+        ;; A failed read-back can leave the comment pending even though the
+        ;; transition succeeded. Match the draft against its original state.
+        pending-hash (when (and apply? state? (:noop? plan) (:text plan))
+                       (let [original (assoc plan :before (if (= op :close) :opened :closed))
+                             hash (writes/draft-hash (:base-url hcfg) [(hashed-change env original)])]
+                         (when (= "note" (:op (last-transition ws hash))) hash)))]
     (when apply?
-      (writes/require-draft! checks draft-hash
+      (writes/require-draft! checks (or draft-hash pending-hash)
                              (when (contains? opts :draft-hash) (cmd/opt! ctx :draft-hash))))
+    (when pending-hash
+      (writes/append-audit! ws (audit-entry by it approved checks plan (:ref plan) nil
+                                            {:transition-hash pending-hash :reconciled true})))
     (if (or (not apply?) (:noop? plan))
       (draft plan checks draft-hash)
       (let [env (assoc env :check-gates check-gates)

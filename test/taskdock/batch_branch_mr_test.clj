@@ -2942,6 +2942,7 @@
                   _ (when (= :resume change)
                       (is (not (zero? (:exit r))))
                       (set-done-at! root :manual)
+                      (is (str/includes? (:out (command root "resume" "draft" id)) "target=blocked"))
                       (command root "resume" id))
                   data (report root id)
                   summary (first (:item-summaries data))]
@@ -3046,7 +3047,7 @@
 
 (deftest existing-mr-publication-guards
   (when (fs/which "git")
-    (doseq [change [:none :head :permission :missing :findings]]
+    (doseq [change [:none :head :permission :missing :findings :refused]]
       (tu/with-isolated-config
         (let [parent (tu/temp-dir)
               remote (tu/temp-dir)
@@ -3054,11 +3055,13 @@
               _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
               sha (atom (git-in repo "rev-parse" "HEAD"))
               note (atom nil)
+              refuse? (atom (= :refused change))
               path "/api/v4/projects/group%2Fproject/merge_requests/12"
               handler (fn [{:keys [uri method json]}]
                         (cond
                           (= uri path) [200 {:iid 12 :state "opened" :source_project_id 6 :target_project_id 6
                                              :source_branch "topic" :target_branch "main" :sha @sha}]
+                          (and (= method :post) @refuse?) [422 {}]
                           (= method :post) [201 (reset! note {:id 7 :body (:body json)})]
                           (= uri (str path "/notes/7")) [200 @note]
                           :else [404 {}]))]
@@ -3092,7 +3095,11 @@
                   (is (= ok? (zero? (:exit r))) r)
                   (is (= ok? (= "done" (get-in summary [:outcomes :completion]))))
                   (is (= ok? (some? @note)))
-                  (when @note
+                  (when (= :refused change)
+                    (reset! refuse? false)
+                    (is (zero? (:exit (command root "resume" (:id (latest root))))))
+                    (is (some? @note)))
+                  (when ok?
                     (is (= "posted" (:review-status summary)))
                     (is (str/includes? (:body @note) (if (= :findings change) "Missing guard." "No findings.")))
                     (is (str/includes? (:body @note) @sha))))))))))))

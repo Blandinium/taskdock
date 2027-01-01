@@ -10,7 +10,8 @@
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.githost.write :as mr-write]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (defn prompt
   "Give each worker one role and keep public review text separate from the summary."
@@ -144,6 +145,17 @@
                                 (assoc-in [:items id :execution :stage] :verified)
                                 (assoc-in [:items id :execution :ready] (assoc ready :review-digest digest)))))))))
 
+(defn- post-with-checkpoint! [run-atom save-lock id nonce write! plan]
+  ;; Scope refusal handling to the POST. A failed read-back must still reconcile.
+  (let [path [:items id :publication]]
+    (store/swap-save! run-atom save-lock update-in path assoc :stage :review-posting :review-key nonce)
+    (try
+      (write! plan)
+      (catch Exception e
+        (when (writes/write-refused? e)
+          (store/swap-save! run-atom save-lock update-in path assoc :stage :pending))
+        (throw e)))))
+
 (defn publish!
   "Reconcile a lost review receipt by authenticated author, exact text and revision.
   Never repeat a POST whose outcome is unknown."
@@ -174,9 +186,7 @@
                 (if (= :review-posting (:stage publication))
                   (or ((:find-review host) ref sha text)
                       (u/fail! u/exit-manual "uncertain review outcome. Inspect the MR before skipping"))
-                  (do
-                    (store/swap-save! run-atom save-lock update-in [:items id :publication] assoc
-                                      :stage :review-posting :review-key nonce)
+                  (let [host (update host :apply-write #(partial post-with-checkpoint! run-atom save-lock id nonce %))]
                     (get-in (mr-write/post-review! {:ws fresh :host host :hcfg (get-in fresh [:config :git-host])
                                                     :check-gates checks}
                                                    (:by execution) (owner! fresh facts) ref sha text)
