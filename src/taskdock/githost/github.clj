@@ -593,13 +593,13 @@
   (user-reviews c parsed (:id (review-user c))))
 
 (def ^:private activity-comments
-  "nodes { author { login } createdAt publishedAt state } pageInfo { hasNextPage endCursor }")
+  "nodes { id author { login } createdAt publishedAt updatedAt state } pageInfo { hasNextPage endCursor }")
 
 ;; Read the first page of each connection together, without bodies or patches. A
 ;; continuation query uses just one selection so cursors never cross connections.
 (def ^:private activity-fields
   {:reviewRequests "reviewRequests(first:100,after:$after) {
-                      nodes { requestedReviewer { ... on User { login } } }
+                      nodes { id requestedReviewer { ... on User { login } } }
                       pageInfo { hasNextPage endCursor } }"
    :reviews "reviews(first:100,after:$after) {
                nodes { author { login } submittedAt state commit { oid } }
@@ -630,7 +630,8 @@
   {:resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
    :notes (for [n (thread-comments c thread activity-comments)
                 :when (not= "PENDING" (:state n))]
-            {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))})})
+            {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))
+             :id (:id n) :updated (:updatedAt n)})})
 
 (defn- conversation [comments]
   (for [n comments]
@@ -644,7 +645,8 @@
                   (sort-by :submittedAt))
         latest (last mine)
         decision (last (remove #(= "COMMENTED" (:state %)) mine))
-        requested? (some #(= login (get-in % [:requestedReviewer :login])) (pages :reviewRequests))]
+        request (some #(when (= login (get-in % [:requestedReviewer :login])) %) (pages :reviewRequests))
+        requested? (some? request)]
     (when (or requested? latest)
       (if (and (= "APPROVED" (:state decision)) (not requested?))
         {:review-state :approved}
@@ -661,7 +663,9 @@
                         (and changes? requested?) (assoc :review-requested true))]
           ;; Submitting a review clears the request, so one that is open after a review
           ;; is a re-request: the reviewer must act even when nothing else is new.
-          (review/summary state (if (and requested? latest) (not-empty reasons) reasons)))))))
+          (assoc (review/summary state (if (and requested? latest) (not-empty reasons) reasons))
+                 :activity (review/activity-digest login threads)
+                 :request (when request (u/text-digest (pr-str [(:id request) (:submittedAt latest)])))))))))
 
 (defn- open-pr [ref pr]
   {:ref ref :state :opened :merged-at nil :title (:title pr) :url (:url pr)
@@ -676,7 +680,8 @@
         pages (pr-pages c parsed pr)]
     (when (= "OPEN" (:state pr))
       (when-let [activity (review-activity c login (:headRefOid pr) #(pages % (activity-fields %)))]
-        (merge (open-pr ref pr) activity)))))
+        (with-meta (merge (open-pr ref pr) (dissoc activity :activity :request))
+          (assoc (select-keys activity [:activity :request]) :sha (:headRefOid pr)))))))
 
 (def ^:private summary-fields
   "reviews(first:100,after:$after) {
@@ -748,10 +753,10 @@
 (defn- my-review-mrs
   "Find both direct review requests and PRs already reviewed by the authenticated account."
   [c]
-  (let [{:keys [login]} (review-user c)]
+  (let [{:keys [login id]} (review-user c)]
     (when (str/blank? login)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
-    (core/open-mrs #(review-mr c login (:ref %)) identity
+    (core/open-mrs #(some-> (review-mr c login (:ref %)) (vary-meta assoc :reviewer-id id)) identity
                    (search-prs c "is:pr is:open user-review-requested:@me"
                                (str "is:pr is:open reviewed-by:" login)))))
 
@@ -905,16 +910,21 @@
                    (core/same-host? (str/trim ref) (:html_url pr)))
       (u/fail! u/exit-conflict "GitHub did not confirm the open pull request at the reviewed head"))))
 
-(defn- check-private-review! [c parsed {:keys [reviewer-id] :as plan}]
+(defn- pending-review? [c parsed reviewer-id]
   (when-not (= reviewer-id (:id (review-user c)))
     (u/fail! u/exit-conflict "GitHub did not confirm the authenticated reviewer"))
   ;; A pending review belongs to the account and PR, even across pushes.
-  (doseq [{:keys [state user]} (review-rows c (review-path parsed))]
-    (when (and (= "PENDING" state) (= reviewer-id (:id user)))
-      (u/fail! u/exit-conflict "You already have a pending GitHub review on this pull request"))
-    (when (or (not (string? state)) (str/blank? state)
-              (and (= "PENDING" state) (not (pos-int? (:id user)))))
-      (u/fail! u/exit-conflict "GitHub did not identify the review state or pending reviewer")))
+  (boolean
+   (some (fn [{:keys [state user]}]
+           (when (or (not (string? state)) (str/blank? state)
+                     (and (= "PENDING" state) (not (pos-int? (:id user)))))
+             (u/fail! u/exit-conflict "GitHub did not identify the review state or pending reviewer"))
+           (and (= "PENDING" state) (= reviewer-id (:id user))))
+         (review-rows c (review-path parsed)))))
+
+(defn- check-private-review! [c parsed {:keys [reviewer-id] :as plan}]
+  (when (pending-review? c parsed reviewer-id)
+    (u/fail! u/exit-conflict "You already have a pending GitHub review on this pull request"))
   (check-private-head! c parsed plan))
 
 (defn- confirm-pending! [{:keys [review-id sha reviewer-id]} review]
@@ -1106,6 +1116,13 @@
     {:kind :github
      :parse-ref parse-ref
      :viewer (fn [] {:id (:id @viewer) :username (:login @viewer)})
+     :review-activity (fn [ref]
+                        ;; This read-only GraphQL query uses POST even inside
+                        ;; a write preflight. Never recurse into that preflight.
+                        (binding [http/*before-write* nil]
+                          (review-mr @c (:login @viewer) ref)))
+     :pending-review? (fn [ref id]
+                        (binding [http/*recorder* nil] (pending-review? @c (parse-ref ref) id)))
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
@@ -1184,4 +1201,5 @@
                                        (= (str/replace text #"\r\n?" "\n")
                                           (some-> (:body review) (str/replace #"\r\n?" "\n"))))))))))
      :my-open-mrs (fn [] (my-open-mrs @c))
-     :my-review-mrs (fn [] (my-review-mrs @c))}))
+     :my-review-mrs (fn [] (my-review-mrs @c))
+     :review-candidates (fn [] (my-review-mrs @c))}))

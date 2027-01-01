@@ -8,6 +8,7 @@
             [taskdock.batch.git :as git]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.review-history :as history]
             [taskdock.batch.store :as store]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -114,6 +115,25 @@
   (try (f)
        (catch Exception e
          (if (policy/stage-review? facts) (private-failure! reason) (throw e)))))
+
+(defn- check-activity! [ws {:keys [existing-mr] :as facts}]
+  (when-let [key (:review-key existing-mr)]
+    (let [baseline (get (history/baselines ws) key)]
+      (when (= :already-reviewed (history/skip-reason baseline existing-mr))
+        (private-failure! "already reviewed, no fresh activity"))
+      (when-not (live-check facts "cannot verify review activity"
+                            #(history/current? (plan/host-adapter! ws) existing-mr baseline))
+        (private-failure! "review activity changed, import reviews again")))))
+
+(defn- check-available! [ws {:keys [existing-mr] :as facts}]
+  ;; Check even for a clean review. It has no POST preflight, and preserving
+  ;; another pending review is not evidence that we assessed this revision.
+  (let [{:keys [ref reviewer-id]} existing-mr]
+    (when reviewer-id
+      (when (live-check facts "cannot verify existing private drafts"
+                        #((:pending-review? (plan/host-adapter! ws)) ref reviewer-id))
+        (private-failure! "pending review preserved"))
+      (check-activity! ws facts))))
 
 (defn- check-live!
   "Recheck the claim, live gates, MR identity, reviewer and both branches before each phase."
@@ -222,7 +242,7 @@
         (policy/check! (= merge-sha (git/head target)) "merge HEAD changed")
         (store/swap-save! run-atom save-lock assoc-in [:items id :publication :push-intent] merge-sha)
         (git/push-branch! repo merge-sha branch sha))
-      (check-live! ws facts owner! tip)
+      (check-available! (:workspace (check-live! ws facts owner! tip)) facts)
       (policy/check! (= tip (git/head target)) "review HEAD changed")
       (when merge-sha
         (store/swap-save! run-atom save-lock assoc-in [:items id :publication :pushed-sha] tip))
@@ -230,7 +250,8 @@
             _ (policy/check! (= tip (:sha result)) "review worker changed HEAD")
             ;; The target's existing commits are reachable through the second parent.
             ;; Only the verified merge itself was created by this run.
-            ready (assoc result :reviewed-sha tip :commit-shas (if merge-sha [merge-sha] []))
+            ready (assoc result :reviewed-sha tip :reviewed-at (u/epoch-ms)
+                         :commit-shas (if merge-sha [merge-sha] []))
             ready (if (:draft-review? facts)
                     (draft-result! (:workspace (check-live! ws facts owner! tip)) (:id @run-atom) facts ready)
                     ready)
@@ -316,7 +337,12 @@
             intent (policy/staging-intent facts)
             checks [{:gate :mr-review-draft :basis :grant :granted true}]
             env {:ws ws :host host :hcfg (get-in ws [:config :git-host])
-                 :check-gates (fn [_ _] (check!) checks)}]
+                 :check-gates (fn [_ _]
+                                ;; The adapter checks pending IDs, including
+                                ;; our own earlier notes, before each write.
+                                (check-activity! ws facts)
+                                (check!)
+                                checks)}]
         ;; A crash anywhere from here through audit and read-back must stop
         ;; resume even if the user later deletes or submits all the drafts.
         (store/swap-save! run-atom save-lock update-in path assoc :stage :review-staging :draft-intent intent)
@@ -346,6 +372,10 @@
     (policy/check! (= sha (or (get-in execution [:merge :sha]) (:base facts)))
                    "unexpected reviewed revision")
     (when-not (= :verified (:stage publication))
+      ;; Once staging starts the adapter must instead check the exact notes
+      ;; it has created so far. An uncertain attempt cannot be restarted.
+      (when (= :pending (:stage publication))
+        (check-available! fresh facts))
       (if (policy/stage-review? facts)
         (stage-private! fresh run-atom save-lock facts owner! check! saved)
         (let [receipt

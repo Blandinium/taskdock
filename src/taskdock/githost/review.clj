@@ -8,6 +8,17 @@
   ;; In particular, GitLab commit dates can carry a different offset than note dates.
   (when date (java.time.Instant/parse date)))
 
+(defn activity-digest
+  "Fingerprint replies and resolutions without retaining prose.
+  Counts alone miss a replaced reply. Ignore page order and the reviewer's own
+  comments so submitting yesterday's drafts doesn't itself request another review."
+  [me threads]
+  (let [events (for [{:keys [notes resolved resolved-by resolved-at]} threads
+                     :when (some #(= me (:author %)) notes)]
+                 [(seq (sort-by pr-str (map (juxt :id :date :updated) (remove #(= me (:author %)) notes))))
+                  (when (and resolved (not= me resolved-by)) [resolved-by resolved-at])])]
+    (u/text-digest (pr-str (sort-by pr-str (filter #(some some? %) events))))))
+
 (defn- last-activity [me threads submitted]
   (let [mine (for [n (mapcat :notes threads) :when (= me (:author n))] (instant (:date n)))]
     (last (sort (keep identity (cons submitted mine))))))

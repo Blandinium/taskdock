@@ -3163,10 +3163,28 @@ taskdock mr import-reviews --json
 taskdock agent run draft codex --items T7,T9 --review-only --existing-mr --grant none
 ```
 
-Selection follows `mrs --reviewing`. It includes `requested`, `re-check` and
-`changes-requested` with fresh activity. A reply can count even without a new
-commit. Approved requests, those waiting on the author and change requests
-without fresh activity are skipped. Unknown review states also produce a warning.
+The first import follows `mrs --reviewing`. It includes `requested`, `re-check`
+and `changes-requested` with fresh activity. Approved requests are skipped.
+Unknown review states also produce a warning.
+
+On later nights the importer checks the last successful review in this
+workspace's local run checkpoints, including reviews with zero findings.
+It matches the host installation, authenticated reviewer ID, full target
+repository path and MR or PR number. For example, if `app` is an alias for
+`group/app`, `app!7` and `group/app!7` share a history. `other/app!7` has
+its own history even if both requests point at the same commit.
+
+An unchanged review gives `already-reviewed`. A new head, a change to the
+target branch or its tip, a reply, a thread resolution or a renewed request
+can make the review eligible again, even while the host says it is waiting
+on the author. A failed or skipped attempt leaves the previous baseline
+intact. Keep the run checkpoints for this history. Worker scratch files
+are unnecessary.
+
+If you have a pending GitHub review or GitLab draft notes, the importer
+reports `pending-review` and leaves them untouched, including edits and
+drafts on an earlier head. It records no new assessment for that skip.
+After you finish with the drafts, import again to check for remaining work.
 
 Each candidate needs a same-project MR and exactly one registered checkout
 under `:resources :git-repos-under` whose origin fetch and push URLs match the
@@ -3174,13 +3192,18 @@ host and full project path. Forks, missing revisions and missing or ambiguous
 checkouts are skipped. The runner verifies live heads again before review.
 
 Each new item has one MR in `Related`, a `Checkout`, no unanswered questions
-and no grants. Its `Review` fields record the host, full repository path, number,
-browser URL, head and target SHAs, review state and reasons for offline use.
+and no grants. Its `Review` fields record the host, reviewer, full repository
+path, number, browser URL, head and target revisions, activity fingerprints,
+review state and reasons for offline use.
 For example, set `:review-instructions "Check database migrations for rollback safety."`
 under `:git-host` in `config.edn`. Give required custom fields defaults.
 Repeating an import refreshes the review fields of matching open items and
-preserves their prompts and other edits. Claimed or blocked reviews and items
-with new questions are skipped. Ordinary items mentioning the MR stay separate.
+preserves their prompts and other edits. Concurrent imports share the same
+open item. If another import refreshes it with different revisions or activity
+during discovery, the slower import reports `concurrent-import`. Rerun an
+interrupted import to pick up any remaining requests. Claimed or blocked
+reviews and items with new questions are skipped. Ordinary items mentioning
+the MR stay separate.
 
 With `--json`, `selected-ids` lists the items to review. A draft can only return
 IDs for existing items. Each entry in `results` includes `action` (`create` or
@@ -3959,9 +3982,13 @@ taskdock agent run codex --items T1-T2 --parallel 2 --review-only --existing-mr 
 taskdock agent report RUN -q
 ```
 
-The runner pins the authenticated account and both branch revisions. Before
-staging it checks the live grant, claim, open MR, revisions, reviewer and private
-drafts again. On GitLab the account must be an assigned reviewer. Existing drafts
+The runner pins the authenticated account and both branch revisions. It checks
+for pending drafts before launching the worker and again before staging, even
+when the worker reports zero findings. For imported items it also rechecks
+the request, discussion and previous successful assessment. If activity has
+changed, refresh the open item with `mr import-reviews` before reviewing again.
+Staging requires a live grant, claim, open MR and matching revisions and
+reviewer. On GitLab the account must be an assigned reviewer. Existing drafts
 stay untouched. A failed item leaves independent reviews free to finish.
 
 The runner requests a version 2 assessment and keeps the validated JSON in

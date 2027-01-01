@@ -5,12 +5,18 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
-            [taskdock.batch-test-util :refer [git-in]]
+            [taskdock.batch.plan :as plan]
+            [taskdock.batch.review-history :as history]
+            [taskdock.batch.store :as store]
+            [taskdock.batch-test-util :refer [git-in command init-bare-and-clone! newest report]]
             [taskdock.config :as config]
+            [taskdock.githost.core :as host]
+            [taskdock.http :as http]
             [taskdock.item :as item]
             [taskdock.lookups :as lookups]
             [taskdock.store.files :as files]
-            [taskdock.test-util :as tu :refer [run-cli]]))
+            [taskdock.test-util :as tu :refer [run-cli]]
+            [taskdock.worker :as worker]))
 
 (def ^:private head (apply str (repeat 40 "a")))
 (def ^:private target (apply str (repeat 40 "b")))
@@ -58,6 +64,7 @@
             id (some (fn [[id repo]] (when (= (java.net.URLDecoder/decode project "UTF-8") repo) id))
                      projects)]
         (case endpoint
+          "draft_notes" [200 []]
           "reviewers" [200 [{:user {:id 45} :state (case number
                                                      (2 3) "requested_changes"
                                                      4 "approved"
@@ -169,6 +176,8 @@
         n (get-in json [:variables :number])]
     (case uri
       "/code/api/v3/user" [200 {:id 7 :login "alice"}]
+      ("/code/api/v3/repos/org/app/pulls/1/reviews"
+       "/code/api/v3/repos/org/app/pulls/2/reviews") [200 []]
       "/code/api/v3/search/issues"
       (case (get (tu/query-params query) "q")
         "is:pr is:open user-review-requested:@me" [200 {:items [(hit 1)]}]
@@ -224,3 +233,215 @@
         (testing "mismatched push remotes are unusable even with matching directory names"
           (git-in repo "remote" "set-url" "--push" "origin" (str base "/other/app.git"))
           (is (= "no-checkout" (get-in (run-import root) [:data :results 0 :reason]))))))))
+
+(deftest concurrent-import-and-pending-github-review
+  (tu/with-isolated-config
+    (let [pending (atom nil)]
+      (tu/with-fake-server
+        [srv (fn [req]
+               (if (str/ends-with? (:uri req) "/1/reviews")
+                 [200 (if @pending [@pending] [])]
+                 (github req)))]
+        (let [base (str (:url srv) "/code")
+              parent (tu/temp-dir)
+              _ (checkout! parent "app" (str base "/org/app"))
+              root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                         :git-host {:adapter :github :base-url (str base "/api/v3")
+                                                    :token-env "PATH"}}})
+              ws (config/load-workspace root)
+              spawn #(tu/spawn (tu/env) "mr" "import-reviews" "--root" root "--json")
+              results (mapv tu/result [(spawn) (spawn)])]
+          (is (every? #(zero? (:exit %)) results) (str results))
+          (is (= [["T1" "T2"] ["T1" "T2"]]
+                 (mapv #(:selected-ids (json/parse-string (:out %) true)) results)))
+          (is (= 2 (count (files/load-all ws))))
+          (reset! pending {:state "PENDING" :user {:id 8}})
+          (is (= "reused" (get-in (run-import root) [:data :results 0 :action])))
+          (reset! pending {:state "PENDING" :user {:id 7} :commit_id target :body "Private edit"})
+          (let [before (snapshot root)]
+            (doseq [args [[] ["draft"]]]
+              (let [r (apply run-import root args)]
+                (is (= ["T2"] (get-in r [:data :selected-ids])))
+                (is (= "pending-review" (get-in r [:data :results 0 :reason])))
+                (is (not (str/includes? (str r) "Private edit")))))
+            (is (= before (snapshot root)))))))))
+
+(deftest github-review-activity-at-staging
+  (tu/with-isolated-config
+    (let [event (atom "first")
+          handler (fn [req]
+                    (let [[status body] (github req)
+                          number (get-in req [:json :variables :number])]
+                      [status (if (#{1 2} number)
+                                (assoc-in body (into [:data :repository :pullRequest]
+                                                     (if (= 1 number)
+                                                       [:reviewRequests :nodes 0 :id]
+                                                       [:reviewThreads :nodes 0 :comments :nodes 1 :id]))
+                                          @event)
+                                body)]))]
+      (tu/with-fake-server [srv handler]
+        (let [base (str (:url srv) "/code")
+              parent (tu/temp-dir)
+              _ (checkout! parent "app" (str base "/org/app"))
+              cfg {:adapter :github :base-url (str base "/api/v3") :token-env "PATH"}
+              root (tu/make-ws {:config {:resources {:git-repos-under [parent]} :git-host cfg}})
+              rows (take 2 (get-in (run-import root) [:data :results]))
+              current? #(history/current? (host/adapter cfg)
+                                          (select-keys % [:ref :sha :target-sha :activity :request]) nil)]
+          ;; Read-only GraphQL POSTs must never recursively authorize a write.
+          (binding [http/*before-write* #(is false "recursive write preflight")]
+            (is (every? current? rows))
+            (reset! event "replacement")
+            (is (not-any? current? rows) "same counts, new request and reply IDs")))))))
+
+(defn- nightly-host [state {:keys [headers uri]}]
+  (let [{:keys [sha base reviewer request reply drafts]} @state
+        viewer {:id reviewer :username "alice"}
+        projects {1 "group/app" 2 "other/app"}
+        mr (fn [id]
+             (let [repo (projects id)]
+               {:project_id id :iid 1 :state "opened" :reviewers [viewer] :sha sha
+                :references {:full (str repo "!1")} :source_project_id id :target_project_id id
+                :source_branch "topic" :target_branch (:target @state "main") :changes_count "1"
+                :diff_refs {:base_sha base :head_sha sha :start_sha base}
+                :web_url (str "http://" (get headers "host") "/" repo "/-/merge_requests/1")}))
+        path (java.net.URLDecoder/decode uri "UTF-8")]
+    (cond
+      (= "/api/v4/user" path) [200 viewer]
+      (= "/api/v4/merge_requests" path)
+      [200 [(mr 1) (assoc-in (mr 1) [:references :full] "app!1") (mr 2)]]
+      (str/ends-with? path "/reviewers") [200 [{:user viewer :state (if request "unreviewed" "reviewed")}]]
+      (str/ends-with? path "/draft_notes") [200 (if (str/includes? path "group/app") drafts [])]
+      (str/ends-with? path "/commits") [200 []]
+      (str/ends-with? path "/diffs")
+      [200 [{:old_path "README.md" :new_path "README.md" :diff "@@ -1 +1 @@\n-init\n+changed"}]]
+      (str/ends-with? path "/discussions")
+      [200 (cond-> []
+             request (conj {:notes [{:id request :system true :body "requested review from @alice"}]})
+             reply (conj {:notes [{:id 1 :author viewer :created_at before :resolvable true}
+                                  {:id reply :author {:id 99} :created_at after :resolvable true}]}))]
+      (str/ends-with? path "/merge_requests/1") [200 (mr (if (str/includes? path "group/app") 1 2))]
+      :else [404 {}])))
+
+(deftest nightly-review-history
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "one"))
+          base (git-in repo "rev-parse" "HEAD")
+          _ (spit (fs/file repo "README.md") "changed\n")
+          _ (git-in repo "commit" "-qam" "Update example")
+          _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+          sha (git-in repo "rev-parse" "HEAD")
+          state (atom {:sha sha :base base :reviewer 7 :drafts [] :request 1})
+          launches (atom 0)
+          edited [{:id 123 :author_id 7 :note "Edited by hand"}]]
+      (tu/with-fake-server [srv (partial nightly-host state)]
+        (let [root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                         :git-host {:adapter :gitlab :base-url (:url srv)
+                                                    :project-aliases {"app" "group/app"}}
+                                         :gates {:grantable [:mr-review-draft]}}})
+              ws (config/load-workspace root)
+              second-url (str (:url srv) "/other/app")
+              _ (checkout! parent "two" second-url)
+              run #(command root "run" "codex" "--items" % "--review-only" "--existing-mr"
+                            "--draft-review" "--grant" "mr-review-draft")
+              import! #(get-in (run-import root) [:data :results])
+              first-row #(first (import!))
+              create! files/create-item!]
+          (with-redefs [plan/mr-remote-urls!
+                        (fn [dir _]
+                          (let [url (if (= "one" (str (fs/file-name dir)))
+                                      (str (:url srv) "/group/app") second-url)]
+                            {:fetch-url url :push-url url}))
+                        worker/run
+                        (fn [{:keys [scratch]} _]
+                          (swap! launches inc)
+                          (when (:race @state) (swap! state assoc :drafts edited))
+                          (spit (fs/file scratch "findings.json")
+                                (json/generate-string {:version 2 :reviewed-sha sha :findings [] :prior-concerns []
+                                                       :scope "Whole change" :change-summary "Edit file"
+                                                       :rationale "No issues" :complete true :certain true}))
+                          (str "READY " sha " [tests=not-run] Draft complete."))]
+            (testing "a crash after the first atomic create leaves a reusable item"
+              (with-redefs [files/create-item! (fn [w id text]
+                                                 (create! w id text :open)
+                                                 (throw (ex-info "Interrupted" {:taskdock/exit 1})))]
+                (is (not (zero? (:exit (run-cli "mr" "import-reviews" "--root" root))))))
+              (is (= [["reused" "T1" nil] ["skip" nil "duplicate"] ["created" "T2" nil]]
+                     (mapv (juxt :action :id :reason) (import!)))))
+            (testing "a delayed importer cannot roll back a newer snapshot"
+              (let [write! files/with-item-write
+                    delayed? (atom true)]
+                (with-redefs [files/with-item-write
+                              (fn [w id timeout f]
+                                (when (and (= "import-reviews" id) (compare-and-set! delayed? true false))
+                                  (swap! state assoc :sha head)
+                                  (is (= "T1" (:id (first-row)))))
+                                (write! w id timeout f))]
+                  (is (= "concurrent-import" (:reason (first-row)))))
+                (is (= head (item/field (:doc (files/get-item! ws "T1")) "Review head")))
+                (swap! state assoc :sha sha)
+                (is (= "T1" (:id (first-row))))))
+            (testing "a verified zero survives cleanup and only covers one target project"
+              (let [r (run "T1")]
+                (is (zero? (:exit r)) r))
+              (is (= 1 @launches))
+              (is (empty? (:scratch (report root (:id (newest root))))))
+              (is (= [["skip" nil "already-reviewed"] ["skip" nil "duplicate"] ["reused" "T2" nil]]
+                     (mapv (juxt :action :id :reason) (import!))))
+              (is (= 1 (count (history/baselines ws))))
+              (let [checkpoint (config/read-edn-file (store/path (:id (newest root)) ".edn"))
+                    completing (-> checkpoint
+                                   (update-in [:items "T1"] dissoc :review-success)
+                                   (assoc-in [:items "T1" :completion :stage] :completing))]
+                (store/save! completing)
+                (is (= "already-reviewed" (:reason (first-row))) "archive move before final save")
+                (store/save! checkpoint))
+              (swap! state dissoc :request)
+              (is (= "already-reviewed" (:reason (first-row))) "withdrawal is not new work")
+              (swap! state assoc :request 1))
+            (testing "a pending review survives a push, a hand edit and repeated imports"
+              (swap! state assoc :sha head :drafts edited)
+              (is (= "pending-review" (:reason (first-row))))
+              (swap! state assoc-in [:drafts 0 :note] "Another edit")
+              (is (= "pending-review" (:reason (first-row))))
+              (is (= "Another edit" (get-in @state [:drafts 0 :note])))
+              (swap! state assoc :drafts [])
+              (is (= "created" (:action (first-row))))
+              (swap! state assoc :sha sha)
+              (is (= "already-reviewed" (:reason (first-row)))))
+            (testing "target, replies, renewed requests and reviewer are independent of head"
+              (doseq [[k v] [[:base target] [:target "release"] [:reply 2] [:request 2]]]
+                (let [old (get @state k)]
+                  (swap! state assoc k v)
+                  (is (= "T3" (:id (first-row))) k)
+                  (if old (swap! state assoc k old) (swap! state dissoc k))
+                  (is (= "already-reviewed" (:reason (first-row))))))
+              (swap! state assoc :reviewer 8)
+              (is (= "created" (:action (first-row))))
+              (swap! state assoc :reviewer 7 :request 2)
+              (is (= "T3" (:id (first-row)))))
+            (testing "a draft arriving after selection prevents dispatch, then prevents even clean staging"
+              (let [prior (history/baselines ws)]
+                (swap! state assoc :drafts edited)
+                (is (not (zero? (:exit (run "T3")))))
+                (is (= 1 @launches))
+                (let [id (:id (newest root))]
+                  (is (str/includes? (str (report root id)) "pending review preserved"))
+                  (swap! state assoc :drafts [] :race true)
+                  (is (not (zero? (:exit (command root "resume" id)))))
+                  (is (= 2 @launches))
+                  (is (= edited (:drafts @state)))
+                  (is (= prior (history/baselines ws)))
+                  (is (= "pending-review" (:reason (first-row))))
+                  (swap! state assoc :drafts [] :request 1)
+                  (is (= "already-reviewed" (:reason (first-row))))
+                  (is (not (zero? (:exit (command root "resume" id)))))
+                  (is (= prior (history/baselines ws)))
+                  (swap! state assoc :request 2 :race false)
+                  (let [r (command root "resume" id)]
+                    (is (zero? (:exit r)) r))
+                  (is (= "already-reviewed" (:reason (first-row))))
+                  (swap! state assoc :reply 2)
+                  (is (= "created" (:action (first-row)))))))
+            (is (every? #(= :get (:method %)) @(:requests srv)))))))))

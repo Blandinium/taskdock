@@ -673,14 +673,17 @@
 (defn- matches-draft? [note draft]
   (= (note-signature note) (note-signature (assoc draft :body (:note draft)))))
 
-(defn- check-private-drafts!
-  "Require exactly the drafts created so far, including their original contents and pins."
-  [c path {:keys [ref reviewer-id] :as plan} notes draft-ids]
+(defn- pending-drafts [c path reviewer-id]
   ;; The list belongs to the token owner. An empty list under a different account
   ;; says nothing about the intended reviewer's drafts.
   (when-not (= reviewer-id (:id (http/json! c {:path "/user" :omit-error-detail? true})))
     (u/fail! u/exit-conflict "GitLab did not confirm the authenticated reviewer"))
-  (let [pending (tg/paged c (str path "/draft_notes") {} {:omit-error-detail? true :require-list? true})
+  (tg/paged c (str path "/draft_notes") {} {:omit-error-detail? true :require-list? true}))
+
+(defn- check-private-drafts!
+  "Require exactly the drafts created so far, including their original contents and pins."
+  [c path {:keys [ref reviewer-id] :as plan} notes draft-ids]
+  (let [pending (pending-drafts c path reviewer-id)
         by-id (into {} (map (juxt :id identity)) pending)
         mr (check-diff-refs! c path plan)]
     (when-not (and (= "opened" (:state mr))
@@ -943,7 +946,8 @@
         root (first resolvable)]
     ;; No :sha, even for line comments: GitLab moves their position to the latest diff, so
     ;; its head can be newer than the one the author saw. See version-at.
-    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)}) notes)
+    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)
+                           :id (:id n) :updated (:updated_at n)}) notes)
      :resolved (and root (every? :resolved resolvable))
      :resolved-by (get-in root [:resolved_by :id])
      :resolved-at (:resolved_at root)}))
@@ -1035,30 +1039,50 @@
                            state (keyword (str/replace state "_" "-"))
                            (or (nil? id) assigned?) :unknown))))
 
+(defn- request-events [username rows]
+  ;; Re-requesting an already assigned reviewer may leave the reviewer state
+  ;; unchanged. System notes have stable IDs even on MRs with zero user notes.
+  (for [{:keys [system body id created_at]} (mapcat :notes rows)
+        :when (and system (string? body)
+                   (re-find #"(?i)^(?:re-?)?requested (?:a )?(?:new )?review from " body)
+                   (some #{(str "@" username)} (re-seq #"@[\w.-]+" body)))]
+    [id created_at]))
+
 (defn- review-mr
   "A fresh request can reset the reviewer state even when we already left notes."
-  [c id {:keys [project_id iid] :as mr}]
+  [c {:keys [id username]} {:keys [project_id iid] :as mr}]
   (let [path (mr-path {:project project_id :num iid})
-        state (case (reviewer-state c path id true)
+        reviewer (some #(when (= id (get-in % [:user :id])) %) (reviewer-rows c path))
+        state (case (or (:state reviewer) (reviewer-state c path id false))
                 ("unreviewed" "review_started") :requested
                 ("reviewed" "unapproved") :waiting-on-author
                 "requested_changes" :changes-requested
                 "approved" :approved
                 :unknown)
+        rows (when (and (not= :approved state) (or username (not= 0 (:user_notes_count mr))))
+               (tg/paged c (str path "/discussions") {}))
+        threads (map review-discussion rows)
         reasons (when-not (= :approved state)
-                  (review/reasons id (discussions c path mr)
+                  (review/reasons id threads
                                   nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
                                             (tg/paged c (str path "/commits") {}))))]
-    (merge (->mr mr c) (review/summary state reasons))))
+    (vary-meta (merge (->mr mr c) (review/summary state reasons))
+               assoc :reviewer-id id
+               :activity (review/activity-digest id threads)
+               :request (when (= :requested state)
+                          (u/text-digest (pr-str [(:created_at reviewer) (:requested_at reviewer)
+                                                  (sort-by pr-str (request-events username rows))]))))))
 
 (defn- my-review-mrs
   "List open MRs assigned for review to the authenticated user."
-  [c]
-  (let [id (:id (http/json! c {:path "/user"}))]
+  [c include-requests?]
+  (let [{:keys [id] :as viewer} (http/json! c {:path "/user"})]
     (when-not id
       (u/fail! u/exit-error "GitLab did not identify the authenticated user"))
     (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
-      (core/open-mrs #(review-mr c id %) #(->mr % c) mrs))))
+      ;; The interactive list doesn't compare request IDs across runs. Keep
+      ;; its fast path for MRs without human notes.
+      (core/open-mrs #(review-mr c (if include-requests? viewer {:id id}) %) #(->mr % c) mrs))))
 
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -1071,6 +1095,14 @@
         read-ref (fn [ref f] (fetch (parse ref) ref f))]
     {:kind :gitlab
      :parse-ref (partial parse-ref cfg)
+     :review-activity (fn [ref]
+                        (read-ref ref (fn [path]
+                                        (let [mr (http/json! @c {:path path})]
+                                          (when (some #(= (:id @viewer) (:id %)) (:reviewers mr))
+                                            (review-mr @c @viewer mr))))))
+     :pending-review? (fn [ref id]
+                        (binding [http/*recorder* nil]
+                          (boolean (seq (pending-drafts @c (mr-path (parse-ref cfg ref)) id)))))
      :validate-text tg/validate-text
      :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))
@@ -1141,4 +1173,5 @@
                                    {:id (:id note) :text (:body note)})))
      :my-open-mrs (fn [] (core/open-mrs #(authored-mr @c %) #(->mr % @c)
                                         (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
-     :my-review-mrs (fn [] (my-review-mrs @c))}))
+     :my-review-mrs (fn [] (my-review-mrs @c false))
+     :review-candidates (fn [] (my-review-mrs @c true))}))

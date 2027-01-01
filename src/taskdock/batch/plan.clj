@@ -8,6 +8,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.quota :as bquota]
+            [taskdock.batch.review-history :as history]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -506,14 +507,16 @@
     (policy/check! (and (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
                         (= sha (tip source)))
                    (str id ": MR and Git heads disagree or branch missing"))
-    (let [pins {:host info :ref key :repo project :source source :sha sha :target target :target-sha target-sha}]
-      (if (contains? grants :mr-review-draft)
+    (let [pins {:host info :ref key :repo project :source source :sha sha :target target :target-sha target-sha}
+          imported? (history/item-key live)]
+      (if (or imported? (contains? grants :mr-review-draft))
         ;; A changed token can select a different user's empty draft list. Pin
         ;; the account before launching and compare it on every live check.
         (let [reviewer-id (:id ((:viewer host)))]
           (policy/check! (pos-int? reviewer-id) "cannot identify the authenticated reviewer")
           (policy/check! (= target-sha (:target-sha mr)) "MR diff does not match the pinned target")
-          (assoc pins :reviewer-id reviewer-id))
+          (let [pins (assoc pins :reviewer-id reviewer-id)]
+            (if imported? (history/pin-review! host pins live) pins)))
         pins))))
 
 (defn- plan-review [facts ws live]

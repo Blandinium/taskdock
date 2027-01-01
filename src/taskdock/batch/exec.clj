@@ -12,6 +12,7 @@
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.store :as bstore]
             [taskdock.batch.review :as review]
+            [taskdock.batch.review-history :as history]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -1345,8 +1346,8 @@
   [run-atom save-lock id {:keys [stage target-state explicit-skip? sha upstream outcome]}]
   (bstore/swap-save! run-atom save-lock
                      (fn [r]
-                       (let [repo (get-in r [:items id :repo])
-                             mode (get-in r [:items id :mode])]
+                       (let [{:keys [repo mode] :as facts} (get-in r [:items id])
+                             success (when (= stage :done) (history/success facts))]
                          (cond-> (-> r
                                      (share-publication id)
                                      (bstore/update-item-attempt id {:outcome outcome :ended (u/epoch-ms)})
@@ -1356,6 +1357,7 @@
                                                                         target-state
                                                                         (when (#{:done :blocked} stage) stage))}
                                                  explicit-skip? (assoc :explicit-skip? true))))
+                           success (assoc-in [:items id :review-success] success)
                            (and (= :shared-branch mode) (some? sha))
                            (-> (assoc-in [:shared-branches repo :head] sha)
                                (assoc-in [:shared-branches repo :upstream] upstream)))))))

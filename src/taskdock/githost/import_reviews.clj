@@ -4,6 +4,7 @@
   The batch runner still checks eligibility and pins the heads at execution time."
   (:require [clojure.string :as str]
             [taskdock.batch.plan :as plan]
+            [taskdock.batch.review-history :as history]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
@@ -46,9 +47,6 @@
           (when-let [[_ repo number] (re-matches pattern (subs path (count prefix)))]
             (str repo (if (= :gitlab kind) "!" "#") number)))))))
 
-(defn- authority [{:keys [host port]}]
-  (str host (when port (str ":" port))))
-
 (defn- result-row [adapter info mr]
   (let [url-ref (browser-ref info (:url mr))
         ;; GitLab can omit references.full and return only !N in the list.
@@ -57,7 +55,11 @@
                 (when (and iid (str/ends-with? (str url-ref) (str "!" iid))) url-ref))
         {:keys [repo project num]} ((:parse-ref adapter) ref)]
     (cond-> (assoc (select-keys mr [:review-state :review-reasons])
-                   :host (authority info)
+                   :host (history/authority info)
+                   :reviewer-id (:reviewer-id (meta mr))
+                   :activity (:activity (meta mr))
+                   :request (:request (meta mr))
+                   :listed-sha (:sha (meta mr))
                    :ref ref :repo (or repo project) :number (or num iid))
       (and url-ref ref (= (str/lower-case ref) (str/lower-case url-ref)))
       (assoc :url (:url mr)))))
@@ -72,18 +74,22 @@
     (cond-> (skip row :api-error)
       status (assoc :http-status status))))
 
-(defn- review-skip [{:keys [review-state review-reasons error]}]
+(defn- review-skip [{:keys [review-state error]}]
   (if error
     :api-error
     (case review-state
-      (:requested :re-check) nil
-      :changes-requested (when-not (seq review-reasons) :no-fresh-activity)
-      (:approved :waiting-on-author) review-state
+      (:requested :re-check :changes-requested :waiting-on-author) nil
+      :approved review-state
       :unknown-review-state)))
 
-(defn- candidate [adapter info origins mr]
-  (let [{:keys [repo number] :as row} (result-row adapter info mr)]
-    (if-let [reason (review-skip mr)]
+(defn- candidate [adapter info origins baselines mr]
+  (let [{:keys [repo number reviewer-id] :as row} (result-row adapter info mr)
+        key (when repo (history/review-key info reviewer-id repo number))]
+    ;; Only a prior assessment justifies probing a waiting MR for a target
+    ;; change. An unrelated waiting MR may have no local checkout at all.
+    (if-let [reason (or (review-skip mr)
+                        (when-let [reason (history/skip-reason nil row)]
+                          (when-not (contains? @baselines key) reason)))]
       (skip row reason)
       (cond
         (not (and repo (pos-int? number))) (skip row :unsupported-repository)
@@ -92,10 +98,10 @@
         (let [matches (get @origins (str/lower-case repo))]
           (case (count matches)
             0 (skip row :no-checkout)
-            1 (assoc row :checkout (first matches))
+            1 (assoc row :checkout (first matches) :review-key key)
             (skip row :ambiguous-checkout)))))))
 
-(defn- revision [adapter info {:keys [ref] :as row}]
+(defn- revision [adapter info {:keys [ref reviewer-id listed-sha] :as row}]
   ;; The list doesn't reliably include both revisions or the fork identity.
   ;; Fetch only candidates, and keep descriptions and other private fields out.
   (let [{:keys [state same-project? sha target-sha url missing error] :as mr}
@@ -105,19 +111,22 @@
     (cond
       (or missing error) (skip row :api-error)
       (not= :opened state) (skip row :not-open)
-      (not= key (some-> (:ref mr) str/lower-case)) (skip row :repository-changed)
+      (not= key (some-> ((:ref-key adapter) (:ref mr)) str/lower-case)) (skip row :repository-changed)
       (not= key (some-> (browser-ref info link) str/lower-case)) (skip row :invalid-url)
       (not same-project?) (skip (assoc row :url link) :unsupported-repository)
       (not-every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
       (skip (assoc row :url link) :missing-revision)
-      :else (assoc row :url link :sha sha :target-sha target-sha))))
+      (or (not (pos-int? reviewer-id)) (not (:activity row))) (skip row :api-error)
+      (and listed-sha (not= listed-sha sha)) (skip row :revision-changed)
+      ((:pending-review? adapter) ref reviewer-id) (skip row :pending-review)
+      :else (assoc row :url link :sha sha :target-sha target-sha :target (:target mr)))))
 
 (defn- unique-candidates [rows]
   ;; Changes during pagination can put the same request on two pages. Both
   ;; would otherwise see an empty queue when planning the first import.
   (loop [[row & more] rows seen #{} results []]
     (if row
-      (let [key (some-> (:ref row) str/lower-case)]
+      (let [key (:review-key row)]
         (cond
           (:reason row) (recur more seen (conj results row))
           (seen key) (recur more seen (conj results (skip row :duplicate)))
@@ -126,7 +135,8 @@
 
 (defn- discover [ws adapter info mrs]
   (let [origins (delay (checkouts ws info))
-        rows (unique-candidates (mapv #(candidate adapter info origins %) mrs))
+        baselines (delay (history/baselines ws))
+        rows (unique-candidates (mapv #(candidate adapter info origins baselines %) mrs))
         details (http/pmap-pool #(if (:reason %) % (revision adapter info %)) rows)]
     (mapv (fn [row result]
             (if (http/failed? result) (api-error row (:ex result)) result))
@@ -137,8 +147,12 @@
   ;; unambiguous PR ref that the existing-MR runner can parse offline.
   (if (str/includes? ref "#") (str repo "/pull/" number) ref))
 
-(defn- review-fields [{:keys [host repo number url sha target-sha review-state review-reasons]}]
+(defn- review-fields [{:keys [host repo number url sha target-sha review-state review-reasons
+                              reviewer-id activity request target review-key]}]
   [["Review host" host] ["Review repo" repo] ["Review number" (str number)]
+   ["Review instance" (second review-key)] ["Review reviewer" (str reviewer-id)]
+   ["Review activity" activity] ["Review request" (or request "-")]
+   ["Review target branch" (or target "-")]
    ["Review URL" url] ["Review head" sha] ["Review target" target-sha]
    ["Review state" (name review-state)]
    ["Review reasons" (if (seq review-reasons)
@@ -159,25 +173,30 @@
                   "Leave the checkout unchanged and report findings locally."
                   (when-not (str/blank? instructions) (str "\n\n" instructions)))}))
 
-(defn- review-key [{:keys [doc]}]
-  ;; An ordinary implementation item may mention the same MR. Only imported
-  ;; reviews carry this identity, independent of title or revision.
-  (when-let [host (item/field doc "Review host")]
-    [host (some-> (item/field doc "Review repo") str/lower-case)
-     (item/field doc "Review number")]))
+(defn- changed-snapshot? [observed it row]
+  ;; The host reads run outside the write lock. Two imports of the same
+  ;; snapshot can share an ID, but a slow response must not roll back a
+  ;; different snapshot written while we were reading the host.
+  (let [doc (:doc it)]
+    (and (not= doc (get observed (:id it)))
+         (some (fn [[k v]] (not= v (item/field doc k))) (review-fields row)))))
 
-(defn- plan-row [ws existing {:keys [repo number host checkout] :as row}]
+(defn- plan-row [ws adapter existing baselines observed {:keys [checkout review-key] :as row}]
   (if (:reason row)
     row
-    (let [[it & more] (existing [host (str/lower-case repo) (str number)])]
+    (let [[it & more] (existing review-key)
+          reason (history/skip-reason (baselines review-key) row)]
       (cond
+        reason (skip row reason)
         more (skip row :multiple-review-items)
         (nil? it) (assoc row :action :create :item (review-item ws row))
         (not= :open (:state it)) (skip row :review-in-progress-or-blocked)
-        (or (not= checkout (:checkout it)) (not= (review-link row) (:related it))
-            (not= (:url row) (item/field (:doc it) "Review URL")))
+        (or (not= checkout (:checkout it))
+            (not= (str/lower-case (:ref row)) (some-> ((:ref-key adapter) (:related it)) str/lower-case))
+            (not= (str/lower-case (:url row)) (some-> (item/field (:doc it) "Review URL") str/lower-case)))
         (skip row :review-item-changed)
         (:needs it) (skip row :unanswered-questions)
+        (changed-snapshot? observed it row) (skip row :concurrent-import)
         :else (do
                 (doseq [[k v] (review-fields row)] (cmd/check-field-value! ws k v))
                 (assoc row :action :reuse :id (:id it) :path (:path it) :doc (:doc it)))))))
@@ -200,10 +219,20 @@
              (assoc row :action :reused))
     row))
 
-(defn- select-reviews [ws rows draft?]
-  (let [existing (group-by review-key (filter #(deps/live-states (:state %)) (files/load-all ws)))
+(defn- live-reviews [ws]
+  ;; A claim can move an item after the directory scan. Look it up again by
+  ;; ID if the old path disappeared, so a moving item cannot look absent.
+  (->> (files/item-entries ws)
+       (filter #(deps/live-states (:state %)))
+       (keep #(or (files/load-entry ws %) (files/find-item ws (:file-id %))))
+       (filter history/item-key)
+       (group-by history/item-key)))
+
+(defn- select-reviews [ws adapter rows observed draft?]
+  (let [existing (live-reviews ws)
+        baselines (history/baselines ws)
         ;; Validate every proposed item before reserving any IDs.
-        plans (mapv #(plan-row ws existing %) rows)]
+        plans (mapv #(plan-row ws adapter existing baselines observed %) rows)]
     (mapv #(dissoc (if draft? % (apply-row! ws %)) :item :doc) plans)))
 
 (defn- report [results draft?]
@@ -231,13 +260,14 @@
         adapter (or (host/adapter cfg)
                     (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))
         info (plan/parse-git-host-config! cfg)
-        mrs (try ((:my-review-mrs adapter)) (catch Exception e e))]
+        observed (into {} (map (juxt :id :doc)) (mapcat val (live-reviews ws)))
+        mrs (try ((:review-candidates adapter)) (catch Exception e e))]
     (if (instance? Exception mrs)
-      (report [(api-error {:host (authority info)} mrs)] draft?)
+      (report [(api-error {:host (history/authority info)} mrs)] draft?)
       (let [rows (discover ws adapter info mrs)
             results (cond
                       (every? :reason rows) rows
-                      draft? (select-reviews ws rows true)
-                      :else (files/with-item-write ws "import-reviews" nil
-                              #(select-reviews ws rows false)))]
-        (report results draft?)))))
+                      draft? (select-reviews ws adapter rows observed true)
+                      :else (files/with-item-write ws "import-reviews" 30000
+                              #(select-reviews ws adapter rows observed false)))]
+        (report (mapv #(dissoc % :review-key :listed-sha :target) results) draft?)))))
