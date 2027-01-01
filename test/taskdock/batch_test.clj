@@ -505,21 +505,53 @@
             (with-redefs [worker/run (fn [_ _] (ready))]
               (is (zero? (:exit (command root "resume" id)))))))))))
 
+(deftest scratch-outside-checkout
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            state (fs/path config/*cwd* "state")
+            alias (when-not (tu/windows?)
+                    (fs/create-sym-link (fs/path (tu/temp-dir) "alias") config/*cwd*))]
+        (doseq [dir (cond-> [state] alias (conj (fs/path alias "state")))]
+          (binding [config/*state-dir* dir]
+            (let [draft (command root "run" "draft" "codex" "--branch" "feature"
+                                 "--items" "T1" "--grant" "commit")]
+              (is (= 1 (:exit draft)) draft)
+              (is (str/includes? (:err draft) "TASKDOCK_STATE_DIR"))
+              (is (not (fs/exists? state))))))))))
+
 (deftest failed-worker
   (when (fs/which "git")
     (tu/with-isolated-config
       (let [root (setup!)
             attempts (atom 0)]
-        (with-redefs [worker/run (fn [_ _] (swap! attempts inc) "READY 123 wrong")]
+        (with-redefs [worker/run (fn [{:keys [scratch repo]} prompt]
+                                   (swap! attempts inc)
+                                   (is (fs/absolute? scratch))
+                                   (is (not (fs/starts-with? (fs/real-path scratch) repo)))
+                                   (is (str/includes? prompt (str "private scratch directory " scratch)))
+                                   (is (str/includes? prompt "Never put these files in the checkout"))
+                                   (when-not (tu/windows?)
+                                     (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions scratch)))))
+                                   (spit (str (fs/path scratch "build.log")) "failed attempt")
+                                   "READY 123 wrong")]
           (is (= 1 (:exit (start root "codex" "--grant" "commit"))))
           (is (= 1 @attempts))
           (is (= "failed" (:status (latest root))))
           (is (fs/exists? (fs/path root "open" "T2.md")))
           (is (fs/exists? (fs/path root "in-progress" "T1.md"))))
-        (with-redefs [worker/run (fn [_ _] (ready))]
-          (let [r (command root "resume" (:id (latest root)))]
-            (is (zero? (:exit r)) r)
-            (is (= "done" (:status (latest root))))))))))
+        (let [id (:id (latest root))
+              scratch (get-in (report root id) [:scratch :T1])]
+          (is (= "failed attempt" (slurp (str (fs/path scratch "build.log")))))
+          (with-redefs [worker/run (fn [{:keys [item] dir :scratch} _]
+                                     (when (= "T1" item)
+                                       (is (= scratch dir))
+                                       (is (empty? (fs/list-dir dir))))
+                                     (ready))]
+            (let [r (command root "resume" id)]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status (latest root))))
+              (is (not (fs/exists? scratch))))))))))
 
 (deftest deferred-after-failure
   (when (fs/which "git")

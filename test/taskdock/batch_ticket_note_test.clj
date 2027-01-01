@@ -544,6 +544,11 @@
                         live (files/get-item! {:root (fs/path root)} "T1")]
                     (is (= expected-state (:state live)) done-at)
                     (is (= 1 (:note-posts @state)) done-at)
+                    ;; Even when the verified draft was the only file, a blocked
+                    ;; item keeps its scratch directory and reports its path.
+                    (is (= (when (= :blocked expected-state)
+                             (str (bstore/scratch-dir run-id "T1")))
+                           (get-in (report root run-id) [:scratch :T1])) done-at)
                     (is (= :note-verified (get-in (read-checkpoint run-id) [:items "T1" :publication :stage])) done-at)
                     (is (not (fs/exists? (bstore/ticket-note-draft-path run-id "T1"))) done-at)))))))))))
 

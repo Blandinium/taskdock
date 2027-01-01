@@ -125,15 +125,17 @@
 
 (defn- prompt
   "Build the full prompt sent to the worker CLI on stdin for one item attempt."
-  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by agent]}
+  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by agent scratch]}
    cursor-head it current-head found retry-ctx]
   (let [id (:id it)
         work-dir (bgit/item-work-dir item-facts)]
     (str "Handle only " id " as " by ". " (workspace-instructions workspace agent)
          (when (not= :no-repo mode) "Read the repository instructions.")
          "\n"
-         "Use your private scratch directory " (bstore/scratch-dir run-id id)
-         " for build logs, message drafts and temporary scripts. Keep them out of Git.\n"
+         "Use your private scratch directory " scratch
+         " for build logs, message drafts and temporary scripts, including test scripts. "
+         (when (not= :no-repo mode) "Never put these files in the checkout. ")
+         "Keep them out of Git.\n"
          (if (= :no-repo mode)
            (str "The user chose unattended repo-free execution in an isolated scratch directory (not a Git checkout). No questions. "
                 (worker-grants-prompt item-facts)

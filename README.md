@@ -3265,13 +3265,20 @@ The runner tells repository workers, including replacements, to use `git status`
 and `git rev-parse` for metadata. Reading `.git` directly can trigger a permission prompt,
 even when it is a file in a linked worktree.
 
-Repository workers get a fresh directory at `<state>/runs/<run-id>/work/<item-id>` for
-logs, temporary scripts and drafts. The runner names it in the prompt and adds just that
-directory with `--add-dir` (OpenCode uses a per-process permission rule). Install a CLI
-that supports these options. Existing sandbox and organization policies still apply.
-Only the runner posts a post-MR `ticket-note.md` draft. `agent report` lists retained
-directories after failure or blocking. A replacement worker starts with an empty folder.
-Completion or skipping removes the folder. Repo-free workers already start there.
+Each worker gets a private scratch directory at `<state>/runs/<run-id>/work/<item-id>`.
+Keep `TASKDOCK_STATE_DIR` outside the batch's checkouts. The runner checks this when
+planning a run and gives the worker the full path for build logs, message drafts and
+temporary test scripts. The post-MR draft `ticket-note.md` goes in the same folder.
+Only the runner posts it. Repo-free workers start in their scratch directory.
+
+For repository workers, the runner adds just that directory with `--add-dir` (OpenCode
+uses a per-process permission rule). Install a CLI that supports these options.
+Existing sandbox and organization policies still apply.
+
+If a repository item fails or blocks, `agent report` shows the retained directory. Save any logs
+you need before retrying. A replacement worker starts with an empty directory.
+Resuming publication without a new worker preserves any pending draft. The runner
+removes the directory when the item finishes or is skipped.
 
 - **Codex**: `codex exec --approve-for-me` requires a CLI with automatic approval review (adds
   `--skip-git-repo-check` for repo-free items). Use `--reasoning` to set the effort for the

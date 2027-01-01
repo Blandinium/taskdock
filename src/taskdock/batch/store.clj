@@ -36,17 +36,6 @@
   [run-id item-id]
   (fs/path (scratch-dir run-id item-id) "ticket-note.md"))
 
-(defn reset-scratch-dir!
-  "Clean and recreate an item's private scratch directory fresh before a worker starts."
-  [run-id item-id]
-  (let [d (scratch-dir run-id item-id)]
-    (when (fs/exists? d {:nofollow-links true})
-      (if (fs/sym-link? d)
-        (fs/delete-if-exists d)
-        (fs/delete-tree d)))
-    (fsx/ensure-dir! d)
-    (str d)))
-
 (defn cleanup-scratch-dir!
   "Idempotently remove an item's private scratch directory on completion or skip."
   [run-id item-id]
@@ -56,9 +45,20 @@
         (fs/delete-if-exists d)
         (fs/delete-tree d)))))
 
+(defn reset-scratch-dir!
+  "Give a new worker an empty, private directory, including on retry."
+  [run-id item-id]
+  (let [d (scratch-dir run-id item-id)]
+    (cleanup-scratch-dir! run-id item-id)
+    (fsx/ensure-dir! (fs/parent d))
+    ;; Logs and drafts may be private even with a permissive umask. Windows
+    ;; inherits the state folder's ACL. Never reuse a directory created meanwhile.
+    (fs/create-dir d (if (u/windows?) {} {:posix-file-permissions "rwx------"}))
+    (str d)))
+
 (defn cleanup-ticket-note-draft!
-  "Idempotently delete the post-MR ticket note draft file and remove the item's scratch folder
-  if it is now empty. Never follows a symlinked scratch folder or draft path."
+  "Remove the verified draft without following links. Leave the scratch folder for
+  completion or skip, since the item may still block after publication."
   [run-id item-id]
   (when (and run-id item-id)
     (let [d (scratch-dir run-id item-id)
@@ -68,13 +68,10 @@
         (fs/delete-if-exists d)
 
         (fs/directory? d {:nofollow-links true})
-        (do
-          (when (fs/exists? f {:nofollow-links true})
-            (if (fs/sym-link? f)
-              (fs/delete-if-exists f)
-              (fs/delete-tree f)))
-          (when (empty? (fs/list-dir d))
-            (try (fs/delete-if-exists d) (catch Exception _ nil))))))))
+        (when (fs/exists? f {:nofollow-links true})
+          (if (fs/sym-link? f)
+            (fs/delete-if-exists f)
+            (fs/delete-tree f)))))))
 
 (defn remove-empty-run-scratch-dir!
   "Remove empty <runs>/<run-id>/work and <runs>/<run-id> folders once no workers are active."

@@ -809,7 +809,7 @@
                           ;; Reconciliation and publication can finish without a CLI.
                           ;; A retry reset clears the verified result before this pass.
                           (when-not (policy/ready-verified? it)
-                            (worker/validate-scratch! (get-in ctx [:worker-settings :agent]) [it]))
+                            (bplan/validate-scratch! (get-in ctx [:worker-settings :agent]) [it]))
                           (try-acquire-and-claim! ctx run-atom save-lock item-id waiters-atom since-counter)
                           (catch Throwable e
                             {:status :failed

@@ -1419,6 +1419,8 @@
                 (is (= "done" (:status run)))
                 (is (= 2 (finished-count run)))
                 (is (not= (get @worker-dirs "T1") (get @worker-dirs "T2")))
+                (doseq [item ["T1" "T2"]]
+                  (is (not (fs/exists? (bstore/scratch-dir (:id run) item)))))
                 ;; Both branches pushed to remote!
                 (is (zero? (:exit (p/sh {:dir remote} "git" "show-ref" "--verify" "--quiet"
                                         "refs/heads/parallel-worktree-one"))))
@@ -1644,19 +1646,25 @@
                   (is (not (fs/exists? wt2))))))
 
             ;; 3. --skip-item leaves a dirty worktree on disk (with stderr warning) and removes a clean one!
-            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+            (with-redefs [worker/run (fn [{:keys [item repo scratch]} _]
+                                       (spit (str (fs/path scratch "build.log")) item)
                                        (when (= "T3" item)
                                          (spit (str (fs/path repo "dirty-skip.txt")) "keep me\n"))
                                        "BLOCKED tests failed")]
               (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
                                        "--worktree-dir" (str wt-base) "--items" "T3,T4" "--grant" "commit")))))
             (let [run3 (newest root)
+                  scratch (:scratch (report root (:id run3)))
                   wt3 (get-in run3 [:items :T3 :worktree])
                   wt4 (get-in run3 [:items :T4 :worktree])]
+              (is (= #{:T3 :T4} (set (keys scratch))))
+              (doseq [[item dir] scratch]
+                (is (= (name item) (slurp (str (fs/path dir "build.log"))))))
               (is (fs/exists? wt3))
               (is (fs/exists? wt4))
               (let [r (command root "resume" (:id run3) "--skip-item" "T3,T4")]
                 (is (zero? (:exit r)) r)
+                (is (not-any? fs/exists? (vals scratch)))
                 (is (= "done" (:status (newest root))))
                 (is (fs/exists? wt3) "dirty worktree must NEVER be force-removed on --skip-item")
                 (is (str/includes? (:err r) wt3))

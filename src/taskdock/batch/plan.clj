@@ -7,6 +7,7 @@
             [clojure.string :as str]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
@@ -885,6 +886,19 @@
     (vec (concat (keep #(:warning (get resolved %)) order)
                  worktree-warnings))))
 
+(defn validate-scratch!
+  "Check scratch placement and CLI access before planning or retrying repository workers."
+  [agent items]
+  ;; A custom state path (or a symlink to it) can put even ignored drafts in a checkout.
+  (let [runs (fs/canonicalize (bstore/folder))]
+    (doseq [{:keys [repo worktree]} items
+            checkout [repo worktree]
+            :when checkout]
+      (policy/check! (not (fs/starts-with? runs checkout))
+                     (str "scratch directories must be outside the checkout " checkout
+                          ". Set TASKDOCK_STATE_DIR outside the checkout"))))
+  (worker/validate-scratch! agent items))
+
 (defn plan
   "Build and validate the complete offline execution plan for `agent run` and `agent run draft`."
   [{:keys [opts] :as ctx}]
@@ -986,7 +1000,7 @@
         items (reduce-kv (fn [acc id b] (assoc-in acc [id :branch] b)) pre-items own-branches)
         shared-branches (build-shared-branch-cursors! order items branch)
         warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
-    (worker/validate-scratch! agent (vals items))
+    (validate-scratch! agent (vals items))
     (cond-> {:workspace (str (:root ws))
              :agent agent
              :reasoning reasoning
