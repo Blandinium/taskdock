@@ -1942,3 +1942,38 @@
                                      (assoc waiting :resume-opts (dissoc consent :recover-worktree))))))
     (is (= :waiting-on-dep (get-in derived ["T3" :reason])))
     (is (str/ends-with? (:command summary) " --retry-item T2,T3 --recover-worktree T3 --skip-item T1"))))
+
+(deftest missing-branch-blocks-retry-before-dispatch
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos (tu/temp-dir)
+            repo (fs/path repos "app")
+            remote (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:git-repos-under [repos]}
+                                       :gates {:grantable [:commit :push]}}})]
+        (init-git-repo! repo "main")
+        (git-in repo "init" "--bare" "-q" remote)
+        (git-in repo "remote" "add" "origin" remote)
+        (git-in repo "config" "remote.origin.receivepack" "missing-receive-pack")
+        (add! root "first" "--checkout" "app")
+        (add! root "independent" "--checkout" "none")
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (if (= item "T1")
+                                     (do (git-in repo "commit" "--allow-empty" "-qm" "change")
+                                         (ready-in repo))
+                                     "BLOCKED tests failed"))]
+          (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                           "--items" "T1,T2" "--grant" "T1=commit,push" "--grant" "T2=none")]
+            (is (str/includes? (:err r) "git push failed") r)))
+        (let [run (latest root)
+              branch (get-in run [:items :T1 :branch])
+              calls (atom [])]
+          (git-in repo "branch" "-m" branch "renamed")
+          (is (zero? (:exit (run-cli "answer" "--root" root "--by" (item-by run "T1") "T1" "--text" "Use v2"))))
+          (with-redefs [worker/run (fn [{:keys [item]} _] (swap! calls conj item) "BLOCKED unexpected")]
+            (doseq [args [[] ["--retry-item" "T1"]]]
+              (let [r (apply command root "resume" (:id run) args)]
+                (is (str/includes? (:err r) (str "expected local branch " branch)) r)
+                (is (not (str/includes? (:err r) "--retry-item T1")))
+                (is (= (:items run) (:items (latest root))))
+                (is (empty? @calls))))))))))
