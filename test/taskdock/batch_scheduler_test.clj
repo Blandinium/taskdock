@@ -60,6 +60,64 @@
 (defn- balance [pool pct]
   {:provider "example" :pool pool :status "fresh" :remaining-percent pct})
 
+(deftest read-only-scheduling-draft
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          check-cli worker/check-available!
+          draft #(apply command root "run" "draft" %1 "--items" "T1-T3" "--grant" "none"
+                        "--parallel" "2" %&)
+          data #(-> % :out (json/parse-string true) :scheduling)
+          unexpected (fn [& _] (is false "unexpected side effect"))]
+      (add! root "first" "--checkout" "none")
+      (add! root "second" "--checkout" "none" "--waits-on" "T1")
+      (add! root "third" "--checkout" "none")
+      (with-redefs [worker/check-available! identity
+                    worker/run unexpected lock/take! unexpected bstore/save! unexpected
+                    fsx/create-exclusive! unexpected fsx/move! unexpected fsx/atomic-write! unexpected
+                    probe/live unexpected]
+        (let [r (draft "codex,claude" "-q" "--json")
+              s (data r)]
+          (is (zero? (:exit r)) r)
+          (is (:offline s))
+          (is (= ["codex" "claude"] (:pool s)))
+          (is (= ["codex" "claude"] (get-in s [:assignments 0 :tied])))
+          (is (nil? (get-in s [:assignments 1 :tied])))
+          (is (= ["T1" "T3" "T2"] (mapv :item (:assignments s))))
+          (is (= [1 1 2] (mapv :wave (:assignments s))))
+          (is (= ["codex" "claude" "codex"] (mapv :agent (:assignments s)))))
+        (is (= "paused" (:status (data (draft "codex,claude" "-q" "--quota-reserve" "1" "--json")))))
+        (doseq [[strategy agents] [["ordered" ["codex" "codex" "codex"]]
+                                   ["least-busy" ["codex" "claude" "codex"]]
+                                   ["round-robin" ["codex" "claude" "codex"]]]]
+          (let [s (data (draft "codex,claude" "--agent-strategy" strategy "--json"))]
+            (is (= agents (mapv :agent (:assignments s))))))
+        (with-redefs [fs/which (constantly nil)
+                      worker/check-available! check-cli]
+          (let [r (draft "codex,claude" "-q" "--json")]
+            (is (= 1 (:exit r)))
+            (is (= "missing-cli" (:status (data r))))
+            (is (empty? (:assignments (data r))))
+            (is (str/includes? (:err r) "codex not found on PATH")))
+          (let [r (draft "codex" "--json")]
+            (is (zero? (:exit r)) r)
+            (is (nil? (data r)))))
+        (with-redefs [quota/report (fn [a _] [(if (= a "codex")
+                                                {:status "stale" :reason "old observation"}
+                                                (balance "monthly" 40))])]
+          (let [r (draft "codex,claude")]
+            (doseq [s ["old observation" "40%" "Estimate  T1  claude" "Ties" "rechecks availability"]]
+              (is (str/includes? (:out r) s) r)))
+          (let [s (data (draft "codex,claude" "--quota-reserve" "40" "--json"))]
+            (is (= ["unknown quota with positive reserve" "at or below reserve"]
+                   (mapv :exclusion (:agents s))))
+            (is (empty? (:assignments s)))))
+        (with-redefs [quota/report (fn [_ _] [{:status "exhausted"}])]
+          (let [s (data (draft "codex,claude" "--json"))]
+            (is (= "paused" (:status s)))
+            (is (every? #(= "exhausted" (:exclusion %)) (:agents s)))
+            (is (empty? (:assignments s))))))
+      (is (nil? (latest root))))))
+
 (deftest quota-preference
   (let [pool ["claude" "codex" "copilot"]
         pick (fn [reports busy]

@@ -2130,10 +2130,10 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 
 #### `agent run draft`
 
-Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
+Preview a batch without claiming, locking, saving or launching workers. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -3338,8 +3338,23 @@ Choose one agent or a comma-separated pool of distinct names from `codex`, `clau
 on PATH. Every member must support the requested `--reasoning` level.
 
 ```sh
+taskdock agent run draft codex,claude,antigravity --items T1-T6 --no-repo --grant none --parallel 2 -q --json
 taskdock agent run codex,claude,antigravity --items T1-T6 --no-repo --grant none --parallel 2 --agent-strategy least-busy
 ```
+
+For a pool or an explicit strategy or reserve, `agent run draft` shows eligibility,
+quota limits, exclusions and estimated assignments. In JSON, see `scheduling.agents`
+and `scheduling.assignments`. Each wave groups items that could run together given
+their dependencies, locks, checkouts and `--parallel`. The estimate assumes free
+external locks and equal worker durations. Dispatch checks availability again, so
+changes in quota, lock waits and completion order can change assignments.
+
+Draft reads account limits once when the policy uses quota. Use `-q` to skip live
+reads and treat missing data as unknown. A missing pool CLI produces a report
+with status `missing-cli` and exit 1. If quota excludes everyone, the preview
+shows `paused` with no assignments. A plain single-agent draft keeps its usual
+output and skips quota checks. Draft never starts a worker, spends inference
+quota, takes locks, claims items or saves a run.
 
 - `most-quota` (default for pools) prefers the highest remaining percentage after
   accounting for active workers. Taskdock takes the lowest percentage across all

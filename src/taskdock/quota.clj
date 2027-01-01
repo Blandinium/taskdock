@@ -158,7 +158,9 @@
 (defn- pct [n]
   (if (some? n) (str (.toPlainString (.stripTrailingZeros (bigdec n))) "%") "-"))
 
-(defn- line [{:keys [agent provider pool status remaining-percent windows source age-seconds reason]}]
+(defn line
+  "Render a safe quota observation for quota reports and batch drafts."
+  [{:keys [agent provider pool status remaining-percent windows source age-seconds reason]}]
   (str agent " " provider " " (or pool "-") " " status " " (pct remaining-percent)
        " source=" source " age=" (if age-seconds (str age-seconds "s") "-")
        (apply str (for [{:keys [window remaining-percent resets-at]} windows]

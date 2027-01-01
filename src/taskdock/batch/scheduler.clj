@@ -812,21 +812,14 @@
 
 (defn- dispatch-context [ctx run it admission turn]
   ;; Publication-only recovery needs neither quota nor worker scratch access.
-  (let [{:keys [pool reasoning agent-strategy]} (:agent-settings ctx)
-        available (when admission (alternatives run (:id it) admission))
-        ;; Keep the cursor in the original pool when skipping suspended agents.
-        rotate? (and admission (next pool) (= "round-robin" agent-strategy))
-        offset (if rotate?
-                 (first (filter #(contains? (set available) (nth pool (mod (+ turn %) (count pool))))
-                                (range (count pool))))
-                 0)
-        agent (if admission
-                (bplan/select-agent (assoc admission :pool (if rotate? pool available) :turn (+ turn offset)))
-                (first pool))]
+  (let [{:keys [pool reasoning]} (:agent-settings ctx)
+        {:keys [agent turn-step]} (if admission
+                                    (bplan/assignment pool (assoc admission :pool (alternatives run (:id it) admission)) turn)
+                                    {:agent (first pool)})]
     (when admission (bplan/validate-scratch! agent [it]))
     (assoc ctx :worker-settings {:agent agent :reasoning reasoning}
            :worker-dispatch? (some? admission) :quota-failures (:quota-failures run)
-           :turn-step (when rotate? (inc offset)))))
+           :turn-step turn-step)))
 
 (defn- save-pause! [run-atom save-lock snapshot item-id admission]
   (let [{:keys [quota-failures quota-reserve quota-pause]} snapshot

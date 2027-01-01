@@ -7,6 +7,7 @@
             [clojure.string :as str]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.quota :as bquota]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -16,6 +17,7 @@
             [taskdock.githost.core :as githost]
             [taskdock.githost.write :as mr-write]
             [taskdock.item :as item]
+            [taskdock.quota :as quota]
             [taskdock.store.files :as files]
             [taskdock.tickets.core :as tickets]
             [taskdock.util :as u]
@@ -751,6 +753,17 @@
   ;; Stable sort breaks ties in the user's order.
   (first (sort-by #(get busy % 0) pool)))
 
+(defn assignment
+  "Choose from eligible agents, keeping the rotation cursor in the original pool."
+  [pool {:keys [agent-strategy] :as admission} turn]
+  (if (and (next pool) (= "round-robin" agent-strategy))
+    (let [eligible (set (:pool admission))
+          offset (first (filter #(eligible (nth pool (mod (+ turn %) (count pool))))
+                                (range (count pool))))]
+      {:agent (select-agent (assoc admission :pool pool :turn (+ turn offset)))
+       :turn-step (inc offset)})
+    {:agent (select-agent (assoc admission :turn turn))}))
+
 (defn agent-settings!
   "Parse both the positional pool and legacy single-agent checkpoints. Validate
   every member before checking executables so bad options fail consistently."
@@ -946,7 +959,7 @@
     (policy/check! (not (str/blank? text)) "--instructions-file is blank")
     text))
 
-(defn plan
+(defn- build-plan
   "Build and validate the complete offline execution plan for `agent run` and `agent run draft`."
   [{:keys [opts] :as ctx}]
   (let [ws (cmd/ws! ctx)
@@ -1062,31 +1075,40 @@
         shared-branches (build-shared-branch-cursors! order items branch)
         warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
     (doseq [agent pool]
-      (validate-scratch! agent (vals items))
-      (when (next pool) (worker/check-available! agent)))
-    (cond-> {:workspace (str (:root ws))
-             :agent (str/join "," pool)
-             :reasoning reasoning
-             :strategy strategy
-             :parallel parallel
-             :worktrees worktrees?
-             :worktree-dir worktree-dir
-             :mr any-open-mr?
-             :no-mr no-mr?
-             :order order
-             :items items
-             :shared-branches shared-branches
-             :warnings warnings}
-      (or (next pool) (:agent-strategy opts)) (assoc :agent-strategy agent-strategy)
-      (:quota-reserve opts) (assoc :quota-reserve (:quota-reserve opts))
-      shared? (assoc :shared-mr true)
-      instructions (assoc :instructions instructions)
-      branch-prefix (assoc :branch-prefix branch-prefix)
-      any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
-                                        target-opt (assoc :target target-opt)
-                                        (seq reviewers) (assoc :reviewers reviewers)
-                                        (seq assignees) (assoc :assignees assignees)))
-      ticket-tracker (assoc :ticket-tracker ticket-tracker))))
+      (validate-scratch! agent (vals items)))
+    {:settings settings :raw-items raw-items
+     :planned (cond-> {:workspace (str (:root ws))
+                       :agent (str/join "," pool)
+                       :reasoning reasoning
+                       :strategy strategy
+                       :parallel parallel
+                       :worktrees worktrees?
+                       :worktree-dir worktree-dir
+                       :mr any-open-mr?
+                       :no-mr no-mr?
+                       :order order
+                       :items items
+                       :shared-branches shared-branches
+                       :warnings warnings}
+                (or (next pool) (:agent-strategy opts)) (assoc :agent-strategy agent-strategy)
+                (:quota-reserve opts) (assoc :quota-reserve (:quota-reserve opts))
+                shared? (assoc :shared-mr true)
+                instructions (assoc :instructions instructions)
+                branch-prefix (assoc :branch-prefix branch-prefix)
+                any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
+                                                  target-opt (assoc :target target-opt)
+                                                  (seq reviewers) (assoc :reviewers reviewers)
+                                                  (seq assignees) (assoc :assignees assignees)))
+                ticket-tracker (assoc :ticket-tracker ticket-tracker))}))
+
+(defn plan
+  "Validate every pool executable before starting a run."
+  [ctx]
+  (let [{:keys [planned settings]} (build-plan ctx)
+        pool (:pool settings)]
+    (when (next pool)
+      (doseq [agent pool] (worker/check-available! agent)))
+    planned))
 
 ;; ------------------------------------------------------------- draft formatting & warnings
 
@@ -1123,12 +1145,98 @@
                        (when (seq reviewers) (str "reviewers=" (str/join "," reviewers)))
                        (when (seq assignees) (str "assignees=" (str/join "," assignees)))])))))
 
+(defn- next-wave [{:keys [items worktrees parallel]} raw-items pending]
+  ;; Assume each wave finishes together and external locks are free. Skip
+  ;; dependencies and conflicts without consuming a slot or a rotation turn.
+  (let [unfinished (set pending)]
+    (loop [[id & more] pending wave [] locks #{} dirs #{}]
+      (if (or (nil? id) (= parallel (count wave)))
+        wave
+        (let [it (items id)
+              dir (when-not worktrees (:repo it))]
+          (if (or (some unfinished (:waits (raw-items id)))
+                  (some locks (:locks it)) (and dir (dirs dir)))
+            (recur more wave locks dirs)
+            (recur more (conj wave id) (into locks (:locks it)) (conj dirs dir))))))))
+
+(defn- tied-agents [{:keys [agent-strategy pool busy scores]} agent]
+  ;; Only the ranked policies fall back to pool order on equal scores.
+  (when-let [rank (case agent-strategy
+                    "most-quota" scores
+                    "least-busy" #(get busy % 0)
+                    nil)]
+    (let [tied (filterv #(= (rank agent) (rank %)) pool)]
+      (when (next tied) tied))))
+
+(defn- estimates [{:keys [planned settings raw-items]} reports]
+  (loop [pending (:order planned) wave 1 state {:turn 0 :rows []}]
+    (if (empty? pending)
+      (:rows state)
+      (let [ids (next-wave planned raw-items pending)
+            assign (fn [{:keys [turn busy] :as acc} id]
+                     (let [inputs (assoc settings :busy busy)
+                           admission (if reports (bquota/candidates inputs reports) inputs)
+                           {:keys [agent turn-step]} (assignment (:pool settings) admission turn)
+                           tied (tied-agents admission agent)]
+                       (-> acc
+                           (update :turn + (or turn-step 0))
+                           (update-in [:busy agent] (fnil inc 0))
+                           (update :rows conj (cond-> {:item id :agent agent :wave wave}
+                                                tied (assoc :tied tied))))))]
+        (policy/check! (seq ids) "dependencies changed during draft")
+        (recur (into [] (remove (set ids)) pending) (inc wave)
+               (reduce assign (assoc state :busy {}) ids))))))
+
+(defn- missing-cli [agent]
+  (try (worker/check-available! agent) nil
+       (catch clojure.lang.ExceptionInfo e (ex-message e))))
+
+(defn- scheduling [{:keys [settings planned] :as plan} opts]
+  (let [{:keys [pool agent-strategy quota-reserve]} settings
+        missing (into {} (keep #(when-let [error (missing-cli %)] [% error])) pool)
+        reports (when (bquota/quota-policy? settings)
+                  (bquota/snapshot (remove missing pool) (select-keys opts [:q])))
+        admission (if reports (bquota/candidates settings reports) settings)
+        status (cond (seq missing) :missing-cli
+                     (empty? (:pool admission)) :paused
+                     :else :estimated)]
+    {:status status :pool pool :strategy agent-strategy :reserve-percent quota-reserve
+     :parallel (:parallel planned) :offline (boolean (:q opts))
+     :policy (case agent-strategy
+               "most-quota" "Highest headroom per worker, unknown or stale quota last. Ties favor fewer active workers, then pool order."
+               "least-busy" "Fewest active workers, ties follow pool order."
+               "ordered" "First eligible agent in pool order."
+               "round-robin" "Rotate in pool order, skipping excluded agents.")
+     :note "Estimates assume equal worker durations and free external locks. Dispatch rechecks availability."
+     :agents (mapv (fn [a]
+                     (let [{:keys [exclusion known]} (get-in admission [:decisions a])
+                           reason (or (missing a) exclusion)]
+                       (cond-> {:agent a :eligible (nil? reason) :limits (get reports a [])}
+                         reason (assoc :exclusion reason)
+                         (false? known) (assoc :quota "unknown")))) pool)
+     :assignments (if (= status :estimated) (estimates plan reports) [])}))
+
+(defn- schedule-lines [{:keys [status strategy reserve-percent policy note agents assignments]}]
+  (concat [(str "Scheduling  " (name status) "  " strategy "  reserve=" reserve-percent "%")
+           policy note]
+          (mapcat (fn [{:keys [agent exclusion limits quota]}]
+                    (cons (str agent "  " (if exclusion (str "excluded: " exclusion) "eligible")
+                               (cond quota "  unknown quota"
+                                     (and (empty? limits) (not exclusion)) "  quota not checked"))
+                          (map quota/line limits))) agents)
+          (for [{:keys [item agent wave tied]} assignments]
+            (str "Estimate  " item "  " agent "  wave=" wave
+                 (when tied (str "  tied in pool order=" (str/join "," tied)))))))
+
 (defn draft
   "Validate and display the planned run without claiming, launching or pushing."
   [ctx]
   (let [ws (cmd/ws! ctx)
         done-at (policy/live-done-at ws)
-        {:keys [agent strategy parallel worktrees worktree-dir reasoning order items shared-branches warnings] :as planned} (plan ctx)
+        {:keys [planned settings] :as built} (build-plan ctx)
+        {:keys [agent strategy parallel worktrees worktree-dir reasoning order items shared-branches warnings]} planned
+        schedule (when (or (next (:pool settings)) (:agent-strategy planned) (:quota-reserve planned))
+                   (scheduling built (:opts ctx)))
         _ (doseq [w warnings] (u/warn! w))
         _ (warn-done-at-policy! ws planned)
         has-ticket-note? (boolean (some :ticket-note-target (vals items)))
@@ -1165,7 +1273,11 @@
                                  (mr-col it)
                                  (name end-state)
                                  title])))]
-    {:data (-> planned
+    (doseq [a (:agents schedule) :when (and (:exclusion a) (empty? (:limits a)))]
+      (u/warn! (:exclusion a)))
+    {:exit (when (= :missing-cli (:status schedule)) u/exit-error)
+     :data (-> planned
+               (cond-> schedule (assoc :scheduling schedule))
                (dissoc :warnings :instructions)
                (cond-> (:instructions planned) (assoc :shared-instructions true))
                (assoc :items (into {} (map (fn [[id it]]
@@ -1179,4 +1291,4 @@
                                                    (:ticket-note-target it) (assoc :ticket-note-target (:ticket-note-target it)))])
                                            items))
                       :shared-branches shared-branches))
-     :text (str/join "\n" (concat [header cols] rows))}))
+     :text (str/join "\n" (concat [header cols] rows (when schedule (schedule-lines schedule))))}))

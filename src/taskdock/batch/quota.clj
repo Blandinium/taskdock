@@ -20,6 +20,17 @@
   (into {} (for [[agent reports] rows]
              [agent (set (map #(allowance agent %) reports))])))
 
+(defn snapshot
+  "Read safe quota rows once. Another probe may take us past the first one's reset."
+  [pool opts]
+  (let [reports (into {} (map (fn [a] [a (quota/report a opts)])) pool)
+        end (now)]
+    (update-vals reports
+                 #(mapv (fn [r]
+                          (if (some (fn [at] (not (.isAfter at end))) (expires r))
+                            (assoc r :status "stale" :remaining-percent nil
+                                   :reason "old observation or reset passed") r)) %))))
+
 (defn- observations! [cache pool]
   ;; Only the scheduler reads this cache. Refresh together so shared allowances
   ;; are compared in the same pass, without holding locks during provider I/O.
@@ -27,13 +38,8 @@
         t (now)]
     (if (and start (not (.isBefore t start)) (.isBefore t until))
       rows
-      (let [reports (into {} (map (fn [a] [a (quota/report a {})])) pool)
+      (let [rows (snapshot pool {})
             end (now)
-            ;; Another probe may have taken us past the first one's reset.
-            rows (update-vals reports
-                              #(mapv (fn [r]
-                                       (if (some (fn [at] (not (.isAfter at end))) (expires r))
-                                         (assoc r :status "stale") r)) %))
             until (reduce (fn [a b] (if (.isBefore a b) a b))
                           (.plusSeconds end 60) (mapcat expires (mapcat val rows)))]
         ;; A later probe can fail. Don't forget an allowance shared by
@@ -48,6 +54,18 @@
     (and (seq rows) (every? #(= "fresh" (:status %)) rows))
     (apply min (map :remaining-percent rows))))
 
+(defn- decision [amounts reserve active]
+  (let [reported (keep identity amounts)
+        least (when (seq reported) (apply min reported))
+        known? (boolean (and least (every? some? amounts)))]
+    (cond
+      (and least (zero? least)) {:exclusion "exhausted"}
+      (and least (<= least reserve)) {:exclusion "at or below reserve"}
+      (and (not known?) (pos? reserve)) {:exclusion "unknown quota with positive reserve"}
+      ;; Negative headroom sorts before unknown allowances, even on an idle agent.
+      :else {:known known?
+             :score [(if known? (- (/ (double (- least reserve)) (inc active))) 0) active]})))
+
 (defn candidates
   "Filter on the reserve before sharing headroom among active and prospective
   workers. Count each worker once per shared allowance, regardless of window count."
@@ -56,26 +74,26 @@
         limits (group-by (fn [[a row]] (allowance a row))
                          (for [[a rows] reports row rows] [a row]))
         balances (update-vals limits #(remaining (map second %)))
-        scores (into {}
-                     (for [a pool
-                           :let [keys (get groups a #{})
-                                 amounts (map balances keys)
-                                 known? (and (seq keys) (every? some? amounts))
-                                 active (reduce + (for [[other n] busy
-                                                        :when (or (= a other) (some keys (groups other)))]
-                                                    n))]
-                           :when (and (or known? (zero? quota-reserve))
-                                      (every? #(> % quota-reserve) (keep identity amounts)))]
-                       ;; Unknown allowances sort last, including on an idle agent.
-                       [a [(if known? (- (/ (double (- (apply min amounts) quota-reserve))
-                                            (inc active))) 0)
-                           active]]))]
-    (assoc settings :pool (filterv scores pool) :scores scores)))
+        decisions (into {}
+                        (for [a pool
+                              :let [keys (get groups a #{})
+                                    amounts (map balances keys)
+                                    active (reduce + (for [[other n] busy
+                                                           :when (or (= a other) (some keys (groups other)))]
+                                                       n))]]
+                          [a (decision amounts quota-reserve active)]))
+        scores (into {} (keep (fn [[a d]] (when (:score d) [a (:score d)]))) decisions)]
+    (assoc settings :pool (filterv scores pool) :scores scores :decisions decisions)))
+
+(defn quota-policy?
+  "Whether initial dispatch consults quota for this policy."
+  [{:keys [agent-strategy quota-reserve]}]
+  (or (= "most-quota" agent-strategy) (pos? (or quota-reserve 0))))
 
 (defn eligible!
   "Avoid probes for legacy policies and single agents unless a reserve is requested."
-  [cache {:keys [agent-strategy pool quota-reserve] :as settings}]
-  (if (or (= "most-quota" agent-strategy) (pos? (or quota-reserve 0)))
+  [cache {:keys [pool] :as settings}]
+  (if (quota-policy? settings)
     (candidates settings (observations! cache pool))
     settings))
 
