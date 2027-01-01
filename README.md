@@ -1301,13 +1301,13 @@ taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
 Find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails.
 
 ```text
-taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
+taskdock mr find [--search TEXT]... [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--repo` | paths or aliases, comma list; repeatable (default: GitLab alias projects or GitHub ticket repository) |
-| `--search` | text in the title or description |
+| `--search` | text in the title or description. Repeat to list each merge request matching any term once |
 | `--source` | exact source branch name |
 | `--state` | opened, merged, closed or all (default: all) |
 
@@ -2883,7 +2883,8 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - A merge request is opened, merged or closed, and may be a draft.
 - `taskdock mr find --repo R --source BRANCH` lists the repository's merge requests
   for that exact branch name, including requests from forks. Use `--search TEXT` alone
-  or with `--source` to search titles and descriptions. GitHub limits text searches
+  or with `--source` to search titles and descriptions. Repeat `--search` to list each
+  merge request matching any term once. GitHub limits text searches
   to 1,000 matches per repository. Repeat `--repo` or give a comma list. Without it,
   a branch or text search checks the GitLab `:project-aliases` projects or the GitHub
   `:tickets :repo`. With `--json`, the repository list goes to stderr. If a repository

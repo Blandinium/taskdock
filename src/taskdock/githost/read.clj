@@ -105,10 +105,10 @@
 (defn- find-in-repos
   "All repositories in this workspace share one host and token. Start each lookup
   only after the previous one so a 401 stops requests immediately."
-  [cfg lookup repos]
-  (reduce (fn [acc repo]
+  [cfg lookup repos terms]
+  (reduce (fn [acc [repo term]]
             (try
-              (let [rows (lookup repo)]
+              (let [rows (lookup repo term)]
                 (when (:truncated? (meta rows))
                   (u/warn! (str (display repo) ": listing truncated after " (count rows) " merge requests")))
                 (update acc :rows into rows))
@@ -118,13 +118,16 @@
                       (reduced (assoc acc :failed? true :refused? true)))
                   (do (u/warn! (str (display repo) ": " (display (ex-message e))))
                       (assoc acc :failed? true))))))
-          {:rows []} repos))
+          {:rows []}
+          ;; Branch searches and unfiltered listings need one lookup per repo too.
+          (for [repo repos term (or (seq terms) [nil])] [repo term])))
 
 (defn find-mrs
   "List explicit repositories or search by branch and/or text. Keep partial matches."
   [{:keys [opts] :as ctx}]
-  (let [{:keys [source search repo state] :or {state "all"}} opts]
-    (when (or (not (or source search repo)) (and source (str/blank? source)) (and search (str/blank? search)))
+  (let [{:keys [source search repo state] :or {state "all"}} opts
+        terms (seq (distinct search))]
+    (when (or (not (or source terms repo)) (and source (str/blank? source)) (some str/blank? terms))
       (u/fail! u/exit-error "give --source BRANCH, --search TEXT or --repo R"))
     (when (and repo (empty? (u/split-lists repo)))
       (u/fail! u/exit-error "give a repository with --repo"))
@@ -135,7 +138,11 @@
     (let [adapter (adapter! ctx)
           {:keys [git-host tickets]} (:config (cmd/ws! ctx))
           repos (search-repos git-host tickets nil repo)
-          {:keys [rows failed? refused?]} (find-in-repos git-host #((:mr-find adapter) % source (keyword state) search) repos)
+          lookup (fn [r term] ((:mr-find adapter) r source (keyword state) term))
+          {:keys [rows failed? refused?]} (find-in-repos git-host lookup repos terms)
+          ;; Keep the first occurrence's position even if a later query sees an updated title.
+          by-ref (into {} (map (juxt :ref identity)) rows)
+          rows (mapv by-ref (distinct (map :ref rows)))
           scope (str/join ", " repos)
           heading (when (and (not refused?) (or (nil? repo) (> (count repos) 1))) (str "searched: " scope))]
       (when (and heading (:json opts)) (u/warn! heading))
@@ -144,9 +151,9 @@
        :text (cond
                (seq rows) (str (when heading (str heading "\n")) (:text (mr-table rows)))
                failed? heading
-               :else (str "no merge requests" (when (or source search) " for ")
+               :else (str "no merge requests" (when (or source terms) " for ")
                           (str/join " and " (keep identity [(when source (str "source " (display source)))
-                                                            (when search (str "text " (display search)))]))
+                                                            (when terms (str "text " (str/join " or " (map display terms))))]))
                           " in " (display (if heading scope (first (u/split-lists repo))))
                           " (state: " state ")"))})))
 

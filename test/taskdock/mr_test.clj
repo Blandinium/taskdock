@@ -283,6 +283,29 @@
           (is (= ["team/docs!7"] (mapv :ref (json/parse-string out true))))
           (is (re-find #"team/broken: .*403" err)))))))
 
+(deftest find-by-any-term
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [query]}]
+             (let [{:strs [search state source_branch]} (tu/query-params query)
+                   ids (case [search state source_branch]
+                         ["1234" "opened" "fix"] [7 8]
+                         ["cache, prune" "opened" "fix"] [8 9]
+                         [])]
+               [200 (mapv #(hash-map :iid % :state "opened" :title search :target_branch "main") ids)]))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+            cli #(apply run-cli "--root" root "mr" "find" "--repo" "team/docs" "--source" "fix"
+                        "--state" "opened" "--search" "1234" "--search" %&)]
+        (is (= 1 (:exit (cli " "))))
+        (is (empty? @(:requests srv)))
+        (let [{:keys [exit out]} (cli "cache, prune")]
+          (is (= 0 exit))
+          (is (= ["team/docs!7" "team/docs!8" "team/docs!9"] (re-seq #"team/docs!\d+" out))))
+        (let [{:keys [exit out]} (cli "cache, prune" "--search" "1234" "--json")]
+          (is (= 0 exit))
+          (is (= ["team/docs!7" "team/docs!8" "team/docs!9"] (mapv :ref (json/parse-string out true)))))
+        (is (= 4 (count @(:requests srv))))))))
+
 (deftest find-github-text
   (tu/with-isolated-config
     (tu/with-fake-server
