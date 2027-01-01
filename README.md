@@ -2155,7 +2155,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 
 #### `agent runs`
 
-Show local batches for this workspace.
+Show local batches for this workspace. A running checkpoint shows unknown if the run lock cannot be checked.
 
 ```text
 taskdock agent runs
@@ -2163,7 +2163,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents, provider failures, quota reset times and retained scratch directories.
+Summarize run status, timing, slowest workers, retries, verified commits, per-item attempts, agents, provider failures, quota reset times and retained scratch directories. Status matches agent runs.
 
 ```text
 taskdock agent report RUN [--json]
@@ -3402,10 +3402,16 @@ taskdock agent stop RUN
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
-Use the run ID printed at startup. `agent report` reads only the local checkpoint. It shows
-run totals, the five slowest workers, a summary for each item in run order and the full
-attempt history. Use `--json` for `summary`, `item-summaries` and `attempts`, with durations
-in milliseconds. The report omits worker replies and logs.
+Use the run ID printed at startup. Both `agent runs` and `agent report` are read-only and
+work offline. When a checkpoint says `running`, both commands check the local run lock.
+A held lock means `running`, even if a sandbox hides the runner's PID. A free lock means
+`interrupted`, even if another process has reused that PID. If the lock file is missing or
+cannot be checked, the status is `unknown` and the counts and attempts reflect the last
+checkpoint. `agent resume` must acquire the exclusive lock before it can continue a run.
+
+`agent report` shows run totals, the five slowest workers, a summary for each item in run
+order and the full attempt history. Use `--json` for `summary`, `item-summaries` and
+`attempts`, with durations in milliseconds. The report omits worker replies and logs.
 
 - **Elapsed** runs from batch start to the last checkpoint, including waits and pauses. For
   an item it spans the first attempt's start through the last attempt's end, including gaps.

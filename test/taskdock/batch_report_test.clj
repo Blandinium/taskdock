@@ -26,6 +26,45 @@
     (spit (str path) (pr-str (assoc run :id id)))
     id))
 
+(deftest runner-lock-evidence
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (write-checkpoint!
+              {:workspace root :agent "codex" :strategy :no-repo
+               :status :running :pid (u/pid) :order ["T1"]
+               :items {"T1" {:id "T1" :mode :no-repo
+                             :history [{:kind :worker :started 1000 :outcome :running}]}}})
+          checkpoint (bstore/path id ".edn")
+          saved (slurp (str checkpoint))
+          lock-file (bstore/path id ".lock")
+          check (fn [status outcome active failed]
+                  (let [run (latest root)
+                        data (report root id)]
+                    (is (= status (:status run) (:status data)))
+                    (is (= {:finished 0 :total 1 :active active :waiting 0 :failed failed}
+                           (:counts run) (get-in data [:summary :counts])))
+                    (is (= outcome (get-in data [:attempts 0 :outcome])
+                           (get-in data [:item-summaries 0 :outcome])))
+                    (is (= (str id "  " status "  0/1  no-repo  " active "/0/" failed)
+                           (:out (command root "runs"))))
+                    (is (str/starts-with? (:out (command root "report" id))
+                                          (str id "  codex  " status "  ")))
+                    (is (= saved (slurp (str checkpoint))))))]
+      (testing "a missing lock leaves activity unconfirmed, regardless of PID visibility"
+        (check "unknown" "running" 1 0)
+        (with-redefs [u/pid-alive? (constantly false)]
+          (check "unknown" "running" 1 0))
+        (is (not (fs/exists? lock-file))))
+      (testing "the lock is held even when the PID is hidden"
+        (with-open [_ (bstore/acquire-run-lock! id)]
+          (with-redefs [u/pid-alive? (constantly false)]
+            (check "running" "running" 1 0))))
+      (testing "a free lock proves interruption even if the PID has been reused"
+        (check "interrupted" "interrupted" 0 1)
+        (with-redefs [u/pid-alive? (constantly false)]
+          (check "interrupted" "interrupted" 0 1))
+        (is (zero? (fs/size lock-file)))))))
+
 (deftest report-parallel-timing-slowest-workers-and-pause-gap
   (testing "elapsed vs active vs worker time across overlapping parallel workers and a pause gap"
     (let [run {:id "00000000-0000-0000-0000-000000000001"
@@ -244,7 +283,9 @@
                   :publication {:stage :pending}
                   :completion {:stage :pending}
                   :history [{:by "w1" :kind :worker :started 2000 :outcome :running}]}}}
-          interrupted-data (with-redefs [u/pid-alive? (constantly false)]
+          interrupted-data (tu/with-isolated-config
+                             (fs/create-dirs (bstore/folder))
+                             (fs/create-file (bstore/path (:id interrupted-run) ".lock"))
                              (bstore/report-data interrupted-run))
           interrupted-text (bstore/format-report interrupted-data)]
       (is (= :interrupted (:status interrupted-data)))

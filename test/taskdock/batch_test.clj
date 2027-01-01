@@ -609,9 +609,21 @@
                 id (deref entered 10000 nil)]
             (is (some? id))
             (try
+              (with-redefs [u/pid-alive? (constantly false)]
+                (is (= "running" (:status (latest root)) (:status (report root id)))))
               (let [r (command root "resume" id)]
                 (is (= 1 (:exit r)) r)
                 (is (str/includes? (:err r) "run already active")))
+              ;; Check the actual OS lock after in-process inspection and resume.
+              ;; A JVM can still report overlap after losing the lock on POSIX.
+              (let [external #(tu/result (apply tu/spawn (tu/env) "agent" "--root" root %&))
+                    runs (external "runs" "--json")
+                    report (external "report" id "--json")
+                    resume (external "resume" id)]
+                (is (= "running" (:status (first (json/parse-string (:out runs) true)))
+                       (:status (json/parse-string (:out report) true))))
+                (is (= 1 (:exit resume)) resume)
+                (is (str/includes? (:err resume) "run already active") resume))
               (finally
                 (deliver release true)))
             (is (zero? (:exit (deref fut 15000 nil))))))

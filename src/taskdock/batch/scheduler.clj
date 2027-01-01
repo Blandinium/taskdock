@@ -393,19 +393,6 @@
                  (assoc acc id (assoc d :live-item live-item :input input))))
              {} (:order run)))))
 
-(defn- try-lock!
-  "Acquire an exclusive OS lock on channel, treating same-JVM OverlappingFileLockException
-  identically to a busy lock."
-  [^java.nio.channels.FileChannel channel]
-  (try
-    (.tryLock channel)
-    (catch IllegalStateException e
-      ;; OverlappingFileLockException extends IllegalStateException and is not exposed
-      ;; by name in babashka's SCI class table.
-      (if (= "java.nio.channels.OverlappingFileLockException" (.getName (class e)))
-        nil
-        (throw e)))))
-
 (defn- rederive-pending-locks!
   "On resume, re-derive and validate effective :locks from live item :resources for every
   item still in :execution :stage :pending (preserving planned :mode, :checkout and :worktrees)."
@@ -951,12 +938,7 @@
   ;; An OS lock also releases on a crash. Re-read inside it so concurrent resumes
   ;; cannot replay a stale checkpoint with the same claim owner.
   (fsx/ensure-dir! (bstore/folder))
-  (with-open [channel (java.nio.channels.FileChannel/open
-                       (bstore/path id ".lock")
-                       (into-array java.nio.file.OpenOption
-                                   [java.nio.file.StandardOpenOption/CREATE
-                                    java.nio.file.StandardOpenOption/WRITE]))]
-    (policy/check! (try-lock! channel) "run already active")
+  (with-open [_ (bstore/acquire-run-lock! id)]
     (let [ctx (assoc ctx :args [id])
           ws (:ws ctx)
           loaded (bstore/load-run ctx)

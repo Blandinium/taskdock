@@ -10,7 +10,9 @@
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
-            [taskdock.util :as u]))
+            [taskdock.util :as u])
+  (:import [java.nio.channels FileChannel]
+           [java.nio.file LinkOption OpenOption StandardOpenOption]))
 
 ;; ------------------------------------------------------------- paths & scratch dirs
 
@@ -103,22 +105,75 @@
       (reset! run-atom saved)
       saved)))
 
+(defn- valid-run-id? [id]
+  (and (string? id) (re-matches #"[a-f0-9-]{36}" id)))
+
 (defn load-run
   "Load and normalize the run checkpoint named by argument 0, verifying it belongs to this workspace."
   [ctx]
   (let [id (cmd/arg! ctx 0 "RUN")]
-    (policy/check! (re-matches #"[a-f0-9-]{36}" id) "invalid run id")
+    (policy/check! (valid-run-id? id) "invalid run id")
     (let [raw (config/read-edn-file (path id ".edn"))]
       (policy/check! (and (= id (:id raw)) (= (str (:root (cmd/ws! ctx))) (:workspace raw)))
                      (str "unknown run in this workspace: " id))
       (policy/normalize-run raw))))
 
+;; On POSIX, closing any descriptor for the file can release this process's lock.
+;; Serialize opening and closing channels and never open a second one for a local
+;; runner, even for progress output or a concurrent in-process resume.
+(def ^:private local-runners (atom #{}))
+
+(defn- try-lock [^FileChannel channel shared?]
+  (try
+    (.tryLock channel 0 Long/MAX_VALUE shared?)
+    (catch IllegalStateException e
+      ;; Babashka does not expose OverlappingFileLockException by name.
+      (if (= "java.nio.channels.OverlappingFileLockException" (.getName (class e)))
+        nil
+        (throw e)))))
+
+(defn acquire-run-lock!
+  "Take the exclusive OS lock for a runner. Keep it open through worker shutdown."
+  [id]
+  (let [file (path id ".lock")]
+    (locking local-runners
+      (policy/check! (not (@local-runners file)) "run already active")
+      (let [channel (FileChannel/open file (into-array OpenOption [StandardOpenOption/CREATE
+                                                                   StandardOpenOption/WRITE]))]
+        (try
+          (policy/check! (try-lock channel false) "run already active")
+          (swap! local-runners conj file)
+          (reify java.io.Closeable
+            (close [_]
+              (locking local-runners
+                (swap! local-runners disj file)
+                (.close channel))))
+          (catch Throwable e
+            (.close channel)
+            (throw e)))))))
+
+(defn- probe-run-lock [file]
+  ;; A shared probe allows simultaneous readers. Never create a missing lock
+  ;; file or wait for the runner. Closing the channel frees the probe.
+  (try
+    (if (fs/regular-file? file {:nofollow-links true})
+      (with-open [channel (FileChannel/open file (into-array OpenOption [StandardOpenOption/READ
+                                                                         LinkOption/NOFOLLOW_LINKS]))]
+        (if (try-lock channel true) :interrupted :running))
+      :unknown)
+    (catch Exception _ :unknown)))
+
 (defn visible-status
-  "Display status for a run checkpoint, treating :running with a dead runner PID as :interrupted."
-  [run]
-  (if (and (= :running (:status run)) (not (u/pid-alive? (:pid run))))
-    :interrupted
-    (:status run)))
+  "Check a running checkpoint against the runner's exclusive lock. A sandbox can
+  hide a live PID and an unrelated process can reuse a dead one."
+  [{:keys [status id]}]
+  (cond
+    (not= :running status) status
+    (not (valid-run-id? id)) :unknown
+    :else
+    (let [file (path id ".lock")]
+      (locking local-runners
+        (if (@local-runners file) :running (probe-run-lock file))))))
 
 ;; ------------------------------------------------------------- history, reporting & stop
 
@@ -561,7 +616,7 @@
   [run]
   (let [status (visible-status run)
         run (if (= :interrupted status) (interrupt-running-attempts run) run)
-        counts (item-counts run)
+        counts (item-counts (assoc run :status status))
         {:keys [item-summaries rows]} (build-item-summaries run status)
         timing (summarize-timing rows (:started run) (:updated run)
                                  (and (= :done status) (every? #(get-in % [:timing :complete?]) item-summaries)))
@@ -673,20 +728,20 @@
       :else (or legacy-branch "-"))))
 
 (defn item-counts
-  "Compute {:finished :total :active :waiting :failed} offline from checkpoint facts."
-  [{:keys [order items] :as run}]
-  (let [vis (visible-status run)
-        total (count order)
+  "Count items using the already resolved run status. When the lock cannot be
+  checked, preserve the last recorded activity."
+  [{:keys [order items status]}]
+  (let [total (count order)
         bucket (fn [id]
                  (let [it (get items id)
                        comp-stage (get-in it [:completion :stage])
                        last-outcome (:outcome (peek (:history it)))]
                    (cond
-                     (and (= :running vis) (= :running last-outcome)) :active
-                     (and (not (#{:waiting :paused} vis))
+                     (and (#{:running :unknown} status) (= :running last-outcome)) :active
+                     (and (not (#{:waiting :paused} status))
                           (not (policy/run-finished-stages comp-stage))
                           (or (#{:failed :interrupted} last-outcome)
-                              (and (= :interrupted vis) (= :running last-outcome)))) :failed
+                              (and (= :interrupted status) (= :running last-outcome)))) :failed
                      (policy/run-finished-stages comp-stage) :finished
                      :else :waiting)))
         freqs (frequencies (map bucket order))]
@@ -696,29 +751,33 @@
      :waiting (get freqs :waiting 0)
      :failed (get freqs :failed 0)}))
 
-(defn describe-run
-  "Format a one-line summary of a run for `agent runs` and progress output."
-  [run]
-  (let [status (visible-status run)
-        {:keys [finished total active waiting failed]} (item-counts run)
-        target (target-summary run)]
-    (str (:id run) "  " (name status) "  " finished "/" total "  " target "  "
+(defn- summary-fields [run]
+  (let [status (visible-status run)]
+    (assoc (select-keys run [:id :failure])
+           :status status
+           :counts (item-counts (assoc run :status status))
+           :target (target-summary run))))
+
+(defn- format-run-summary [{:keys [id status target counts failure]}]
+  (let [{:keys [finished total active waiting failed]} counts]
+    (str id "  " (name status) "  " finished "/" total "  " target "  "
          active "/" waiting "/" failed
-         (when (:failure run) (str "  " (:failure run))))))
+         (when failure (str "  " failure)))))
+
+(defn describe-run
+  "Format a one-line summary of a run for progress output."
+  [run]
+  (format-run-summary (summary-fields run)))
 
 (defn run-summary
   "Build the sanitized JSON data summary for one run."
   [run]
-  (let [status (visible-status run)
-        counts (item-counts run)]
-    (-> (select-keys run [:id :workspace :agent :reasoning :strategy :parallel :worktrees :worktree-dir
-                          :order :started :updated :failure :shared-branches])
-        (assoc :parallel (or (:parallel run) 1)
-               :worktrees (boolean (:worktrees run))
-               :status status
-               :target (target-summary run)
-               :counts counts
-               :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))))))
+  (-> (select-keys run [:workspace :agent :reasoning :strategy :worktree-dir
+                        :order :started :updated :shared-branches])
+      (merge (summary-fields run))
+      (assoc :parallel (or (:parallel run) 1)
+             :worktrees (boolean (:worktrees run))
+             :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run))))))
 
 (defn runs
   "Show local runs, restricted to this workspace."
@@ -729,9 +788,9 @@
                     (filter #(= root (:workspace %)))
                     (map policy/normalize-run)
                     (sort-by #(or (:started %) (:updated %) 0))
-                    vec)]
-    {:text (str/join "\n" (map describe-run loaded))
-     :data (mapv run-summary loaded)}))
+                    (mapv run-summary))]
+    {:text (str/join "\n" (map format-run-summary loaded))
+     :data loaded}))
 
 (defn stop
   "Request a pause via a separate .stop file so it never races checkpoint writes."
