@@ -432,11 +432,11 @@
       (str/ends-with? verification "; worker: tests not run") :not-run
       (:summary ready) (policy/test-outcome (:summary ready)))))
 
-(defn- current-publication-error [attempts]
+(defn- current-publication-error [item-facts attempts]
   ;; A failed preflight did not retry the write. Keep its diagnostic visible
   ;; until work resumes, without attributing the old error to the check itself.
   (->> (rseq attempts)
-       (drop-while #(and (= :check (:kind %)) (nil? (:publication-error %))))
+       (drop-while #(and (= :check (classify-attempt item-facts %)) (nil? (:publication-error %))))
        first :publication-error))
 
 (defn- item-worker-outcome [{:keys [execution completion]} worker tests]
@@ -509,7 +509,7 @@
                         item-rows (vec (attempt-rows run it))
                         worker (last (filter #(= :worker (:kind %)) item-rows))
                         tests (item-tests it worker)
-                        error (current-publication-error item-rows)
+                        error (current-publication-error it item-rows)
                         outcome (item-outcome it status)
                         timing (summarize-timing item-rows (:started (first item-rows)) (:ended (peek item-rows))
                                                  (policy/run-finished-stages outcome))
@@ -615,7 +615,7 @@
   :publication :mr :fields, and internal ticket-note recovery fields so private prose never
   leaks into report or runs JSON."
   [item-facts]
-  (let [publication-error (current-publication-error (vec (:history item-facts)))]
+  (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
     (cond-> (dissoc item-facts :history)
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.

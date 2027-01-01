@@ -64,15 +64,16 @@
           (catch Exception _ {:status :unknown :reason :unreachable}))))))
 
 (defn- mr-state [offline? host {:keys [publication]} closed? live]
-  (let [{:keys [stage mr]} publication]
-    (when (or (= :opening stage) (#{:opened :linked} stage)
-              (and closed? (:ref mr)))
-      (if offline?
+  (let [{:keys [stage mr]} publication
+        verify? (#{:opened :linked} stage)]
+    (when (or (= :opening stage) verify? (and closed? (:ref mr)))
+      (if (and offline? (or (= :opening stage) verify?))
         {:status :unknown :reason :offline}
         (try
           (let [result (if (= :opening stage)
                          (mr-write/reconcile-open! @host mr)
-                         (do (mr-write/verify-mr! @host mr (select-keys mr [:ref :url]))
+                         (do (when verify?
+                               (mr-write/verify-mr! @host mr (select-keys mr [:ref :url])))
                              {:status :match :ref (:ref mr) :url (:url mr)}))]
             (cond-> (select-keys result [:status :reason :ref])
               (:candidates result) (assoc :refs (mapv :ref (:candidates result)))
@@ -144,7 +145,10 @@
         req (when-not finished? (policy/recovery-requirements input))
         risks (mapv :type (:obligations req))
         check? (and (not finished?) (not= :configuration (:local-blocker d)) (not= :live-worker reason))
-        remote (when (and check? (not= :waiting-branch reason)) (remote-state offline? input))
+        ;; Cleanup after manual completion can outlive the remote branch.
+        remote (when (and check? (not= :waiting-branch reason)
+                          (not= :reconcile-blocked-finished action))
+                 (remote-state offline? input))
         mr (when check? (mr-state offline? host item-facts closed? live-item))
         decision (or (:decision req) d)
         later-blocker (after-reconciliation input (:action decision) mr)
@@ -194,10 +198,17 @@
             derived (scheduler/derive-all ctx ws run {})
             tree (memoize (partial bgit/worktree-state (:workspace run)))]
         (update-vals derived
-                     (fn [{:keys [input status] :as d}]
+                     (fn [{:keys [input status action] :as d}]
                        (let [facts (:item-facts input)
+                             ;; The scheduler skips Git for closed items, but shared
+                             ;; branch completion still checks the verified HEAD.
+                             input (if (and (= :finish-verified-closed action)
+                                            (= :shared-branch (:mode facts)))
+                                     (assoc input :git-state
+                                            (bgit/probe-git-state run (get-in run [:shared-branches (:repo facts)])))
+                                     input)
                              dir (bgit/item-work-dir facts)]
-                         (cond-> d
+                         (cond-> (assoc d :input input)
                            dir (assoc :tree (assoc (tree dir) :path dir))
                            (not= :finished status) (assoc :local-blocker (local-blocker ws run input))))))))))
 

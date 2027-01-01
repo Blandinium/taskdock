@@ -19,6 +19,13 @@
             [taskdock.util :as u]
             [taskdock.worker :as worker]))
 
+(deftest setup-failure-preserves-publication-error
+  (let [error {:category :conflict}
+        facts {:history [{:kind :publication :publication-error error} {:kind :setup}]}]
+    (is (= error (:publication-error (bstore/sanitize-item-for-report facts))))
+    (is (nil? (:publication-error
+               (bstore/sanitize-item-for-report (update facts :history conj {:kind :publication})))))))
+
 (defn- write-checkpoint!
   "Write a synthetic checkpoint map directly to <state-dir>/runs/<id>.edn and return its id."
   [run]

@@ -199,6 +199,9 @@
             (is (= "running" (:status preview)))
             (is (nil? (:command preview)))))
         (spit (str file) (pr-str (assoc (config/read-edn-file file) :locks-dir "new-locks" :done-at :manual)))
+        (doseq [args [["runs" "--json"] ["report" id "--json"]]]
+          (is (zero? (:exit (apply command root args))))
+          (is (not (fs/exists? missing))))
         (let [preview (resume-draft root id "-q")]
           (is (= "blocked" (get-in preview [:items 0 :target-state])))
           (is (not (fs/exists? missing))))
@@ -867,6 +870,10 @@
                 ;; Manually close T1 and T3, switch :done-at to :commit -> live config takes effect on resume!
                 (is (zero? (:exit (run-cli "done" "--root" root "T1" "--result" "manually closed"))))
                 (is (zero? (:exit (run-cli "done" "--root" root "T3" "--result" "manually closed"))))
+                (when push?
+                  (let [rows (:items (resume-draft root id "-q"))]
+                    (is (= [nil nil] (mapv :remote (take 2 rows)))
+                        "cleanup does not depend on the pushed branch still existing")))
                 (set-done-at! root :commit)
                 (let [r2 (command root "resume" id)
                       final-run (latest root)
@@ -1174,6 +1181,24 @@
               (is (zero? (:exit r)) r)
               (is (= "done" (:status (latest root))))
               (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))))
+
+(deftest closed-shared-item-requires-verified-head
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)]
+        (failing-origin!)
+        (with-redefs [worker/run (fn [_ _]
+                                   (git "commit" "--allow-empty" "-qm" "verified")
+                                   (ready))]
+          (is (= 1 (:exit (start root "codex" "--grant" "commit,push")))))
+        (let [run (latest root)]
+          (is (zero? (:exit (run-cli "done" "--root" root "--by" (item-by run "T1")
+                                     "T1" "--result" "closed manually"))))
+          (git "commit" "--allow-empty" "-qm" "later change")
+          (let [preview (resume-draft root (:id run) "-q")]
+            (is (= (git "rev-parse" "HEAD") (get-in preview [:items 0 :head])))
+            (is (= ["git-state"] (get-in preview [:items 0 :blockers])))
+            (is (nil? (:command preview)))))))))
 
 (deftest retry-push
   (when (fs/which "git")

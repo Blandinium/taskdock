@@ -862,6 +862,8 @@
                   (is (= 4 (:exit r)))
                   (is (= :note-posted (get-in (read-checkpoint run-id) [:items "T4" :publication :stage])))
                   (is (zero? (:exit (run-cli "done" "--root" root "--by" owner "T4" "--result" "closed manually"))))
+                  (is (true? (get-in (resume-draft root run-id "-q") [:items 0 :mr :linked?]))
+                      "after MR verification only the local link is needed")
                   (swap! state assoc :note-verify-fail? false)
                   (let [res (command root "resume" run-id)]
                     (is (zero? (:exit res)) res)
