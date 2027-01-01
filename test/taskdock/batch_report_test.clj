@@ -26,6 +26,54 @@
     (spit (str path) (pr-str (assoc run :id id)))
     id))
 
+(deftest compact-and-full-offline-reports
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          mr "example-group/long-project-name/pull/42"
+          failure "BLOCKED: tests failed. See the transcript of worker session example-session"
+          id (write-checkpoint!
+              {:workspace root :agent "codex" :status :failed :started 0 :updated 65000
+               :order ["T2" "T1" "T3" "T4" "T5"]
+               :items
+               {"T2" {:id "T2" :mode :own-branch
+                      :grants #{:commit :push :open-mr :ticket-note :ticket-update :deploy :custom}
+                      :execution {:stage :verified :ready {:summary "[tests=passed] private remarks"}}
+                      :publication {:mr {:ref mr}}
+                      :completion {:stage :done}
+                      :history [{:kind :worker :started 0 :ended 60000 :outcome :done
+                                 :verification "clean HEAD; worker: tests passed"}]}
+                "T1" {:id "T1" :mode :no-repo :grants #{:ticket-note}
+                      :execution {:stage :verified :ready {:summary "[tests=not-run] private explanation"}}
+                      :completion {:stage :done}
+                      :history [{:kind :worker :started 60000 :ended 62000 :outcome :done
+                                 :verification "verified; worker: tests not run"}]}
+                "T3" {:id "T3" :history [{:kind :worker :started 62000 :ended 65000
+                                          :outcome :failed :failure failure}]}
+                "T4" {:id "T4" :completion {:stage :skipped}}
+                "T5" {:id "T5" :completion {:stage :blocked}}}})
+          short (:out (command root "report" id))
+          full (:out (command root "report" id "--full"))
+          data (report root id)
+          table (-> short (str/split #"Items:\n") last (str/split #"\n\n") first str/split-lines)]
+      (doseq [out [short full (str data)]]
+        (is (not (str/includes? out "private"))))
+      (doseq [out [short full]]
+        (is (= ["Worker reply in Result: taskdock show T2" "Worker reply in Result: taskdock show T1"]
+               (filter #(str/includes? % "taskdock show") (str/split-lines out))))
+        (is (= ["T2  External gates granted (use unknown): custom, deploy"]
+               (filter #(str/includes? % "External gates") (str/split-lines out)))))
+      (is (= ["custom" "deploy"] (get-in data [:item-summaries 0 :external-grants])))
+      (is (= ["passed" "not-run" "failed" nil nil] (mapv :tests (:item-summaries data))))
+      (is (= 6 (count table)))
+      (is (every? #(<= (count %) 80) table))
+      (is (= ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"] (str/split (first table) #" +")))
+      (is (re-find #"T2 +done +1m00s +….*pull/42 +passed +-" short))
+      (is (re-find #"T1 +done +2s +- +not-run +-" short))
+      (is (re-find #"T3 +failed +3s +- +failed +BLOCKED:" short))
+      (doseq [detail ["WORKER-RETRIES" "Attempts:" "VERIFICATION" mr failure]]
+        (is (not (str/includes? short detail)))
+        (is (str/includes? full detail))))))
+
 (deftest runner-lock-evidence
   (tu/with-isolated-config
     (let [root (tu/make-ws {})
@@ -149,7 +197,9 @@
       (is (= 0 (:unchanged-items commits)))
       ;; Text includes summary lines and omits private summary prose.
       (is (str/includes? text "Timing: elapsed=14m31s  active=4m30s  worker=8m15s"))
-      (is (str/includes? text "Slowest workers: T4 2m30s (done, session=s4), T1 2m00s (done, session=s1)"))
+      (is (str/includes? text "Slowest workers: T4 2m30s, T1 2m00s"))
+      (is (str/includes? (bstore/format-report data true)
+                         "Slowest workers: T4 2m30s (done, session=s4), T1 2m00s (done, session=s1)"))
       (is (str/includes? text "Commits: 7 verified (6/6 changed, 0 unchanged, 6 distinct HEADs)"))
       (is (not (str/includes? text "secret"))))))
 
@@ -197,6 +247,9 @@
               commits (get-in data [:summary :commits])
               slowest (get-in data [:summary :slowest-workers])
               item-sum (first (:item-summaries data))]
+          (is (= :passed (:tests item-sum)))
+          (is (nil? (:failure item-sum)))
+          (is (not (str/includes? text "BLOCKED: tests failed")))
           (is (= [:worker :check :worker :publication :completion]
                  (mapv :kind (:attempts data)))
               (str "with-kinds?=" with-kinds?))
@@ -338,7 +391,7 @@
           attempt (first (:attempts data))]
       (is (= reason (:failure attempt) (:failure (bstore/run-summary run))))
       (is (nil? (:provider-error attempt)))
-      (is (str/includes? (bstore/format-report data) reason))))
+      (is (str/includes? (bstore/format-report data true) reason))))
 
   (testing "v1 legacy checkpoint without timestamps or history never invents timing, retries or commit counts"
     (let [v1-no-ts (policy/normalize-run
@@ -397,7 +450,7 @@
                            :completion {:stage :done :target-state :done}
                            :history [{:by "w3" :started 36000 :ended 50000 :outcome :done :sha "bbb" :verification "clean HEAD"}]}}}
           data (bstore/report-data older-v2)
-          text (bstore/format-report data)
+          text (bstore/format-report data true)
           [s1 s2 s3] (:item-summaries data)
           commits (get-in data [:summary :commits])]
       ;; T1 changed HEAD (aaa -> bbb), exact count unknown (could be 1 or more).
@@ -739,7 +792,7 @@
                                :history history}}}
             {:keys [summary item-summaries] :as data} (bstore/report-data run)
             row (first (filter #(str/starts-with? % "T1  no-repo  ")
-                               (str/split-lines (bstore/format-report data))))]
+                               (str/split-lines (bstore/format-report data true))))]
         (is (str/ends-with? row (if complete? "  complete" "  partial")))
         (doseq [timing (map :timing [summary (first item-summaries)])]
           (is (= 2 (:closed-attempts timing)))

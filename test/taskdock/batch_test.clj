@@ -662,7 +662,7 @@
 
         (let [id (:id (latest root))
               runs-text (:out (command root "runs"))
-              report-text (:out (command root "report" id))
+              report-text (:out (command root "report" id "--full"))
               ckpt-path (fs/path (config/state-dir) "runs" (str id ".edn"))]
           ;; agent runs format: RUN-ID  STATUS  FINISHED/TOTAL  TARGET-SUMMARY  ACTIVE/WAITING/FAILED
           (is (str/includes? runs-text (str id "  done  2/2  feature  0/0/0")))
@@ -679,7 +679,7 @@
           ;; When any item has :worktree, report includes the WORKTREE column.
           (let [saved (config/read-edn-file ckpt-path)]
             (spit (str ckpt-path) (pr-str (assoc-in saved [:items "T1" :worktree] "/tmp/wt/T1")))
-            (let [wt-report (:out (command root "report" id))]
+            (let [wt-report (:out (command root "report" id "--full"))]
               (is (str/includes? wt-report
                                  "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
               (is (str/includes? wt-report "/tmp/wt/T1")))))))))

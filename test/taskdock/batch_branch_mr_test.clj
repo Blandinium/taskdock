@@ -1538,7 +1538,7 @@
                     run-id (:id run)
                     wt1 (get-in run [:items :T1 :worktree])
                     wt2 (get-in run [:items :T2 :worktree])
-                    rep-text (:out (command root "report" run-id "-q"))
+                    rep-text (:out (command root "report" run-id "--full" "-q"))
                     rep-json (report root run-id)]
                 (is (= [:T1] (keys (:scratch rep-json))))
                 (is (str/includes? rep-text (get-in rep-json [:scratch :T1])))

@@ -2163,11 +2163,15 @@ taskdock agent runs
 
 #### `agent report`
 
-Summarize run status, timing, slowest workers, retries, verified commits, per-item attempts, agents, BLOCKED reasons and sessions, provider failures, quota reset times and retained scratch directories. Status matches agent runs.
+Show run totals and each item's outcome, duration, MR, worker-reported tests and failure. List granted external gates and point to worker replies in Result. Use --json for all details.
 
 ```text
-taskdock agent report RUN [--json]
+taskdock agent report RUN [--full] [--json]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--full` | show detailed item and attempt tables, including sessions, verification and complete failures |
 
 #### `agent resume`
 
@@ -3417,7 +3421,7 @@ of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 
 ```sh
 taskdock agent runs
-taskdock agent report RUN [--json]
+taskdock agent report RUN [--full] [--json]
 taskdock agent stop RUN
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
@@ -3429,9 +3433,21 @@ A held lock means `running`, even if a sandbox hides the runner's PID. A free lo
 cannot be checked, the status is `unknown` and the counts and attempts reflect the last
 checkpoint. `agent resume` must acquire the exclusive lock before it can continue a run.
 
-`agent report` shows run totals, the five slowest workers, a summary for each item in run
-order and the full attempt history. Use `--json` for `summary`, `item-summaries` and
-`attempts`, with durations in milliseconds. The report omits worker replies and logs.
+`agent report` shows run totals, the five slowest workers and one row per item in run
+order. Each row gives the outcome, elapsed duration, MR, worker-reported test status and
+the latest attempt's failure. A dash under `TESTS` means the worker reported no test
+status. Long MR references and failure messages are shortened to fit the table.
+
+Below the table, each done item has a command such as `taskdock show OPS12`. Read the
+item's **Result** for the worker's reply, including any caveats about testing. The report
+omits reply text and worker logs in every format because they can contain credentials.
+It lists external gates granted to the worker per item, such as `deploy`. The runner
+cannot tell whether the worker used them.
+
+Use `--full` for detailed item summaries and the full attempt history, including session
+IDs and complete failure messages. Use `--json` for `summary`, `item-summaries` and
+`attempts`, with durations in milliseconds. Each item summary includes `tests`, `failure`
+and `external-grants`.
 
 - **Elapsed** runs from batch start to the last checkpoint, including waits and pauses. For
   an item it spans the first attempt's start through the last attempt's end, including gaps.

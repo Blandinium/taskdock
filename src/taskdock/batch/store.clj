@@ -10,6 +10,7 @@
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
+            [taskdock.report :as report]
             [taskdock.util :as u])
   (:import [java.nio.channels FileChannel]
            [java.nio.file LinkOption OpenOption StandardOpenOption]))
@@ -407,6 +408,18 @@
      :commit-count (when ids (count ids))
      :exact? (some? ids)}))
 
+(defn- item-tests [it rows]
+  ;; Publication and completion may reuse a previous worker's verification. Never
+  ;; infer a pass from prose or carry an earlier worker's result across a retry.
+  (let [worker (last (filter #(= :worker (:kind %)) rows))
+        ready (get-in it [:execution :ready])
+        verification (or (:verification ready) (:verification worker) "")]
+    (cond
+      (str/starts-with? (or (:failure worker) "") "BLOCKED: tests failed") :failed
+      (str/ends-with? verification "; worker: tests passed") :passed
+      (str/ends-with? verification "; worker: tests not run") :not-run
+      (:summary ready) (policy/test-outcome (:summary ready)))))
+
 (defn- build-item-summaries
   "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
   verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
@@ -435,6 +448,9 @@
                                  :worktree (:worktree it)
                                  :mr (get-in it [:publication :mr :ref])
                                  :outcome outcome
+                                 :tests (item-tests it item-rows)
+                                 :failure (:failure (peek item-rows))
+                                 :external-grants (vec (sort (policy/external-worker-grants (:grants it))))
                                  :timing timing
                                  :retries retries
                                  :commits commits}]
@@ -588,7 +604,7 @@
                 (if (= 1 (count verified-shas)) "HEAD" "HEADs")))
          "; incomplete checkpoint)")))
 
-(defn- format-slowest-line [workers]
+(defn- format-slowest-line [workers full?]
   (if (seq workers)
     (str "Slowest workers: "
          (str/join ", "
@@ -596,7 +612,8 @@
                           (let [parts (cond-> [(some-> outcome name)]
                                         (and (some? retry) (pos? retry)) (conj (str "retry=" retry))
                                         (some? session) (conj (str "session=" session)))]
-                            (str item " " (fmt-dur duration-ms) " (" (str/join ", " parts) ")")))
+                            (str item " " (fmt-dur duration-ms)
+                                 (when full? (str " (" (str/join ", " parts) ")")))))
                         workers)))
     "Slowest workers: -"))
 
@@ -640,16 +657,8 @@
      :item-summaries item-summaries
      :attempts rows}))
 
-(defn format-report
-  "Render a structured report map produced by `report-data` into stable text output."
-  [{:keys [id agent strategy parallel status items summary item-summaries attempts scratch order]}]
-  (let [{:keys [counts timing retries commits slowest-workers]} summary
-        {:keys [finished total]} counts
-        has-worktrees? (boolean (some :worktree (vals items)))
-        title-line (str id "  " agent "  " (name status)
-                        (when strategy (str "  " (name strategy)))
-                        "  parallel=" parallel
-                        "  " finished "/" total)
+(defn- full-tables [{:keys [items item-summaries attempts]}]
+  (let [has-worktrees? (boolean (some :worktree (vals items)))
         item-header "ITEM  MODE  OUTCOME  ELAPSED  ACTIVE  WORKER  WORKER-RETRIES  PUB-RECOVERIES  COMP-RECOVERIES  COMMITS  SHA  MR  TIMING"
         item-lines (for [{:keys [item mode outcome timing retries commits mr]} item-summaries]
                      (str/join "  "
@@ -679,22 +688,54 @@
                                       (timestamp started) (timestamp ended) sha verification failure
                                       (fmt-dur duration-ms) (name kind)])]
                           (str/join "  " (map #(or % "-") cols))))]
-    (str/join "\n"
-              (concat [title-line
-                       (format-timing-line timing)
-                       (format-retries-line retries)
-                       (format-commits-line item-summaries commits)
-                       (format-slowest-line slowest-workers)
-                       ""
-                       "Items:"
-                       item-header]
-                      item-lines
-                      [""
-                       "Attempts:"
-                       attempt-header]
-                      attempt-lines
-                      (for [item order :when (get scratch item)]
-                        (str item "  scratch  " (get scratch item)))))))
+    (concat [item-header] item-lines ["" "Attempts:" attempt-header] attempt-lines)))
+
+(defn- short-failure [failure]
+  ;; Put the cause first so a long prefix or transcript hint doesn't crowd it out.
+  (when failure
+    (-> failure
+        (str/replace-first #"^(verification failed|worker process failed): " "")
+        (str/split #"\. (?:See the |Check |Inspect )" 2)
+        first)))
+
+(defn- short-table [item-summaries]
+  ;; Keep the number at the end of long MR refs. Limit the last column after
+  ;; padding so short refs leave more room for the reason.
+  (let [header ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"]
+        rows (for [{:keys [item outcome timing mr tests failure]} item-summaries]
+               [item (name outcome) (fmt-dur (:elapsed-ms timing))
+                (if (> (count mr) 24) (str "…" (subs mr (- (count mr) 23))) (or mr "-"))
+                (if tests (name tests) "-") (or (short-failure failure) "-")])]
+    (map #(u/truncate % 80) (report/table (cons header rows) ""))))
+
+(defn format-report
+  "Render the offline report with one row per item, or detailed item and attempt tables."
+  ([data] (format-report data false))
+  ([{:keys [id agent strategy parallel status summary item-summaries scratch order] :as data} full?]
+   (let [{:keys [counts timing retries commits slowest-workers]} summary
+         {:keys [finished total]} counts
+         title-line (str id "  " agent "  " (name status)
+                         (when strategy (str "  " (name strategy)))
+                         "  parallel=" parallel
+                         "  " finished "/" total)]
+     (str/join "\n"
+               (concat [title-line
+                        (format-timing-line timing)
+                        (format-retries-line retries)
+                        (format-commits-line item-summaries commits)
+                        (format-slowest-line slowest-workers full?)
+                        ""
+                        "Items:"]
+                       (if full? (full-tables data) (short-table item-summaries))
+                       [""]
+                       (for [{:keys [item outcome]} item-summaries :when (= :done outcome)]
+                         (str "Worker reply in Result: taskdock show " item))
+                       (for [{:keys [item external-grants]} item-summaries :when (seq external-grants)]
+                         (str item "  External gates granted (use unknown): "
+                              (str/join ", " (map name external-grants))))
+                       (for [item order :when (get scratch item)]
+                         (str item "  scratch  " (get scratch item)))
+                       (when-not full? ["Use --full for attempt history and complete failure messages."]))))))
 
 (defn report
   "Read one workspace checkpoint without consulting Git, items or worker logs."
@@ -706,7 +747,7 @@
                            [id (str dir)]))
         data (assoc (report-data run) :scratch scratch)]
     {:data data
-     :text (format-report data)}))
+     :text (format-report data (get-in ctx [:opts :full]))}))
 
 (defn- target-summary [{:keys [strategy shared-branches items legacy-branch branch-prefix]}]
   (let [modes (set (map :mode (vals items)))

@@ -258,7 +258,7 @@
         (with-redefs [p/process (fake-copilot (constantly failed))]
           (is (= 1 (:exit (command root "run" "copilot" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
         (let [id (:id (latest root))]
-          (is (str/includes? (:out (command root "report" id)) first-id))
+          (is (str/includes? (:out (command root "report" id "--full")) first-id))
           (with-redefs [p/process (fake-copilot (constantly resumed))]
             (is (zero? (:exit (command root "resume" id)))))
           (let [attempts (:attempts (report root id))]
@@ -375,7 +375,7 @@
             checkpoint (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
             attempt (first (:attempts (report root id)))
             listing (:out (command root "runs"))
-            text (:out (command root "report" id))]
+            text (:out (command root "report" id "--full"))]
         (is (= 1 (:exit r)))
         (is (= (assoc facts :category :quota-exhausted)
                (get-in checkpoint [:items "T1" :history 0 :provider-error])))
@@ -415,7 +415,7 @@
               attempt (first (:attempts (report root id)))
               category (if notice? :permission :unknown)
               listing (:out (command root "runs"))
-              text (:out (command root "report" id))]
+              text (:out (command root "report" id "--full"))]
           (is (= 1 (:exit r)))
           (is (zero? (finished-count run)))
           (is (= {:category category} (get-in checkpoint [:items "T1" :history 0 :provider-error])))
@@ -488,7 +488,7 @@
             (is (str/includes? (:err r) (str "worker session " first-id)))
             (is (not (str/includes? (:err r) "private")))))
         (let [id (:id (latest root))]
-          (is (str/includes? (:out (command root "report" id)) first-id))
+          (is (str/includes? (:out (command root "report" id "--full")) first-id))
           (with-redefs [p/process (fake-antigravity (constantly resumed))]
             (is (zero? (:exit (command root "resume" id)))))
           (let [attempts (:attempts (report root id))]
@@ -871,7 +871,7 @@
           (let [r (command root "run" agent "--no-repo" "--items" "T1" "--grant" "none")
                 {:keys [id failure]} (latest root)
                 detail (report root id)
-                text (:out (command root "report" id))]
+                text (:out (command root "report" id "--full"))]
             (is (= 1 (:exit r)))
             (doseq [message [(:err r) failure (-> detail :attempts first :failure) text]]
               (is (str/includes? message "BLOCKED: cannot verify"))
@@ -962,7 +962,7 @@
             (is (nil? (:failure (latest root))))
             (is (= 3 (count @calls)))
             (let [detail (report root id)
-                  text (:out (command root "report" id))
+                  text (:out (command root "report" id "--full"))
                   [failed resumed] (:attempts detail)]
               (is (= "ses_example01" (:session failed)))
               (is (= "ses_example02" (:session resumed)))

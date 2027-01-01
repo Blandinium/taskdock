@@ -472,8 +472,9 @@
       :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace. A running checkpoint shows unknown if the run lock cannot be checked" :run batch/runs :spec {}}
-     {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
-      :desc "summarize run status, timing, slowest workers, retries, verified commits, per-item attempts, agents, BLOCKED reasons and sessions, provider failures, quota reset times and retained scratch directories. Status matches agent runs" :run batch/report :spec {}}
+     {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--full] [--json]"
+      :desc "show run totals and each item's outcome, duration, MR, worker-reported tests and failure. List granted external gates and point to worker replies in Result. Use --json for all details" :run batch/report
+      :spec {:full (b "show detailed item and attempt tables, including sessions, verification and complete failures")}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
