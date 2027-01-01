@@ -589,9 +589,13 @@
                     (is (= "https://example.com/owner/repo/pull/12"
                            (get-in ckpt [:items "T1" :publication :mr :url])))
                     (is (= "T1: missing ticket note draft" (:failure ckpt)))
+                    (let [preview (resume-draft root run-id)]
+                      (is (= ["draft-missing"] (get-in preview [:items 0 :blockers])))
+                      (is (nil? (:command preview))))
                     ;; Writing the draft file and resuming posts the note without re-running worker or opening another PR.
                     (spit (str (bstore/ticket-note-draft-path run-id "T1"))
                           "Added note for {{MR_URL}}.")
+                    (is (some? (:command (resume-draft root run-id))))
                     (let [res (command root "resume" run-id)]
                       (is (zero? (:exit res)) res)
                       (is (= 1 @worker-calls))
@@ -615,6 +619,7 @@
                   (is (= :in-progress (:state (files/get-item! {:root (fs/path root)} "T2"))))
                   (let [run-id (:id (newest root))]
                     (is (fs/exists? (bstore/ticket-note-draft-path run-id "T2")))
+                    (is (= ["draft-missing"] (get-in (resume-draft root run-id) [:items 0 :blockers])))
                     (let [skip (command root "resume" run-id "--skip-item" "T2")]
                       (is (zero? (:exit skip)) skip)
                       (is (not (fs/exists? (bstore/ticket-note-draft-path run-id "T2")))))))))))))))
@@ -837,6 +842,13 @@
                   (is (= :note-posted (get-in (read-checkpoint run-id) [:items "T3" :publication :stage])))
                   (is (= "verify-ticket-note" (get-in (newest root) [:items :T3 :publication-error :operation])))
                   (is (= "confirmed" (get-in (newest root) [:items :T3 :publication-error :outcome])))
+                  (let [path (str (bstore/ticket-note-draft-path run-id "T3"))]
+                    (spit path "changed draft")
+                    (let [preview (resume-draft root run-id)]
+                      (is (= ["draft-changed"] (get-in preview [:items 0 :blockers])))
+                      (is (nil? (:command preview))))
+                    (spit path "Note R3 {{MR_URL}}")
+                    (is (some? (:command (resume-draft root run-id)))))
                   (is (= 1 (:note-posts @state)))
                   ;; Fix read-back and run plain resume: zero new POSTs!
                   (swap! state assoc :note-verify-fail? false)

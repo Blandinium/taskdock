@@ -23,6 +23,9 @@
    :dirty-worktree "Inspect uncommitted changes and move unrelated edits out before resuming."
    :recover-worktree "This lets a replacement worker finish the retained edits."
    :uncertain-ticket-note "Inspect the ticket and writes.log. Retry only the note and only if it was never posted."
+   :draft-missing "Write a nonblank ticket-note.md in the item's scratch directory before resuming."
+   :draft-unreadable "Restore ticket-note.md as a readable regular file in the item's scratch directory."
+   :draft-changed "Restore the original ticket-note.md for verification. The note was already posted."
    :no-match "Check the host for delayed creation. Retry only the MR open and only if no MR was created."
    :mr-conflict "Resolve conflicting MRs manually before resuming."
    :remote-changed "Check the remote branch against the saved push and local HEAD."
@@ -136,7 +139,19 @@
       step [:publication step]
       :else [:completion (or (when (= :finish-verified-closed action) action) :complete)])))
 
-(defn- inspect-item [ws offline? host summary {:keys [input live-item status reason action] :as d}]
+(defn- note-blocker [run-id {:keys [id publication]} proposed]
+  (when (#{:post-ticket-note :retry-ticket-note :verify-ticket-note} proposed)
+    (let [posted? (= :verify-ticket-note proposed)
+          url (get-in publication [:mr :url])]
+      (try
+        (let [{:keys [text]} (bexec/read-rendered-ticket-note! run-id id url :draft-unreadable)]
+          (cond
+            posted? (when-not (bexec/ticket-note-matches? text (get-in publication [:ticket-note :note-digest]))
+                      :draft-changed)
+            (nil? text) :draft-missing))
+        (catch Exception _ :draft-unreadable)))))
+
+(defn- inspect-item [ws offline? host run-id summary {:keys [input live-item status reason action] :as d}]
   (let [{:keys [item-facts git-state]} input
         {:keys [publication execution grants ticket-note-target]} item-facts
         finished? (= :finished status)
@@ -144,13 +159,17 @@
         opening? (= :opening (:stage publication))
         req (when-not finished? (policy/recovery-requirements input))
         risks (mapv :type (:obligations req))
-        check? (and (not finished?) (not= :configuration (:local-blocker d)) (not= :live-worker reason))
+        ;; Only shared branches need a cursor check for externally closed, unverified work.
+        check? (and (not finished?) (not= :configuration (:local-blocker d)) (not= :live-worker reason)
+                    (not (and (= :reconcile-external-finish action) (= :own-branch (:mode item-facts)))))
         ;; Cleanup after manual completion can outlive the remote branch.
         remote (when (and check? (not= :waiting-branch reason)
                           (not= :reconcile-blocked-finished action))
                  (remote-state offline? input))
         mr (when check? (mr-state offline? host item-facts closed? live-item))
         decision (or (:decision req) d)
+        [kind proposed] (proposal input decision mr remote)
+        draft-error (when check? (note-blocker run-id item-facts proposed))
         later-blocker (after-reconciliation input (:action decision) mr)
         no-match? (and opening? (= :none (:status mr)))
         unknowns (cond-> (filterv #{:uncertain-side-effects :uncertain-liveness} risks)
@@ -159,6 +178,7 @@
                    (= :unknown (:status mr)) (conj :unknown-mr)
                    no-match? (conj :no-match))
         blockers (cond-> (if (:manual? req) risks [])
+                   draft-error (conj draft-error)
                    (:local-blocker d) (conj (:local-blocker d))
                    (and (not finished?) (= :inaccessible (get-in d [:tree :state]))) (conj :git-state)
                    (:conflict? remote) (conj :remote-changed)
@@ -174,8 +194,7 @@
         blocked? (seq blockers)
         consent (when-not blocked?
                   (cond-> (select-keys req [:retry? :recover?])
-                    (and no-match? (= :reconcile-opening action)) (assoc :retry? true)))
-        [kind proposed] (proposal input decision mr remote)]
+                    (and no-match? (= :reconcile-opening action)) (assoc :retry? true)))]
     (merge (select-keys summary [:item :branch :outcomes :tests])
            {:verified-sha (when (policy/ready-verified? item-facts) (get-in execution [:ready :sha]))
             :live-state (:state live-item) :worktree (:tree d) :head (:head git-state)
@@ -191,6 +210,19 @@
             :guidance (vec (distinct (keep guidance (concat blockers unknowns risks
                                                             (when (:recover? consent) [:recover-worktree])))))})))
 
+(defn- closed-git-state [run facts]
+  ;; Manual closure can leave a push pending. Match publication's unlocked
+  ;; branch check without switching the user's checkout.
+  (let [{:keys [mode repo branch]} facts]
+    (cond
+      (= :shared-branch mode)
+      (bgit/probe-git-state run (get-in run [:shared-branches repo]))
+
+      (and (= :own-branch mode) (= :push (policy/publication-step facts nil)))
+      (if-let [sha (bgit/local-branch-sha repo branch)]
+        {:head sha}
+        {:error :missing-branch}))))
+
 (defn- local-snapshot [ctx run]
   (bgit/with-local-reads
     (fn []
@@ -200,12 +232,8 @@
         (update-vals derived
                      (fn [{:keys [input status action] :as d}]
                        (let [facts (:item-facts input)
-                             ;; The scheduler skips Git for closed items, but shared
-                             ;; branch completion still checks the verified HEAD.
-                             input (if (and (= :finish-verified-closed action)
-                                            (= :shared-branch (:mode facts)))
-                                     (assoc input :git-state
-                                            (bgit/probe-git-state run (get-in run [:shared-branches (:repo facts)])))
+                             input (if (= :finish-verified-closed action)
+                                     (assoc input :git-state (closed-git-state run facts))
                                      input)
                              dir (bgit/item-work-dir facts)]
                          (cond-> (assoc d :input input)
@@ -253,7 +281,7 @@
                         (assoc (select-keys summary [:item :outcomes])
                                :kind :none :action (if (= :done status) :finished :wait) :reason status
                                :blockers [] :uncertainties [] :recovery-flags [])
-                        (inspect-item ws offline? host summary (snapshot (:item summary)))))
+                        (inspect-item ws offline? host id summary (snapshot (:item summary)))))
                     item-summaries)
         requirements (into {} (map (juxt :item :consent)) items)
         {:keys [command draft-command]} (reconcile/recovery-plan ctx run requirements)

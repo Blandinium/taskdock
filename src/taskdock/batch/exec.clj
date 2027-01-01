@@ -1043,7 +1043,7 @@
           (when (= :linked (get-in after-link [:publication :stage]))
             (verify-mr-step! host-delay run-atom save-lock id after-link)))))))
 
-(defn- read-rendered-ticket-note!
+(defn read-rendered-ticket-note!
   "Read the worker-written ticket note draft outside the checkout and render it with mr-url.
   Returns {:path string :text rendered-or-nil}. Rejects symbolic links (on either the scratch
   directory or draft file) and non-regular files, opening the draft without following links."
@@ -1154,6 +1154,11 @@
                                              (some? (:comment-id receipt)) (assoc :comment-id (:comment-id receipt))
                                              (some? (:journal-ids receipt)) (assoc :journal-ids (:journal-ids receipt)))))))))))
 
+(defn ticket-note-matches?
+  "Check the rendered note against the posted digest. Older checkpoints may lack a digest."
+  [text note-digest]
+  (and (some? text) (or (nil? note-digest) (= note-digest (u/text-digest text)))))
+
 (defn verify-ticket-note-step!
   "Step 2 of runner-owned post-MR ticket note publication: :note-posted -> :note-verified
   (read-back against the ticket tracker, followed by draft file cleanup)."
@@ -1164,8 +1169,7 @@
         note (:ticket-note pub)
         {:keys [ref comment-id journal-ids note-digest]} note
         {:keys [text]} (read-rendered-ticket-note! run-id id mr-url :verify-draft)]
-    (when (or (nil? text)
-              (and (some? note-digest) (not= note-digest (u/text-digest text))))
+    (when-not (ticket-note-matches? text note-digest)
       (u/fail! u/exit-manual
                (str id ": ticket note draft changed or vanished before read-back verification for "
                     (or ref "the ticket") ". Inspect the tracker before resuming or pass --skip-item " id)

@@ -624,6 +624,45 @@
   (git-in upstream "push" "-q" "origin" (str "HEAD:refs/heads/" branch))
   (git-in upstream "rev-parse" "HEAD"))
 
+(deftest resume-draft-closed-own-branches
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [parent (tu/temp-dir)
+            repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "backend"))
+            root (tu/make-ws {:config {:resources {:git-repos-under [parent]}}})]
+        (add! root "First" "--checkout" "backend")
+        (add! root "Second" "--checkout" "backend")
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (if (= "T1" item)
+                                     (do (git-in repo "commit" "--allow-empty" "-qm" "change")
+                                         (ready-in repo))
+                                     "BLOCKED tests failed"))
+                      bgit/push-branch! (fn [& _] (throw (ex-info "push failed" {})))]
+          (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                   "--items" "T1,T2" "--grant" "commit,push")))))
+        (let [run (latest root)
+              id (:id run)
+              branch (get-in run [:items :T1 :branch])
+              sha (get-in run [:items :T1 :execution :ready :sha])
+              dropped (get-in run [:items :T2 :branch])]
+          (is (zero? (:exit (run-cli "done" "T1" "--root" root "--by" (item-by run "T1") "--result" "closed"))))
+          (is (zero? (:exit (run-cli "drop" "T2" "--root" root "--by" (item-by run "T2") "--result" "dropped"))))
+          (git-in repo "checkout" "-q" "main")
+          (git-in repo "push" "-q" "origin" (str "HEAD:refs/heads/" dropped))
+          (git-in repo "branch" "-D" branch)
+          (doseq [tip [nil "main"]]
+            (when tip (git-in repo "branch" branch tip))
+            (let [preview (resume-draft root id)]
+              (is (= ["git-state"] (get-in preview [:items 0 :blockers])))
+              (is (nil? (:command preview)))))
+          (git-in repo "branch" "-f" branch sha)
+          (let [preview (resume-draft root id)]
+            (is (= "push" (get-in preview [:items 0 :action])))
+            (is (= "reconcile-external-finish" (get-in preview [:items 1 :action])))
+            (is (nil? (get-in preview [:items 1 :remote])))
+            (is (some? (:command preview))))
+          (is (zero? (:exit (command root "resume" id)))))))))
+
 (deftest target-drift-during-dirty-recovery
   (when (fs/which "git")
     (tu/with-isolated-config
