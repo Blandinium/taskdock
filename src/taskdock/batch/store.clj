@@ -965,15 +965,59 @@
   [run]
   (format-run-summary (summary-fields run)))
 
+(def ^:private inactivity-ms (* 10 60 1000))
+
+(defn- elapsed [now start]
+  (when (integer? start) (max 0 (- now start))))
+
+(defn- attempt-phase [run {:keys [execution completion repo] :as it} {:keys [kind worker-ended]}]
+  (cond
+    (= :setup kind) :setup
+    (= :completing (:stage completion)) :completion
+    (= :verified (:stage execution)) (policy/recovery-kind it (get-in run [:shared-branches repo]))
+    (or worker-ended (:worker-exited? execution)) :verification
+    (or (= :worker kind) (= :worker-started (:stage execution))) :worker
+    :else (or kind :unknown)))
+
+(defn- item-activity [run now id]
+  (let [it (get-in run [:items id])
+        {:keys [outcome started worker-started last-event last-event-ms] :as attempt} (peek (:history it))
+        waiting (get-in run [:lock-waits id])]
+    (cond
+      (= :running outcome)
+      (let [phase (attempt-phase run it attempt)
+            worker? (= :worker phase)
+            tracked? (contains? attempt :last-event-ms)
+            silent (when tracked? (elapsed now (or last-event-ms worker-started)))]
+        (cond-> {:item id :phase phase :elapsed-ms (elapsed now (if worker? worker-started started))}
+          worker? (assoc :last-event last-event :last-event-ms last-event-ms
+                         :silent-ms silent :inactive (when silent (>= silent inactivity-ms)))))
+
+      waiting {:item id :phase :lock-wait :elapsed-ms (elapsed now waiting)})))
+
+(defn- format-activity [{:keys [item phase elapsed-ms last-event last-event-ms silent-ms inactive]}]
+  (str "  " item "  " (name phase) "  elapsed=" (fmt-dur elapsed-ms)
+       (when (= :worker phase)
+         (str "  last-event=" (cond
+                                last-event-ms (str (name (or last-event :unknown)) "@" (timestamp last-event-ms))
+                                silent-ms "none"
+                                :else "unknown")
+              "  silent=" (fmt-dur silent-ms)
+              (when inactive "  INACTIVE")))))
+
 (defn run-summary
   "Build the sanitized JSON data summary for one run."
   [run]
-  (-> (select-keys run [:workspace :agent :reasoning :strategy :worktree-dir
-                        :order :started :updated :shared-branches])
-      (merge (summary-fields run))
-      (assoc :parallel (or (:parallel run) 1)
-             :worktrees (boolean (:worktrees run))
-             :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run))))))
+  (let [summary (summary-fields run)]
+    (-> (select-keys run [:workspace :agent :reasoning :strategy :worktree-dir
+                          :order :started :updated :shared-branches])
+        (merge summary)
+        (assoc :parallel (or (:parallel run) 1)
+               :worktrees (boolean (:worktrees run))
+               :activity (if (= :running (:status summary))
+                           (into [] (keep (partial item-activity run (u/epoch-ms))) (:order run))
+                           [])
+               :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))))))
 
 (defn runs
   "Show local runs, restricted to this workspace."
@@ -985,7 +1029,7 @@
                     (map policy/normalize-run)
                     (sort-by #(or (:started %) (:updated %) 0))
                     (mapv run-summary))]
-    {:text (str/join "\n" (map format-run-summary loaded))
+    {:text (str/join "\n" (mapcat #(cons (format-run-summary %) (map format-activity (:activity %))) loaded))
      :data loaded}))
 
 (defn stop

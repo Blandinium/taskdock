@@ -260,8 +260,15 @@
                            (:counts run) (get-in data [:summary :counts])))
                     (is (= outcome (get-in data [:attempts 0 :outcome])
                            (get-in data [:item-summaries 0 :outcome])))
-                    (is (= (str id "  " status "  0/1  no-repo  " active "/0/" failed)
+                    (is (= (str id "  " status "  0/1  no-repo  " active "/0/" failed
+                                (when (= "running" status)
+                                  "\n  T1  worker  elapsed=-  last-event=unknown  silent=-"))
                            (:out (command root "runs"))))
+                    (is (= (if (= "running" status)
+                             [{:item "T1" :phase "worker" :elapsed-ms nil :last-event nil
+                               :last-event-ms nil :silent-ms nil :inactive nil}]
+                             [])
+                           (:activity run)))
                     (is (str/starts-with? (:out (command root "report" id))
                                           (str id "  codex  " status "  ")))
                     (is (= saved (slurp (str checkpoint))))))]
@@ -279,6 +286,20 @@
         (with-redefs [u/pid-alive? (constantly false)]
           (check "interrupted" "interrupted" 0 1))
         (is (zero? (fs/size lock-file)))))))
+
+(deftest activity-after-worker-exit
+  (let [it {:id "T1" :mode :own-branch :grants #{:push}
+            :execution {:stage :worker-started :worker-exited? true}
+            :history [{:kind :worker :outcome :running :started 0 :worker-started 50
+                       :worker-ended 200 :last-event-ms 100 :last-event :message}]}
+        activity (fn [item]
+                   (:activity (bstore/run-summary {:status :running :order ["T1"] :items {"T1" item}})))]
+    (with-redefs [bstore/visible-status :status u/epoch-ms (constantly 900000)]
+      (doseq [[phase item] [[:verification it]
+                            [:publication (assoc-in it [:execution :stage] :verified)]
+                            [:completion (assoc-in it [:completion :stage] :completing)]
+                            [:setup (update it :history conj {:kind :setup :outcome :running :started 0})]]]
+        (is (= [{:item "T1" :phase phase :elapsed-ms 900000}] (activity item)))))))
 
 (deftest report-parallel-timing-slowest-workers-and-pause-gap
   (testing "elapsed vs active vs worker time across overlapping parallel workers and a pause gap"

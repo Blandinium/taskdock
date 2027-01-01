@@ -20,7 +20,8 @@
             [taskdock.tickets.write :as ticket-write]
             [taskdock.util :as u]
             [taskdock.worker :as worker]
-            [taskdock.writes :as writes]))
+            [taskdock.writes :as writes])
+  (:import [java.util.concurrent LinkedBlockingQueue]))
 
 ;; ------------------------------------------------------------- worker prompt & verification
 
@@ -321,6 +322,35 @@
            (str " (" command ")")))
     (str "See the worker transcript (taskdock session " by ")")))
 
+(defn- run-observed! [run-atom save-lock {:keys [item] :as worker-ctx} prompt]
+  ;; Never block the event reader on disk: the next event can revoke permission.
+  ;; Coalesce bursts into one save per second. A quiet worker leaves the writer
+  ;; blocked on take, and the final signal flushes the last event before exit.
+  (let [latest (atom nil)
+        changed (LinkedBlockingQueue. 1)
+        finished (promise)
+        observe! (fn [kind]
+                   (reset! latest {:last-event kind :last-event-ms (u/epoch-ms)})
+                   (.offer changed true))
+        writer (future
+                 (loop [saved nil]
+                   (.take changed)
+                   (let [done? (realized? finished)
+                         event @latest]
+                     (when (not= saved event)
+                       ;; Activity is advisory. A missed update must not stop the CLI.
+                       (try (bstore/swap-save! run-atom save-lock bstore/update-item-attempt item event)
+                            (catch Exception _ nil)))
+                     (when-not done?
+                       (deref finished 1000 nil)
+                       (recur event)))))]
+    (try
+      (worker/run (assoc worker-ctx :on-event observe!) prompt)
+      (finally
+        (deliver finished true)
+        (.offer changed true)
+        @writer))))
+
 (defn- record-worker-exit [run id provider-error]
   ;; Save the facts with the exit timestamp before any post-worker checks.
   (let [fields (cond-> {:worker-ended (u/epoch-ms)}
@@ -335,7 +365,7 @@
   ;; Process exceptions themselves can contain the prompt or other private data.
   (let [{:keys [answer failure provider-error]}
         (try
-          {:answer (worker/run worker-ctx prompt)}
+          {:answer (run-observed! run-atom save-lock worker-ctx prompt)}
           (catch Exception e
             {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
              :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
@@ -477,7 +507,9 @@
                  run-atom save-lock
                  (fn [r]
                    (let [r' (-> r
-                                (bstore/update-item-attempt id (assoc settings :kind :worker :worker-started (u/epoch-ms)))
+                                ;; An explicit nil distinguishes a silent worker from a legacy attempt.
+                                (bstore/update-item-attempt id (assoc settings :kind :worker
+                                                                      :worker-started (u/epoch-ms) :last-event-ms nil))
                                 (assoc-in [:items id :execution :stage] :worker-started)
                                 (assoc-in [:items id :execution :worker-exited?] false)
                                 (assoc-in [:items id :execution :worker-proc] nil)

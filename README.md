@@ -2155,10 +2155,10 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 
 #### `agent runs`
 
-Show local batches for this workspace. A running checkpoint shows unknown if the run lock cannot be checked.
+Show local batches for this workspace. For running batches, show lock waits, each active item's phase, elapsed time and latest worker event. Flag 10 minutes of silence without stopping the worker. A running checkpoint shows unknown if the run lock cannot be checked.
 
 ```text
-taskdock agent runs
+taskdock agent runs [--json]
 ```
 
 #### `agent report`
@@ -3428,7 +3428,7 @@ these files and tells the worker to leave them out. Keep a workspace inside a co
 of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 
 ```sh
-taskdock agent runs
+taskdock agent runs [--json]
 taskdock agent report RUN [--full] [--json]
 taskdock agent stop RUN
 taskdock agent resume draft RUN [-q] [--json]
@@ -3441,6 +3441,23 @@ A held lock means `running`, even if a sandbox hides the runner's PID. A free lo
 `interrupted`, even if another process has reused that PID. If the lock file is missing or
 cannot be checked, the status is `unknown` and the counts and attempts reflect the last
 checkpoint. `agent resume` must acquire the exclusive lock before it can continue a run.
+
+`agent runs` lists activity below each running batch in item order, including all
+parallel workers. `lock-wait` measures time waiting for external locks while a slot is
+available. `worker` measures time since launch. During setup, verification, publication
+and completion, elapsed time covers the current attempt.
+
+Each worker shows the last observed CLI event category and UTC time. After **10 minutes**
+without an event, `agent runs` flags that worker as `INACTIVE`. Silence starts at launch
+until the first event. A new event clears the warning. A long tool call can be quiet.
+The warning never fails a run or stops a worker. Taskdock saves only a fixed label and
+the observation time for activity, combining bursts of events about once a second.
+It computes silence when you read the run, without polling.
+
+In `--json`, the run's `activity` array gives `item`, `phase` and `elapsed-ms`. Worker rows
+also include `last-event`, `last-event-ms` (Unix milliseconds), `silent-ms` and `inactive`.
+Before the first event the event fields are null. Older checkpoints without event
+tracking show `unknown` with null silence and inactivity values.
 
 `agent report` counts **worker success** when the runner verified the work, including
 repo-free results and unchanged HEADs. **Completed** counts only items marked `done`.

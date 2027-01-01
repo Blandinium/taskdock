@@ -166,7 +166,9 @@
                 {:category :unknown}]]]
         (testing (str agent " " expected)
           (let [saved (atom nil)
-                batch {:agent agent :repo config/*cwd* :on-session #(reset! saved %)}
+                activity (atom [])
+                batch {:agent agent :repo config/*cwd* :on-session #(reset! saved %)
+                       :on-event #(swap! activity conj %)}
                 fake (fn [opts & _]
                        (process opts "bb" "-e"
                                 "(slurp *in*) (println (first *command-line-args*)) (System/exit 3)"
@@ -174,6 +176,8 @@
                 error (with-redefs [p/process fake]
                         (try (worker/run batch "private prompt") nil (catch Exception e e)))]
             (is (= expected (::worker/provider-error (ex-data error))))
+            (is (= (count events) (count @activity)))
+            (is (every? #{:session :message :result :step :error :other} @activity))
             (is (not (str/includes? (str error (ex-data error)) "private")))
             (when (= "thread.started" (:type (first events))) (is (= session @saved)))))))))
 
@@ -201,6 +205,7 @@
     (let [process p/process
           thread (str (random-uuid))
           session (atom nil)
+          activity (atom [])
           message "Work on this item only.\nNo questions."]
       (with-redefs [p/process
                     (fn [opts & args]
@@ -216,8 +221,20 @@
                                                (println \"[unfinished\")"
                                (nth args 6) (json/generate-string {:type "thread.started" :thread_id thread})))]
         (is (= message (worker/run {:agent "codex" :repo config/*cwd* :reasoning "high"
-                                    :on-session #(reset! session %)} message)))
+                                    :on-session #(reset! session %)
+                                    :on-event #(swap! activity conj %)} message)))
+        (is (= [:session] @activity) "ignore non-JSON diagnostics")
         (is (= thread @session))))))
+
+(deftest opencode-activity-omits-provider-text
+  (tu/with-isolated-config
+    (let [activity (atom [])
+          out (str (lines {:type "tool_use" :part {:output "private command output"}}
+                          {:type "private event name"}) "\n" (step "final" "READY done" "stop"))]
+      (with-redefs [p/process (fake-opencode (constantly [out 0]))]
+        (is (= "READY done" (worker/run {:agent "opencode" :repo config/*cwd*
+                                         :on-event #(swap! activity conj %)} "test")))
+        (is (= [:tool :other :step :message :step] @activity))))))
 
 (deftest copilot-batch
   (when (fs/which "git")

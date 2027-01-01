@@ -19,6 +19,7 @@
      :order           [item-id ...]
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
+     :lock-waits      {item-id wait-start-epoch-ms} (optional, for display only)
      :started         epoch-ms
      :updated         epoch-ms
      :failure         checkpoint-safe-string (only when :failed)
@@ -41,6 +42,8 @@
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
+                   :last-event-ms epoch-ms-or-nil (absent before activity tracking)
+                   :last-event fixed-keyword (optional)
                    :provider-error {:category :http-status :reset-at} (optional on worker failure)
                    :publication-error {:operation :category :http-status :outcome :next-action} (optional)} ...]
 

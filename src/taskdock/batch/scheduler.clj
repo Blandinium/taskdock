@@ -878,8 +878,17 @@
                      (when (and (:last-res w)
                                 (not (some active-locks (:locks w)))
                                 (not (contains? active-dirs (item-exec-dir it))))
-                       w)))
+                       (assoc w :item wid))))
                  @waiters-atom)))))
+
+(defn- record-lock-waits! [run-atom save-lock sleeping-waiters]
+  ;; FIFO age survives a full worker pool. Only count time actually waiting
+  ;; for locks, and never write queue entries or holder details to the run.
+  (let [previous (:lock-waits @run-atom)
+        now (u/epoch-ms)
+        waits (into {} (map (fn [{:keys [item]}] [item (get previous item now)])) sleeping-waiters)]
+    (when (not= (or previous {}) waits)
+      (bstore/swap-save! run-atom save-lock assoc :lock-waits waits))))
 
 (defn- sleep-for-lock-change!
   "Block on one shared cancellable file watcher until a waited lock clears, a worker finishes,
@@ -955,7 +964,7 @@
           save-lock (Object.)
           run-atom (atom (bstore/save! (-> refreshed
                                            bstore/interrupt-running-attempts
-                                           (dissoc :failure)
+                                           (dissoc :failure :lock-waits)
                                            (assoc :status :running :pid (u/pid)))))
           completion-q (LinkedBlockingQueue.)
           active-atom (atom {})
@@ -981,6 +990,7 @@
                 stop-requested? (fs/exists? stop-file)
                 _ (when stop-requested?
                     (dequeue-all-waiters! waiters-atom)
+                    (record-lock-waits! run-atom save-lock nil)
                     (reset! waiters-atom {}))
                 run @run-atom
                 raw-derived (derive-all ctx ws run ro (set (keys active)) failed-in-pass)
@@ -1008,6 +1018,7 @@
                     {:keys [resume-opts active failed-in-pass active-locks active-dirs progressed? stopped?]}
                     (scan-and-dispatch-pass! ctx rt run derived live-map ro active failed-in-pass init-locks init-dirs)
                     sleeping-waiters (dequeue-conflicting-waiters! run waiters-atom active parallel active-locks active-dirs stopped?)]
+                (record-lock-waits! run-atom save-lock sleeping-waiters)
                 (cond
                   (or stopped? progressed? (not (.isEmpty completion-q)))
                   (recur false resume-opts active failed-in-pass new-warned)

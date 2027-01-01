@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.scheduler :as scheduler]
+            [taskdock.batch.store :as bstore]
             [taskdock.batch-test-util :refer [setup! command latest newest finished-count item-by init-git-repo! git-in ready-in]]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -379,6 +380,67 @@
                 (is (= 3 (finished-count (latest root))))
                 (is (some? backend))
                 (is (some? frontend))))))))))
+
+(deftest parallel-worker-activity
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          _ (add! root "waiting" "--checkout" "none" "--resources" "staging-1")
+          _ (add! root "quiet" "--checkout" "none")
+          _ (add! root "chatty" "--checkout" "none")
+          now (atom (u/epoch-ms))
+          started @now
+          workers {"T2" (promise) "T3" (promise)}
+          release (promise)
+          saved (promise)
+          save! bstore/save!]
+      (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+      (with-redefs [u/epoch-ms #(deref now)
+                    worker/run (fn [{:keys [item on-event]} _]
+                                 (deliver (workers item) on-event)
+                                 (deref release 15000 nil)
+                                 "READY done")
+                    bstore/save! (fn [run]
+                                   (let [result (save! run)]
+                                     (when (= :tool (:last-event (peek (get-in result [:items "T3" :history]))))
+                                       (deliver saved true))
+                                     result))
+                    watch/wait-for-change!
+                    (fn [& _]
+                      ;; Inspect the batch at the point where it would block for a lock change.
+                      (try
+                        (let [_ (deref (workers "T2") 5000 nil)
+                              event! (deref (workers "T3") 5000 nil)
+                              {:keys [id counts activity]} (latest root)]
+                          (is (= ["lock-wait" "worker" "worker"] (mapv :phase activity)))
+                          (is (= [2 1 0] ((juxt :active :waiting :failed) counts)))
+                          (swap! now + 599999)
+                          (is (false? (get-in (latest root) [:activity 1 :inactive])))
+                          (swap! now inc)
+                          (is (= [nil true true] (mapv :inactive (:activity (latest root)))))
+                          (event! :tool)
+                          (is (deref saved 5000 false))
+                          (swap! now + 1000)
+                          (let [run (latest root)
+                                text (:out (command root "runs"))]
+                            (is (= "running" (:status run)))
+                            (is (= [nil true false] (mapv :inactive (:activity run))))
+                            (is (= {:item "T3" :phase "worker" :elapsed-ms 601000 :last-event "tool"
+                                    :last-event-ms (+ started 600000) :silent-ms 1000 :inactive false}
+                                   (get-in run [:activity 2])))
+                            (is (str/includes? text "T1  lock-wait  elapsed=10m01s"))
+                            (is (str/includes? text "T2  worker  elapsed=10m01s  last-event=none  silent=10m01s  INACTIVE"))
+                            (is (re-find #"T3  worker  elapsed=10m01s  last-event=tool@\S+Z  silent=1s" text))
+                            (is (= 1 (count (re-seq #"INACTIVE" text)))))
+                          (swap! now + 599000)
+                          (is (true? (get-in (latest root) [:activity 2 :inactive]))
+                              "silence can recur after a tool event")
+                          (is (zero? (:exit (command root "stop" id)))))
+                        (finally (deliver release true))))]
+        (let [r (command root "run" "codex" "--items" "T1,T2,T3" "--grant" "none" "--parallel" "3")]
+          (is (zero? (:exit r)) r)
+          (is (= "paused" (:status (latest root))))
+          (is (= 2 (finished-count (latest root))))
+          (is (empty? (:activity (latest root)))))))))
 
 (deftest agent-stop-while-waiting-on-external-locks
   (testing "agent stop while T1 waits on external lock and T2 is active: dequeues T1, leaves no orphan session, finishes T2, records :paused"

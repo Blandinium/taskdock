@@ -78,14 +78,32 @@
 
 (def ^:private uuid-pattern #"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
 
+(defn- observe-event! [on-event {:keys [type event step_update]}]
+  ;; Even the event name is provider input. Only pass fixed labels to the runner.
+  (when (and on-event (string? (or type event)))
+    (on-event
+     (case (or type event)
+       ("thread.started" "session.start" "init") :session
+       ("tool_use" "tool.execution_start" "tool.execution_complete") :tool
+       ("text" "assistant" "assistant.message") :message
+       ("item.started" "item.updated" "item.completed") :item
+       ("step_start" "step_finish") :step
+       "step_update" (if (= "tool" (:step_type step_update)) :tool :step)
+       "reasoning" :reasoning
+       "retry" :retry
+       ("error" "turn.failed" "session.error") :error
+       ("result" "turn.completed") :result
+       :other))))
+
 (defn- codex-events!
   "Save the session ID and retain only safe failure facts. The answer comes from the -o file, so
   a line that is not JSON must never stop a running worker."
-  [proc {:keys [on-session]}]
+  [proc {:keys [on-session on-event]}]
   (with-open [reader (io/reader (:out proc) :encoding "UTF-8")]
     (reduce (fn [state line]
               (let [event (try (json/parse-string line true) (catch Exception _ nil))
                     id (:thread_id event)]
+                (observe-event! on-event event)
                 (case (:type event)
                   "thread.started"
                   (if (and on-session (not (:recorded? state)) (string? id) (re-matches uuid-pattern id))
@@ -100,7 +118,7 @@
   "Fold step over the JSON events on stdout, to the end. session-id finds the native session
   ID in an event; id-pattern says what a valid one looks like. When step sets :stop?, kill
   the worker and read no further."
-  [proc step {:keys [on-session]} session-id id-pattern]
+  [proc step {:keys [on-session on-event]} session-id id-pattern]
   ;; Save the first native session ID as soon as it arrives, even if the worker
   ;; later exits abnormally. Never forward a transcript or a parser diagnostic.
   (let [saving (volatile! nil)
@@ -120,6 +138,7 @@
                                    id (session-id event)]
                                ;; Kill first: until then the worker can run commands.
                                (when (:stop? state) (p/destroy-tree proc))
+                               (observe-event! on-event event)
                                (when (and on-session (not @saving)
                                           (string? id) (re-matches id-pattern id))
                                  (vreset! saving (save! id)))
