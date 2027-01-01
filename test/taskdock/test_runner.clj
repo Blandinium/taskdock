@@ -31,6 +31,7 @@
     taskdock.ticket-read-test
     taskdock.views-test
     taskdock.mr-test
+    taskdock.gitlab-drafts-test
     taskdock.smoke-test
     taskdock.concurrency-test])
 

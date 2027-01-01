@@ -49,10 +49,14 @@
 
 (defn paged
   "Every element of a GitLab list endpoint, following X-Next-Page. Accepts extra request options.
-  With :max-pages, stop there; the metadata then says :truncated? when there was more."
-  [c path params & [{:keys [max-pages] :as opts}]]
+  With :max-pages, stop there; the metadata then says :truncated? when there was more.
+  Use :require-list? when an empty list authorizes a write. Null or a missing page must fail."
+  [c path params & [{:keys [max-pages require-list?] :as opts}]]
   (loop [page 1 acc []]
-    (let [r (http/request! c (assoc (dissoc opts :max-pages) :path path :query (merge params {"per_page" 100 "page" page})))
+    (let [r (http/request! c (assoc (dissoc opts :max-pages :require-list?)
+                                    :path path :query (merge params {"per_page" 100 "page" page})))
+          _ (when (and require-list? (not (sequential? (:body r))))
+              (u/fail! u/exit-error "GitLab did not return a list"))
           acc (into acc (:body r))
           nxt (some-> (get-in r [:headers "x-next-page"]) str/trim not-empty parse-long)]
       (cond
