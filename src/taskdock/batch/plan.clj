@@ -1222,6 +1222,28 @@
 
 ;; ------------------------------------------------------------- draft formatting & warnings
 
+(def ^:private decision-request
+  ;; Match direct instructions at sentence or list boundaries, not mentions
+  ;; like "should we ask the user?" or "do not ask the user".
+  #"(?imx)(?:^\h{0,3}(?:(?:[-*+]|\d+[.)])\h+)?|[.!?]\h+)
+          (?:please\s+)?
+          (?:ask\s+(?:the\s+user|me)\s+
+             (?:which|whether|what|when|where|who|how|if|for|before|to\s+(?:choose|decide|confirm|approve))
+            |(?:consult|check\s+with|confirm\s+with)\s+(?:the\s+user|me))\b")
+
+(defn- prompt-needs-decision? [doc]
+  (let [{:keys [prompt answers]} (item/content doc)]
+    ;; Answers are free text. Avoid second-guessing a recorded decision here.
+    ;; Structured needs have already been checked independently by select-items.
+    (and prompt
+         (every? #(str/blank? (:text %)) answers)
+         (re-find decision-request
+                  (-> prompt
+                      ;; item/content removed the item's own quote layer.
+                      (str/replace #"(?ms)^\h*(```+|~~~+).*?(?:^\h*\1\h*$|\z)" "")
+                      (str/replace #"(?m)^\h*>.*$" "")
+                      (str/replace #"`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”|'[^'\n]*'|‘[^’\n]*’" "…"))))))
+
 (defn warn-done-at-policy!
   "Print any :done-at policy mismatch warning to stderr."
   [ws {:keys [order items]}]
@@ -1348,11 +1370,13 @@
   [ctx]
   (let [ws (cmd/ws! ctx)
         done-at (policy/live-done-at ws)
-        {:keys [planned settings] :as built} (build-plan ctx)
+        {:keys [planned settings raw-items] :as built} (build-plan ctx)
         {:keys [agent strategy parallel worktrees worktree-dir reasoning order items shared-branches warnings]} planned
         schedule (when (or (next (:pool settings)) (:agent-limits planned) (:agent-strategy planned) (:quota-reserve planned))
                    (scheduling built (:opts ctx)))
         _ (doseq [w warnings] (u/warn! w))
+        _ (doseq [id order :when (prompt-needs-decision? (:doc (raw-items id)))]
+            (u/warn! (str "warning: " id " prompt requests a user decision. Review it before running unattended.")))
         _ (warn-done-at-policy! ws planned)
         has-ticket-note? (boolean (some :ticket-note-target (vals items)))
         header (str agent (when-let [s (:agent-strategy planned)] (str "  " s)) "  " (name strategy)

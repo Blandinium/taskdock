@@ -485,6 +485,46 @@
             (is (= ["interrupted" "done" "done"] (mapv :outcome rows)))
             (is (nil? (:ended (first rows))))))))))
 
+(deftest draft-warns-about-user-decisions-in-prompts
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          request "Ask the user which gate applies."
+          add-prompt! (fn [prompt]
+                        (let [r (with-in-str prompt
+                                  (run-cli "add" "--root" root "--title" "Check policy"
+                                           "--prompt-file" "-" "--needs" "None known"))]
+                          (is (zero? (:exit r)) r)))
+          draft #(apply command root "run" "draft" "codex" "--no-repo" "--grant" "none"
+                        "--items" "T4,T1,T2,T3" %&)]
+      (add-prompt! (str "Read the private checklist. " request " " request))
+      (add-prompt! (str "Examples:\n> " request "\n`" request "`\n"
+                        "\"First check. " request "\"\n```text\n" request "\n```"))
+      (add-prompt! "Which gate applies? Should we ask the user which gate applies?\nDo not ask the user.")
+      (add-prompt! "Check the settings.\n- Please ask the user whether to enable retries.")
+      (add-prompt! request) ; outside the selection
+      (with-redefs [worker/run (fn [& _] (is false "draft launched a worker"))]
+        (doseq [opts [[] ["--json"]]]
+          (let [{:keys [exit out err]} (apply draft opts)]
+            (is (zero? exit))
+            (is (= ["T4" "T1"] (mapv second (re-seq #"warning: (T\d+) .*prompt" err))))
+            (is (not (re-find #"private checklist|which gate applies|enable retries" (str out err))))
+            (when (seq opts)
+              (is (= ["T4" "T1" "T2" "T3"] (:order (json/parse-string out true)))))))
+        (doseq [[id answer] [["T1" "Use the commit gate"] ["T4" "Enable retries"]]]
+          (is (zero? (:exit (run-cli "answer" "--root" root id "--text" answer "--by" "alice")))))
+        (let [{:keys [exit out err]} (draft)]
+          (is (zero? exit))
+          (is (str/blank? err))
+          (is (not (str/includes? out "Use the commit gate"))))
+        (testing "a recorded answer cannot clear structured needs"
+          (is (zero? (:exit (run-cli "edit" "--root" root "T1" "--needs" "Which branch?"))))
+          (let [{:keys [exit err]} (draft)]
+            (is (= 1 exit))
+            (is (str/includes? err "T1 has questions"))
+            (is (str/includes? err "Which branch?"))))
+        (is (nil? (latest root)))
+        (is (fs/exists? (fs/path root "open" "T1.md")))))))
+
 (deftest open-questions
   (when (fs/which "git")
     (tu/with-isolated-config

@@ -2219,7 +2219,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 
 #### `agent run draft`
 
-Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
+Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report questions in Needs from the user in selection order. Warn about explicit requests for user decisions in prompts without recorded answers.
 
 ```text
 taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
@@ -3610,6 +3610,12 @@ If any selected items have questions under `Needs from the user`, both `agent ru
 worker. Each entry shows the questions and the commands to resolve them. Record the answers
 with `taskdock answer T1 --text "..."`, then clear the field with
 `taskdock edit T1 --needs "None known"`.
+
+When the field is clear, `agent run draft` also looks for direct instructions such as
+“Ask the user which gate applies.” If the item has no recorded answer, the draft warns
+on stderr with the item ID, leaving the prompt private and the exit code unchanged.
+This check catches only some wording. Use `Needs from the user` for questions that
+must stop an unattended run, even if the item already has answers.
 
 `--where` skips deferred items (`Not before`). With
 `--items`, a single deferred item stops the batch before it starts. Unfinished dependencies
