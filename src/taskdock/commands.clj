@@ -323,6 +323,25 @@
          :produced (when (seq raw-produced)
                      (vec (distinct (map (zipmap ms pinned) produced))))}))))
 
+(defn new-extra-fields!
+  "Validate extra fields for a new item, applying workspace spelling, order,
+  defaults and required fields before allocating an ID."
+  [ws fields]
+  (let [given (mapv (fn [[n v]]
+                      (check-field-value! ws n v)
+                      [(canonical-field-name ws n) (str/trim v)])
+                    fields)
+        given-m (into {} (map (fn [[n v]] [(str/lower-case n) [n v]]) given))
+        from-defs (keep (fn [d]
+                          (let [k (str/lower-case (:name d))]
+                            (cond
+                              (given-m k) (given-m k)
+                              (:default d) [(:name d) (:default d)]
+                              (:required d) (u/fail! u/exit-error (str "field " (:name d) " is required: --field " (:name d) "=VALUE")))))
+                        (field-defs ws))
+        def-names (set (map (comp str/lower-case :name) (field-defs ws)))]
+    (into (vec from-defs) (remove #(def-names (str/lower-case (first %))) given))))
+
 (defn add
   "Add an item to open/. Everything is checked before the id is made, so a mistake does not
   use up an id. --blocks makes existing items wait on the new one."
@@ -352,24 +371,12 @@
                                             (deps/live-states (:state (lk %))))
                                       blocks))]
             (u/fail! u/exit-error (str "--blocks needs live items of this workspace: " (str/join ", " bad))))
-        given (mapv (fn [f]
-                      (let [[_ n v] (re-matches #"([^=]+)=(.*)" (str f))]
-                        (when-not n (u/fail! u/exit-error (str "bad --field " f ": use NAME=VALUE")))
-                        (check-field-value! ws (str/trim n) v)
-                        [(canonical-field-name ws n) (str/trim v)]))
-                    (:field opts))
-        ;; Defined fields come first, in config order, with a given value, else the default;
-        ;; a missing required one is an error. Undefined --field values follow, as given.
-        given-m (into {} (map (fn [[n v]] [(str/lower-case n) [n v]]) given))
-        from-defs (keep (fn [d]
-                          (let [k (str/lower-case (:name d))]
-                            (cond
-                              (given-m k) (given-m k)
-                              (:default d) [(:name d) (:default d)]
-                              (:required d) (u/fail! u/exit-error (str "field " (:name d) " is required: --field " (:name d) "=VALUE")))))
-                        (field-defs ws))
-        def-names (set (map (comp str/lower-case :name) (field-defs ws)))
-        extra (concat from-defs (remove #(def-names (str/lower-case (first %))) given))
+        given (map (fn [f]
+                     (let [[_ n v] (re-matches #"([^=]+)=(.*)" (str f))]
+                       (when-not n (u/fail! u/exit-error (str "bad --field " f ": use NAME=VALUE")))
+                       [(str/trim n) v]))
+                   (:field opts))
+        extra (new-extra-fields! ws given)
         prompt (read-prompt opts ws)
         ;; Related: every check runs before the id is taken, as `link` runs them.
         {:keys [related produced]} (related-entries! ctx ws lk opts)

@@ -31,6 +31,7 @@
     taskdock.redmine-write-test
     taskdock.ticket-read-test
     taskdock.views-test
+    taskdock.import-reviews-test
     taskdock.mr-test
     taskdock.github-drafts-test
     taskdock.gitlab-drafts-test

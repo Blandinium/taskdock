@@ -1350,6 +1350,22 @@ taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
 
 ### Merge requests
 
+#### `mr import-reviews draft`
+
+Preview live review candidates, matching checkouts and skips without writing items or cache.
+
+```text
+taskdock mr import-reviews draft [--json]
+```
+
+#### `mr import-reviews`
+
+Create or reuse open items for reviews needing your feedback. Use --json for selected IDs and skip reasons.
+
+```text
+taskdock mr import-reviews [--json]
+```
+
 #### `mr find`
 
 Find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails.
@@ -2581,6 +2597,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:token-file`, `:token-env`, `:token-cmd` | the token, as for `:tickets` |
 | `:project-aliases` | GitLab short names pinned to projects, e.g. `{"server" "group/server"}`. Aliases take precedence over search. |
 | `:project-namespace` | Optional GitLab namespace, e.g. `"example-group"`. Limit short MR ref searches to this group and its subgroups, or to this user's projects. |
+| `:review-instructions` | Optional text to append to the prompt of each new item created by `mr import-reviews`. |
 
 **`:gates`.** Leave it empty for the built-in lists, which the workspace `AGENTS.md` prints in
 full. Each key replaces one list:
@@ -3131,6 +3148,47 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
   GitHub reports the required count when it exposes it through the base branch's protection.
 - When the ticket system is GitHub and no GitHub git host is set, pull requests found through
   `owner/repo#12` are read with the ticket token.
+
+#### Importing reviews
+
+Preview the reviews that need your feedback, then create or reuse local items.
+Both commands query the account behind the configured git-host token. The preview
+writes nothing, including cache entries. Both commands refuse `-q` and leave the
+remote requests untouched.
+
+```sh
+taskdock mr import-reviews draft --json
+taskdock mr import-reviews --json
+# If the import selected T7 and T9, preview a local review of those two requests.
+taskdock agent run draft codex --items T7,T9 --review-only --existing-mr --grant none
+```
+
+Selection follows `mrs --reviewing`. It includes `requested`, `re-check` and
+`changes-requested` with fresh activity. A reply can count even without a new
+commit. Approved requests, those waiting on the author and change requests
+without fresh activity are skipped. Unknown review states also produce a warning.
+
+Each candidate needs a same-project MR and exactly one registered checkout
+under `:resources :git-repos-under` whose origin fetch and push URLs match the
+host and full project path. Forks, missing revisions and missing or ambiguous
+checkouts are skipped. The runner verifies live heads again before review.
+
+Each new item has one MR in `Related`, a `Checkout`, no unanswered questions
+and no grants. Its `Review` fields record the host, full repository path, number,
+browser URL, head and target SHAs, review state and reasons for offline use.
+For example, set `:review-instructions "Check database migrations for rollback safety."`
+under `:git-host` in `config.edn`. Give required custom fields defaults.
+Repeating an import refreshes the review fields of matching open items and
+preserves their prompts and other edits. Claimed or blocked reviews and items
+with new questions are skipped. Ordinary items mentioning the MR stay separate.
+
+With `--json`, `selected-ids` lists the items to review. A draft can only return
+IDs for existing items. Each entry in `results` includes `action` (`create` or
+`reuse` in a preview, `created` or `reused` after import, or `skip` with a
+`reason`). Rows include `host`, `repo`, `number`, `ref` and `url` when known,
+including on skips. Selected rows include `checkout`, `sha` and `target-sha`.
+No matches gives empty lists and exit 0. An API failure gives `api-error`
+and exit 1. Independent successful rows are still imported and reported.
 
 #### Opening and editing merge requests
 

@@ -374,9 +374,8 @@
                    "github.com"
                    raw-host)
             raw-path (some-> uri .getPath (str/replace #"/+$" ""))
-            path-prefix (when (and (= :gitlab kind) (seq raw-path))
-                          (let [p (str/replace raw-path #"/api/v4$" "")]
-                            (when (seq p) p)))]
+            path-prefix (when (seq raw-path)
+                          (not-empty (str/replace raw-path (if (= :gitlab kind) #"/api/v4$" #"/api/v3$") "")))]
         {:kind kind :host host :port port :path-prefix path-prefix}))))
 
 (defn- match-git-host-project!
@@ -412,6 +411,16 @@
   [repo base-remote]
   {:push-url (bgit/single-push-url! repo)
    :fetch-url (when base-remote (bgit/git repo "remote" "get-url" base-remote))})
+
+(defn origin-project!
+  "Lower-case project path when both sides of origin match the configured host
+  and project. Review discovery and existing-MR runs require the same checkout."
+  [info repo]
+  (let [{:keys [push-url fetch-url]} (mr-remote-urls! repo "origin")
+        push (str/lower-case (match-git-host-project! info "origin push URL" push-url))
+        fetch (str/lower-case (match-git-host-project! info "origin fetch URL" fetch-url))]
+    (policy/check! (= push fetch) "MR does not match origin")
+    push))
 
 (defn- resolve-mr-target-branch!
   "Derive the MR target branch for an :own-branch item with :open-mr:
@@ -480,11 +489,8 @@
                              (str id ": wrong MR host"))))
         key ((:ref-key host) ref)
         [project number] (str/split (or key "") #"[!#]")
-        {:keys [push-url fetch-url]} (mr-remote-urls! repo "origin")
         _ (policy/check! (and (seq number) (re-matches #"[1-9][0-9]*" number)
-                              (apply = (map str/lower-case
-                                            [project (match-git-host-project! info "origin push URL" push-url)
-                                             (match-git-host-project! info "origin fetch URL" fetch-url)])))
+                              (= (str/lower-case project) (origin-project! info repo)))
                          (str id ": MR does not match origin"))
         {:keys [state same-project? source target sha] :as mr} ((:mr-fields host) key)
         _ (policy/check! (and (= :opened state) same-project?

@@ -50,10 +50,17 @@
 ;; ------------------------------------------------------------- refs in items
 
 (defn item-text
-  "The text of an item that refs are looked for in: its title and every field
-  (`refs` reads all fields). The prompt is not read: it often mentions tickets only as context."
+  "Look for refs in the title and fields. The prompt often mentions tickets
+  only as context. Imported reviews already link their MR in Related."
   [it]
-  (str/join "\n" (cons (:title it) (map second (item/fields (:doc it))))))
+  ;; A browser link can include a server base path. Reading it as another
+  ;; project could extend an item grant to an unrelated MR with the same number.
+  (let [fields (item/fields (:doc it))
+        imported? (some #(= "review host" (item/field-key (first %))) fields)]
+    (str/join "\n" (cons (:title it)
+                         (for [[k v] fields
+                               :when (not (and imported? (= "review url" (item/field-key k))))]
+                           v)))))
 
 (defn ticket-refs
   "Ticket refs in text, by the workspace's pattern (or every adapter's, with :none)."

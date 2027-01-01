@@ -12,6 +12,7 @@
             [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.githost.import-reviews :as reviews]
             [taskdock.githost.read :as mr-read]
             [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
@@ -392,6 +393,14 @@
       :spec {:reviewing (b "show first reviews, approvals, changes requested, reasons to re-check and requests waiting on the author")
              :hide-approved (b "omit merge requests you approved (only with --reviewing)")
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
+     {:cmd ["mr" "import-reviews" "draft"] :group "Merge requests" :read-only-fs true
+      :usage "mr import-reviews draft [--json]"
+      :desc "preview live review candidates, matching checkouts and skips without writing items or cache"
+      :run #(reviews/import-reviews % true) :spec {}}
+     {:cmd ["mr" "import-reviews"] :group "Merge requests"
+      :usage "mr import-reviews [--json]"
+      :desc "create or reuse open items for reviews needing your feedback. Use --json for selected IDs and skip reasons"
+      :run #(reviews/import-reviews % false) :spec {}}
      {:cmd ["mr" "find"] :group "Merge requests"
       :usage "mr find [--search TEXT]... [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]"
       :desc "find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails"

@@ -179,6 +179,7 @@
    [[:git-host] map? "a map"]
    [[:git-host :adapter] #{:none :gitlab :github} ":none, :gitlab or :github"]
    [[:git-host :base-url] opt-str? "a URL string"]
+   [[:git-host :review-instructions] opt-str? "review instructions as text"]
    [[:git-host :token-file] opt-str? "a path string"]
    [[:git-host :token-env] opt-str? "an env var name"]
    [[:git-host :token-cmd] #(or (nil? %) (str-vec? %)) "a vector of strings (a command)"]
