@@ -984,6 +984,7 @@
           hook (Thread. ^Runnable (fn [] (dequeue-all-waiters! waiters-atom)))]
       (.addShutdownHook (Runtime/getRuntime) hook)
       (try
+        (bgit/warn-resume-targets! refreshed resume-opts)
         (loop [validate-resume? (not= :new (:status loaded))
                ro resume-opts
                active {}

@@ -16,6 +16,7 @@
             [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
             [taskdock.move :as move]
+            [taskdock.quota :as quota]
             [taskdock.tickets.read :as ticket-read]
             [taskdock.tickets.write :as ticket-write]
             [taskdock.util :as u]
@@ -457,19 +458,25 @@
       :run admin/import-root :spec {}}
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
+     {:cmd ["agent" "quota"] :max-args 1 :group "Workspace and agents"
+      :usage "agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] [--json]"
+      :desc "show remaining quota and resets for codex, claude, antigravity, copilot or opencode (default all). Use -q for local snapshots only"
+      :run quota/quota :no-ws true :no-user-config true
+      :spec {:claude-status (s "Claude Code status line JSON file with rate_limits")
+             :copilot-quota (s "GitHub Copilot SDK account.getQuota JSON file")}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
       :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
       :desc "preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order" :run batch/draft :spec batch-spec}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
       :usage "agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
-      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item" :run batch/start :spec batch-spec}
+      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--json]"
       :desc "summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents and retained scratch directories" :run batch/report :spec {}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
-      :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order" :run batch/resume
+      :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
       :spec {:agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent)")
              :reasoning (:reasoning batch-spec)
              :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")

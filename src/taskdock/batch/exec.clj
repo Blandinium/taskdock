@@ -791,6 +791,11 @@
              (bgit/ensure-own-branch-checked-out! target)
              (policy/check! (= sha (bgit/head target)) "local HEAD changed before completion")))
          (policy/check! (not= sha base-sha) "no new commits over base")
+         ;; A confirmed push can still have an MR open pending. Link, verification
+         ;; and ticket-note recovery alone do not publish a candidate again.
+         (when (or (= :pending (:stage publication))
+                   (and (contains? grants :open-mr) (#{:pushed :open-failed} (:stage publication))))
+           (bgit/warn-publication-target! item-facts sha))
          (let [current (bgit/check-own-history! item-facts sha)
                prior-pushed (:pushed-sha publication)]
            (when (and push?

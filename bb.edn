@@ -7,8 +7,12 @@
  :tasks
  {test {:doc "Run all unit, concurrency and fake-server tests (localhost only)"
         :extra-paths ["test" "it"]
-        :requires ([taskdock.test-runner :as tr])
-        :task (tr/run *command-line-args*)}
+        :requires ([babashka.classpath :as cp]
+                   [taskdock.worker :as worker])
+        ;; An empty batch clears the caller's workspace and session for tests and their children.
+        :task (apply shell {:env (worker/build-env {})}
+                     "bb" "--classpath" (cp/get-classpath) "--main" "taskdock.test-runner"
+                     *command-line-args*)}
   lint {:doc "Lint src and test with clj-kondo (a pod, downloaded on first use)"
         :requires ([pod.borkdude.clj-kondo :as kondo])
         ;; Exit codes as the clj-kondo CLI: 2 for warnings, 3 for errors.

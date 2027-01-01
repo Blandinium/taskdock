@@ -50,6 +50,21 @@
       (is (= "user config :default-workspace" (:rule (config/find-workspace {} ucfg))))
       (is (thrown? clojure.lang.ExceptionInfo (config/find-workspace {:workspace "nope"} ucfg))))))
 
+(deftest test-environment
+  (doseq [k ["TASKDOCK_WORKSPACE" "TASKDOCK_ROOT" "TASKDOCK_BY"]]
+    (is (nil? (System/getenv k)) k))
+  (tu/with-isolated-config
+    ;; Leave the default workspace empty so a claim needs the explicit selector.
+    (tu/make-ws {:name "default"})
+    (let [root (tu/make-ws {:name "example" :prefix "OPS"})
+          claim #(tu/result (tu/spawn (merge (tu/env) %) "claim"))]
+      (tu/add! root "first job")
+      (tu/add! root "second job")
+      (is (re-find #"who are you" (:err (claim {}))))
+      (doseq [selector [{"TASKDOCK_ROOT" root} {"TASKDOCK_WORKSPACE" "example"}]]
+        (let [r (claim (assoc selector "TASKDOCK_BY" "alice"))]
+          (is (zero? (:exit r)) (:err r)))))))
+
 (deftest resources
   (tu/with-isolated-config
     (let [repos (tu/temp-dir)

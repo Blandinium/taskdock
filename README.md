@@ -27,6 +27,7 @@ and authorize local commits, pushes or draft pull requests up front.
 11. [Safety](#safety)
 12. [Limits](#limits)
 13. [Why babashka](#why-babashka)
+14. [Running the tests](#running-the-tests)
 
 ## What it is
 
@@ -2079,6 +2080,19 @@ Lines for that agent's global instructions.
 taskdock agent docs AGENT
 ```
 
+#### `agent quota`
+
+Show remaining quota and resets for codex, claude, antigravity, copilot or opencode (default all). Use -q for local snapshots only.
+
+```text
+taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--claude-status` | Claude Code status line JSON file with rate_limits |
+| `--copilot-quota` | GitHub Copilot SDK account.getQuota JSON file |
+
 #### `agent run draft`
 
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
@@ -2111,7 +2125,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2157,7 +2171,7 @@ taskdock agent report RUN [--json]
 
 #### `agent resume`
 
-Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order.
+Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
@@ -3125,6 +3139,49 @@ Windows Terminal tabs), each told to read the workspace `AGENTS.md` and pick up 
 It runs the agent's `:cmd` from the config as it is, and never adds flags that skip the agent's
 permission prompts.
 
+### Check agent quota
+
+```text
+taskdock agent quota
+taskdock agent quota codex --json
+taskdock agent quota -q --claude-status claude.json --copilot-quota copilot.json
+```
+
+Each line shows the agent, provider, shared allowance, status, remaining percentage,
+source and observation age, followed by each window and its UTC reset time. The
+percentage is the **lowest remaining percentage** among that allowance's windows.
+Use it as a rough guide. A task's cost varies, other sessions can spend the same
+allowance and a reset time alone never proves that quota has returned. Separate
+allowances have separate lines. The command works outside a workspace and has no
+effect on batch scheduling.
+
+| Agent | Where the report comes from |
+|---|---|
+| Codex | The [Codex app server](https://developers.openai.com/codex/app-server/) reads ChatGPT limits with `account/rateLimits/read`. Each metered bucket has its own windows. API key billing is outside this report. |
+| Antigravity | [`agy usage --json`](https://antigravity.google/docs/cli/commands/usage/) reports Google quota by model group. Models in one group share the limits, including third-party models billed through Google. |
+| Claude Code | Supply `--claude-status FILE` with the [status line](https://code.claude.com/docs/en/statusline) JSON. Only the top-level `rate_limits` object is needed. It can contain five-hour, seven-day and gateway spend limits after a response. |
+| GitHub Copilot | Supply `--copilot-quota FILE` with a saved [SDK account.getQuota result](https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/usage-and-billing). Only a finite `quotaSnapshots.premium_interactions` entitlement gives a percentage here. |
+| OpenCode | The [provider depends on the selected model](https://opencode.ai/docs/models/). Session usage gives no reliable account allowance, so the report says `unknown`. |
+
+Taskdock starts no model turns, reads no credential files or session histories and
+saves no provider output. Live reads use the installed CLIs' own authentication.
+For local snapshots, keep just the quota fields in a JSON object in a private file
+outside the repo. For example, a Claude snapshot can contain
+`{"rate_limits":{"five_hour":{"used_percentage":35,"resets_at":1893456000}}}`.
+Keep the original file modification time. Taskdock uses that time as the observation
+time, or the time of the response for live reads.
+
+`--json` returns an array with the same rows, including `observed-at`, `age-seconds`,
+`remaining-percent` and `windows`. A `fresh` row has a current estimate. Zero remaining
+or an explicit provider limit gives `exhausted`. Observations older than five minutes
+or past a reported reset are `stale`. Window values on those rows are historical.
+Failed reads are `unavailable`. Missing or inconclusive evidence gives `unknown`.
+If Codex omits `ordinaryUsageAllowed` or returns `null`, the default bucket shows
+`unknown` with no current estimate, even when its windows show remaining quota.
+Check each row's status and reason. A missing value appears as `-` or JSON `null`.
+`-q` skips all live probes and exits 2 if there is no local observation. Otherwise
+a completed report exits 0 even if some providers have no data.
+
 ### Run a batch
 
 Use `taskdock agent run draft` to check each item's checkout, locks, grants, branch, MR
@@ -3301,6 +3358,20 @@ With `--branch-per-item`, before publishing and on resume, the runner checks tha
 the item's branch still contains the attempt's starting commit and the remote
 branch tip. If either is missing, the runner stops the item without pushing. This check
 reads origin's push URL even for commit-only runs when origin is configured.
+
+For pending `--branch-per-item` work, `agent resume` compares the saved base commit
+with the MR target on origin, or with the base ref when no MR is planned. Before
+publication the runner checks again and uses `git merge-tree --write-tree` to simulate
+merging the verified commit into that target. A changed target can still merge cleanly.
+Warnings on stderr name the item, revisions and any conflicting paths. An unchanged
+target that merges cleanly produces no warning.
+
+The runner reads remote tips live and fetches missing objects without moving tracking
+refs. If the remote target is unavailable, the warning labels any cached comparison as
+possibly stale. Local bases are checked locally. If Git cannot simulate the merge, the
+runner reports that separately. These checks are advisory. They never rebase, change
+the saved base, index or working tree, or alter publication gates and retry rules.
+`agent run draft` and `agent report` do no live target checks.
 
 The runner performs all requested publication steps before applying the workspace's current
 `:done-at` setting. Check `END-STATE` in the preview. A blocked item holds up its dependents.
@@ -3555,3 +3626,11 @@ taskdock runs on [babashka](https://babashka.org), a Clojure scripting runtime.
 - **Self-contained.** The HTTP client, JSON, file and process tools are built in: no packages
   to install.
 - **The same everywhere.** It runs the same on Linux, macOS and Windows.
+
+## Running the tests
+
+From a checkout, run `bb test` for the full suite or `bb test taskdock.config-test` for one
+namespace. The tests use fake servers on localhost. Both forms start a fresh process without
+the caller's `TASKDOCK_WORKSPACE`, `TASKDOCK_ROOT` or `TASKDOCK_BY`. Subprocesses inherit that
+environment unless a test sets its own values. Your shell and normal taskdock commands keep
+their settings.
