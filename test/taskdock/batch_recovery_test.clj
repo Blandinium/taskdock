@@ -837,6 +837,10 @@
                   (is (= (@shas "T3") (git "--git-dir" remote "rev-parse" "refs/heads/feature")) (pr-str [policy grants])))
                 ;; Report shows :blocked outcomes for T1 and T3, :pending for T2.
                 (let [rep (report root id)]
+                  (is (= ["verified" "verified" "pending"] (mapv #(get-in % [:outcomes :worker]) (:item-summaries rep))))
+                  (is (= ["blocked" "blocked" "pending"] (mapv #(get-in % [:outcomes :completion]) (:item-summaries rep))))
+                  (is (= 2 (get-in rep [:summary :outcomes :worker-success])))
+                  (is (zero? (get-in rep [:summary :outcomes :completed])))
                   (is (= ["blocked" "blocked" "pending"] (mapv :outcome (:attempts rep))) (pr-str [policy grants])))
                 ;; Manually close T1 and T3, switch :done-at to :commit -> live config takes effect on resume!
                 (is (zero? (:exit (run-cli "done" "--root" root "T1" "--result" "manually closed"))))

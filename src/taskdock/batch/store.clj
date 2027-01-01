@@ -263,6 +263,15 @@
       :else
       :check)))
 
+(defn- worker-attempt-outcome [{:keys [verification outcome publication-error]}]
+  ;; A worker attempt stays open through publication and completion. Only
+  ;; the runner's verification belongs to that launch, even on a later failure.
+  (cond
+    (re-find #"^(clean HEAD|verified)(;|$)" (or verification "")) :verified
+    publication-error :unknown
+    (#{:failed :running :interrupted} outcome) outcome
+    :else :unknown))
+
 (defn- attempt-rows [run item-facts]
   (let [{:keys [id checkout branch worktree publication history]} item-facts
         mr-ref (get-in publication [:mr :ref])
@@ -279,6 +288,7 @@
           :mr mr-ref
           :retry (when known? n)
           :kind kind
+          :worker-outcome (when (= :worker kind) (worker-attempt-outcome attempt))
           :worker-ms (when (= :worker kind)
                        ;; Only legacy attempts without either timestamp use the full duration.
                        (if (or (:worker-started attempt) (:worker-ended attempt))
@@ -411,11 +421,10 @@
      :commit-count (when ids (count ids))
      :exact? (some? ids)}))
 
-(defn- item-tests [it rows]
+(defn- item-tests [it worker]
   ;; Publication and completion may reuse a previous worker's verification. Never
   ;; infer a pass from prose or carry an earlier worker's result across a retry.
-  (let [worker (last (filter #(= :worker (:kind %)) rows))
-        ready (get-in it [:execution :ready])
+  (let [ready (get-in it [:execution :ready])
         verification (or (:verification ready) (:verification worker) "")]
     (cond
       (str/starts-with? (or (:failure worker) "") "BLOCKED: tests failed") :failed
@@ -430,6 +439,65 @@
        (drop-while #(and (= :check (:kind %)) (nil? (:publication-error %))))
        first :publication-error))
 
+(defn- item-worker-outcome [{:keys [execution completion]} worker tests]
+  (let [stage (:stage execution)]
+    (cond
+      (:verify-failed execution) :failed
+      (= :verified stage) (if (#{:failed :malformed} tests) :failed :verified)
+      ;; A retry can reset execution while retaining a previous SHA and history.
+      (and (#{:pending :acquired} stage) (= :pending (:stage completion))) :pending
+      worker (:worker-outcome worker)
+      (= :skipped (:stage completion)) :skipped
+      :else :unknown)))
+
+(defn- publication-outcomes
+  [{:keys [mode grants execution publication completion]} {:keys [operation outcome]}]
+  ;; Stage advances only after each preceding step has been verified. A retry
+  ;; can retain a pushed SHA or MR ref while resetting the stage to pending.
+  (let [stage (:stage publication)
+        sha (get-in execution [:ready :sha])
+        pushed (:pushed-sha publication)
+        planned (fn [requested?]
+                  (cond
+                    (nil? grants) :unknown
+                    (not requested?) :not-applicable
+                    (= :skipped (:stage completion)) :skipped
+                    ;; Legacy completed items can have synthetic pending stages.
+                    (or (nil? stage) (#{:done :blocked} (:stage completion))) :unknown
+                    :else :pending))
+        error (if (= :unknown outcome) :uncertain :failed)]
+    {:push (cond
+             (= :no-repo mode) :not-applicable
+             (policy/pushed-or-beyond-stages stage)
+             (if (and sha pushed (not= sha pushed)) :unknown :verified)
+             (#{:check-push :push :verify-push} operation) error
+             :else (planned (contains? grants :push)))
+     :mr (cond
+           (#{:no-repo :shared-branch} mode) :not-applicable
+           (policy/mr-verified-or-beyond-stages stage) :verified
+           (#{:opened :linked} stage) stage
+           (= :opening stage) :uncertain
+           (= :open-failed stage) :failed
+           (#{:plan-mr :create-mr :reconcile-mr} operation) error
+           :else (planned (contains? grants :open-mr)))
+     :ticket-note (cond
+                    (#{:no-repo :shared-branch} mode) :not-applicable
+                    (= :note-verified stage) :verified
+                    (= :note-posted stage) :posted
+                    (= :note-posting stage) :uncertain
+                    (#{:note-missing :note-failed} stage) :failed
+                    (#{:plan-ticket-note :post-ticket-note :reconcile-ticket-note} operation) error
+                    :else (planned (policy/post-mr-ticket-note? grants)))}))
+
+(defn- outcome-totals [summaries]
+  ;; Count items once, regardless of worker retries or reused verifications.
+  (let [total (fn [step result] (count (filter #(= result (get-in % [:outcomes step])) summaries)))]
+    {:worker-success (total :worker :verified)
+     :push-verified (total :push :verified)
+     :mr-verified (total :mr :verified)
+     :ticket-note-verified (total :ticket-note :verified)
+     :completed (total :completion :done)}))
+
 (defn- build-item-summaries
   "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
   verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
@@ -439,6 +507,9 @@
         (reduce (fn [{:keys [summaries rows shared-state]} id]
                   (let [it (get-in run [:items id])
                         item-rows (vec (attempt-rows run it))
+                        worker (last (filter #(= :worker (:kind %)) item-rows))
+                        tests (item-tests it worker)
+                        error (current-publication-error item-rows)
                         outcome (item-outcome it status)
                         timing (summarize-timing item-rows (:started (first item-rows)) (:ended (peek item-rows))
                                                  (policy/run-finished-stages outcome))
@@ -458,9 +529,13 @@
                                  :worktree (:worktree it)
                                  :mr (get-in it [:publication :mr :ref])
                                  :outcome outcome
-                                 :tests (item-tests it item-rows)
+                                 :executor (:agent worker)
+                                 :outcomes (assoc (publication-outcomes it error)
+                                                  :worker (item-worker-outcome it worker tests)
+                                                  :completion (or (get-in it [:completion :stage]) :unknown))
+                                 :tests tests
                                  :failure (:failure (peek item-rows))
-                                 :publication-error (current-publication-error item-rows)
+                                 :publication-error error
                                  :external-grants (vec (sort (policy/external-worker-grants (:grants it))))
                                  :timing timing
                                  :retries retries
@@ -531,7 +606,8 @@
        (filter :worker-ms)
        (sort-by :worker-ms >)
        (take slowest-worker-limit)
-       (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome])
+       (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome
+                                     :agent :worker-outcome])
                      :duration-ms (:worker-ms %)))))
 
 (defn sanitize-item-for-report
@@ -622,8 +698,8 @@
   (if (seq workers)
     (str "Slowest workers: "
          (str/join ", "
-                   (map (fn [{:keys [item retry session outcome duration-ms]}]
-                          (let [parts (cond-> [(some-> outcome name)]
+                   (map (fn [{:keys [item retry session worker-outcome duration-ms]}]
+                          (let [parts (cond-> [(name worker-outcome)]
                                         (and (some? retry) (pos? retry)) (conj (str "retry=" retry))
                                         (some? session) (conj (str "session=" session)))]
                             (str item " " (fmt-dur duration-ms)
@@ -664,12 +740,23 @@
      :shared-branches (:shared-branches run)
      :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
      :summary {:counts counts
+               :outcomes (outcome-totals item-summaries)
                :timing timing
                :retries retries
                :commits commits
                :slowest-workers slowest}
      :item-summaries item-summaries
      :attempts rows}))
+
+(defn- outcome-table [summaries]
+  (let [header ["ITEM" "EXECUTOR" "WORKER" "PUSH" "MR" "TICKET-NOTE" "COMPLETION"]
+        label #(if (= :not-applicable %) "n/a" (name %))]
+    (report/table
+     (cons header
+           (for [{:keys [item executor outcomes]} summaries]
+             (into [item (or executor "-")]
+                   (map (comp label outcomes) [:worker :push :mr :ticket-note :completion]))))
+     "")))
 
 (defn- full-tables [{:keys [items item-summaries attempts]}]
   (let [has-worktrees? (boolean (some :worktree (vals items)))
@@ -689,18 +776,14 @@
                                 (or (:sha commits) "-")
                                 (or mr "-")
                                 (if (:partial? timing) "partial" "complete")]))
-        attempt-header (if has-worktrees?
-                         "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND"
-                         "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND")
+        attempt-header (str "ITEM  CHECKOUT  BRANCH  " (when has-worktrees? "WORKTREE  ")
+                            "MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
         attempt-lines (for [{:keys [item checkout branch worktree mr retry kind agent by session
-                                    started ended duration-ms outcome sha verification failure]} attempts]
-                        (let [cols (if has-worktrees?
-                                     [item checkout branch worktree mr retry (some-> outcome name) agent by session
-                                      (timestamp started) (timestamp ended) sha verification failure
-                                      (fmt-dur duration-ms) (name kind)]
-                                     [item checkout branch mr retry (some-> outcome name) agent by session
-                                      (timestamp started) (timestamp ended) sha verification failure
-                                      (fmt-dur duration-ms) (name kind)])]
+                                    started ended duration-ms outcome sha verification failure worker-outcome]} attempts]
+                        (let [cols (concat [item checkout branch] (when has-worktrees? [worktree])
+                                           [mr retry (some-> outcome name) agent by session
+                                            (timestamp started) (timestamp ended) sha verification failure
+                                            (fmt-dur duration-ms) (name kind) (some-> worker-outcome name)])]
                           (str/join "  " (map #(or % "-") cols))))]
     (concat [item-header] item-lines ["" "Attempts:" attempt-header] attempt-lines)))
 
@@ -746,23 +829,28 @@
               :else (str "inspect before resume  " (str/join " " (map #(str % " " item) recovery-flags)))))))))
 
 (defn format-report
-  "Render the offline report with one row per item, or detailed item and attempt tables."
+  "Render the offline outcomes and item tables, optionally including attempt history."
   ([data] (format-report data false))
   ([{:keys [id agent strategy parallel status summary item-summaries scratch order] :as data} full?]
-   (let [{:keys [counts timing retries commits slowest-workers]} summary
+   (let [{:keys [counts timing retries commits slowest-workers outcomes]} summary
          {:keys [finished total]} counts
+         {:keys [worker-success push-verified mr-verified ticket-note-verified completed]} outcomes
          title-line (str id "  " agent "  " (name status)
                          (when strategy (str "  " (name strategy)))
                          "  parallel=" parallel
                          "  " finished "/" total)]
      (str/join "\n"
                (concat [title-line
+                        (str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
+                        (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)
                         (format-timing-line timing)
                         (format-retries-line retries)
                         (format-commits-line item-summaries commits)
                         (format-slowest-line slowest-workers full?)
                         ""
-                        "Items:"]
+                        "Outcomes:"]
+                       (outcome-table item-summaries)
+                       ["" "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
                        [""]
                        (for [{:keys [item retry publication-error]} (if full? (:attempts data) item-summaries)

@@ -473,7 +473,7 @@
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs"
       :desc "show local batches for this workspace. A running checkpoint shows unknown if the run lock cannot be checked" :run batch/runs :spec {}}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--full] [--json]"
-      :desc "show saved run totals, item outcomes, durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Use --json for all details" :run batch/report
+      :desc "show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details" :run batch/report
       :spec {:full (b "show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts")}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."

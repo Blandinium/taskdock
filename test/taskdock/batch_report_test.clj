@@ -169,15 +169,77 @@
                (filter #(str/includes? % "External gates") (str/split-lines out)))))
       (is (= ["custom" "deploy"] (get-in data [:item-summaries 0 :external-grants])))
       (is (= ["passed" "not-run" "failed" nil nil] (mapv :tests (:item-summaries data))))
+      (is (= ["verified" "verified" "failed" "skipped" "unknown"]
+             (mapv #(get-in % [:outcomes :worker]) (:item-summaries data))))
+      (is (= 3 (get-in data [:summary :counts :finished])))
+      (is (= 2 (get-in data [:summary :outcomes :completed])))
       (is (= 6 (count table)))
       (is (every? #(<= (count %) 80) table))
       (is (= ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"] (str/split (first table) #" +")))
       (is (re-find #"T2 +done +1m00s +….*pull/42 +passed +-" short))
       (is (re-find #"T1 +done +2s +- +not-run +-" short))
       (is (re-find #"T3 +failed +3s +- +failed +BLOCKED:" short))
-      (doseq [detail ["WORKER-RETRIES" "Attempts:" "VERIFICATION" mr failure]]
+      (doseq [detail ["WORKER-RETRIES" "Attempts:" "VERIFICATION" "WORKER-OUTCOME" mr failure]]
         (is (not (str/includes? short detail)))
         (is (str/includes? full detail))))))
+
+(deftest verified-workers-before-uncertain-publication
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          order ["T1" "T2" "T3" "T4" "T5"]
+          item (fn [id]
+                 (let [done? (not= id "T5")
+                       sha (str "abc" (last id))]
+                   {:id id :mode :own-branch :grants #{:commit :push :open-mr :ticket-note}
+                    :execution {:stage :verified :base-sha "base"
+                                :ready {:sha sha :commit-shas [sha] :summary "private"}}
+                    :publication {:stage (if done? :note-verified :opening) :pushed-sha sha}
+                    :completion {:stage (if done? :done :pending)}
+                    :history [{:kind :worker :agent "claude" :by "codex-1" :session id
+                               :started 0 :ended 1000 :sha sha :verification "clean HEAD"
+                               :outcome (if done? :done :failed)}]}))
+          id (write-checkpoint! {:workspace root :agent "codex" :order order :status :failed
+                                 :items (zipmap order (map item order))})
+          path (str (bstore/path id ".edn"))
+          saved (slurp path)
+          data (report root id)
+          fifth (last (:item-summaries data))]
+      (is (= "failed" (:status data) (:outcome fifth) (:outcome (last (:attempts data)))))
+      (is (= 1 (get-in data [:summary :counts :failed])))
+      (is (= {:worker-success 5 :push-verified 5 :mr-verified 4 :ticket-note-verified 4 :completed 4}
+             (get-in data [:summary :outcomes])))
+      (is (= {:worker "verified" :push "verified" :mr "uncertain" :ticket-note "pending" :completion "pending"}
+             (:outcomes fifth)))
+      (is (= "claude" (:executor fifth)))
+      (is (= "verified" (:worker-outcome (last (:attempts data)))
+             (:worker-outcome (last (get-in data [:summary :slowest-workers])))))
+      (doseq [text [(:out (command root "report" id)) (:out (command root "report" id "--full"))]]
+        (is (str/includes? text "Worker success: 5/5  Completed: 4/5"))
+        (is (re-find #"T5 +claude +verified +verified +uncertain +pending +pending" text))
+        (is (not (str/includes? text "private"))))
+      (is (= saved (slurp path))))))
+
+(deftest publication-progress-requires-verification
+  (let [outcomes (fn [stage completion]
+                   (let [item {:id "T1" :mode :own-branch :grants #{:commit :push :open-mr :ticket-note}
+                               :execution {:stage :verified :ready {:sha "abc"}}
+                               :publication {:stage stage :pushed-sha "abc" :mr {:ref "app!1"}}
+                               :completion {:stage completion}}]
+                     (get-in (bstore/report-data {:order ["T1"] :status :failed :items {"T1" item}})
+                             [:item-summaries 0 :outcomes])))]
+    ;; A reset can keep the old pushed SHA and MR reference.
+    (is (= {:worker :verified :push :pending :mr :pending :ticket-note :pending :completion :pending}
+           (outcomes :pending :pending)))
+    (is (= {:worker :verified :push :verified :mr :skipped :ticket-note :skipped :completion :skipped}
+           (outcomes :pushed :skipped)))
+    (doseq [[stage mr note] [[:open-failed :failed :pending]
+                             [:opened :opened :pending]
+                             [:linked :linked :pending]
+                             [:verified :verified :pending]
+                             [:note-missing :verified :failed]
+                             [:note-failed :verified :failed]
+                             [:note-posted :verified :posted]]]
+      (is (= [mr note] ((juxt :mr :ticket-note) (outcomes stage :pending))) (name stage)))))
 
 (deftest runner-lock-evidence
   (tu/with-isolated-config
@@ -304,7 +366,7 @@
       (is (str/includes? text "Timing: elapsed=14m31s  active=4m30s  worker=8m15s"))
       (is (str/includes? text "Slowest workers: T4 2m30s, T1 2m00s"))
       (is (str/includes? (bstore/format-report data true)
-                         "Slowest workers: T4 2m30s (done, session=s4), T1 2m00s (done, session=s1)"))
+                         "Slowest workers: T4 2m30s (verified, session=s4), T1 2m00s (verified, session=s1)"))
       (is (str/includes? text "Commits: 7 verified (6/6 changed, 0 unchanged, 6 distinct HEADs)"))
       (is (not (str/includes? text "secret"))))))
 
@@ -335,7 +397,7 @@
                             :outcome :failed :failure "BLOCKED: tests failed"}
                            {:by "w1" :kind :check :started 40000 :ended 40000
                             :outcome :failed :failure "working tree has changes, inspect before continuing"}
-                           {:by "w1" :session "s2" :kind :worker :started 50000 :ended 140000
+                           {:by "w1" :session "s2" :agent "claude" :kind :worker :started 50000 :ended 140000
                             :outcome :failed :sha "bbbb" :verification "clean HEAD; worker: tests passed"
                             :failure "MR creation failed"}
                            {:by "w1" :kind :publication :started 200000 :ended 210000
@@ -354,6 +416,11 @@
               item-sum (first (:item-summaries data))]
           (is (nil? (get-in data [:attempts 2 :publication-error])) "legacy failure has no inferred cause")
           (is (= :passed (:tests item-sum)))
+          (is (= "claude" (:executor item-sum)))
+          (is (= [:failed nil :verified nil nil] (mapv :worker-outcome (:attempts data))))
+          (is (= ["codex" nil "claude" nil nil] (mapv :agent (:attempts data))))
+          (is (= {:worker-success 1 :push-verified 1 :mr-verified 1 :ticket-note-verified 0 :completed 1}
+                 (get-in data [:summary :outcomes])))
           (is (nil? (:failure item-sum)))
           (is (not (str/includes? text "BLOCKED: tests failed")))
           (is (= [:worker :check :worker :publication :completion]
@@ -419,6 +486,8 @@
       (is (= 2 (get-in s1 [:commits :commit-count])))
       (is (nil? (get-in s2 [:commits :commit-count])))
       (is (= :pending (:outcome s2)))
+      (is (= {:worker :pending :push :not-applicable :mr :not-applicable
+              :ticket-note :not-applicable :completion :pending} (:outcomes s2)))
       (is (nil? (get-in s2 [:timing :elapsed-ms])))
       (is (str/includes? text "(partial)"))
       (is (str/includes? text "Commits: 2 verified so far (1/2 repo items verified, 1 changed, 0 unchanged; partial)"))))
@@ -448,6 +517,7 @@
                              (bstore/report-data interrupted-run))
           interrupted-text (bstore/format-report interrupted-data)]
       (is (= :interrupted (:status interrupted-data)))
+      (is (= :interrupted (get-in interrupted-data [:item-summaries 0 :outcomes :worker])))
       (is (= 1 (get-in interrupted-data [:summary :timing :incomplete-attempts])))
       (is (nil? (get-in interrupted-data [:summary :timing :active-ms])))
       (is (empty? (get-in interrupted-data [:summary :slowest-workers])))
@@ -502,10 +572,13 @@
   (testing "v1 legacy checkpoint without timestamps or history never invents timing, retries or commit counts"
     (let [v1-no-ts (policy/normalize-run
                     {:workspace "/tmp/ws" :id "00000000-0000-0000-0000-000000000010"
-                     :agent "codex" :items ["T1" "T2"] :index 1 :status :failed :by "alice"
+                     :agent "codex" :items ["T1" "T2"] :index 1 :status :failed :by "alice" :push true
                      :ready {:summary "private"}})
           data (bstore/report-data v1-no-ts)
           text (bstore/format-report data)]
+      (is (= {:worker :unknown :push :unknown :mr :not-applicable :ticket-note :not-applicable
+              :completion :done} (get-in data [:item-summaries 0 :outcomes])))
+      (is (every? nil? (map :executor (:item-summaries data))))
       (is (nil? (get-in data [:summary :timing :elapsed-ms])))
       (is (nil? (get-in data [:summary :timing :active-ms])))
       (is (true? (get-in data [:summary :timing :partial?])))
@@ -631,6 +704,7 @@
                   partial-rep (report root id)]
               (is (= {:operation "push" :category "unknown" :outcome "unknown" :next-action "check-remote"}
                      (get-in partial-rep [:attempts 0 :publication-error])))
+              (is (= "uncertain" (get-in partial-rep [:item-summaries 0 :outcomes :push])))
               ;; T1 verified with 0 commits, push failed before T1 finished (or on T1).
               (is (false? (get-in partial-rep [:summary :commits :exact?])))
               (is (nil? (get-in partial-rep [:summary :commits :commit-count]))))
@@ -642,6 +716,8 @@
                     text (:out (command root "report" id "-q"))
                     by-item (into {} (map (juxt :item identity)) (:item-summaries rep))]
                 (is (= "done" (:status rep)))
+                (is (= {:worker-success 3 :push-verified 3 :mr-verified 0 :ticket-note-verified 0 :completed 3}
+                       (get-in rep [:summary :outcomes])))
                 ;; T1: 0 commits (unchanged HEAD), 0 worker retries, 1 publication recovery (push failed -> resumed).
                 (is (= 0 (get-in by-item ["T1" :commits :commit-count])))
                 (is (false? (get-in by-item ["T1" :commits :head-changed])))
@@ -728,6 +804,10 @@
                   (is (false? (get-in rep [:summary :commits :applicable?])))
                   (is (= 0 (get-in rep [:summary :commits :repo-items])))
                   (is (= 2 (get-in rep [:summary :commits :no-repo-items])))
+                  (is (= 2 (get-in rep [:summary :outcomes :worker-success])))
+                  (is (= {:worker "verified" :push "not-applicable" :mr "not-applicable"
+                          :ticket-note "not-applicable" :completion "done"}
+                         (get-in rep [:item-summaries 0 :outcomes])))
                   (is (nil? (get-in rep [:summary :commits :commit-count])))
                   (is (= 1 (get-in rep [:summary :retries :worker-retries])))
                   (is (= 0 (get-in rep [:summary :retries :recovery-attempts])))

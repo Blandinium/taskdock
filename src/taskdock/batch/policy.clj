@@ -79,9 +79,13 @@
   "Completion stages that count as finished for the run as a whole."
   #{:done :skipped})
 
+(def mr-verified-or-beyond-stages
+  "Publication stages after successful MR read-back, including ticket note work."
+  #{:verified :note-missing :note-posting :note-failed :note-posted :note-verified})
+
 (def mr-opened-or-beyond-stages
   "Publication stages at or beyond MR creation."
-  #{:opened :linked :verified :note-missing :note-posting :note-failed :note-posted :note-verified})
+  (into #{:opened :linked} mr-verified-or-beyond-stages))
 
 (def pushed-or-beyond-stages
   "Publication stages at which :pushed-sha has already been pushed and verified on origin."
@@ -517,9 +521,7 @@
                           (not (and (pushed-or-beyond-stages pub-stage)
                                     (= sha (:pushed-sha publication)))))
         mr-needed? (and (contains? grants :open-mr)
-                        (not (contains? #{:verified :note-missing :note-posting
-                                          :note-failed :note-posted :note-verified}
-                                        pub-stage)))
+                        (not (mr-verified-or-beyond-stages pub-stage)))
         note-needed? (and (post-mr-ticket-note? grants)
                           (not= :note-verified pub-stage))]
     (if (or push-needed? mr-needed? note-needed?)

@@ -781,6 +781,8 @@
                       run-id (:id (newest root))]
                   (is (= 4 (:exit r)))
                   (is (= :note-posting (get-in (read-checkpoint run-id) [:items "T2" :publication :stage])))
+                  (is (= {:worker "verified" :push "verified" :mr "verified" :ticket-note "uncertain" :completion "pending"}
+                         (get-in (report root run-id) [:item-summaries 0 :outcomes])))
                   (is (= {:operation "post-ticket-note" :category "server-error" :http-status 503
                           :outcome "unknown" :next-action "inspect-ticket"}
                          (get-in (report root run-id) [:attempts 0 :publication-error])))
@@ -800,6 +802,8 @@
                     (swap! state assoc :note-post-mode nil)
                     (let [retried (command root "resume" run-id "--retry-item" "T2")]
                       (is (zero? (:exit retried)) retried)
+                      (is (= {:worker-success 1 :push-verified 1 :mr-verified 1 :ticket-note-verified 1 :completed 1}
+                             (get-in (report root run-id) [:summary :outcomes])))
                       (is (= 1 (get-in (report root run-id) [:summary :retries :publication-recoveries])))
                       (is (= 1 @worker-calls))
                       (is (= 1 (:pr-posts @state)))

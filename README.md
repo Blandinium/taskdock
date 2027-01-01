@@ -2163,7 +2163,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Show saved run totals, item outcomes, durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Use --json for all details.
+Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -3433,10 +3433,26 @@ A held lock means `running`, even if a sandbox hides the runner's PID. A free lo
 cannot be checked, the status is `unknown` and the counts and attempts reflect the last
 checkpoint. `agent resume` must acquire the exclusive lock before it can continue a run.
 
-`agent report` shows run totals, the five slowest workers and one row per item in run
-order. Each row gives the outcome, elapsed duration, MR, worker-reported test status and
-the latest attempt's failure. A dash under `TESTS` means the worker reported no test
-status. Long MR references and failure messages are shortened to fit the table.
+`agent report` counts **worker success** when the runner verified the work, including
+repo-free results and unchanged HEADs. **Completed** counts only items marked `done`.
+Each item counts once per step, even after retries. The header's finished count still
+includes skipped items. For example, if the fifth MR request times out after all five
+workers pass verification, the run stays `failed` with `Worker success: 5/5  Completed: 4/5`.
+
+The **Outcomes** table shows the latest worker's executor and the saved outcome of
+each step in run order. A verified push stays verified through an uncertain MR open.
+An MR can be `opened` or `linked` and a ticket note can be `posted` before read-back
+confirms it as `verified`. An unconfirmed write shows `uncertain`. A completion policy
+can leave a verified item `blocked`.
+
+- `pending` means the step is still ahead. `skipped` means the run moved past the item.
+- `n/a` (`not-applicable` in JSON) means the runner has no such step. This includes
+  publication for repo-free work and ticket notes without an `open-mr` grant.
+- `unknown` means the checkpoint lacks enough evidence, as can happen with older runs.
+
+The **Items** table gives the overall outcome, elapsed duration, MR, worker-reported
+test status and the latest attempt's failure. A dash under `TESTS` means the worker
+reported no test status. Long MR references and failure messages are shortened to fit.
 
 The **live worktree** lines show what is on disk now. Items sharing a checkout share
 one line. The path is the private worktree when assigned, otherwise the checkout.
@@ -3460,8 +3476,15 @@ cannot tell whether the worker used them.
 
 Use `--full` for detailed item summaries and the full attempt history, including session
 IDs and complete failure messages. Use `--json` for `summary`, `item-summaries` and
-`attempts`, with durations in milliseconds. Each item summary includes `tests`, `failure`
-and `external-grants`. The saved `worktree` path stays separate from `live-worktree`
+`attempts`, with durations in milliseconds. `summary.outcomes` gives `worker-success`,
+`push-verified`, `mr-verified`, `ticket-note-verified` and `completed`. Each item summary
+includes `executor` and an `outcomes` object with `worker`, `push`, `mr`, `ticket-note`
+and `completion`. Attempt rows and the five slowest workers retain the attempt's
+`outcome` alongside `worker-outcome`. Recovery attempts launch no worker and have a
+null `worker-outcome`. The MR reference on an attempt is the item's current reference.
+
+Each item summary also includes `tests`, `failure` and `external-grants`.
+The saved `worktree` path stays separate from `live-worktree`
 (`path`, `state` and, when known, `changed-files` and `untracked`). Each summary also
 includes `recovery-blocker` and `recovery-flags`. The flags are an array of option names
 or `null` when unchecked, including for running, unconfirmed and completed runs.
