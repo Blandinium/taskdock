@@ -9,7 +9,7 @@
      :agent           agent name or comma-separated pool in preference order
      :quota-reserve   optional minimum remaining percentage for worker admission
      :agent-strategy  optional selection policy, independent of Git :strategy
-     :agent-turn      round-robin dispatch count
+     :agent-turn      round-robin cursor, including skipped agents
      :reasoning       level-or-nil
      :instructions    shared worker instructions (optional, private to the run)
      :strategy        :shared-branch | :own-branch | :no-repo
@@ -24,6 +24,7 @@
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
      :lock-waits      {item-id wait-start-epoch-ms} (optional, for display only)
+     :quota-failures  confirmed agent, item and optional reset per exhaustion (cleared on resume)
      :quota-pause     item and admission reason or exhausted agent and optional reset (cleared on resume)
      :started         epoch-ms
      :updated         epoch-ms

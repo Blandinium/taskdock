@@ -721,11 +721,12 @@
 
 (defn describe-quota-pause
   "Explain a quota admission pause or worker exhaustion, including any known reset."
-  [{:keys [agent item reset-at reason]}]
-  (if reason
-    (str "Dispatch paused before " item ": " reason ".")
-    (str "Dispatch paused for " agent " after " item " exhausted quota"
-         (when reset-at (str " (reset " reset-at ")")) ".")))
+  [id {:keys [agent item reset-at reason]}]
+  (str (if reason
+         (str "Dispatch paused for " item ": " reason)
+         (str "Dispatch paused for " agent " after " item " exhausted quota"))
+       (when reset-at (str " (earliest known reset " reset-at ")"))
+       ". After review, use taskdock agent resume " id " when quota returns or add --agent AGENT."))
 
 (defn report-data
   "Build the structured offline report map for a normalized run checkpoint."
@@ -885,7 +886,7 @@
      (str/join "\n"
                (concat [title-line]
                        (when-let [hint (reconcile-hint data)] [hint])
-                       (when-let [pause (:quota-pause data)] [(describe-quota-pause pause)])
+                       (when-let [pause (:quota-pause data)] [(describe-quota-pause (:id data) pause)])
                        [(str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
                         (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)
                         (format-timing-line timing)
@@ -1018,7 +1019,7 @@
   (let [{:keys [finished total active waiting failed]} counts]
     (str id "  " (name status) "  " finished "/" total "  " target "  "
          active "/" waiting "/" failed
-         (when quota-pause (str "  " (describe-quota-pause quota-pause)))
+         (when quota-pause (str "  " (describe-quota-pause id quota-pause)))
          (when failure (str "  " failure))
          (when-let [hint (reconcile-hint summary)] (str "  " hint)))))
 

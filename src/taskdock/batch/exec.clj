@@ -9,6 +9,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.quota :as bquota]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -360,23 +361,19 @@
         (.offer changed true)
         @writer))))
 
-(defn- record-worker-exit [run id agent provider-error]
-  ;; Publish the pause with the exit facts, before failure cleanup can free a
-  ;; lock for the scheduler. A sibling may supply a missing reset time later.
+(defn- record-worker-exit [run id agent provider-error pool]
+  ;; Publish exhaustion with the exit facts, before failure cleanup can free a
+  ;; lock for the scheduler.
   (let [fields (cond-> {:worker-ended (u/epoch-ms)}
                  provider-error (assoc :provider-error provider-error))
-        pause (:quota-pause run)
-        record-pause? (and (= :quota-exhausted (:category provider-error))
-                           (or (nil? pause)
-                               (and (:reset-at provider-error) (nil? (:reset-at pause)))))]
+        exhausted? (= :quota-exhausted (:category provider-error))]
     (-> run
         (assoc-in [:items id :execution :worker-proc] nil)
         (bstore/update-item-attempt id fields)
         (assoc-in [:items id :execution :worker-exited?] true)
-        (cond-> record-pause?
-          (assoc :quota-pause (merge {:agent agent :item id} (select-keys provider-error [:reset-at])))))))
+        (cond-> exhausted? (bquota/record-exhaustion pool agent id provider-error)))))
 
-(defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt]
+(defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt pool]
   ;; Only the adapter's allowlisted facts and runner-generated failure may reach history.
   ;; Process exceptions themselves can contain the prompt or other private data.
   (let [{:keys [answer failure provider-error]}
@@ -385,12 +382,11 @@
           (catch Exception e
             {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
              :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
-        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error)
+        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error pool)
         attempt (peek (get-in saved [:items item :history]))]
     (when failure
       (when (= item (get-in saved [:quota-pause :item]))
-        (u/warn! (bstore/describe-quota-pause (:quota-pause saved))
-                 "Wait for quota or resume with --agent AGENT."))
+        (u/warn! (bstore/describe-quota-pause (:id saved) (:quota-pause saved))))
       (let [{:keys [category http-status reset-at]} provider-error
             session (:session attempt)]
         (stop-worker! (str "worker process failed: " failure " (" (name category)
@@ -522,6 +518,9 @@
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
            update-before-launch]}]
+  ;; A verified result can drift between scheduling and acquisition. Never
+  ;; turn a publication-only dispatch into an unadmitted worker launch.
+  (policy/check! (:worker-dispatch? ctx) (str id " changed since verification. Review before retrying."))
   (let [settings (:worker-settings ctx)
         scratch (if no-repo? work-dir (bstore/reset-scratch-dir! (:id @run-atom) id))
         log-offset (writes/audit-offset ws)
@@ -531,7 +530,7 @@
                    ;; Git setup can outlast a sibling's quota failure. Serialize
                    ;; admission with record-worker-exit so only workers already
                    ;; marked started can continue after the pause.
-                   (when (:quota-pause r)
+                   (when (bquota/stale-selection? ctx r)
                      (throw (ex-info "dispatch paused" {::dispatch-paused true})))
                    (let [r' (-> r
                                 ;; An explicit nil distinguishes a silent worker from a legacy attempt.
@@ -567,7 +566,7 @@
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
         p (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx)
-        reply (invoke-worker! run-atom save-lock worker-ctx p)
+        reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (assoc result :work-digest verified-digest)))

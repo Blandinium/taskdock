@@ -2164,7 +2164,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
 taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -3370,7 +3370,8 @@ memory for up to 60 seconds or until a reported reset, whichever comes first.
 Resume probes anew. A reset triggers a fresh check and never implies a refill.
 Claude, Copilot and OpenCode have no live probe here and count as unknown.
 Drafts, single-agent defaults and other strategies without a positive reserve
-skip quota reads.
+skip quota reads during normal dispatch. After confirmed exhaustion, pools also
+check for shared allowances under the other strategies.
 
 `--parallel` limits the whole run. Multiple workers can use the same agent.
 Plain resume restores the pool, policy and next turn. A single-agent `--agent`
@@ -3736,17 +3737,23 @@ object in `attempts`. `agent runs --json` shows it on the item if its latest att
 The runner keeps the failure string for older checkpoints. It records no raw provider
 messages, request or response bodies, or worker stderr in failure reports.
 
-When a worker reports `quota-exhausted`, the runner **pauses dispatch** for the whole
-batch, including other agents in the pool. It leaves unstarted items open, gives up their places in the
-lock queue and lets active workers finish. The run ends as `failed` because the worker
-failed. The failed item keeps its claim and follows the usual lock and recovery rules.
-Throttling and other item failures still allow independent work to continue.
+When a worker reports `quota-exhausted`, the runner skips that agent and any
+others known to share its provider and allowance. Active workers finish. Pending
+items use the remaining eligible agents. A generic HTTP 429 affects only the
+failed item. Runner publication and completion can continue without worker quota.
 
-`agent runs` and `agent report` show the affected agent, item and reset time when known
-(`quota-pause` in JSON). After reviewing the failure, use `taskdock agent resume RUN`
-when quota returns, or `taskdock agent resume RUN --agent claude` to switch agents for
-this invocation. Include any required recovery flags. Resume clears the dispatch pause
-and keeps earlier errors in the attempt history.
+The runner retries the failed item on another agent only when the usual resume
+checks allow it without consent. Each agent can exhaust quota on that item once
+per invocation. Inspect dirty worktrees and possible external writes before using
+`--recover-worktree` or `--retry-item`. Independent work can continue meanwhile.
+
+If no agent qualifies, worker dispatch pauses. Unstarted items stay open and leave
+the lock queue. `agent runs` and `agent report` show the earliest known reset
+(`quota-pause.reset-at` in JSON). The runner rechecks availability on the next
+scheduling pass after a reset. It does not wait for quota. After review, use
+`taskdock agent resume RUN` to recheck the pool or `taskdock agent resume RUN --agent claude`
+to change agents for this invocation. Include any required recovery flags. Earlier
+errors remain in the attempt history.
 
 When the runner fails to push, open or link an MR, post a ticket note, verify a write
 or reconcile an uncertain MR, `agent report` shows the failed step and a safe next action.
@@ -3814,7 +3821,7 @@ its existing claim owner. The report header shows the run default. Older attempt
 a recorded agent show that default only when a CLI session was recorded. Recovery flags
 are still required where applicable, and verified publication steps are reused.
 
-- **Failure isolation (`--parallel N`):** Except on quota exhaustion, a failed `--branch` item pauses only that checkout's
+- **Failure isolation (`--parallel N`):** A failed `--branch` item pauses only that checkout's
   shared branch while independent checkouts keep running. In `--branch-per-item` or `--no-repo`
   mode, a clean failure (or any private worktree failure) releases locks so sibling items can
   continue; a dirty in-place failure retains its locks until recovered.

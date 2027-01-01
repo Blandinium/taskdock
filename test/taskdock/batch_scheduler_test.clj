@@ -4,6 +4,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.exec :as bexec]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.scheduler :as scheduler]
@@ -146,12 +147,13 @@
           (is (= ["codex"] @calls))
           (is (= "done" (:status (latest root)))))))))
 
-(deftest serial-pool-resumes-at-next-turn
+(deftest serial-pool-fails-over-at-next-turn
   (tu/with-isolated-config
     (let [root (tu/make-ws)
           calls (atom [])]
       (dotimes [i 2] (add! root (str "audit " i) "--checkout" "none"))
       (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])
                     worker/run (fn [{:keys [agent item by reasoning]} _]
                                  (swap! calls conj [agent item by reasoning])
                                  (when (= 1 (count @calls))
@@ -160,11 +162,10 @@
         (let [r (command root "run" "codex,claude,antigravity" "--items" "T1,T2"
                          "--grant" "none" "--reasoning" "high" "--agent-strategy" "round-robin")
               {:keys [id agent agent-strategy]} (latest root)]
-          (is (= 1 (:exit r)) r)
+          (is (zero? (:exit r)) r)
           (is (= "codex,claude,antigravity" agent))
           (is (= "round-robin" agent-strategy))
-          (is (= 1 (count @calls)))
-          (is (zero? (:exit (command root "resume" id))))
+          (is (= 3 (count @calls)))
           (let [rows (:attempts (report root id))]
             (is (= ["codex" "claude" "antigravity"] (mapv :agent rows)))
             (is (= @calls (mapv (juxt :agent :item :by :reasoning) rows)))
@@ -980,3 +981,149 @@
         (let [run-done (assoc-in run [:items "T1" :completion :stage] :done)
               d (derive-all {:ws ws} ws run-done {} #{})]
           (is (= :runnable (get-in d ["T2" :status]))))))))
+
+(deftest shared-quota-exhaustion-and-restart
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          ws (config/load-workspace root {} nil)
+          calls (atom [])
+          reset-at "2035-01-01T00:00:00Z"
+          exhausted (atom true)]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none" "--resources" "staging-1"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance (if (= a "copilot") "other" "shared") 80)])
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (when @exhausted
+                                   (provider-failure! {:code "quota_exhausted"
+                                                       :reset_at (if (= agent "codex") "2036-01-01T00:00:00Z" reset-at)}))
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude,copilot" "--items" "T1,T2" "--grant" "none")
+              {:keys [id quota-pause]} (latest root)]
+          (is (= 1 (:exit r)) r)
+          (is (= [["codex" "T1"] ["copilot" "T1"]] @calls))
+          (is (= reset-at (:reset-at quota-pause)))
+          (is (str/includes? (:err r) reset-at))
+          (is (str/includes? (:out (command root "report" id)) "--agent"))
+          (is (= :open (:state (files/get-item! ws "T2"))))
+          (is (empty? (lock/list-locks (:locks-dir ws))))
+          (reset! exhausted false)
+          (is (zero? (:exit (command root "resume" id))))
+          (is (= [["codex" "T1"] ["codex" "T2"]] (drop 2 @calls)))
+          (is (nil? (:quota-pause (latest root)))))))))
+
+(deftest parallel-quota-failover
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])
+          sibling (promise)
+          retry-started (promise)]
+      (dotimes [i 3] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (case [agent item]
+                                   ["codex" "T1"] (do (is (deref sibling 5000 false))
+                                                      (provider-failure! {:code "quota_exhausted"}))
+                                   ["codex" "T2"] (do (deliver sibling true)
+                                                      (is (deref retry-started 5000 false)))
+                                   ["claude" "T1"] (deliver retry-started true)
+                                   nil)
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude" "--items" "T1-T3" "--grant" "none"
+                         "--parallel" "2" "--agent-strategy" "ordered")]
+          (is (zero? (:exit r)) r)
+          (is (= [["claude" "T1"] ["claude" "T3"] ["codex" "T1"] ["codex" "T2"]] (sort @calls)))
+          (is (= 3 (finished-count (latest root)))))))))
+
+(deftest quota-failover-requires-safe-reconciliation
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:gates {:grantable [:deploy]}}})
+          calls (atom [])]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (when (= "T1" item) (provider-failure! {:code "quota_exhausted"}))
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude" "--items" "T1,T2" "--grant" "deploy")]
+          (is (= 1 (:exit r)) r)
+          (is (str/includes? (:err r) "--retry-item T1"))
+          (is (= [["codex" "T1"] ["claude" "T2"]] @calls))
+          (is (= 4 (:exit (command root "resume" (:id (latest root))))))
+          (is (= 2 (count @calls))))))))
+
+(deftest worker-reset-refreshes-observations
+  (let [clock (atom "2030-01-01T00:00:00Z")
+        cache (atom nil)
+        reads (atom 0)
+        settings (plan/agent-settings! "codex,claude" "ordered" nil 0)
+        admit #(bquota/admission! cache settings [{:agent "codex" :item "T1" :reset-at "2030-01-01T00:00:10Z"}])]
+    (with-redefs [u/utc-str #(deref clock)
+                  quota/report (fn [a _] (swap! reads inc) [(balance a 80)])]
+      (is (= ["claude"] (:pool (admit))))
+      (reset! clock "2030-01-01T00:00:10Z")
+      (is (= ["codex" "claude"] (:pool (admit))))
+      (is (= 4 @reads)))))
+
+(deftest quota-failover-preserves-dirty-checkout
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom [])
+            path (fs/path config/*cwd* "unfinished.txt")]
+        (with-redefs [worker/check-available! (constantly true)
+                      quota/report (fn [a _] [(balance a 80)])
+                      worker/run (fn [{:keys [agent]} _]
+                                   (swap! calls conj agent)
+                                   (spit (str path) "unfinished")
+                                   (provider-failure! {:code "quota_exhausted"}))]
+          (let [r (command root "run" "codex,claude" "--branch" "feature" "--items" "T1" "--grant" "commit")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "--recover-worktree T1"))
+            (is (= 1 (:exit (command root "resume" (:id (latest root))))))
+            (is (= ["codex"] @calls))
+            (is (= "unfinished" (slurp (str path))))))))))
+
+(deftest pool-throttling-does-not-suspend-or-retry
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (when (= "T1" item) (provider-failure! {:status 429}))
+                                 "READY done")]
+        (is (= 1 (:exit (command root "run" "codex,claude" "--items" "T1,T2"
+                                 "--agent-strategy" "ordered" "--grant" "none"))))
+        (is (= [["codex" "T1"] ["codex" "T2"]] @calls))
+        (is (nil? (:quota-pause (latest root))))))))
+
+(deftest exhausted-pool-still-recovers-verified-publication
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])
+          publish bexec/publish-git!
+          publications (atom [])]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])]
+        ;; Leave T1 needing a worker and T2 verified but not yet published.
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (if (= "T1" item) (provider-failure! {:status 429}) "READY done"))
+                      bexec/publish-git! (fn [& _] (u/fail! 1 "interrupted publication"))]
+          (is (= 1 (:exit (command root "run" "codex,claude" "--items" "T1,T2" "--grant" "none")))))
+        (with-redefs [worker/run (fn [{:keys [agent item]} _]
+                                   (swap! calls conj [agent item])
+                                   (provider-failure! {:code "quota_exhausted"}))
+                      bexec/publish-git! (fn [run save-lock id]
+                                           (swap! publications conj id)
+                                           (publish run save-lock id nil))]
+          (let [r (command root "resume" (:id (latest root)))]
+            (is (= 1 (:exit r)) r)
+            (is (= [["codex" "T1"] ["claude" "T1"]] @calls))
+            (is (= ["T2"] @publications))
+            (is (= 1 (finished-count (latest root))) r)))))))
