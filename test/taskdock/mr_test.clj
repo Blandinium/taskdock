@@ -2340,6 +2340,60 @@
                 (is (some #(= ["claude-1" "claude" "live"] ((juxt :id :agent :state) %))
                           (as-json (as-new "session" "list" "--json"))))))))))))
 
+(defn- gitlab-resolutions
+  "Serve several threads and optionally reject one update."
+  [state {:keys [method uri query] :as request}]
+  (cond
+    (str/ends-with? uri "/discussions")
+    [200 (mapv (fn [[id resolved]]
+                 {:id id :notes [{:id 1 :body (str "Check " id "\nMore detail")
+                                  :position {:new_path "export.clj" :new_line 7}
+                                  :resolvable true :resolved resolved}]})
+               (:threads @state))]
+    (= :put method)
+    (let [id (last (str/split uri #"/"))]
+      (swap! state update :sent conj id)
+      (if (= id (:fail @state))
+        [400 {}]
+        (do (swap! state assoc-in [:threads id] (= "true" (get (tu/query-params query) "resolved")))
+            [200 {:id id}])))
+    :else (gitlab-writes state request)))
+
+(deftest resolve-several-threads
+  (tu/with-isolated-config
+    (let [state (atom {:threads {"a" false "b" true "c" false "d" false} :sent []})]
+      (tu/with-fake-server [srv (partial gitlab-resolutions state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
+              ref "group/project!12"
+              draft (cli "draft" "resolve" ref "a,b" "c" "a")
+              out (:out draft)
+              write #(apply cli "resolve" ref (concat %& ["--draft-hash" (tu/draft-hash out) "--approved" "yes"]))]
+          (is (zero? (:exit draft)) (:err draft))
+          (is (= 1 (count (re-seq #"Draft hash:" out))))
+          (doseq [id ["a" "b" "c"]]
+            (is (str/includes? out (str "export.clj:7  Check " id))))
+          (is (not (str/includes? out "More detail")))
+          (is (str/includes? out "skip (already resolved)"))
+          (is (= 1 (:exit (cli "draft" "resolve" ref))))
+          (is (str/includes? (:err (write "a" "unknown")) "thread unknown not found"))
+          (is (= 3 (:exit (write "a" "c"))))
+          (is (= 3 (:exit (write "a" "b" "c" "--unresolve"))))
+          (is (empty? (:sent @state)))
+          (is (str/includes? (:out (write "a" "b" "c")) "b skipped, already resolved"))
+          (is (:no-op (as-json (cli "resolve" ref "a,b,c" "--json"))))
+          (is (= ["a" "c"] (:sent @state)))
+          (let [result (as-json (cli "resolve" ref "a,b,c,d" "--unresolve" "--approved" "yes" "--json"))]
+            (is (= ["a" "b" "c"] (:changed result)))
+            (is (= ["d"] (:skipped result))))
+          (swap! state assoc :fail "b" :sent [])
+          (let [{:keys [exit err]} (cli "resolve" ref "a,b,c" "--approved" "yes")]
+            (is (pos? exit))
+            (is (str/includes? err "thread b failed"))
+            (is (str/includes? err "Changed: a"))
+            (is (str/includes? err "Not changed: b, c"))
+            (is (= ["a" "b"] (:sent @state)))))))))
+
 (deftest gitlab-reply-to-general-comment
   (tu/with-isolated-config
     (tu/with-fake-server [srv (partial gitlab-writes (atom {:resolved true}))]

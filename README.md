@@ -1483,16 +1483,16 @@ taskdock mr draft reply REF THREAD (--text T | --text-file F) [--item ID]
 
 #### `mr draft resolve`
 
-Show a draft to resolve or reopen a merge request thread.
+Show a draft to resolve or reopen one or more merge request threads.
 
 ```text
-taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
+taskdock mr draft resolve REF THREAD... [--unresolve] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--item` | item whose grants the draft checks |
-| `--unresolve` | reopen the thread |
+| `--unresolve` | reopen all selected threads |
 
 #### `mr draft review`
 
@@ -1661,10 +1661,10 @@ taskdock mr reply REF THREAD (--text T | --text-file F) [--item ID] [--draft-has
 
 #### `mr resolve`
 
-Resolve or reopen a merge request thread; checks the gates first.
+Resolve or reopen one or more merge request threads; checks the gates first.
 
 ```text
-taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--draft-hash HASH] [--approved WORDS]
+taskdock mr resolve REF THREAD... [--unresolve] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1672,7 +1672,7 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--draft-hash HASH] [--
 | `--approved` | the user's approval in their words |
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
-| `--unresolve` | reopen the thread |
+| `--unresolve` | reopen all selected threads |
 
 #### `mr review`
 
@@ -3088,9 +3088,21 @@ retry the same command in the same workspace. Taskdock uses the comment ID in
 #### Commenting on merge requests
 
 On GitLab and GitHub, `mr note` posts a general comment, `mr reply` replies to a review thread,
-and `mr resolve` marks a thread resolved. Take the thread ID from `mr threads REF`. Use
-`--unresolve` to reopen a thread. If the thread is already in the requested state, the command
-exits 0 without writing.
+and `mr resolve` marks one or more threads resolved. Take the IDs from `mr threads REF`
+and separate them with spaces or commas. Use `--unresolve` on both commands to reopen
+all selected threads.
+
+```sh
+taskdock mr draft resolve REF THREAD1 THREAD2 THREAD3
+taskdock mr resolve REF THREAD1 THREAD2 THREAD3 --draft-hash HASH --approved "resolve all three"
+```
+
+The draft shows the file and line when available and the first line of each opening
+comment. One hash covers the full list in order. An unknown or unresolvable ID stops
+the command before any write. Threads already in the requested state are skipped.
+If all are skipped, the command exits 0 without writing. If a write fails, taskdock
+stops and reports which threads changed, which did not and any uncertain outcome.
+Draft again before retrying with a fresh approval.
 
 On GitLab, `mr draft reply` and `mr reply` also accept the ID of a general comment shown
 as `note` by `mr threads REF`. Posting the reply turns the comment into a thread. You cannot

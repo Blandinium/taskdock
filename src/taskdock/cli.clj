@@ -211,9 +211,9 @@
                                    :sha (mr-sha-spec "post a line comment")})}
    {:verb "reply" :max-args 2 :args "REF THREAD (--text T | --text-file F)"
     :what "reply to a review thread or a general GitLab comment" :spec ticket-text-spec}
-   {:verb "resolve" :max-args 2 :args "REF THREAD [--unresolve]"
-    :what "resolve or reopen a merge request thread"
-    :spec {:unresolve (b "reopen the thread")}}
+   {:verb "resolve" :max-args :many :args "REF THREAD... [--unresolve]"
+    :what "resolve or reopen one or more merge request threads"
+    :spec {:unresolve (b "reopen all selected threads")}}
    {:verb "review" :max-args 1 :args "REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]]"
     :write-args "REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA]"
     :what "submit a merge request review; GitHub requires overall text, GitLab allows line comments or --request-changes alone"

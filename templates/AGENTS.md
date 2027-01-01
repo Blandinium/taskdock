@@ -264,7 +264,7 @@ taskdock mr draft close REF [--text-file F] --item ITEM              # mr-close,
 taskdock mr draft reopen REF [--text-file F] --item ITEM             # same gates as close
 taskdock mr draft note REF --text-file F --item ITEM                  # mr-comment
 taskdock mr draft reply REF THREAD --text-file F --item ITEM          # mr-comment
-taskdock mr draft resolve REF THREAD [--unresolve] --item ITEM        # mr-comment
+taskdock mr draft resolve REF THREAD... [--unresolve] --item ITEM     # mr-comment
 taskdock mr draft review REF (--comment | --request-changes) --text-file F --item ITEM  # mr-comment
 taskdock mr draft merge REF [--no-checks] [--squash] [--delete-source-branch] --item ITEM  # merge
 taskdock mr merge REF --sha REVIEWED_SHA [--no-checks] [--squash] [--delete-source-branch] --item ITEM
@@ -410,7 +410,7 @@ taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--dra
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft close REF [--text-file F]    taskdock mr draft reopen REF [--text-file F]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
-taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
+taskdock mr draft resolve REF THREAD... [--unresolve]    taskdock mr draft merge REF [--squash]
 taskdock mr draft review REF (--comment | --request-changes) [--text-file F] [--comments-file F]
 taskdock mr VERB ... [--sha REVIEWED_SHA] [--draft-hash HASH] [--approved W]   # --sha for line comments and merge (never mr approve)
 taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--reviewing] [--all-workspaces]

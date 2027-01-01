@@ -227,18 +227,37 @@
     (cond-> {:op op :ref ref :title title :url url :before state :after after :noop? (= state after)}
       text (assoc :text text))))
 
+(defn- resolution-plan!
+  "Check every ID against one live MR snapshot before authorizing any writes."
+  [adapter ref ctx]
+  (let [ids (distinct (u/split-lists (rest (:args ctx))))
+        _ (when-not (seq ids) (u/fail! u/exit-error "missing THREAD"))
+        threads (live! adapter :mr-threads ref)
+        after (not (get-in ctx [:opts :unresolve]))
+        rows (mapv (fn [id]
+                     (let [{:keys [resolved file line notes] :as target} (find-thread threads id)]
+                       (when-not target
+                         (u/fail! u/exit-error (str "thread " id " not found on " ref)))
+                       (when (nil? resolved)
+                         (u/fail! u/exit-error (str "thread " id " cannot be resolved")))
+                       {:thread id :before resolved :file file :line line
+                        :summary (some->> notes (remove :system) first :text str/split-lines first)}))
+                   ids)]
+    (cond-> {:resolutions rows :after after :noop? (every? #(= after (:before %)) rows)}
+      ;; Keep the original single-thread JSON fields.
+      (= 1 (count rows)) (merge (select-keys (first rows) [:thread :before])))))
+
 (defn- comment-plan!
   "Read the MR and check thread membership before building the draft or sending a write."
   [adapter op ctx]
   (let [ref (target-ref! adapter ctx)
-        thread (when (#{:reply :resolve} op) (cmd/arg! ctx 1 "THREAD"))
+        thread (when (= :reply op) (cmd/arg! ctx 1 "THREAD"))
         text (when (#{:note :reply} op) (writes/text-input! ctx))
         {:keys [url title] :as mr} (live! adapter :mr-info ref)
         _ (when-not (same-host? ref url)
             (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         ;; A GitHub mutation takes a global thread ID, so verify membership on the selected PR.
-        target (when thread (find-thread (live! adapter :mr-threads ref) thread))
-        desired (not (get-in ctx [:opts :unresolve]))]
+        target (when thread (find-thread (live! adapter :mr-threads ref) thread))]
     (when (and thread (nil? target))
       (u/fail! u/exit-error (str "thread " thread " not found on " ref)))
     (when (= :reply op)
@@ -248,14 +267,11 @@
         (u/fail! u/exit-error "cannot reply to a GitLab system note"))
       (when (and (= :github (:kind adapter)) (nil? (:resolved target)))
         (u/fail! u/exit-error "GitHub only supports replies to review threads. Use mr note for a general comment.")))
-    (when (and (= :resolve op) (nil? (:resolved target)))
-      (u/fail! u/exit-error "the selected thread cannot be resolved"))
     (cond-> (with-meta {:op op :ref ref :title title :url url} (meta mr))
       (= :approve op) (assoc :sha (:sha (meta mr)))
       thread (assoc :thread thread)
       (some? text) (assoc :text text)
-      (= :resolve op) (assoc :before (:resolved target) :after desired
-                             :noop? (= (:resolved target) desired)))))
+      (= :resolve op) (merge (resolution-plan! adapter ref ctx)))))
 
 (defn- named-by-item?
   "Compare canonical MR refs, including project aliases and full URLs on the target host.
@@ -520,7 +536,7 @@
   for an edit, the old values. Left out are the title, checks, approvals and readiness."
   [env {:keys [op ref fields people current comments] :as plan}]
   (cond-> (select-keys plan [:op :ref :repo :source :target :fields :thread :before :after :text
-                             :event :note-only :as-thread :sha :method :squash
+                             :resolutions :event :note-only :as-thread :sha :method :squash
                              :delete-source-branch :no-checks
                              ;; The base of a GitLab line comment moves without a new head.
                              :diff-refs])
@@ -536,6 +552,18 @@
     (seq comments) (assoc :comments (mapv #(select-keys % [:file :old-path :new-path :line :old-line :code :text])
                                           comments))))
 
+(defn- resolution-draft
+  "Include the opening comment even for threads that will be skipped."
+  [{:keys [resolutions after]}]
+  (str/join "\n"
+            (for [{:keys [thread before file line summary]} resolutions]
+              (str "Thread: " thread "  "
+                   (if (= before after)
+                     (str "skip (already " (resolution after) ")")
+                     (str (resolution before) " -> " (resolution after)))
+                   (when file (str "  " file (when line (str ":" line))))
+                   "  " summary))))
+
 (defn- draft
   "Show the intended change, gate status and draft hash, or report a no-op."
   [{:keys [op ref title thread before after text noop? event note-only unapprove threads already-approved as-thread
@@ -550,15 +578,15 @@
                :approve (if unapprove
                           (str ref ": nothing to withdraw")
                           (str ref " already approved.\nHead: " (:sha plan)))
-               (str ref " " thread " already " (resolution after) ". Nothing to do."))
+               :resolve (str ref " Nothing to do.\n" (resolution-draft plan)))
              (str "Draft\n" (when ref (str ref " — " title))
-                  (when thread (str "\nThread: " thread))
+                  (when (= :reply op) (str "\nThread: " thread))
                   (case op
                     (:open :edit) (field-draft plan)
                     (:close :reopen) (str "\nState: " (name before) " -> " (name after)
                                           "\nDelete source branch: no"
                                           (when text (str "\nComment:\n" text)))
-                    :resolve (str "\nResolution: " (resolution before) " -> " (resolution after))
+                    :resolve (str "\n" (resolution-draft plan))
                     :merge (str "\nTarget branch: " (:target plan)
                                 "\nMerge method: " (:method plan)
                                 "\nDelete source branch: " (if (:delete-source-branch plan) "yes" "no")
@@ -953,6 +981,43 @@
          :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
                  (= :unavailable read-back) (assoc :read-back read-back))}))))
 
+(defn- resolution-failure!
+  "A failed request may have reached the host. Check that thread before reporting progress."
+  [host ref after changed [failed & remaining] skipped e]
+  (let [state (try (:resolved (find-thread (live! host :mr-threads ref) failed))
+                   (catch Exception _ nil))
+        changed (cond-> changed (= state after) (conj failed))
+        unchanged (if (= state (not after)) (cons failed remaining) remaining)
+        show #(if (seq %) (str/join ", " %) "none")]
+    (u/fail! (or (u/exit-code e) u/exit-error)
+             (str ref " thread " failed " failed: " (ex-message e)
+                  "\nChanged: " (show changed)
+                  "\nNot changed: " (show unchanged)
+                  (when (nil? state) (str "\nUnknown outcome: " failed))
+                  (when (seq skipped) (str "\nSkipped (already " (resolution after) "): " (show skipped))))
+             (ex-data e))))
+
+(defn- apply-resolutions!
+  "Stop at the first failure. Each thread gets its own gate recheck, audit and verification."
+  [{:keys [host] :as env} by it approved checks {:keys [ref after resolutions]}]
+  (let [groups (group-by :before resolutions)
+        skipped (mapv :thread (groups after))
+        pending (mapv :thread (groups (not after)))]
+    (loop [[id & more :as left] pending changed []]
+      (let [result (try
+                     (apply-plan! env by it approved checks
+                                  {:op :resolve :ref ref :thread id :before (not after) :after after})
+                     (catch Exception e
+                       (resolution-failure! host ref after changed left skipped e)))
+            changed (conj changed id)]
+        (cond
+          (seq more) (recur more changed)
+          (= 1 (count resolutions)) result
+          :else {:text (str/join "\n" (for [{:keys [thread before]} resolutions]
+                                        (str ref " " thread (if (= before after) " skipped, already " " ")
+                                             (resolution after))))
+                 :data {:op :resolve :ref ref :after after :changed changed :skipped skipped}})))))
+
 (defn- transition-note!
   "Reuse the receipt for an unfinished draft, even across CLI invocations. Verify the
   exact note before proceeding. A missing receipt is unsafe to retry automatically."
@@ -1129,6 +1194,7 @@
             env (assoc env :check-gates check-gates)
             result (cond
                      state? (apply-transition! env by it approved checks plan draft-hash)
+                     (= :resolve op) (apply-resolutions! env by it approved checks plan)
                      ;; require-human! already decided this; gates do not apply to a person.
                      approval? (approve-and-resolve! (assoc env :check-gates (constantly human)) by it human plan)
                      :else (apply-plan! env by it approved checks plan))]
