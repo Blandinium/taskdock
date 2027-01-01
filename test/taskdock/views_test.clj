@@ -7,6 +7,7 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.githost.core :as githost]
             [taskdock.lookups :as lookups]
+            [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]))
 
 (defn- issue
@@ -131,6 +132,68 @@
           (is (re-find #"T3\s+blocked\s+Check deployment\s+server!14 closed" out) out)
           (is (= [[active "in-progress"] [blocked "blocked"]]
                  (mapv (juxt :id :state) (:all-closed data)))))))))
+
+(deftest done-with-shared-mr
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv handler]
+      (let [root (ws-with (:url srv))
+            cli #(apply run-cli "--root" root %&)
+            show #(json/parse-string (:out (cli "show" % "--json")) true)
+            a (add! root "First" "--mr" "grp/server!13")
+            b (add! root "Second" "--produced-mr" "server!12,server!13")
+            c (add! root "Third")
+            close #(apply cli "done" "--by" "alice" "--produced-mr" "server!13" %&)
+            run #(close "--items" "T1-T2,t01" "--items" "2,3" "--result" %)]
+        (is (zero? (:exit (cli "claim" c "--by" "bob"))))
+        (is (= 3 (:exit (run "Ready"))))
+        (is (zero? (:exit (cli "block" c "--by" "bob" "--reason" "Waiting"))))
+        (doseq [bad ["T3-T2" "T99" "OPS1" "T1-OPS1" "bad"]]
+          (is (pos? (:exit (close a bad "--result" "Ready")))))
+        (doseq [bad ["-" "bad" "server!99" "server!12,server!13"]]
+          (is (= 1 (:exit (cli "done" a b "--produced-mr" bad "--result" "Ready")))))
+        (is (= "open" (:state (show a))))
+        (let [transition files/transition!
+              partial (with-redefs [files/transition!
+                                    (fn [ws id opts]
+                                      (if (= b id) (throw (ex-info "interrupted" {}))
+                                          (transition ws id opts)))]
+                        (run "Ready"))]
+          (is (= 1 (:exit partial)))
+          (is (= (:path (show a)) (:out partial)))
+          (is (str/includes? (:err partial) b)))
+        (let [before (slurp (:path (show a)))]
+          (is (= 3 (:exit (run "Different"))))
+          (is (= "open" (:state (show b))))
+          (is (= "blocked" (:state (show c))))
+          (let [r (binding [*in* (java.io.StringReader. "Ready\n")]
+                    (close "T1,T2" "T2-T3" "--result-file" "-"))]
+            (is (zero? (:exit r)) (:err r))
+            (is (= (mapv (comp :path show) [b c]) (str/split-lines (:out r)))))
+          (is (= [0 ""] ((juxt :exit :out) (run "Ready"))))
+          (is (= before (slurp (:path (show a))))))
+        (doseq [[id refs] [[a ["grp/server!13"]] [b ["server!12" "server!13"]] [c ["server!13"]]]
+                :let [it (show id)]]
+          (is (= refs (:related it) (:produced-mrs it)))
+          (is (= "done" (:state it)))
+          (is (str/ends-with? (:result it) ": Ready")))
+        (is (every? #(= :get (:method %)) @(:requests srv)))))))
+
+(deftest done-checks-merge-policy
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv (fn [req]
+                                (let [[status body] (handler req)]
+                                  [status (assoc body :web_url "https://git.example.com/grp/server/-/merge_requests/12")]))]
+      (let [root (tu/make-ws {:config {:done-at :mr-merged
+                                       :git-host {:adapter :gitlab :base-url (:url srv) :token-env "PATH"}}})
+            foreign "https://other.example.com/grp/server/-/merge_requests/12"
+            id (add! root "Wait for merge" "--mr" foreign)
+            close #(run-cli "done" "--root" root id "--result" "Ready" "--produced-mr" %)]
+        (is (= 1 (:exit (close foreign))))
+        (is (= 3 (:exit (close "grp/server!13"))))
+        (is (zero? (:exit (close "grp/server!12"))))
+        (let [it (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true)]
+          (is (= ["grp/server!12"] (:produced-mrs it)))
+          (is (= [foreign "grp/server!12"] (:related it))))))))
 
 (deftest mrs-use-produced-refs-for-completion
   (tu/with-isolated-config

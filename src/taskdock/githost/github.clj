@@ -37,13 +37,16 @@
   [pr]
   (with-meta
     {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
-     :state (cond (:merged_at pr) :merged (= "closed" (:state pr)) :closed :else :opened)
+     :state (cond (or (:merged pr) (:merged_at pr)) :merged (= "closed" (:state pr)) :closed :else :opened)
      :merged-at (:merged_at pr)
      :title (:title pr)
      :url (:html_url pr)
      :draft (boolean (:draft pr))
      :updated (:updated_at pr)}
-    {:sha (get-in pr [:head :sha])}))
+    {:sha (get-in pr [:head :sha])
+     :author-id (get-in pr [:user :id]) :author (get-in pr [:user :login])
+     :source (get-in pr [:head :ref]) :target (get-in pr [:base :ref])
+     :conflicts (or (false? (:mergeable pr)) (= "dirty" (:mergeable_state pr)))}))
 
 (defn- list-mrs
   "Read the PR titles, bodies and branches from the paged pulls endpoint."
@@ -149,10 +152,10 @@
                (pr-row path pr)))))))
 
 (defn- by-branch
-  "Read PRs by head branch, including PRs from forks with that branch name."
+  "Read one page of PRs, or all matches for an exact head branch including forks."
   [c repo source state]
   (let [[owner project] (str/split repo #"/")
-        query "query($owner:String!,$repo:String!,$source:String!,$states:[PullRequestState!],$after:String) {
+        query "query($owner:String!,$repo:String!,$source:String,$states:[PullRequestState!],$after:String) {
                  repository(owner:$owner,name:$repo) {
                    nameWithOwner
                    pullRequests(first:100,after:$after,headRefName:$source,states:$states) {
@@ -165,9 +168,13 @@
         page (fn [cursor]
                (:repository (graphql! c query {:owner owner :repo project :source source
                                                :states states :after cursor})))
-        first-page (or (page nil) (u/fail! u/exit-error (str "repository not found: " repo)))]
-    (mapv #(pr-row (:nameWithOwner first-page) %)
-          (collect-pages (:pullRequests first-page) #(:pullRequests (page %))))))
+        first-page (or (page nil) (u/fail! u/exit-error (str "repository not found: " repo)))
+        prs (:pullRequests first-page)
+        nodes (if source (collect-pages prs #(:pullRequests (page %))) (:nodes prs))
+        rows (mapv #(pr-row (:nameWithOwner first-page) %) nodes)]
+    (if (and (nil? source) (get-in prs [:pageInfo :hasNextPage]))
+      (with-meta rows {:truncated? true})
+      rows)))
 
 (defn- find-mrs
   "Use the repository's branch index unless text search is needed."
@@ -791,28 +798,37 @@
                  {:author id :date (:created_at n)}))]
     (review/last-head id [{:notes notes}] reviews nil)))
 
+(defn- compare-diff [c repo target since sha opts]
+  ;; Only the first page carries files. A merge can occur on any commit page.
+  (let [path #(str "/repos/" repo "/compare/" % "..." sha)
+        pages (diff/ancestor!
+               since
+               #(let [pages (tg/paged c (path since) {} vector)]
+                  (when (#{"ahead" "identical"} (:status (first pages))) pages)))
+        files (or (:files (first pages)) (u/fail! u/exit-error "GitHub omitted the comparison files"))
+        commits (for [{:keys [sha parents commit]} (mapcat :commits pages)]
+                  {:sha sha :parents parents :title (first (str/split-lines (or (:message commit) "")))})
+        result (diff/result c sha since (map diff-file files) (>= (count files) 300) opts)]
+    ;; Comparing pinned SHAs avoids the pull request commits endpoint's 250-commit cap.
+    (diff/merge-warning result c commits #(map :sha (tg/paged c (path target) {} :commits)))))
+
 (defn- mr-diff [c {:keys [repo num] :as parsed} opts]
   (when-let [pr (rest-pull c parsed)]
     (let [sha (or (get-in pr [:head :sha]) (u/fail! u/exit-error "GitHub did not return the head SHA"))
           since (if (:since-review opts) (review-head c parsed) (:since opts))
           ;; GitHub compares from the merge base. Only an ancestor makes that
           ;; the same comparison as a direct diff from the requested commit.
-          files (if since
-                  (diff/ancestor!
-                   since
-                   #(let [r (http/json! c {:path (str "/repos/" repo "/compare/" since "..." sha)
-                                           :query {:per_page 1}})]
-                      (when (#{"ahead" "identical"} (:status r))
-                        (or (:files r) (u/fail! u/exit-error "GitHub omitted the comparison files")))))
-                  (tg/paged c (str (pull-path repo num) "/files")))
+          result (if since
+                   (compare-diff c repo (get-in pr [:base :sha]) since sha opts)
+                   (let [files (tg/paged c (str (pull-path repo num) "/files"))]
+                     (diff/result c sha nil (map diff-file files)
+                                  (or (>= (count files) 3000) (diff/incomplete? (:changed_files pr) files))
+                                  opts)))
           after (rest-pull c parsed)]
       (when-not (= (mapv #(get-in pr [% :sha]) [:head :base])
                    (mapv #(get-in after [% :sha]) [:head :base]))
         (u/fail! u/exit-conflict "the pull request changed while reading the diff; retry"))
-      (diff/result c sha since (map diff-file files)
-                   (if since (>= (count files) 300)
-                       (or (>= (count files) 3000) (diff/incomplete? (:changed_files pr) files)))
-                   opts))))
+      result)))
 
 (defn- line-plan
   "Fetch changed files, using the previous name to resolve deletions in renames."
@@ -921,6 +937,10 @@
   [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove sha comments] :as plan}]
   (case op
     :merge (merge! c repo num plan)
+    (:close :reopen) (do (http/json! c {:method :patch :path (pull-path repo num)
+                                        :body {:state (if (= :close op) "closed" "open")}
+                                        :omit-error-detail? true})
+                         {})
     :note (if (seq comments)
             (write-inline! c parsed plan)
             (select-keys (http/json! c {:method :post
@@ -932,7 +952,7 @@
                          {:pullRequestReviewThreadId thread :body text})
     :review (if (seq comments)
               (write-inline! c parsed plan)
-              (submit-review! c parsed event text nil nil))
+              (submit-review! c parsed event text (:sha plan) nil))
     :approve (if unapprove
                (loop [[review & more] (own-approvals c parsed) dismissed []]
                  (if review
@@ -965,6 +985,8 @@
   (let [c (delay (tg/client cfg))
         viewer (delay (core/viewer @c))]
     {:kind :github
+     :parse-ref parse-ref
+     :viewer (fn [] {:id (:id @viewer) :username (:login @viewer)})
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
@@ -975,6 +997,8 @@
      :mr-fields (fn [ref]
                   (fetch ref #(when-let [pr (rest-pull @c %)]
                                 (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
+                                       :same-project? (and (= "open" (:state pr)) (some? (get-in pr [:head :repo :full_name]))
+                                                           (= (get-in pr [:head :repo :full_name]) (get-in pr [:base :repo :full_name])))
                                        :sha (get-in pr [:head :sha])
                                        :source (get-in pr [:head :ref])
                                        :target (get-in pr [:base :ref])
@@ -1015,6 +1039,9 @@
                         note (http/json! @c {:path (str "/repos/" repo "/issues/comments/" (http/enc id))
                                              :omit-error-detail? true})]
                     {:id (:id note) :text (:body note)}))
+     :find-review (fn [ref sha text]
+                    (some #(when (and (= sha (:commit_id %)) (= "COMMENTED" (:state %)) (= text (:body %))) (:id %))
+                          (own-reviews @c (parse-ref ref))))
      :verify-review (fn [{:keys [ref event text unapprove sha]} {:keys [id]}]
                       (let [parsed (parse-ref ref)]
                         (if unapprove

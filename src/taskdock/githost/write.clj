@@ -9,8 +9,7 @@
             [taskdock.item :as item]
             [taskdock.lookups :as lookups]
             [taskdock.util :as u]
-            [taskdock.writes :as writes])
-  (:import [java.net URI]))
+            [taskdock.writes :as writes]))
 
 ;; ------------------------------------------------------------- host & field helpers
 
@@ -27,24 +26,6 @@
   "Find the thread within the MR, comparing IDs as displayed by the CLI."
   [threads thread]
   (some #(when (= thread (str (:id %))) %) threads))
-
-(defn- url-host-port
-  "The [host port] of a web ref, ignoring case. The port is nil when it is the scheme's default."
-  [ref]
-  (when-let [[_ scheme] (re-find #"^(https?)://" (str ref))]
-    (when-let [authority (try (some-> (URI. ref) .getAuthority str/lower-case)
-                              (catch java.net.URISyntaxException _ nil))]
-      (let [[_ host port] (re-matches #"(.*?)(?::(\d*))?" authority)]
-        [host (when-not (contains? #{nil "" ({"http" "80" "https" "443"} scheme)} port) port)]))))
-
-(defn- same-host?
-  "Shorthand uses the configured host; full URLs must name the live MR's host. The live URL
-  has the configured port, which can be for the API only, so a browser URL may omit it."
-  [ref live-url]
-  (or (not (re-find #"^https?://" ref))
-      (when-let [[live-host live-port] (url-host-port live-url)]
-        (let [[host port] (url-host-port ref)]
-          (and (= live-host host) (or (nil? port) (= live-port port)))))))
 
 (defn- username-set
   "Lower-cased set of usernames for order- and case-insensitive comparison."
@@ -205,24 +186,59 @@
             ref (target-ref! adapter ctx)
             current (live! adapter :mr-fields ref)
             fields (into {} (remove (fn [[k v]] (same-field? adapter k v (get current k)))) fields)]
-        (when-not (same-host? ref (:url current))
+        (when-not (host/same-host? ref (:url current))
           (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         {:op op :ref ref :url (:url current) :title (:title current)
          :current current :fields fields :people (select-keys people (keys fields))
          :noop? (empty? fields)}))))
 
+(defn- state-plan!
+  "A repeated transition leaves both state and conversation alone."
+  [adapter op {:keys [opts] :as ctx}]
+  (let [ref (target-ref! adapter ctx)
+        {:keys [state title url]} (live! adapter :mr-info ref)
+        after (if (= op :close) :closed :opened)
+        text (when (or (:text opts) (:text-file opts)) (writes/text-input! ctx))]
+    (when-not (host/same-host? ref url)
+      (u/fail! u/exit-error "the MR URL does not match the configured git host"))
+    (when-not (#{:opened :closed} state)
+      (u/fail! u/exit-error (str "cannot " (name op) " " ref " in state " (name state))))
+    (when (and text (str/blank? text))
+      (u/fail! u/exit-error "give nonblank comment text or omit it"))
+    (cond-> {:op op :ref ref :title title :url url :before state :after after :noop? (= state after)}
+      text (assoc :text text))))
+
+(defn- resolution-plan!
+  "Check every ID against one live MR snapshot before authorizing any writes."
+  [adapter ref ctx]
+  (let [ids (distinct (u/split-lists (rest (:args ctx))))
+        _ (when-not (seq ids) (u/fail! u/exit-error "missing THREAD"))
+        threads (live! adapter :mr-threads ref)
+        after (not (get-in ctx [:opts :unresolve]))
+        rows (mapv (fn [id]
+                     (let [{:keys [resolved file line notes] :as target} (find-thread threads id)]
+                       (when-not target
+                         (u/fail! u/exit-error (str "thread " id " not found on " ref)))
+                       (when (nil? resolved)
+                         (u/fail! u/exit-error (str "thread " id " cannot be resolved")))
+                       {:thread id :before resolved :file file :line line
+                        :summary (some->> notes (remove :system) first :text str/split-lines first)}))
+                   ids)]
+    (cond-> {:resolutions rows :after after :noop? (every? #(= after (:before %)) rows)}
+      ;; Keep the original single-thread JSON fields.
+      (= 1 (count rows)) (merge (select-keys (first rows) [:thread :before])))))
+
 (defn- comment-plan!
   "Read the MR and check thread membership before building the draft or sending a write."
   [adapter op ctx]
   (let [ref (target-ref! adapter ctx)
-        thread (when (#{:reply :resolve} op) (cmd/arg! ctx 1 "THREAD"))
+        thread (when (= :reply op) (cmd/arg! ctx 1 "THREAD"))
         text (when (#{:note :reply} op) (writes/text-input! ctx))
         {:keys [url title] :as mr} (live! adapter :mr-info ref)
-        _ (when-not (same-host? ref url)
+        _ (when-not (host/same-host? ref url)
             (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         ;; A GitHub mutation takes a global thread ID, so verify membership on the selected PR.
-        target (when thread (find-thread (live! adapter :mr-threads ref) thread))
-        desired (not (get-in ctx [:opts :unresolve]))]
+        target (when thread (find-thread (live! adapter :mr-threads ref) thread))]
     (when (and thread (nil? target))
       (u/fail! u/exit-error (str "thread " thread " not found on " ref)))
     (when (= :reply op)
@@ -232,14 +248,10 @@
         (u/fail! u/exit-error "cannot reply to a GitLab system note"))
       (when (and (= :github (:kind adapter)) (nil? (:resolved target)))
         (u/fail! u/exit-error "GitHub only supports replies to review threads. Use mr note for a general comment.")))
-    (when (and (= :resolve op) (nil? (:resolved target)))
-      (u/fail! u/exit-error "the selected thread cannot be resolved"))
     (cond-> (with-meta {:op op :ref ref :title title :url url} (meta mr))
-      (= :approve op) (assoc :sha (:sha (meta mr)))
       thread (assoc :thread thread)
       (some? text) (assoc :text text)
-      (= :resolve op) (assoc :before (:resolved target) :after desired
-                             :noop? (= (:resolved target) desired)))))
+      (= :resolve op) (merge (resolution-plan! adapter ref ctx)))))
 
 (defn- named-by-item?
   "Compare canonical MR refs, including project aliases and full URLs on the target host.
@@ -247,7 +259,7 @@
   [env it {:keys [ref url]} short]
   (let [key (lookups/mr-key env ref)]
     (when it
-      (some #(and (same-host? % url) (or (= short %) (= key (lookups/mr-key env %))))
+      (some #(and (host/same-host? % url) (or (= short %) (= key (lookups/mr-key env %))))
             (lookups/mr-refs env (lookups/item-text it))))))
 
 (defn- resolve-short-ref!
@@ -359,13 +371,11 @@
 
 (defn- approval-plan!
   "Plan approval and resolution independently, using the authenticated reviewer's state."
-  [adapter {:keys [ref sha] :as plan} {:keys [unapprove keep-threads]} expected]
-  (when-not unapprove
-    (require-reviewed-head! expected sha "approving"))
+  [adapter {:keys [ref sha] :as plan} {:keys [unapprove resolve]}]
   (let [{:keys [approved? approved-head?]} (live! adapter :own-approval ref sha)]
     (if unapprove
       (assoc (dissoc plan :sha) :unapprove true :noop? (not approved?))
-      (let [threads (when-not keep-threads (open-thread-ids adapter ref))]
+      (let [threads (when resolve (open-thread-ids adapter ref))]
         (cond-> (assoc plan :unapprove false :already-approved approved-head?
                        :noop? (and approved-head? (empty? threads)))
           (some? threads) (assoc :threads threads))))))
@@ -390,38 +400,28 @@
                     ". " gitlab-reviewer-limit)))))
 
 (defn- review-plan!
-  "Select the review event, host fallback, or threads to resolve after approval."
-  [adapter op apply? {:keys [opts] :as ctx}]
-  (let [{:keys [comment request-changes unapprove keep-threads]} opts
-        expected (when (= :approve op) (:sha opts))]
-    (when (and (= :review op)
-               (or (and comment request-changes)
-                   (not (or comment request-changes (:comments-file opts)))))
+  "Select the review event or host fallback."
+  [adapter {:keys [opts] :as ctx}]
+  (let [{:keys [comment request-changes]} opts]
+    (when (or (and comment request-changes)
+              (not (or comment request-changes (:comments-file opts))))
       (u/fail! u/exit-error "give exactly one of --comment and --request-changes"))
-    (when (and unapprove keep-threads)
-      (u/fail! u/exit-error "give either --unapprove or --keep-threads"))
-    (when (and unapprove expected)
-      (u/fail! u/exit-error "--sha is only for approving"))
-    (when (and (= :approve op) apply? (not unapprove) (nil? expected))
-      (u/fail! u/exit-error "give --sha with the reviewed head shown by mr draft approve"))
     (when (= "-" (:comments-file opts) (:text-file opts))
       (u/fail! u/exit-error "only one of --text-file and --comments-file may read stdin"))
-    (let [plan (comment-plan! adapter op ctx)]
-      (case op
-        :review (let [text (when (or (:text opts) (:text-file opts))
-                             (writes/text-input! ctx))
-                      supported? (:request-changes-supported? adapter)]
-                  (when (and request-changes (= :gitlab (:kind adapter)))
-                    (require-gitlab-reviewer! adapter plan))
-                  (let [note-only (boolean (and request-changes supported? (not (supported?))))
-                        state-only (and request-changes (= :gitlab (:kind adapter))
-                                        (nil? text) (nil? (:comments-file opts)))]
-                    (when (and state-only note-only)
-                      (u/fail! u/exit-error "Requesting changes is unavailable on this GitLab instance"))
-                    (cond-> (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
-                                   :note-only note-only)
-                      state-only (assoc :state-only true))))
-        :approve (approval-plan! adapter plan opts expected)))))
+    (let [plan (comment-plan! adapter :review ctx)
+          text (when (or (:text opts) (:text-file opts))
+                 (writes/text-input! ctx))
+          supported? (:request-changes-supported? adapter)]
+      (when (and request-changes (= :gitlab (:kind adapter)))
+        (require-gitlab-reviewer! adapter plan))
+      (let [note-only (boolean (and request-changes supported? (not (supported?))))
+            state-only (and request-changes (= :gitlab (:kind adapter))
+                            (nil? text) (nil? (:comments-file opts)))]
+        (when (and state-only note-only)
+          (u/fail! u/exit-error "Requesting changes is unavailable on this GitLab instance"))
+        (cond-> (assoc plan :text text :event (if request-changes "REQUEST_CHANGES" "COMMENT")
+                       :note-only note-only)
+          state-only (assoc :state-only true))))))
 
 (defn- resolution
   "Render the boolean resolution state."
@@ -439,7 +439,7 @@
         (live! adapter :mr-detail ref :merge)
         {:keys [sha approved? approval-basis ready? readiness-status no-checks?]} (:merge (meta detail))]
     (cond
-      (not (same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
+      (not (host/same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
       (or draft (= :draft state)) (u/fail! u/exit-error "cannot merge a draft merge request")
       (not= :opened state) (u/fail! u/exit-error "the merge request must be open")
       (= "conflicts" mergeability) (u/fail! u/exit-error "the merge request has conflicts")
@@ -504,7 +504,7 @@
   for an edit, the old values. Left out are the title, checks, approvals and readiness."
   [env {:keys [op ref fields people current comments] :as plan}]
   (cond-> (select-keys plan [:op :ref :repo :source :target :fields :thread :before :after :text
-                             :event :note-only :as-thread :sha :method :squash
+                             :resolutions :event :note-only :as-thread :sha :method :squash
                              :delete-source-branch :no-checks
                              ;; The base of a GitLab line comment moves without a new head.
                              :diff-refs])
@@ -520,23 +520,41 @@
     (seq comments) (assoc :comments (mapv #(select-keys % [:file :old-path :new-path :line :old-line :code :text])
                                           comments))))
 
+(defn- resolution-draft
+  "Include the opening comment even for threads that will be skipped."
+  [{:keys [resolutions after]}]
+  (str/join "\n"
+            (for [{:keys [thread before file line summary]} resolutions]
+              (str "Thread: " thread "  "
+                   (if (= before after)
+                     (str "skip (already " (resolution after) ")")
+                     (str (resolution before) " -> " (resolution after)))
+                   (when file (str "  " file (when line (str ":" line))))
+                   "  " summary))))
+
 (defn- draft
   "Show the intended change, gate status and draft hash, or report a no-op."
   [{:keys [op ref title thread before after text noop? event note-only unapprove threads already-approved as-thread
            comments sha] :as plan} checks draft-hash]
-  (let [{:keys [gate granted forbidden]} (first checks)]
+  (let [gate-lines (for [{:keys [gate granted forbidden]} checks]
+                     (str "\n" (name gate) ": "
+                          (cond forbidden "forbidden" granted "granted" :else "not granted")))]
     {:text (if noop?
              (case op
                :edit (str ref " already has the requested fields. Nothing to do.")
+               (:close :reopen) (str ref " already " (name after) ". Nothing to do.")
                :approve (if unapprove
                           (str ref ": nothing to withdraw")
-                          (str ref " already approved.\nHead: " (:sha plan)))
-               (str ref " " thread " already " (resolution after) ". Nothing to do."))
-             (str "Draft\n" (when ref (str ref " — " title))
-                  (when thread (str "\nThread: " thread))
+                          (str ref " already approved."))
+               :resolve (str ref " Nothing to do.\n" (resolution-draft plan)))
+             (str "Draft" (when (and ref (or (not= op :approve) unapprove)) (str "\n" ref " — " title))
+                  (when (= :reply op) (str "\nThread: " thread))
                   (case op
                     (:open :edit) (field-draft plan)
-                    :resolve (str "\nResolution: " (resolution before) " -> " (resolution after))
+                    (:close :reopen) (str "\nState: " (name before) " -> " (name after)
+                                          "\nDelete source branch: no"
+                                          (when text (str "\nComment:\n" text)))
+                    :resolve (str "\n" (resolution-draft plan))
                     :merge (str "\nTarget branch: " (:target plan)
                                 "\nMerge method: " (:method plan)
                                 "\nDelete source branch: " (if (:delete-source-branch plan) "yes" "no")
@@ -554,7 +572,6 @@
                     :approve (str (cond unapprove "\nWithdraw approval"
                                         already-approved "\nAlready approved"
                                         :else "\nApprove")
-                                  (when-not unapprove (str "\nHead: " (:sha plan)))
                                   (when (some? threads)
                                     (str "\nResolve threads: " (if (seq threads) (str/join ", " threads) "none"))))
                     (when text (str "\nComment:\n" text)))
@@ -564,14 +581,13 @@
                          (apply str (for [comment comments]
                                       (str "\n" (diff/location comment)
                                            "\n  | " (:code comment) "\n" (:text comment))))))
-                  "\nGates:\n" (name gate) ": "
-                  (cond forbidden "forbidden" granted "granted" :else "not granted")
+                  "\nGates:" (apply str gate-lines)
                   (when draft-hash (str "\nDraft hash: " draft-hash))
                   (when (seq comments) (str "\nTo post, use --sha " sha))))
      :data (cond-> {:draft (not noop?) :no-op (boolean noop?)
                     :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch :diff-refs
                                       :host-deletes-branch?)] :gates checks}
-             ;; An approval has no hash: only the user runs it, with --sha.
+             ;; Only the user approves, and the host receives the full SHA.
              (not= :approve op) (assoc :draft-hash draft-hash))}))
 
 ;; ------------------------------------------------------------- read-back verification
@@ -624,6 +640,7 @@
                  ((:verify-review adapter) plan receipt))
     :approve ((:verify-review adapter) plan receipt)
     :merge (= :merged (:state (live! adapter :mr-info ref)))
+    (:close :reopen) (= after (:state (live! adapter :mr-info ref)))
     :reply (when id
              (let [target (find-thread (live! adapter :mr-threads ref) thread)]
                (some #(matching-note? adapter id text %) (:notes target))))
@@ -931,6 +948,107 @@
          :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
                  (= :unavailable read-back) (assoc :read-back read-back))}))))
 
+(defn- resolution-failure!
+  "A failed request may have reached the host. Check that thread before reporting progress."
+  [host ref after changed [failed & remaining] skipped e]
+  (let [state (try (:resolved (find-thread (live! host :mr-threads ref) failed))
+                   (catch Exception _ nil))
+        changed (cond-> changed (= state after) (conj failed))
+        unchanged (if (= state (not after)) (cons failed remaining) remaining)
+        show #(if (seq %) (str/join ", " %) "none")]
+    (u/fail! (or (u/exit-code e) u/exit-error)
+             (str ref " thread " failed " failed: " (ex-message e)
+                  "\nChanged: " (show changed)
+                  "\nNot changed: " (show unchanged)
+                  (when (nil? state) (str "\nUnknown outcome: " failed))
+                  (when (seq skipped) (str "\nSkipped (already " (resolution after) "): " (show skipped))))
+             (ex-data e))))
+
+(defn- apply-resolutions!
+  "Stop at the first failure. Each thread gets its own gate recheck, audit and verification."
+  [{:keys [host] :as env} by it approved checks {:keys [ref after resolutions]}]
+  (let [groups (group-by :before resolutions)
+        skipped (mapv :thread (groups after))
+        pending (mapv :thread (groups (not after)))]
+    (loop [[id & more :as left] pending changed []]
+      (let [result (try
+                     (apply-plan! env by it approved checks
+                                  {:op :resolve :ref ref :thread id :before (not after) :after after})
+                     (catch Exception e
+                       (resolution-failure! host ref after changed left skipped e)))
+            changed (conj changed id)]
+        (cond
+          (seq more) (recur more changed)
+          (= 1 (count resolutions)) result
+          :else {:text (str/join "\n" (for [{:keys [thread before]} resolutions]
+                                        (str ref " " thread (if (= before after) " skipped, already " " ")
+                                             (resolution after))))
+                 :data {:op :resolve :ref ref :after after :changed changed :skipped skipped}})))))
+
+(defn- last-transition [ws draft-hash]
+  (some #(when (= draft-hash (get-in % [:change :transition-hash])) (:change %))
+        (rseq (writes/read-audit-since ws))))
+
+(defn- verify-transition-note! [host {:keys [ref] :as note} receipt]
+  (when-not (:id receipt)
+    (u/fail! u/exit-manual (str ref " comment outcome unknown. Check the conversation before retrying without text.")))
+  (writes/verify! (partial verified? host) note receipt ref)
+  (:id receipt))
+
+(defn- transition-note!
+  "Reuse the receipt for an unfinished draft, even across CLI invocations. Verify the
+  exact note before proceeding. A missing receipt is unsafe to retry automatically."
+  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [ref text]} draft-hash]
+  (let [note {:op :note :ref ref :text text}
+        prior (last-transition ws draft-hash)
+        record! (fn [extra]
+                  (lookups/forget-mr! env ref)
+                  (writes/append-audit! ws (audit-entry by it approved (rest checks) note ref nil
+                                                        (assoc extra :transition-hash draft-hash))))
+        receipt (if (= "note" (:op prior))
+                  prior
+                  (let [result (writes/apply-checked! ws it checks check-gates
+                                                      #((:apply-write host) note)
+                                                      #(record! {:unconfirmed true}))]
+                    (try (record! {:id (:id result)})
+                         (catch Exception e
+                           (u/fail! u/exit-manual
+                                    (str ref " comment posted but audit failed. Retry without text. " (ex-message e)))))
+                    result))]
+    (verify-transition-note! host note receipt)))
+
+(defn- apply-transition!
+  "Keep the comment pending until the host confirms the requested state. Both calls
+  recheck both gates, but each audit entry records the gate for its own write."
+  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [ref op text] :as plan} draft-hash]
+  (let [id (when text (transition-note! env by it approved checks plan draft-hash))
+        record! (fn [extra]
+                  (lookups/forget-mr! env ref)
+                  (writes/append-audit! ws (audit-entry by it approved checks plan ref nil extra)))]
+    (try
+      (let [receipt (writes/apply-checked! ws it checks check-gates
+                                           #((:apply-write host) (dissoc plan :text))
+                                           #(record! {:unconfirmed true}))]
+        (try (writes/verify! (partial verified? host) plan receipt ref)
+             (catch Exception e
+               (record! {:unconfirmed true})
+               (throw e)))
+        (record! (when id {:transition-hash draft-hash}))
+        {:text (str ref (if (= op :close) " closed" " reopened") (when id (str " (comment " id ")")))
+         :data (cond-> (select-keys plan [:op :ref :after]) id (assoc :comment-id id))})
+      (catch Exception e
+        (if id
+          (throw (ex-info (str ref " comment " id " posted, but " (name op) " failed or could not be confirmed: "
+                               (ex-message e)) (ex-data e) e))
+          (throw e))))))
+
+(defn post-review!
+  "Publish a runner-verified comment through the normal gate, audit and read-back path."
+  [{:keys [host check-gates ws] :as env} by it ref sha text]
+  (when-let [validate (:validate-text host)] (validate text))
+  (apply-plan! env by it nil (check-gates ws it)
+               {:op :review :ref ref :sha sha :event "COMMENT" :text text}))
+
 (defn- approve-and-resolve!
   "Apply and verify approval first, then attempt each planned thread and report partial results."
   [{:keys [host] :as env} by it checks {:keys [ref threads sha already-approved] :as plan}]
@@ -968,14 +1086,176 @@
     (when-not (and by (= by user-by))
       (let [ref (cmd/arg! ctx 0 "REF")]
         (u/fail! u/exit-error
-                 (if user-by
+                 (cond
+                   (not user-by) ":user :by is not set in config.edn. Ask the user to set it before approving."
+                   (next (u/split-lists (:args ctx)))
+                   "Only the user may approve. Use mr draft approve with the same refs and pass along its final command."
+                   :else
                    (str "Ask the user to run this themselves: taskdock mr approve "
                         (u/shell-quote ref) " --by " (u/shell-quote user-by)
                         (when-not (get-in ctx [:opts :unapprove])
-                          (str " --sha " (u/shell-quote (or (get-in ctx [:opts :sha]) "REVIEWED_SHA"))))
+                          " --sha REVIEWED_SHA")
+                        (when (get-in ctx [:opts :resolve]) " --resolve")
                         (when (get-in ctx [:opts :unapprove]) " --unapprove")
-                        (when (get-in ctx [:opts :keep-threads]) " --keep-threads"))
-                   ":user :by is not set in config.edn. Ask the user to set it before approving."))))))
+                        (when (get-in ctx [:opts :keep-threads]) " --keep-threads"))))))))
+
+(defn- approval-targets!
+  "Parse the entire list offline. A valid GitLab slug can still need live project discovery."
+  [adapter {:keys [args opts] :as ctx}]
+  (let [{:keys [sha unapprove keep-threads resolve]} opts
+        _ (cmd/arg! ctx 0 "REF")
+        targets
+        (loop [[word next-word :as words] (seq (u/split-lists args)) targets []]
+          (if-not words
+            targets
+            (let [split? (and (= :gitlab (:kind adapter)) next-word (re-matches #"!\d+" next-word))
+                  ref (if split? (str word next-word) word)
+                  {:keys [num error]} ((:parse-ref adapter) ref)
+                  tail (drop (if split? 2 1) words)
+                  head (some->> (first tail) (re-matches #"(?i)[0-9a-f]{7,64}"))]
+              (when-not (and num (pos? num))
+                (u/fail! u/exit-error (or error (str "invalid merge request ref: " ref))))
+              (recur (if head (next tail) (seq tail)) (conj targets [ref head])))))]
+    (when (empty? targets) (u/fail! u/exit-error "give at least one REF"))
+    (when (and sha (or (next targets) (second (first targets))))
+      (u/fail! u/exit-error "--sha requires one REF without a positional SHA"))
+    (when (and unapprove (or (next targets) sha (second (first targets)) resolve keep-threads))
+      (u/fail! u/exit-error "--unapprove takes one REF without a SHA or thread flags"))
+    (when (and resolve keep-threads)
+      (u/fail! u/exit-error "give either --resolve or --keep-threads"))
+    (when keep-threads
+      (u/warn! "--keep-threads is deprecated. Threads now stay open by default."))
+    (if sha (assoc-in targets [0 1] sha) targets)))
+
+(defn- approval-summary
+  [{:keys [title url state draft] :as mr}]
+  (let [{:keys [sha author source target conflicts]} (meta mr)]
+    (str (:ref mr) " — " title "\n" url "\n"
+         source " -> " target " | " author " | " (name state)
+         (when draft " | draft") (when conflicts " | conflicts")
+         "\nHead: " sha)))
+
+(defn- check-author!
+  "Compare host accounts, since the local --by may differ from the host login."
+  [host {:keys [author-id author]}]
+  (let [{:keys [id username]} ((:viewer host))
+        own? (cond
+               (and id author-id) (= id author-id)
+               (and author username) (= (str/lower-case author) (str/lower-case username))
+               :else (u/fail! u/exit-error "cannot verify the merge request author and authenticated user"))]
+    (when own?
+      (u/fail! u/exit-error "cannot approve your own merge request"))))
+
+(defn- approval-result!
+  "Keep each refusal local, including failures after approval during thread resolution."
+  [{:keys [host ws] :as env} by it apply? opts [input expected]]
+  (let [summary (volatile! nil)]
+    (try
+      (let [ref (host/pin-ref! host input false)
+            {:keys [url title] :as mr} (live! host :mr-info ref)
+            _ (when-not (host/same-host? ref url)
+                (u/fail! u/exit-error "the MR URL does not match the configured git host"))
+            sha (:sha (meta mr))
+            _ (when-not (:unapprove opts)
+                (vreset! summary (approval-summary (assoc mr :ref ref)))
+                (require-reviewed-head! expected sha "approving")
+                (check-author! host (meta mr)))
+            plan (approval-plan! host {:op :approve :ref ref :title title :url url :sha sha} opts)
+            human [{:gate :approve-mr :basis :human :granted true}]
+            result (if (or (not apply?) (:noop? plan))
+                     (draft plan (writes/gate-checks ws it false (when-not (:noop? plan) [:approve-mr]) nil) nil)
+                     (approve-and-resolve! (assoc env :check-gates (constantly human)) by it human plan))]
+        (cond-> result
+          @summary (update :text #(str @summary "\n" %))
+          (and apply? (:sha plan)) (assoc-in [:data :sha] sha)
+          (not (:noop? plan)) (assoc :target [ref (:sha plan)])))
+      (catch Exception e
+        (let [exit (or (u/exit-code e) u/exit-error)]
+          (u/warn! (str "taskdock: " input ": " (ex-message e)))
+          {:exit exit :text @summary :data {:ref input :error (ex-message e) :exit exit}})))))
+
+(defn- approvals!
+  "Run in input order. Only successful drafts with work to do belong in the handoff."
+  [{:keys [ws host] :as env} by it apply? {:keys [opts] :as ctx}]
+  (let [targets (approval-targets! host ctx)
+        results (mapv #(approval-result! env by it apply? opts %) targets)
+        ready (keep :target results)
+        command (when (and (not apply?) (seq ready))
+                  (str "taskdock mr approve "
+                       (str/join " " (for [[ref sha] ready]
+                                       (str (u/shell-quote ref) (when sha (str " " sha)))))
+                       " --by " (if-let [user (get-in ws [:config :user :by])] (u/shell-quote user) "<your id>")
+                       (when (:resolve opts) " --resolve")
+                       (when (:unapprove opts) " --unapprove")))]
+    {:exit (reduce max 0 (keep :exit results))
+     :text (str/join "\n" (cond-> (into [] (keep :text) results) command (conj command)))
+     :data (if (next results) (mapv :data results) (:data (first results)))}))
+
+(defn- run-single!
+  [{:keys [ws hcfg host] :as env} by it approved op apply? {:keys [opts] :as ctx}]
+  (let [adapter host
+        as-thread (:thread opts)
+        fields? (#{:open :edit} op)
+        state? (#{:close :reopen} op)
+        plan (cond
+               state? (state-plan! adapter op ctx)
+               fields? (field-plan! adapter op ctx)
+               (= :merge op) (merge-plan! adapter apply? ctx)
+               (= :review op) (review-plan! adapter ctx)
+               :else (comment-plan! adapter op ctx))
+        plan (if (#{:note :review} op)
+               (inline-plan! adapter op apply? ctx plan)
+               plan)
+        plan (if as-thread
+               (do (when (str/blank? (:text plan))
+                     (u/fail! u/exit-error "--thread needs nonblank text"))
+                   (assoc plan :as-thread true))
+               plan)
+        ;; Check comment text and a new description alike: GitLab runs quick actions in both.
+        _ (when-let [validate (:validate-text adapter)]
+            (doseq [text (concat [(:text plan) (get-in plan [:fields :text])] (map :text (:comments plan)))
+                    :when text]
+              (validate text)))
+        required (when-not (:noop? plan)
+                   (cond state? (cond-> [:mr-close] (:text plan) (conj :mr-comment))
+                         fields? [:open-mr]
+                         (= :merge op) [:merge]
+                         :else [:mr-comment]))
+        ;; Search once, before the rechecks that run ahead of every HTTP write. They still read
+        ;; the item again, so the short ref must still be there. An approval needs no search.
+        short (when-not (or approved (= :open op)) (resolve-short-ref! env it plan required))
+        check-gates (fn [ws it]
+                      (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan short)) required approved))
+        checks (check-gates ws it)
+        draft-hash (when-not (:noop? plan)
+                     (writes/draft-hash (:base-url hcfg) [(hashed-change env plan)]))
+        ;; A failed read-back can leave the comment pending even though the
+        ;; transition succeeded. Match the draft against its original state.
+        [pending-hash pending-note] (when (and apply? state? (:noop? plan) (:text plan))
+                                      (let [original (assoc plan :before (if (= op :close) :opened :closed))
+                                            hash (writes/draft-hash (:base-url hcfg) [(hashed-change env original)])
+                                            prior (last-transition ws hash)]
+                                        (when (= "note" (:op prior)) [hash prior])))]
+    (when apply?
+      (writes/require-draft! checks (or draft-hash pending-hash)
+                             (when (contains? opts :draft-hash) (cmd/opt! ctx :draft-hash))))
+    (when pending-hash
+      ;; Someone else may have changed the state while the comment was uncertain.
+      (verify-transition-note! host (assoc (select-keys plan [:ref :text]) :op :note) pending-note)
+      (writes/append-audit! ws (audit-entry by it approved checks plan (:ref plan) nil
+                                            {:transition-hash pending-hash :reconciled true})))
+    (if (or (not apply?) (:noop? plan))
+      (draft plan checks draft-hash)
+      (let [env (assoc env :check-gates check-gates)
+            result (cond
+                     state? (apply-transition! env by it approved checks plan draft-hash)
+                     (= :resolve op) (apply-resolutions! env by it approved checks plan)
+                     :else (apply-plan! env by it approved checks plan))]
+        (if-let [sha (:sha plan)]
+          (-> result
+              (update :text str "\nHead: " sha)
+              (assoc-in [:data :sha] sha))
+          result)))))
 
 (defn run-write
   "Plan an MR write. Draft mode only reads live data."
@@ -1004,50 +1284,7 @@
               (u/fail! u/exit-error "--thread cannot be combined with line comments or --sha")))
         env {:ws ws :hcfg hcfg :host adapter}
         it (when (contains? opts :item) (writes/claimed-item! ws by (cmd/opt! ctx :item)))
-        approved (when (contains? opts :approved) (cmd/opt! ctx :approved))
-        fields? (#{:open :edit} op)
-        plan (cond
-               fields? (field-plan! adapter op ctx)
-               (= :merge op) (merge-plan! adapter apply? ctx)
-               (#{:review :approve} op) (review-plan! adapter op apply? ctx)
-               :else (comment-plan! adapter op ctx))
-        plan (if (#{:note :review} op)
-               (inline-plan! adapter op apply? ctx plan)
-               plan)
-        plan (if as-thread
-               (do (when (str/blank? (:text plan))
-                     (u/fail! u/exit-error "--thread needs nonblank text"))
-                   (assoc plan :as-thread true))
-               plan)
-        ;; Check comment text and a new description alike: GitLab runs quick actions in both.
-        _ (when-let [validate (:validate-text adapter)]
-            (doseq [text (concat [(:text plan) (get-in plan [:fields :text])] (map :text (:comments plan)))
-                    :when text]
-              (validate text)))
-        required (when-not (:noop? plan) [(cond approval? :approve-mr
-                                                fields? :open-mr
-                                                (= :merge op) :merge
-                                                :else :mr-comment)])
-        ;; Search once, before the rechecks that run ahead of every HTTP write. They still read
-        ;; the item again, so the short ref must still be there. An approval needs no search.
-        short (when-not (or approved (= :open op)) (resolve-short-ref! env it plan required))
-        check-gates (fn [ws it]
-                      (writes/gate-checks ws it (or (= :open op) (named-by-item? env it plan short)) required approved))
-        checks (check-gates ws it)
-        draft-hash (when-not (or approval? (:noop? plan))
-                     (writes/draft-hash (:base-url hcfg) [(hashed-change env plan)]))]
-    (when (and apply? (not approval?))
-      (writes/require-draft! checks draft-hash
-                             (when (contains? opts :draft-hash) (cmd/opt! ctx :draft-hash))))
-    (if (or (not apply?) (:noop? plan))
-      (draft plan checks draft-hash)
-      (let [human [{:gate :approve-mr :basis :human :granted true}]
-            result (if approval?
-                     ;; require-human! already decided this; gates do not apply to a person.
-                     (approve-and-resolve! (assoc env :check-gates (constantly human)) by it human plan)
-                     (apply-plan! (assoc env :check-gates check-gates) by it approved checks plan))]
-        (if-let [sha (:sha plan)]
-          (-> result
-              (update :text str "\nHead: " sha)
-              (assoc-in [:data :sha] sha))
-          result)))))
+        approved (when (contains? opts :approved) (cmd/opt! ctx :approved))]
+    (if approval?
+      (approvals! env by it apply? ctx)
+      (run-single! env by it approved op apply? ctx))))

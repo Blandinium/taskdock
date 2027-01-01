@@ -483,6 +483,23 @@ $ taskdock ticket note PROJ-123 --text "Fixed: the session timeout now comes fro
 Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=201#comment-201
 ```
 
+On Redmine, Jira and GitLab, repeat `--attach FILE` on `ticket note` or `ticket create`
+and its draft. GitHub issues do not support this option.
+
+```sh
+taskdock ticket draft note '#123' --text-file note.txt --attach result.log --attach test.sh --item T1
+```
+
+The draft lists each filename, byte count and SHA-256 digest without uploading anything.
+The draft hash covers those details in order. Pass the same files to the write. A change
+to the contents invalidates the hash even if the size stays the same. Attachments use
+the same gate as the text and their metadata goes into `writes.log`.
+
+Redmine uploads files before saving the issue. GitLab uploads to the project and appends
+Markdown links to the text. If the ticket write fails, those uploads may remain on the
+server. Jira attaches files to the issue after creating it or posting the comment. If
+that step fails, check the issue before retrying to avoid duplicate tickets or comments.
+
 After each write taskdock reads the ticket back to check the change took. Every applied write
 gets a line in `writes.log` in the workspace: the time in UTC (`2026-12-22T12:18:53Z`), the
 session, the item, the ticket, the change, and the grant or your words. For a new ticket, the
@@ -603,9 +620,35 @@ The folder an item is in is its state: `open/`, `in-progress/`, `blocked/`, `don
 `dropped/YYYY-MM/`. Each change of state is one atomic rename, so when two sessions claim one
 item, exactly one wins; the other gets exit 3.
 
+`taskdock done ID --result TEXT` records the result and removes the `Blocked by` field.
+You can close a blocked item directly without running `unblock` first.
+
+When several items produced one MR, close them with the same result after opening it.
+
+```sh
+taskdock done --items T1,T3-T5 --items T8 --produced-mr 'widget!12' --result "Fixed export and added tests"
+```
+
+You can also pass the selection as positional arguments such as `T1 T3-T5,T8`.
+Use one workspace and one `--produced-mr` for the selection. Taskdock checks the items
+and your claims first, then checks the MR on the configured host unless you pass `-q`.
+The `:mr-open` and `:mr-merged` completion policies require a verified MR state.
+The command never writes to the host.
+
+Each distinct item closes in input order with the MR in both `Related` and `Produced MRs`.
+Taskdock prints each changed path. If a later item fails, earlier changes stand.
+Retry the same command to skip matching completed items. A different result or missing
+link on a completed item stops the selection before any changes.
+
 `taskdock show ID` prints the state above the item text. It includes the phase and holder
 for an item in progress and the archive month for finished items, as in `State: done (2026-12)`.
 This line appears only in text output. `taskdock path ID` prints the path to the raw file.
+
+In `taskdock show ID --json`, `prompt` holds just the unquoted prompt, or `null` if the
+item has no prompt marker. You can edit that text and pass it to `taskdock edit ID
+--prompt-file F` without copying the history. The `answers` and `status-notes` arrays
+each list dated blocks in file order, with `at` (`YYYY-MM-DD HH:MM`) and multiline
+`text`. Both arrays are present even when empty.
 
 ### Ids
 
@@ -982,14 +1025,16 @@ taskdock await-approval ID --note T
 
 #### `done`
 
-Finished: to done/YYYY-MM; release its locks.
+Move to done/YYYY-MM and release locks. For multiple items supply one shared produced MR.
 
 ```text
-taskdock done ID (--result T | --result-file F)
+taskdock done [ID]... [--items IDS]... [--produced-mr REF] (--result T | --result-file F)
 ```
 
 | Flag | What it does |
 |---|---|
+| `--items` | instead of positional ids, give ids or ranges in one workspace (T1,T3-T5), comma list, repeatable |
+| `--produced-mr` | existing MR to record in Related and Produced MRs on each item |
 | `--result` | what changed, links, what is left; one line |
 | `--result-file` | file with the result on one line (to avoid shell quoting), or - for stdin |
 
@@ -1093,7 +1138,7 @@ taskdock move ID --to WORKSPACE
 
 #### `show`
 
-Print the item's state and text. Use taskdock path ID for the raw file path.
+Print the item's state and text. --json separates prompt, answers and status-notes. Use taskdock path ID for the raw file path.
 
 ```text
 taskdock show ID
@@ -1249,7 +1294,7 @@ taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 | Flag | What it does |
 |---|---|
 | `--all-workspaces` | every registered workspace that has a ticket system: one block per ticket config and query |
-| `--query` | override :tickets :query: Jira: JQL; GitHub: search qualifiers; Redmine and GitLab: key=value&key=value, JSON object or EDN map |
+| `--query` | override :tickets :query: Jira: JQL; GitHub: search qualifiers; Redmine and GitLab: key=value&key=value (unencoded), JSON object or EDN map. Redmine tickets created since January 31, 2026: --query 'status_id=*&created_on=>=2026-01-31' |
 | `--versions` | whole version or project line names to show, comma list; repeatable |
 
 #### `mrs`
@@ -1270,16 +1315,16 @@ taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
 
 #### `mr find`
 
-Find merge requests by text, exact source branch or both. Exit 1 if any repository fails.
+Find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails.
 
 ```text
-taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
+taskdock mr find [--search TEXT]... [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--repo` | paths or aliases, comma list; repeatable (default: GitLab alias projects or GitHub ticket repository) |
-| `--search` | text in the title or description |
+| `--search` | text in the title or description. Repeat to list each merge request matching any term once |
 | `--source` | exact source branch name |
 | `--state` | opened, merged, closed or all (default: all) |
 
@@ -1392,6 +1437,34 @@ taskdock mr draft edit REF [--title T] [--text T | --text-file F] [--draft | --r
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
 
+#### `mr draft close`
+
+Show a draft to close without merging or deleting the branch (mr-close), optionally commenting first (mr-comment).
+
+```text
+taskdock mr draft close REF [--text T | --text-file F] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr draft reopen`
+
+Show a draft to reopen a closed merge request (mr-close), optionally commenting first (mr-comment).
+
+```text
+taskdock mr draft reopen REF [--text T | --text-file F] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
 #### `mr draft note`
 
 Show a draft to post a merge request comment.
@@ -1427,16 +1500,16 @@ taskdock mr draft reply REF THREAD (--text T | --text-file F) [--item ID]
 
 #### `mr draft resolve`
 
-Show a draft to resolve or reopen a merge request thread.
+Show a draft to resolve or reopen one or more merge request threads.
 
 ```text
-taskdock mr draft resolve REF THREAD [--unresolve] [--item ID]
+taskdock mr draft resolve REF THREAD... [--unresolve] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--item` | item whose grants the draft checks |
-| `--unresolve` | reopen the thread |
+| `--unresolve` | reopen all selected threads |
 
 #### `mr draft review`
 
@@ -1475,18 +1548,19 @@ taskdock mr draft merge REF [--sha SHA] [--no-checks] [--squash] [--delete-sourc
 
 #### `mr draft approve`
 
-Show a draft to approve and resolve review threads, or withdraw approval (human only).
+Show a draft to approve merge requests as the configured user (--by USER). Accepts project !12. Omitted SHAs use the head just read.
 
 ```text
-taskdock mr draft approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID]
+taskdock mr draft approve REF [SHA] [REF [SHA]]... [--sha SHA] [--resolve | --unapprove] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--item` | item whose grants the draft checks |
-| `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to approve |
-| `--unapprove` | withdraw your approval |
+| `--keep-threads` | deprecated, threads now stay open by default |
+| `--resolve` | resolve open review threads after approval |
+| `--sha` | single REF only. Here or after each REF, give 7 to 64 hex digits of the reviewed head |
+| `--unapprove` | withdraw one approval without a SHA |
 
 ### Merge request writes
 
@@ -1534,6 +1608,38 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
 
+#### `mr close`
+
+Close without merging or deleting the branch (mr-close), optionally commenting first (mr-comment); checks the gates first.
+
+```text
+taskdock mr close REF [--text T | --text-file F] [--item ID] [--draft-hash HASH] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
+| `--item` | item for grants and audit |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr reopen`
+
+Reopen a closed merge request (mr-close), optionally commenting first (mr-comment); checks the gates first.
+
+```text
+taskdock mr reopen REF [--text T | --text-file F] [--item ID] [--draft-hash HASH] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
+| `--item` | item for grants and audit |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
 #### `mr note`
 
 Post a merge request comment; checks the gates first.
@@ -1573,10 +1679,10 @@ taskdock mr reply REF THREAD (--text T | --text-file F) [--item ID] [--draft-has
 
 #### `mr resolve`
 
-Resolve or reopen a merge request thread; checks the gates first.
+Resolve or reopen one or more merge request threads; checks the gates first.
 
 ```text
-taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--draft-hash HASH] [--approved WORDS]
+taskdock mr resolve REF THREAD... [--unresolve] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1584,7 +1690,7 @@ taskdock mr resolve REF THREAD [--unresolve] [--item ID] [--draft-hash HASH] [--
 | `--approved` | the user's approval in their words |
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
-| `--unresolve` | reopen the thread |
+| `--unresolve` | reopen all selected threads |
 
 #### `mr review`
 
@@ -1627,19 +1733,20 @@ taskdock mr merge REF --sha SHA [--no-checks] [--squash] [--delete-source-branch
 
 #### `mr approve`
 
-Approve and resolve review threads, or withdraw approval (human only); checks the gates first.
+Approve merge requests as the configured user (--by USER). Accepts project !12. Omitted SHAs use the head just read.
 
 ```text
-taskdock mr approve REF [--unapprove | [--sha SHA] [--keep-threads]] [--item ID] [--approved WORDS]
+taskdock mr approve REF [SHA] [REF [SHA]]... [--sha SHA] [--resolve | --unapprove] [--item ID] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
 | `--item` | item for grants and audit |
-| `--keep-threads` | leave unresolved threads open |
-| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to approve |
-| `--unapprove` | withdraw your approval |
+| `--keep-threads` | deprecated, threads now stay open by default |
+| `--resolve` | resolve open review threads after approval |
+| `--sha` | single REF only. Here or after each REF, give 7 to 64 hex digits of the reviewed head |
+| `--unapprove` | withdraw one approval without a SHA |
 
 ### Tickets
 
@@ -1698,13 +1805,14 @@ taskdock ticket mrs REF [--repo R]... [--state opened|all]
 Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID]
+taskdock ticket draft create --title T (--text T | --text-file F) [--attach FILE]... [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--component` | components, comma list; repeatable (Jira) |
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item whose grants the draft checks |
@@ -1724,11 +1832,12 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 Show the draft of a ticket comment; writes nothing.
 
 ```text
-taskdock ticket draft note REF (--text T | --text-file F) [--item ID]
+taskdock ticket draft note REF (--text T | --text-file F) [--attach FILE]... [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--item` | item whose grants the draft checks |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -1807,7 +1916,7 @@ taskdock ticket draft link REF TYPE:REF [--item ID]
 Create a ticket; checks the gates first.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID] [--draft-hash HASH] [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--attach FILE]... [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1815,6 +1924,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--component` | components, comma list; repeatable (Jira) |
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
@@ -1835,12 +1945,13 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 Post a ticket comment; checks the gates first.
 
 ```text
-taskdock ticket note REF (--text T | --text-file F) [--item ID] [--draft-hash HASH] [--approved WORDS]
+taskdock ticket note REF (--text T | --text-file F) [--attach FILE]... [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--text` | full text |
@@ -2080,6 +2191,19 @@ Lines for that agent's global instructions.
 taskdock agent docs AGENT
 ```
 
+#### `agent preflight`
+
+Check local CLI help for codex, claude, copilot, opencode or antigravity. Only --live starts a worker and may consume provider quota.
+
+```text
+taskdock agent preflight AGENT [--reasoning LEVEL] [--live] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--live` | test model response, file read and shell in a temporary directory (may consume quota) |
+| `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+
 #### `agent quota`
 
 Show remaining quota and resets for codex, claude, antigravity, copilot or opencode (default all). Use -q for local snapshots only.
@@ -2095,20 +2219,23 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 
 #### `agent run draft`
 
-Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
+Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent-limit` | cap active workers for a pool member with NAME=N (positive integer, repeatable, saved on resume) |
+| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by most-quota (pool default, unknown last), round-robin, ordered or least-busy. Ties follow pool order |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
+| `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
@@ -2116,31 +2243,36 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--sha
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
+| `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
-| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees, --review-only or --existing-mr; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent-limit` | cap active workers for a pool member with NAME=N (positive integer, repeatable, saved on resume) |
+| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by most-quota (pool default, unknown last), round-robin, ordered or least-busy. Ties follow pool order |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
+| `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
@@ -2148,13 +2280,15 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
+| `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
-| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees, --review-only or --existing-mr; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent runs`
@@ -2167,7 +2301,7 @@ taskdock agent runs [--json]
 
 #### `agent report`
 
-Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
+Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -2175,27 +2309,41 @@ taskdock agent report RUN [--full] [--json]
 
 | Flag | What it does |
 |---|---|
-| `--full` | show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts |
+| `--full` | show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts |
+
+#### `agent reconcile`
+
+Record manually done or dropped items and release their sessions and scratch directories. Leave unfinished items alone. Runs offline without workers or publication.
+
+```text
+taskdock agent reconcile RUN [--json]
+```
 
 #### `agent resume draft`
 
 Preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again.
 
 ```text
-taskdock agent resume draft RUN [-q] [--json]
+taskdock agent resume draft RUN [--existing-mr] [-q] [--json]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--existing-mr` | require a saved existing-MR run |
 
 #### `agent resume`
 
 Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
-taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
 ```
 
 | Flag | What it does |
 |---|---|
-| `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent) |
+| `--accept-commit` | accept a reviewed commit after a worker reports BLOCKED. Use ID=full-SHA, comma list, repeatable. Reuse the saved grants without rerunning the worker |
+| `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent or pool) |
+| `--existing-mr` | require a saved existing-MR run and continue its pinned revisions |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
 | `--retry-item` | item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable |
@@ -2476,6 +2624,16 @@ language:
 | Redmine | a map of `/issues.json` parameters, or `{"query_id" 12}` for a saved query | `key=value&key=value`, a JSON object or an EDN map |
 | GitHub | search qualifiers, a string | the same |
 | GitLab | a map of `/issues` parameters | `key=value&key=value`, a JSON object or an EDN map |
+
+Give `key=value` values unencoded. For example, to list open and closed Redmine tickets
+created on or after January 31, 2026, run
+
+```sh
+taskdock tickets --query 'status_id=*&created_on=>=2026-01-31'
+```
+
+Taskdock encodes values for the request. If you write `%3E%3D` for `>=`, it warns and
+shows the decoded form. It still searches for the literal text `%3E%3D`.
 
 In a map or JSON object, each value must be a single value. Write several values the way the
 system expects them, such as `{"labels":"bug,ui"}` on GitLab; a list exits 1.
@@ -2818,12 +2976,16 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - A merge request is opened, merged or closed, and may be a draft.
 - `taskdock mr find --repo R --source BRANCH` lists the repository's merge requests
   for that exact branch name, including requests from forks. Use `--search TEXT` alone
-  or with `--source` to search titles and descriptions. GitHub limits text searches
+  or with `--source` to search titles and descriptions. Repeat `--search` to list each
+  merge request matching any term once. GitHub limits text searches
   to 1,000 matches per repository. Repeat `--repo` or give a comma list. Without it,
-  the command lists and searches the GitLab `:project-aliases` projects or the GitHub
+  a branch or text search checks the GitLab `:project-aliases` projects or the GitHub
   `:tickets :repo`. With `--json`, the repository list goes to stderr. If a repository
   fails, the command reports the error on stderr, keeps other results and exits 1.
-  It searches all states by default. If none match, it exits 0 and prints
+  HTTP 401 stops further requests to that host and reports the token source once.
+  Use `taskdock mr find --repo R --state opened` to list open requests. Without a
+  branch or text filter, each named repository contributes up to 100 requests, with
+  a warning on stderr if more remain. The default state is all. If none match, it exits 0 and prints
   `no merge requests for source BRANCH in R (state: all)` or `[]` with `--json`.
 - `taskdock ticket mrs REF` checks merge request titles, descriptions and source branches
   for ticket refs such as `PROJ-123`, `#123` or `owner/repo#123`, even when no item
@@ -2937,12 +3099,45 @@ GitHub can silently drop an assignee who cannot be assigned in that repository. 
 the current lists before retrying. GitLab requires an `api` token, and GitHub fine-grained
 tokens need Pull requests (write).
 
+#### Closing and reopening merge requests
+
+On GitLab and GitHub, `mr close` closes a request without merging it. `mr reopen` opens
+a closed request again. Both keep the source branch and refuse merged requests. If the
+request is already in the desired state, taskdock skips the change and any comment.
+
+```sh
+taskdock mr draft close 'group/project!12' --text 'Superseded by !15'
+taskdock mr close 'group/project!12' --text 'Superseded by !15' --approved WORDS --draft-hash HASH
+taskdock mr draft reopen 'group/project!12'
+```
+
+Both commands require `mr-close`. Adding `--text T` or `--text-file F` also requires
+`mr-comment`. Use the approval and hash from the draft, or `--item ID` with grants for
+all required gates on a claimed item naming the request. Taskdock posts and verifies
+the comment first, then changes the state and reads it back. If the state change fails,
+retry the same command in the same workspace. Taskdock uses the comment ID in
+`writes.log` to verify the existing comment and skips posting it again.
+If the ID is missing or the comment has changed, check the conversation manually
+even if the request has already reached the intended state.
+
 #### Commenting on merge requests
 
 On GitLab and GitHub, `mr note` posts a general comment, `mr reply` replies to a review thread,
-and `mr resolve` marks a thread resolved. Take the thread ID from `mr threads REF`. Use
-`--unresolve` to reopen a thread. If the thread is already in the requested state, the command
-exits 0 without writing.
+and `mr resolve` marks one or more threads resolved. Take the IDs from `mr threads REF`
+and separate them with spaces or commas. Use `--unresolve` on both commands to reopen
+all selected threads.
+
+```sh
+taskdock mr draft resolve REF THREAD1 THREAD2 THREAD3
+taskdock mr resolve REF THREAD1 THREAD2 THREAD3 --draft-hash HASH --approved "resolve all three"
+```
+
+The draft shows the file and line when available and the first line of each opening
+comment. One hash covers the full list in order. An unknown or unresolvable ID stops
+the command before any write. Threads already in the requested state are skipped.
+If all are skipped, the command exits 0 without writing. If a write fails, taskdock
+stops and reports which threads changed, which did not and any uncertain outcome.
+Draft again before retrying with a fresh approval.
 
 On GitLab, `mr draft reply` and `mr reply` also accept the ID of a general comment shown
 as `note` by `mr threads REF`. Posting the reply turns the comment into a thread. You cannot
@@ -3005,20 +3200,37 @@ When handing the user a shell command to run manually, prefer a single-quoted sh
 ref, including for approval. Check that the receiving command resolves it to the intended
 project in the user's workspace. Otherwise use the quoted full ref, e.g. `'example-group/widget!123'`.
 
+#### Approving merge requests
+
+Only the configured user can approve or withdraw approval. Supply `:user :by` through
+`--by` or `TASKDOCK_BY`. Taskdock refuses to approve the authenticated account's own MR.
+Agents may draft approvals and give you the final command with full reviewed SHAs.
+They must never run it.
+
 ```sh
-taskdock mr draft approve 'widget!123'
-# Only the user runs the next command, with their own ID and the reviewed head SHA.
+taskdock mr draft approve 'widget!123' c9f4d2e845 'gadget!7' a1b2c3d
 taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA
+alias approve='taskdock mr approve --by alice'
+approve widget !123 c9f4d2e845 gadget !7 a1b2c3d
 ```
 
-The draft shows the head SHA and lists unresolved review threads. Pass the SHA you reviewed
-as `--sha`. If the head changed, review the new head before approving. `mr approve`
-requires the human identity from `:user :by` via `--by` or `TASKDOCK_BY`. Agents can draft an approval and ask the user
-to run `mr approve`. Approval happens first, then taskdock resolves the listed threads.
-If resolution fails, the approval stands and the command exits nonzero and reports the
-threads still open. Use `--keep-threads` to leave threads open. Use `--unapprove` to withdraw
-your approval without resolving threads. On GitHub, withdrawal uses the review dismissal API
-and requires permission to dismiss your approving reviews.
+Use the draft as a dry run with the same arguments. It ends with one command for
+all actionable approvals, using the full heads. Replace `REVIEWED_SHA` in the
+single-MR example with the head you reviewed. Each positional SHA belongs to the
+preceding ref. A GitLab project and `!123` may be separate words. Quote `'!123'`
+if your shell expands history. Use `--sha` only with one ref.
+
+When approving by hand, you can omit a SHA to use the head just read. Taskdock
+still sends the full SHA and prints it. Review a changed head before retrying.
+All refs are parsed before any network call. After that each MR runs independently,
+and the command returns the highest exit code. With several refs, `--json` returns
+an array of results or errors in input order.
+
+**Changed default** — review threads now stay open. The old `--keep-threads` flag
+prints a notice and has no effect. Use `--resolve` to list open threads in the draft
+and resolve them after approval. If resolution fails, the approval stands and
+taskdock reports the remaining threads and exits nonzero. Use `--unapprove` with
+one ref and no SHA to withdraw approval. GitHub requires review dismissal permission.
 
 GitLab reports whether you’ve approved the MR, but omits the commit you approved.
 If the project keeps approvals after a push, `mr draft approve` can show “already approved”
@@ -3198,6 +3410,34 @@ Check each row's status and reason. A missing value appears as `-` or JSON `null
 `-q` skips all live probes and exits 2 if there is no local observation. Otherwise
 a completed report exits 0 even if some providers have no data.
 
+### Check an unattended worker
+
+```sh
+taskdock agent preflight opencode
+taskdock agent preflight codex --reasoning high --live
+```
+
+Choose `codex`, `claude`, `copilot`, `opencode` or `antigravity` (`agy` on PATH).
+The default check looks for the executable, validates the requested reasoning level
+and checks local CLI help for the flags used by the runner. Listed flags alone
+cannot confirm accepted values, model access or unattended permissions. No model
+turn runs by default. Exit 1 means a requested check failed or could not be verified.
+
+**`--live` may consume provider quota** and can create a session in the worker's
+own history. It runs one repo-free worker in a fresh temporary directory with
+the CLI's configured model. The worker must return a random value from a file and
+the result of running `bb probe.clj`. The script creates a second random value
+in that directory. Taskdock checks both answers and removes the directory.
+The worker has two minutes to finish. Use `--json` for machine-readable results.
+`-q` and `--live` cannot be combined.
+
+A pass verifies this particular response, read and shell command. Workspace and
+checkout access, project-specific rules, other commands and Git permissions remain
+unknown. Preflight needs no workspace, claims no items and requests no checkout
+changes, commits or pushes. Taskdock omits raw CLI output from diagnostics.
+If the CLI reports no recognized error, check sign-in and model access in the
+CLI, then check whether unattended rules allow reading files and running `bb`.
+
 ### Run a batch
 
 Use `taskdock agent run draft` to check each item's checkout, locks, grants, branch, MR
@@ -3216,6 +3456,15 @@ Choose how to run the items.
   live `:done-at` policy. A failed worker leaves the batch unpublished. Resume the run
   to continue from verified commits. Shared MR runs do not support skipping items or
   post-MR ticket notes.
+- **Review only** (`--review-only`) pins the checkout's committed HEAD in a private
+  detached worktree. Add `--existing-mr` to review the linked MR head instead.
+  The worker gets no write grants, even when the runner will post a comment.
+- **Existing MR** (`--existing-mr`) reviews one linked open GitHub PR or GitLab MR per item.
+  The online draft checks the source project, branch, head and target against `origin`
+  without fetching or creating worktrees. Forks, duplicate sources, missing or ambiguous
+  links and mismatched heads stop planning. Each worker gets a detached worktree even
+  if the source is checked out locally. Explicit resources still lock. Use
+  `--worktree-dir DIR` to choose the parent directory.
 - **Branch per item** (`--branch-per-item`): create a dedicated branch per repo item from
   `--base REF`, the item's `Base:` field, or `origin/HEAD`, in that order. Set the new branch name
   with `taskdock set T1 branch feat/search` or let taskdock derive it from the title and,
@@ -3238,6 +3487,10 @@ grants and add MR creation, use this entry in `config.edn`:
 ```
 
 ```sh
+# Review linked MRs, resolving conflicts and posting findings when permitted
+taskdock agent run draft codex --items T1-T3 --existing-mr --parallel 2 --grant commit,push,mr-comment
+taskdock agent run codex --items T1-T3 --existing-mr --parallel 2 --grant commit,push,mr-comment
+
 # Shared branch, one push and one MR for the whole batch
 taskdock agent run draft codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
 taskdock agent run codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
@@ -3257,8 +3510,70 @@ taskdock agent run opencode --where Batch=search --branch feat/search --grant co
 taskdock agent run codex --items T10,T11 --no-repo --grant none
 ```
 
-The agent is `codex`, `claude`, `copilot`, `opencode` or `antigravity`. Codex, Claude and
-Antigravity take `--reasoning`.
+Choose one agent or a comma-separated pool of distinct names from `codex`, `claude`,
+`copilot`, `opencode` and `antigravity`. Draft and run check that all pool CLIs are
+on PATH. Every member must support the requested `--reasoning` level.
+
+```sh
+taskdock agent run draft codex,claude,antigravity --items T1-T6 --no-repo --grant none --parallel 2 -q --json
+taskdock agent run codex,claude,antigravity --items T1-T6 --no-repo --grant none --parallel 2 --agent-strategy least-busy
+```
+
+For a pool or an explicit strategy or reserve, `agent run draft` shows eligibility,
+quota limits, exclusions and estimated assignments. In JSON, see `scheduling.agents`
+and `scheduling.assignments`. Each wave groups items that could run together given
+their dependencies, locks, checkouts and `--parallel`. The estimate assumes free
+external locks and equal worker durations. Dispatch checks availability again, so
+changes in quota, lock waits and completion order can change assignments.
+
+Draft reads account limits once when the policy uses quota. Use `-q` to skip live
+reads and treat missing data as unknown. A missing pool CLI produces a report
+with status `missing-cli` and exit 1. If quota excludes everyone, the preview
+shows `paused` with no assignments. A plain single-agent draft keeps its usual
+output and skips quota checks. Draft never starts a worker, spends inference
+quota, takes locks, claims items or saves a run.
+
+- `most-quota` (default for pools) prefers the highest remaining percentage after
+  accounting for active workers. Taskdock takes the lowest percentage across all
+  reported windows and allowances because the worker CLI can choose its model.
+  It subtracts the reserve and divides by one plus the number of active workers in
+  this run sharing an allowance with that agent. Each worker counts once. Ties
+  favor fewer active workers, then pool order.
+- `round-robin` rotates through the pool in dispatch order, even in serial runs.
+  An item waiting for locks takes no turn. A retry takes a new turn.
+- `ordered` always selects the first eligible member, even if it is already busy.
+- `least-busy` picks the agent with the fewest active assignments in this run.
+  Ties go to the first such agent in the pool.
+
+Use `--quota-reserve 20` to start workers only when **more than 20%** remains
+in every allowance. The reserve accepts whole percentages from 0 to 100 and
+persists on resume, including with `--agent`. This is a dispatch check. An
+individual task or another session can still spend more than expected.
+
+With `most-quota`, exhausted agents are skipped. Missing, stale or incomplete
+data puts an agent behind every known eligible agent. If only unknown agents
+remain, the least busy wins, then pool order. A **positive reserve** excludes
+unknown agents under every strategy. If no agent qualifies, dispatch pauses
+before claiming the item. Check the reason in `agent report` and resume when
+quota is available.
+
+Dispatch uses the live [quota sources](#check-agent-quota) and keeps results in
+memory for up to 60 seconds or until a reported reset, whichever comes first.
+Resume probes anew. A reset triggers a fresh check and never implies a refill.
+Claude, Copilot and OpenCode have no live probe here and count as unknown.
+Drafts, single-agent defaults and other strategies without a positive reserve
+skip quota reads during normal dispatch. After confirmed exhaustion, pools also
+check for shared allowances under the other strategies.
+
+`--parallel` limits the whole run. For example, with `codex,claude`,
+`--parallel 4 --agent-limit codex=1` lets Claude use all four slots when Codex
+is idle. Repeat `--agent-limit` once per capped pool member with a positive
+integer. Every strategy and quota retry skips agents at capacity. If all
+eligible agents are full, dispatch waits for a slot. Lock waits use no slots.
+Resume keeps each limit, including when `--agent` selects that member.
+Plain resume restores the pool, policy and next turn. A single-agent `--agent`
+override leaves the saved rotation in place. See `agent report RUN --full` for the
+actual agent on each attempt.
 
 Use `--instructions-file F` for directions that apply to every item, such as which tests
 to run. Give a nonblank UTF-8 file, relative to the directory you run the command from
@@ -3374,13 +3689,56 @@ removes the directory when the item finishes or is skipped.
   grant does not answer a CLI prompt. Failure reports omit tool arguments, suggested
   allow rules and raw diagnostics.
 
+#### Repository and existing MR reviews
+
+```sh
+taskdock agent run draft codex --items T1 --review-only --grant none
+taskdock agent run codex --items T1 --review-only --grant none
+
+taskdock agent run draft codex --items T2 --review-only --existing-mr --grant mr-comment
+taskdock agent run codex --items T2 --review-only --existing-mr --grant mr-comment
+```
+
+The draft shows the pinned revision, grants and expected end state. Use `--grant none`
+to keep findings local in either example. A checkout review covers committed files
+and meets `:done-at :commit`. Stricter policies leave it blocked. The runner checks
+that the checkout HEAD still matches and the detached worktree is clean and unchanged.
+With `--review-only --existing-mr`, the worker reviews the pinned diff even if it
+has merge conflicts. Neither form creates a commit, pushes or opens a new MR.
+
+With `--existing-mr` alone, the runner checks for conflicts with
+`git merge-tree --write-tree`. With both `commit,push`, a worker can resolve conflicts
+by merging the pinned target into the source. The runner verifies both parents and
+pushes only a fast-forward to the source. Git checks the pinned source SHA at push time
+so a deletion or rewind stops the push. Without both grants a conflict stops that item.
+A clean merge check goes straight to review without a commit or push.
+The target branch stays untouched.
+
+A fresh worker reviews the diff only after Git and the open MR agree on the source head.
+Grant `mr-comment` only if the workspace allows it and you want the runner to publish
+the worker's `review.md` as a comment identifying that revision. The runner rechecks
+the claim, grants, source and target before publication. A changed revision stops the
+item. A public review requires verified publication even when the worker finds
+nothing. The verified open MR meets `:done-at :mr-open`. `agent report` shows
+the reviewed SHA and whether the review is local, pending, uncertain or posted.
+An unchanged revision counts as zero new commits.
+
+Use `agent resume draft RUN --existing-mr` and `agent resume RUN --existing-mr` to
+check and continue the saved mode. The flag is optional on resume. After an interrupted
+push, the runner continues if Git and the MR both show the saved merge. If both still
+show the original pinned source, it retries the push with the same lease. Any other
+head or disagreement stops the item. After an interrupted comment
+the runner looks for the same review by the authenticated account. If it cannot
+confirm a comment, inspect the host before skipping the item. It never posts an
+uncertain comment again automatically.
+
 #### Grants and completion
 
 Give a default with `--grant GATES`. An item-specific list replaces that default, so repeat
 every gate the item needs. For example, `--grant commit --grant T2=commit,push` allows only
 T2 to publish in a branch-per-item run.
 
-- Repo items require `commit`. Items sharing a branch in the same checkout must agree on `push`.
+- Repo items outside `--existing-mr` and `--review-only` require `commit`. Items sharing a branch in the same checkout must agree on `push`.
 - Repo-free items reject `commit`, `push` and `open-mr`. Use `--grant none` for read-only work.
 - `open-mr` requires `push` and either `--branch-per-item` or `--shared-mr` and conflicts with `--no-mr`.
   With `--branch-per-item`, the runner asks for one commit and uses its subject and body as the MR title and description.
@@ -3401,7 +3759,7 @@ T2 to publish in a branch-per-item run.
 Only worker grants appear in the item's `Granted:` field. The runner strips inherited
 `TASKDOCK_BY`, `TASKDOCK_ROOT` and `TASKDOCK_WORKSPACE` from each worker and sets
 `TASKDOCK_BY` only when the item grants a worker-owned Taskdock-mediated remote write
-(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update` or `mr-comment`). The
+(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update`, `mr-close` or `mr-comment`). The
 runner handles pushes, MR creation, and post-MR ticket notes itself. It pushes verified
 commits to origin's single push URL without force, checks the remote head, links and verifies
 any requested MR, and posts and verifies any requested post-MR ticket note. Workers follow
@@ -3430,7 +3788,7 @@ refs. If the remote target is unavailable, the warning labels any cached compari
 possibly stale. Local bases are checked locally. If Git cannot simulate the merge, the
 runner reports that separately. These checks are advisory. They never rebase, change
 the saved base, index or working tree, or alter publication gates and retry rules.
-`agent run draft` and `agent report` do no live target checks.
+For branch-per-item runs, `agent run draft` and `agent report` do no live target checks.
 
 The runner performs all requested publication steps before applying the workspace's current
 `:done-at` setting. Check `END-STATE` in the preview. A blocked item holds up its dependents.
@@ -3458,8 +3816,9 @@ of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 taskdock agent runs [--json]
 taskdock agent report RUN [--full] [--json]
 taskdock agent stop RUN
+taskdock agent reconcile RUN [--json]
 taskdock agent resume draft RUN [-q] [--json]
-taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
+taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
 ```
 
 Use the run ID printed at startup. Both `agent runs` and `agent report` are read-only and
@@ -3468,6 +3827,27 @@ A held lock means `running`, even if a sandbox hides the runner's PID. A free lo
 `interrupted`, even if another process has reused that PID. If the lock file is missing or
 cannot be checked, the status is `unknown` and the counts and attempts reflect the last
 checkpoint. `agent resume` must acquire the exclusive lock before it can continue a run.
+
+If you link a combined MR and close items by hand, the reports keep showing the saved
+counts and suggest `agent reconcile RUN` (`reconcile-items` in JSON). This command takes
+the same exclusive lock as resume. It records done items as completed and dropped items
+as skipped, ends their worker sessions and removes their private scratch directories.
+Save any logs you need first. The run becomes done once every item is completed or skipped.
+You can repeat the command after an interruption or after closing more items.
+For a `--shared-mr` run, reconciliation requires all items to be closed or dropped
+until the runner has recorded the verified MR on every item. Publishing the combined
+MR still requires the earlier items' claims.
+If the runner was moving an item to done when it stopped, use `agent resume RUN`
+to finish writing the result and clearing the phase. Reconciliation leaves that
+item and its session intact.
+
+Reconciliation leaves unresolved items, Git worktrees and publication history intact.
+It never starts workers, pushes commits, opens MRs or posts ticket notes. A manual link
+does not count as a runner-verified MR. If an interrupted worker left commits on a
+shared branch with more work queued, reconciliation checks the local history and
+records the new head offline. For runs with push permission, review and push those
+commits yourself before resuming. `agent resume` checks the remote before starting
+the next worker on that branch.
 
 `agent runs` lists activity below each running batch in item order, including all
 parallel workers. `lock-wait` measures time waiting for external locks while a slot is
@@ -3492,6 +3872,29 @@ Each item counts once per step, even after retries. The header's finished count 
 includes skipped items. For example, if the fifth MR request times out after all five
 workers pass verification, the run stays `failed` with `Worker success: 5/5  Completed: 4/5`.
 
+The header's `saved-agent` (top-level `agent` in JSON) is the original agent or pool.
+For example, after a failed Antigravity launch, Codex can retry under the same
+Antigravity claim. The claim owner (`claim-owner`, also `by` on attempts) stays
+the same. Use `executor` for the agent that actually ran each worker. Older attempts
+with a session but no recorded executor can still show the saved single agent in
+`attempts[].agent` for compatibility. Their executor is unknown.
+
+**Workers by executor** (`summary.agents`) counts distinct items, worker launches,
+retries, worker outcomes and failure categories. The retry counts toward the agent
+that ran it, even on a switch. Both agents count the item in their workload.
+Publication and completion recovery add no launches. Per-agent active time merges
+overlapping worker intervals, while worker time adds them. Missing intervals leave
+partial totals. Older runs may only have whole-attempt times.
+
+When dispatch checks quota, the runner saves the chosen agent's normalized readings
+with the attempt. Reports use only those saved observations. Each agent's `quota`
+shows the last remaining percentage per provider, pool, window and reset time.
+`change-pp` is the change in percentage points from the first to last distinct
+observation within a known reset period. A single reading or missing reset leaves
+the change unknown. Other sessions can share the account, so `attributable-usage-pp`
+remains null. Missing or stale readings give no balance (`[]` in the
+summary when none are available).
+
 The **Outcomes** table shows the latest worker's executor and the saved outcome of
 each step in run order. A verified push stays verified through an uncertain MR open.
 An MR can be `opened` or `linked` and a ticket note can be `posted` before read-back
@@ -3506,6 +3909,29 @@ can leave a verified item `blocked`.
 The **Items** table gives the overall outcome, elapsed duration, MR, worker-reported
 test status and the latest attempt's failure. A dash under `TESTS` means the worker
 reported no test status. Long MR references and failure messages are shortened to fit.
+
+A repository worker may report `READY <full HEAD SHA> [tests=baseline-failures] suite/a,suite/b`
+only after running the same tests on the unchanged base commit and confirming that every
+failure occurs there in the same way. The runner relies on the worker for this comparison.
+Use comma-separated test identifiers without spaces or commentary. The report lists them
+under `baseline-failures` (`baseline-tests` in JSON). Reporting `[tests=passed]` would be
+incorrect. Any new, different or unconfirmed failure requires `BLOCKED tests failed`.
+
+When a worker reports `BLOCKED`, the report shows the current local branch tip if it differs
+from the base. This **unverified commit** (`blocked-sha` in JSON) is excluded from verified
+commit counts. Review the item, the full diff and the test failures before accepting it.
+Substitute the full SHA from the report in this command.
+
+```sh
+taskdock agent resume RUN --accept-commit T1=FULL_SHA
+```
+
+Resume checks the clean branch and exact SHA under the item's locks. It skips the worker
+for T1 and continues publication and completion using the original grants and current
+workspace gates. A failed test result stays visible. Other items resume as usual.
+Repeat the flag for additional items. If resume requires `--retry-item`, inspect the
+reported effects and include that flag too. You cannot combine acceptance with
+`--skip-item` or `--recover-worktree` for the same item.
 
 The **live worktree** lines show what is on disk now. Items sharing a checkout share
 one line. The path is the private worktree when assigned, otherwise the checkout.
@@ -3534,7 +3960,8 @@ IDs and complete failure messages. Use `--json` for `summary`, `item-summaries` 
 includes `executor` and an `outcomes` object with `worker`, `push`, `mr`, `ticket-note`
 and `completion`. Attempt rows and the five slowest workers retain the attempt's
 `outcome` alongside `worker-outcome`. Recovery attempts launch no worker and have a
-null `worker-outcome`. The MR reference on an attempt is the item's current reference.
+null `worker-outcome`. The runner publishes for the item. Read the MR reference
+from `item-summaries[].mr` instead of the former `attempts[].mr`.
 
 Each item summary also includes `tests`, `failure` and `external-grants`.
 The saved `worktree` path stays separate from `live-worktree`
@@ -3560,7 +3987,7 @@ or `null` when unchecked, including for running, unconfirmed and completed runs.
   item. Partial runs and incomplete ranges leave the exact run total unknown.
   Commits are inapplicable for `--no-repo`.
 
-Attempt rows include checkout, branch, worktree when used, MR, retry count, worker agent, owner, session, UTC timestamps,
+Attempt rows include checkout, branch, worktree when used, retry count, executor, claim owner, session, UTC timestamps,
 SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
 
 When a worker replies `BLOCKED`, it must put a listed reason first. For example,
@@ -3584,17 +4011,23 @@ object in `attempts`. `agent runs --json` shows it on the item if its latest att
 The runner keeps the failure string for older checkpoints. It records no raw provider
 messages, request or response bodies, or worker stderr in failure reports.
 
-When a worker reports `quota-exhausted`, the runner **pauses dispatch** for the agent
-used by this invocation. It leaves unstarted items open, gives up their places in the
-lock queue and lets active workers finish. The run ends as `failed` because the worker
-failed. The failed item keeps its claim and follows the usual lock and recovery rules.
-Throttling and other item failures still allow independent work to continue.
+When a worker reports `quota-exhausted`, the runner skips that agent and any
+others known to share its provider and allowance. Active workers finish. Pending
+items use the remaining eligible agents. A generic HTTP 429 affects only the
+failed item. Runner publication and completion can continue without worker quota.
 
-`agent runs` and `agent report` show the affected agent, item and reset time when known
-(`quota-pause` in JSON). After reviewing the failure, use `taskdock agent resume RUN`
-when quota returns, or `taskdock agent resume RUN --agent claude` to switch agents for
-this invocation. Include any required recovery flags. Resume clears the dispatch pause
-and keeps earlier errors in the attempt history.
+The runner retries the failed item on another agent only when the usual resume
+checks allow it without consent. Each agent can exhaust quota on that item once
+per invocation. Inspect dirty worktrees and possible external writes before using
+`--recover-worktree` or `--retry-item`. Independent work can continue meanwhile.
+
+If no agent qualifies, worker dispatch pauses. Unstarted items stay open and leave
+the lock queue. `agent runs` and `agent report` show the earliest known reset
+(`quota-pause.reset-at` in JSON). The runner rechecks availability on the next
+scheduling pass after a reset. It does not wait for quota. After review, use
+`taskdock agent resume RUN` to recheck the pool or `taskdock agent resume RUN --agent claude`
+to change agents for this invocation. Include any required recovery flags. Earlier
+errors remain in the attempt history.
 
 When the runner fails to push, open or link an MR, post a ticket note, verify a write
 or reconcile an uncertain MR, `agent report` shows the failed step and a safe next action.
@@ -3624,6 +4057,10 @@ Use `taskdock agent resume draft RUN` before choosing recovery flags. It shows s
 worker, push, MR, ticket note and completion outcomes alongside live item, worktree
 and remote branch checks. Each row says whether a worker would start, publication
 would continue from verified work, or the item would finish, wait or need attention.
+The draft shows the proposed completion as `target=` (JSON `target-state`) and the
+checkpoint outcome under `saved` (JSON `outcomes.completion`). If the runner blocked
+an item and you later marked it done or dropped it, the target is `done` or
+`skipped`, respectively. The saved outcome stays `blocked` until reconciliation.
 The draft never starts workers, changes local state or writes to a remote.
 
 After an uncertain MR open, the draft searches the host by source and target branch.
@@ -3647,7 +4084,7 @@ you check again. A draft grants no permission. Actual resume reads the checkpoin
 and checks live state again, including another host lookup for an uncertain open.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
-reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.
+reuses the saved agent or pool, strategy, checkouts and grants on the same machine and workspace.
 
 If the saved CLI is unavailable, use `taskdock agent resume RUN --agent codex`. The chosen
 CLI must be on PATH. The override applies only to fresh workers on this invocation. A later
@@ -3658,7 +4095,7 @@ its existing claim owner. The report header shows the run default. Older attempt
 a recorded agent show that default only when a CLI session was recorded. Recovery flags
 are still required where applicable, and verified publication steps are reused.
 
-- **Failure isolation (`--parallel N`):** Except on quota exhaustion, a failed `--branch` item pauses only that checkout's
+- **Failure isolation (`--parallel N`):** A failed `--branch` item pauses only that checkout's
   shared branch while independent checkouts keep running. In `--branch-per-item` or `--no-repo`
   mode, a clean failure (or any private worktree failure) releases locks so sibling items can
   continue; a dirty in-place failure retains its locks until recovered.

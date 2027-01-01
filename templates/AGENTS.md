@@ -228,7 +228,8 @@ taskdock item for it, `add` it on their word. When `assign` matches no one or se
 ask the user which one.
 
 `taskdock mr find` takes `--search TEXT` for titles and descriptions, `--source BRANCH`
-for an exact branch name, or both. Repeat `--repo R` to choose repositories or omit it
+for an exact branch name, or both. Repeat `--search` to list each merge request matching
+any term once. Repeat `--repo R` to choose repositories or omit it
 to search the GitLab alias projects or GitHub ticket repository. If any lookup fails,
 check stderr and the partial results (exit 1). It searches all states by default; use `--state`
 to filter to `opened`, `merged` or `closed`.
@@ -259,9 +260,11 @@ item produced. Once recorded, only produced MRs count in the `mrs` completion su
 ```sh
 taskdock mr draft open --repo R --source BRANCH --title T --text-file F --item ITEM   # open-mr
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready] --item ITEM # open-mr
+taskdock mr draft close REF [--text-file F] --item ITEM              # mr-close, also mr-comment with text
+taskdock mr draft reopen REF [--text-file F] --item ITEM             # same gates as close
 taskdock mr draft note REF --text-file F --item ITEM                  # mr-comment
 taskdock mr draft reply REF THREAD --text-file F --item ITEM          # mr-comment
-taskdock mr draft resolve REF THREAD [--unresolve] --item ITEM        # mr-comment
+taskdock mr draft resolve REF THREAD... [--unresolve] --item ITEM     # mr-comment
 taskdock mr draft review REF (--comment | --request-changes) --text-file F --item ITEM  # mr-comment
 taskdock mr draft merge REF [--no-checks] [--squash] [--delete-source-branch] --item ITEM  # merge
 taskdock mr merge REF --sha REVIEWED_SHA [--no-checks] [--squash] [--delete-source-branch] --item ITEM
@@ -288,16 +291,19 @@ ref, including for approval. Check the full ref with `taskdock mr show 'widget!1
 Use the short ref only if the receiving command resolves it to the intended project in
 the user's workspace. Otherwise give the quoted full ref, e.g. `'example-group/widget!123'`.
 
-Never run `mr approve` yourself (`approve-mr` is forbidden). Show the user the output of
-`taskdock mr draft approve 'widget!123'`, then ask them to run this command themselves
-(in Claude Code, prefix it with `! `).
+Never run `mr approve` yourself (`approve-mr` is forbidden). Pass all approvable refs
+to one `taskdock mr draft approve`, each followed by the full SHA you reviewed.
+Show the draft and give the user its **one final command** to run themselves
+(in Claude Code, prefix it with `! `). For example,
 
 ```sh
 taskdock mr approve 'widget!123' --by {{approve-by}} --sha REVIEWED_SHA
+taskdock mr approve 'widget!123' REVIEWED_SHA 'gadget!7' OTHER_REVIEWED_SHA --by {{approve-by}}
 ```
 
-Substitute the actual ref, the head SHA from the draft the user reviewed for `REVIEWED_SHA`,
-and the user's configured `:user :by` for `<your id>` if shown.
+Always include the full reviewed SHA for every ref, even for one MR. Replace `<your id>`
+with the configured `:user :by` if shown. Review a changed head before including it.
+Leave threads open unless the user asks for `--resolve`.
 
 The identity check is advisory. It catches an agent running `mr approve` under its own ID.
 An agent that deliberately supplies the configured user ID can pass it. The user's tool
@@ -379,7 +385,9 @@ taskdock claim [ID | --items IDS] [--start] [--skip IDS] [--skip-version V] [--w
 taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
-taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T | --result-file F)
+taskdock done ID (--result T | --result-file F)
+taskdock done --items IDS [--items IDS]... --produced-mr REF (--result T | --result-file F)
+taskdock drop ID (--result T | --result-file F)
 taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID
 taskdock release ID [--note T | --note-file F]
 taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--checkout R] [--branch B] [--base REF] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
@@ -396,15 +404,16 @@ taskdock ticket draft note REF (--text T | --text-file F)    taskdock ticket dra
 taskdock ticket draft edit REF [--title T] [--text-file F]    taskdock ticket draft assign REF USER [--note T]
 taskdock ticket draft set REF FIELD VALUE    taskdock ticket draft link REF TYPE:REF
 taskdock ticket VERB ... (same arguments as the draft) [--draft-hash HASH] [--approved W]   # --approved needs the hash
-taskdock mr find [--search TEXT] [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
+taskdock mr find [--search TEXT]... [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]
 taskdock mr show REF    taskdock mr show --brief REF...
 taskdock mr threads REF [--unresolved]    taskdock mr wait REF [--timeout D]
 taskdock mr checks REF [--failed] [--log JOB] [--tail N]
 taskdock mr diff REF [--stat] [--file PATH]... [--since SHA | --since-review]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
+taskdock mr draft close REF [--text-file F]    taskdock mr draft reopen REF [--text-file F]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
-taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
+taskdock mr draft resolve REF THREAD... [--unresolve]    taskdock mr draft merge REF [--squash]
 taskdock mr draft review REF (--comment | --request-changes) [--text-file F] [--comments-file F]
 taskdock mr VERB ... [--sha REVIEWED_SHA] [--draft-hash HASH] [--approved W]   # --sha for line comments and merge (never mr approve)
 taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--reviewing] [--all-workspaces]

@@ -218,6 +218,29 @@
   ;; Repo-free workers already start in their private directory.
   (when (and scratch (not no-repo?)) ["--add-dir" scratch]))
 
+(defn argv
+  "Build the unattended command line shared by worker launch and preflight."
+  [{:keys [agent reasoning no-repo?] :as batch} out]
+  (case agent
+    "codex" (concat ["codex" "exec" "--approve-for-me"]
+                    (extra-dir batch)
+                    (when no-repo? ["--skip-git-repo-check"])
+                    (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
+                    ["-o" (str out) "--json" "-"])
+    "claude" (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
+                      "--permission-mode" "auto" "--permission-prompts" "none"]
+                     (extra-dir batch)
+                     (when reasoning ["--effort" reasoning]))
+    "antigravity" (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
+                           "--mode" "auto" "--disable-slash-commands"]
+                          (extra-dir batch)
+                          (when reasoning ["--effort" reasoning]))
+    "copilot" (concat ["copilot" "-s" "--output-format" "json" "--no-ask-user"
+                       "--allow-tool=read" "--allow-tool=write" "--allow-tool=shell"
+                       "--deny-tool=shell(git push)" "--trust-folder"]
+                      (extra-dir batch))
+    "opencode" ["opencode" "run" "--standalone" "--format" "json"]))
+
 (defn- spawn!
   "Start the worker CLI with a sanitized :env and record its process identity via :on-start
   before reading stdout/events."
@@ -230,6 +253,7 @@
                                     {(str (opencode-path (:scratch batch)) "/*") "allow"}}})))
         proc (apply p/process (assoc opts :env env) args)]
     (try
+      (when-let [observe (:on-process batch)] (observe proc))
       (record-start! proc batch)
       (catch Exception _
         (destroy-and-wait! proc)
@@ -238,14 +262,10 @@
 
 (defn- codex
   "Run one noninteractive Codex CLI worker and return its trimmed final answer."
-  [{:keys [repo reasoning no-repo?] :as batch} prompt]
+  [{:keys [repo] :as batch} prompt]
   (let [out (fs/create-temp-file)]
     (try
-      (let [args (concat ["codex" "exec" "--approve-for-me"]
-                         (extra-dir batch)
-                         (when no-repo? ["--skip-git-repo-check"])
-                         (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
-                         ["-o" (str out) "--json" "-"])
+      (let [args (argv batch out)
             proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} batch args)
             result (try (codex-events! proc batch)
                         ;; Without a reader or a checkpoint the run cannot continue.
@@ -357,10 +377,7 @@
   ;; Keep path checks enabled. The push deny rule only matches the command.
   (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                      batch
-                     (concat ["copilot" "-s" "--output-format" "json" "--no-ask-user"
-                              "--allow-tool=read" "--allow-tool=write" "--allow-tool=shell"
-                              "--deny-tool=shell(git push)" "--trust-folder"]
-                             (extra-dir batch)))
+                     (argv batch nil))
         result (events proc copilot-event batch copilot-session-id uuid-pattern)]
     (final-answer! "copilot" proc
                    ;; Without a result event, an earlier error is the best explanation.
@@ -374,7 +391,7 @@
   ;; both it and permission diagnostics on stderr may contain private data.
   (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                      batch
-                     ["opencode" "run" "--standalone" "--format" "json"])]
+                     (argv batch nil))]
     (final-answer! "opencode" proc
                    (events proc opencode-event batch #(or (:sessionID %) (get-in % [:part :sessionID]))
                            #"ses_[A-Za-z0-9]{8,64}"))))
@@ -418,15 +435,12 @@
 
 (defn- claude
   "Run one noninteractive Claude Code CLI worker and return its trimmed final answer."
-  [{:keys [repo reasoning] :as batch} prompt]
+  [{:keys [repo] :as batch} prompt]
   ;; Without a permission host, `none` denies what auto mode does not allow, so the run
   ;; cannot hang on a question. stream-json needs --verbose. The prompt goes on stdin.
   (let [proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree}
                      batch
-                     (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
-                              "--permission-mode" "auto" "--permission-prompts" "none"]
-                             (extra-dir batch)
-                             (when reasoning ["--effort" reasoning])))]
+                     (argv batch nil))]
     (final-answer! "claude" proc (events proc claude-event batch :session_id uuid-pattern))))
 
 (def ^:private antigravity-statuses
@@ -539,7 +553,7 @@
 
 (defn- antigravity
   "Run one noninteractive Antigravity CLI worker and return its trimmed final answer."
-  [{:keys [repo reasoning] :as batch} prompt]
+  [{:keys [repo] :as batch} prompt]
   ;; Stream-JSON input keeps the prompt off argv; closing stdin ends the session after one turn.
   ;; Read stderr alongside stdout: agy's init event reports the same permission_mode
   ;; ("request-review") with and without auto mode, so init cannot tell when agy fell back to
@@ -547,10 +561,7 @@
   (let [input (str (json/generate-string {:event "user" :message {:content prompt}}) "\n")
         proc (spawn! {:dir repo :in input :shutdown p/destroy-tree}
                      batch
-                     (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
-                              "--mode" "auto" "--disable-slash-commands"]
-                             (extra-dir batch)
-                             (when reasoning ["--effort" reasoning])))
+                     (argv batch nil))
         stderr (antigravity-stderr! proc)
         result (events proc antigravity-event batch antigravity-session-id uuid-pattern)
         signal @stderr]

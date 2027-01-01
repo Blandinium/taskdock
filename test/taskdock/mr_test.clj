@@ -31,7 +31,7 @@
                             ["https://git.example.com.other.example/a" "https://git.example.com/a" false]
                             ["https://git.example.com@other.example/a" "https://git.example.com/a" false]
                             ["group/app!1" "https://git.example.com/a" true]]]
-    (is (= same? (boolean (#'mr-write/same-host? ref live))) (str ref " " live))))
+    (is (= same? (boolean (githost/same-host? ref live))) (str ref " " live))))
 
 (deftest gitlab-checks
   (tu/with-isolated-config
@@ -164,8 +164,9 @@
                          {:keys [source after] :as vars} (:variables json)
                          second-page? (if gitlab? (= "2" (get params "page")) (= "next" after))
                          selected (if gitlab? (get params "state") (first (:states vars)))
+                         requested (if gitlab? (get params "source_branch") source)
                          rows (cond
-                                (not= branch (if gitlab? (get params "source_branch") source)) []
+                                (and requested (not= branch requested)) []
                                 (or (nil? selected) (= "all" selected)) rows
                                 :else (filterv #(= selected (:state %)) rows))
                          more? (and (not second-page?) (> (count rows) 1))
@@ -206,11 +207,49 @@
                               (and (= :post method) (= "/api/graphql" uri)
                                    (= ["owner" "repo"] ((juxt :owner :repo) params)))))
                           @calls))
+              (is (= {:exit 0 :out (str (ref 1) "  opened  main  Docs update") :err ""}
+                     (cli "--state" "opened")))
+              (let [n (count @calls)
+                    {:keys [exit out err]} (cli "--json")]
+                (is (= 0 exit))
+                (is (= [(first expected)] (json/parse-string out true)))
+                (is (str/includes? err "owner/repo: listing truncated"))
+                (is (= (inc n) (count @calls))))
               (let [n (count @calls)]
                 (is (= 1 (:exit (cli "--source" branch "--state" "open"))))
                 (is (= 1 (:exit (cli "--source" branch "-q"))))
-                (is (= 1 (:exit (cli))))
+                (is (= 1 (:exit (run-cli "--root" root "mr" "find" "--state" "opened"))))
                 (is (= n (count @calls)))))))))))
+
+(deftest find-stops-on-refused-token
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (constantly [401 {:message "invalid_token"}])]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)
+                                                  :token-env "PATH"
+                                                  :project-aliases {"a" "team/a" "b" "team/b" "c" "team/c"}}}})
+            {:keys [exit out err]} (run-cli "--root" root "mr" "find" "--search" "widget")]
+        (is (= 1 exit))
+        (is (= "" out))
+        (is (= (str (.getHost (java.net.URI. (:url srv))) ": HTTP 401 (check token variable PATH)") err))
+        (is (= 1 (count @(:requests srv))))))))
+
+(deftest find-keeps-results-before-refused-token
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri]}]
+             (if (str/includes? uri "docs")
+               [200 [{:iid 7 :state "opened" :title "Update docs" :target_branch "main"}]]
+               [401 {:message "fake-token"}]))]
+      (let [file (str (fs/path (tu/temp-dir) "token"))
+            _ (spit file "fake-token\n")
+            root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv) :token-file file}}})
+            {:keys [exit out err]} (run-cli "--root" root "mr" "find" "--json"
+                                            "--repo" "team/docs,team/tools,team/widget")]
+        (is (= 1 exit))
+        (is (= ["team/docs!7"] (mapv :ref (json/parse-string out true))))
+        (is (= (str (.getHost (java.net.URI. (:url srv))) ": HTTP 401 (check token file " file ")") err))
+        (is (= 2 (count @(:requests srv))))))))
 
 (deftest find-across-gitlab-projects
   (tu/with-isolated-config
@@ -231,6 +270,8 @@
                                                   :project-aliases {"docs" "team/docs" "empty" "team/empty"}}}})
             cli #(apply run-cli "--root" root "mr" "find" %&)
             row "team/docs!7  opened  main  Update docs"]
+        (is (= {:exit 0 :out "no merge requests in empty (state: all)" :err ""}
+               (cli "--repo" "empty")))
         (is (= {:exit 0 :out (str "searched: team/docs, team/empty\n" row) :err ""}
                (cli "--source" "fix")))
         (is (= row (:out (cli "--repo" "docs" "--search" "retry + delay" "--source" "fix" "--state" "opened"))))
@@ -241,6 +282,29 @@
           (is (= 1 exit))
           (is (= ["team/docs!7"] (mapv :ref (json/parse-string out true))))
           (is (re-find #"team/broken: .*403" err)))))))
+
+(deftest find-by-any-term
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [query]}]
+             (let [{:strs [search state source_branch]} (tu/query-params query)
+                   ids (case [search state source_branch]
+                         ["1234" "opened" "fix"] [7 8]
+                         ["cache, prune" "opened" "fix"] [8 9]
+                         [])]
+               [200 (mapv #(hash-map :iid % :state "opened" :title search :target_branch "main") ids)]))]
+      (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+            cli #(apply run-cli "--root" root "mr" "find" "--repo" "team/docs" "--source" "fix"
+                        "--state" "opened" "--search" "1234" "--search" %&)]
+        (is (= 1 (:exit (cli " "))))
+        (is (empty? @(:requests srv)))
+        (let [{:keys [exit out]} (cli "cache, prune")]
+          (is (= 0 exit))
+          (is (= ["team/docs!7" "team/docs!8" "team/docs!9"] (re-seq #"team/docs!\d+" out))))
+        (let [{:keys [exit out]} (cli "cache, prune" "--search" "1234" "--json")]
+          (is (= 0 exit))
+          (is (= ["team/docs!7" "team/docs!8" "team/docs!9"] (mapv :ref (json/parse-string out true)))))
+        (is (= 4 (count @(:requests srv))))))))
 
 (deftest find-github-text
   (tu/with-isolated-config
@@ -522,6 +586,15 @@
       (let [state (atom {})
             lab? (= adapter :gitlab)
             before "abcdef1234567890abcdef1234567890abcdef12"
+            target (apply str (repeat 40 "a"))
+            merge-sha (apply str (repeat 40 "b"))
+            commit (fn [id parents title]
+                     (if lab?
+                       {:id id :parent_ids parents :title title}
+                       {:sha id :parents (mapv #(hash-map :sha %) parents) :commit {:message title}}))
+            upstream (commit target ["base"] "Update target")
+            merged (commit merge-sha [before target] "Merge main")
+            fix (commit merge-head [merge-sha] "Fix widget")
             patch "@@ -1 +1 @@\n-old\n+updated"
             compared (if lab? {:old_path "one" :new_path "one" :diff patch}
                          {:filename "one" :patch patch :additions 1 :deletions 1})
@@ -529,6 +602,12 @@
             (fn [{:keys [uri query] :as req}]
               (let [params (tu/query-params query)]
                 (cond
+                  (and (not lab?) (str/ends-with? uri "/pulls/12"))
+                  [200 {:head {:sha (get @state :head merge-head)} :base {:sha target}}]
+                  (str/ends-with? uri "/commits")
+                  [200 [fix merged (commit before ["base"] "Already reviewed")]]
+                  (str/ends-with? uri (str "/compare/" target "..." merge-head))
+                  [200 {:commits [(commit before ["base"] "Already reviewed") merged fix]}]
                   (str/ends-with? uri "/user") [200 gitlab-viewer]
                   (str/ends-with? uri "/discussions")
                   [200 [{:notes [{:author gitlab-viewer :created_at date :type "DiffNote"
@@ -543,15 +622,20 @@
                     [200 {:id (if (:rebased @state) "different" before)}] [400 {}])
                   (str/ends-with? uri "/compare")
                   (if (= {"from" before "to" merge-head "straight" "true"} params)
-                    [200 {:diffs [compared] :compare_timeout (:cut @state)}] [400 {}])
+                    [200 {:diffs [compared] :compare_timeout (:cut @state)
+                          :commits (when (:merged @state) [fix merged upstream])}] [400 {}])
                   (str/ends-with? uri "/reviews")
                   [200 [{:user gitlab-viewer :submitted_at date :commit_id before}]]
                   (str/ends-with? uri "/comments")
                   [200 (if (and (:plain @state) (str/includes? uri "/issues/"))
                          [{:user gitlab-viewer :created_at "2026-12-12T00:00:00Z"}] [])]
                   (str/ends-with? uri (str "/compare/" before "..." merge-head))
-                  [200 {:status (if (:rebased @state) "diverged" "ahead")
-                        :files [(cond-> compared (:cut @state) (assoc :deletions 20))]}]
+                  (if (= "2" (get params "page"))
+                    [200 {:commits [merged fix]}]
+                    (cond-> [200 {:status (if (:rebased @state) "diverged" "ahead")
+                                  :commits [upstream]
+                                  :files [(cond-> compared (:cut @state) (assoc :deletions 20))]}]
+                      (:merged @state) (conj {"Link" "<next>; rel=\"next\""})))
                   (or (str/ends-with? uri "/diffs") (str/ends-with? uri "/files"))
                   (if (= "1" (get params "page"))
                     (conj (handler state req) (if lab? {"X-Next-Page" "2"} {"Link" "<next>; rel=\"next\""}))
@@ -580,7 +664,16 @@
             (let [explicit (:out (cli "--since" before))]
               (is (= (str merge-head "\ndiff --git a/one b/one\n--- a/one\n+++ b/one\n" patch) explicit))
               (is (= explicit (:out (cli "--since-review")))))
-            (swap! state assoc :cut true :plain true)
+            (swap! state assoc :merged true)
+            (doseq [args [["--since-review"] ["--since" before "--stat"]]]
+              (let [out (:out (apply cli args))]
+                (is (str/includes? out "WARNING: range contains a merge"))
+                (is (str/includes? out (str merge-head "  Fix widget")))
+                (is (not (re-find #"Update target|Merge main|Already reviewed" out)))
+                (is (str/includes? out (if (= "--stat" (last args)) "+1  -1  one" patch)))))
+            (is (= [{:sha merge-head :title "Fix widget"}]
+                   (:source-commits (json/parse-string (:out (cli "--since-review" "--json")) true))))
+            (swap! state assoc :merged false :cut true :plain true)
             (is (str/includes? (:out (cli "--since" before)) "WARNING"))
             (is (str/includes? (:err (cli "--since-review")) "cannot determine"))
             (swap! state assoc :rebased true)
@@ -1000,6 +1093,7 @@
   (let [[_ suffix] (re-matches #"/api/v4/projects/group%2Fproject/merge_requests/12(.*)" uri)]
     (case [method suffix]
       [:get ""] [200 {:references {:full "group/project!12"} :state "opened"
+                      :author {:id 2 :username "bob"}
                       :sha (get @state :head merge-head)
                       :reviewers (get @state :reviewers [gitlab-viewer])
                       :title "Update export" :web_url "https://example.com/group/project/-/merge_requests/12"}]
@@ -1055,7 +1149,7 @@
     (case [method uri]
       [:get "/api/v3/repos/owner/repo/pulls/12"]
       [200 {:base {:repo {:full_name "owner/repo"}} :state "open" :number 12
-            :head {:sha (get @state :head merge-head)}
+            :head {:sha (get @state :head merge-head)} :user {:id 2 :login "bob"}
             :title "Update export" :html_url "https://example.com/owner/repo/pull/12"}]
       [:post "/api/v3/repos/owner/repo/issues/12/comments"]
       (do (swap! state assoc :note {:id 55 :body (:body json)}) [201 (:note @state)])
@@ -1088,6 +1182,91 @@
   (or (#{:put :patch :delete} method)
       (and (= method :post) (or (not= uri "/api/graphql")
                                 (str/starts-with? (:query json) "mutation")))))
+
+(deftest mr-close-and-reopen
+  (doseq [[adapter handler ref path method opened]
+          [[:gitlab gitlab-writes "group/project!12" "/api/v4/projects/group%2Fproject/merge_requests/12" :put "opened"]
+           [:github github-writes "owner/repo#12" "/api/v3/repos/owner/repo/pulls/12" :patch "open"]]
+          delayed? [false true]]
+    (tu/with-isolated-config
+      (let [state (atom {:state opened :reject true})
+            change (fn [close?] (if (= adapter :gitlab)
+                                  {:state_event (if close? "close" "reopen")}
+                                  {:state (if close? "closed" "open")}))
+            serve (fn [req]
+                    (cond
+                      (not= path (:uri req)) (handler state req)
+                      (= :get (:method req))
+                      [200 (merge (second (handler state req)) (select-keys @state [:state :merged_at]))]
+                      (:reject @state) [422 {}]
+                      :else (do (when-not (:ignore @state)
+                                  (swap! state assoc :state (if (= (change true) (:json req)) "closed" opened)))
+                                [200 {}])))]
+        (tu/with-fake-server [srv serve]
+          (let [cfg (case adapter
+                      :gitlab {:base-url (:url srv)}
+                      :github {:base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                root (tu/make-ws {:config {:git-host (assoc cfg :adapter adapter)
+                                           :gates {:grantable [:mr-close :mr-comment]}}})
+                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                item (tu/add! root (str "Replace " (if (= adapter :github)
+                                                     "https://example.com/owner/repo/pull/12" ref)))
+                writes #(filter remote-write? @(:requests srv))
+                text "Superseded by the new export"
+                draft (as-json (cli "mr" "draft" "close" ref "--text" text "--json"))
+                hash (:draft-hash draft)
+                close #(cli "mr" "close" ref "--text" text "--approved" "yes" "--draft-hash" hash)]
+            (is (= ["mr-close" "mr-comment"] (mapv :gate (:gates draft))))
+            (is (zero? (:exit (cli "claim" item))))
+            (is (zero? (:exit (cli "grant" item "mr-close" "--note" "close granted"))))
+            (is (str/includes? (:err (cli "mr" "close" ref "--text" text "--item" item)) "mr-comment"))
+            (is (= 1 (:exit (cli "mr" "close" ref "--text" text "--approved" "yes"))))
+            (is (= 3 (:exit (cli "mr" "close" ref "--text" "changed" "--approved" "yes" "--draft-hash" hash))))
+            (is (empty? (writes)))
+            (is (str/includes? (:err (close)) "comment 55 posted, but close failed"))
+            ;; An edited comment cannot be silently reused or replaced on retry.
+            (swap! state assoc-in [:note :body] "Edited")
+            (is (= 4 (:exit (close))))
+            (is (= 2 (count (writes))))
+            (swap! state assoc-in [:note :body] text)
+            (swap! state assoc :reject false :ignore true)
+            (is (= 4 (:exit (close))))
+            ;; The change becomes visible after the failed read-back.
+            (swap! state assoc :ignore false :state (if delayed? "closed" opened))
+            (when delayed?
+              (let [audit (writes/read-audit-since {:root root})]
+                ;; An independent close proves nothing about an uncertain POST.
+                (with-redefs [writes/read-audit-since
+                              (constantly [{:change {:op "note" :transition-hash hash :unconfirmed true}}])]
+                  (is (str/includes? (:err (close)) "comment outcome unknown")))
+                (swap! state assoc-in [:note :body] "Edited")
+                (is (= 4 (:exit (close))))
+                (is (= audit (writes/read-audit-since {:root root})))
+                (swap! state assoc-in [:note :body] text)))
+            (is (zero? (:exit (close))))
+            (is (str/includes? (:out (cli "mr" "close" ref "--text" text)) "already closed"))
+            (is (= (if delayed? [:post method method] [:post method method method]) (mapv :method (writes))))
+            (is (every? #(= (change true) (:json %)) (rest (writes))))
+            (is (= ["mr-close"] (mapv :gate (:gates (as-json (cli "mr" "draft" "reopen" ref "--json"))))))
+            (is (zero? (:exit (cli "mr" "reopen" ref "--item" item))))
+            (is (= (change false) (:json (last (writes)))))
+            (is (= opened (:state @state)))
+            ;; A completed close does not suppress the same comment in a new cycle.
+            (is (zero? (:exit (close))))
+            (is (= 2 (count (filter #(= :post (:method %)) (writes)))))
+            (is (zero? (:exit (cli "grant" item "mr-comment" "--note" "comment granted"))))
+            (let [file (fs/path root "comment.txt")]
+              (spit (str file) "Restoring export")
+              (is (zero? (:exit (cli "mr" "reopen" ref "--item" item "--text-file" (str file)))))
+              (is (= "Restoring export" (get-in @state [:note :body]))))
+            (swap! state assoc :state (if (= adapter :gitlab) "merged" "closed") :merged_at date)
+            (doseq [verb ["close" "reopen"]]
+              (is (str/includes? (:err (cli "mr" "draft" verb ref)) "merged"))
+              (is (str/includes? (:err (cli "mr" verb ref "--text" text "--approved" "yes" "--draft-hash" hash)) "merged")))
+            (is (= (if delayed? 8 9) (count (writes))))
+            (is (= ["mr-comment" "mr-close" (when-not delayed? "mr-close") "mr-close"
+                    "mr-comment" "mr-close" "mr-comment" "mr-close"]
+                   (mapv :gate (writes/read-audit-since {:root root}))))))))))
 
 (defn- merge-server
   "Serve live readiness and accept a merge only when its SHA still matches the head."
@@ -1829,6 +2008,60 @@
                 (is (not (str/includes? (:out result) "unavailable"))))
               (is (= (if (= :unavailable own-state) [nil] [nil "page-2"]) cursors)))))))))
 
+(deftest batch-approval
+  (tu/with-isolated-config
+    (let [approved (atom #{})
+          heads {"1" merge-head "2" merge-head "3" sha256-head "4" merge-head}
+          handler (fn [{:keys [uri json]}]
+                    (let [[_ n suffix] (re-find #"/merge_requests/(\d+)(.*)" uri)]
+                      (cond
+                        (= uri "/api/v4/user") [200 gitlab-viewer]
+                        (= suffix "") [200 {:title (str "Change " n) :web_url (str "https://example.com/" n)
+                                            :author (if (= n "4") gitlab-viewer {:id 2 :username "bob"})
+                                            :source_branch "feature" :target_branch "main" :state "opened"
+                                            :draft true :has_conflicts true :sha (heads n)}]
+                        (= suffix "/approvals") [200 {:user_has_approved (contains? @approved n)}]
+                        (= suffix "/approve") (if (or (= n "2") (not= (heads n) (:sha json)))
+                                                [409 {}]
+                                                (do (swap! approved conj n) [201 {}]))
+                        :else [404 {}])))]
+      (tu/with-fake-server [srv handler]
+        (let [root (tu/make-ws {:config {:user {:by "alice"}
+                                         :git-host {:adapter :gitlab :base-url (:url srv)
+                                                    :project-aliases {"widget" "group/widget"}}}})
+              cli #(apply run-cli "--root" root "--by" "alice" "mr" %&)
+              refs ["widget" "!1" (subs merge-head 0 7) "widget!2" "widget!3" sha256-head]]
+          (doseq [args [["widget!1" "typo"] ["widget!1" "123456"]
+                        ["widget!1" "widget!2" "--sha" merge-head]
+                        ["widget!1" merge-head "--sha" merge-head]
+                        ["widget!1" "widget!2" "--unapprove"]
+                        ["widget!1" "--resolve" "--keep-threads"]]]
+            (is (= 1 (:exit (apply cli "approve" args)))))
+          (is (empty? @(:requests srv)))
+          (let [result (cli "draft" "approve" "widget!1" "0000000" "widget!4" "widget!3")]
+            (is (= 3 (:exit result)))
+            (is (= (str "taskdock mr approve 'widget!3' " sha256-head " --by alice")
+                   (last (str/split-lines (:out result))))))
+          (let [result (apply cli "draft" "approve" refs)]
+            (is (zero? (:exit result)) (:err result))
+            (is (str/ends-with? (:out result)
+                                (str "taskdock mr approve 'widget!1' " merge-head " 'widget!2' " merge-head
+                                     " 'widget!3' " sha256-head " --by alice")))
+            (is (empty? (filter remote-write? @(:requests srv)))))
+          (let [result (apply cli "approve" refs)]
+            (is (= 1 (:exit result)) (:err result))
+            (is (str/includes? (:err result) "widget!2"))
+            (is (= #{"1" "3"} @approved))
+            (doseq [s ["Change 2" "https://example.com/2" "feature -> main" "bob" "opened" "draft" "conflicts" sha256-head]]
+              (is (str/includes? (:out result) s))))
+          (reset! approved #{})
+          (let [result (cli "approve" "widget!1" "0000000" "widget!4" "widget!3" "--json")]
+            (is (= 3 (:exit result)))
+            (is (str/includes? (:err result) "head changed"))
+            (is (str/includes? (:err result) "own merge request"))
+            (is (= #{"3"} @approved))
+            (is (= sha256-head (:sha (last (json/parse-string (:out result) true)))))))))))
+
 (deftest mr-reviews-and-approval
   (doseq [[adapter handler ref thread] [[:gitlab gitlab-reviews "group/project!12" "thread/1"]
                                         [:github github-reviews "owner/repo/pull/12" "PRRT_a"]]]
@@ -1853,13 +2086,12 @@
                                                      (if (= :gitlab adapter) (str "'" ref "'") ref)
                                                      " --by alice")))
               (is (empty? @(:requests srv))))
-            (let [draft (as-json (agent "mr" "draft" "approve" ref "--json"))]
+            (let [draft (as-json (agent "mr" "draft" "approve" ref "--resolve" "--json"))]
               (is (= merge-head (get-in draft [:changes 0 :sha])))
               (is (= [thread] (get-in draft [:changes 0 :threads])))
               (is (= true (get-in draft [:gates 0 :forbidden]))))
             (is (empty? (filter remote-write? @(:requests srv))))
             (is (str/includes? (:out (agent "mr" "draft" "approve" ref)) (str "Head: " merge-head)))
-            (is (str/includes? (:err (human "mr" "approve" ref)) "give --sha"))
             (swap! state assoc :head (apply str (repeat 40 "a")))
             (is (= 3 (:exit (approve))))
             (is (empty? (filter remote-write? @(:requests srv))))
@@ -1867,7 +2099,7 @@
             (swap! state dissoc :head)
             (when (= :gitlab adapter)
               (swap! state assoc :move-on-approve true)
-              (is (= 1 (:exit (approve))))
+              (is (= 1 (:exit (human "mr" "approve" ref))))
               (is (not (approval?)))
               (is (false? (:resolved @state)))
               (swap! state dissoc :move-on-approve))
@@ -1913,26 +2145,27 @@
                       (is (= (not supported) (str/includes? (:out result) "posted as a note")))
                       (is (= supported (:requested @state)))))))
               (swap! state assoc :fail-resolve true)
-              (let [result (approve)]
+              (let [result (approve "--resolve")]
                 (is (= 1 (:exit result)))
                 (is (str/includes? (:err result) (str "Still open: " thread)))
                 (is (approval?)))
               (swap! state dissoc :fail-resolve))
-            (is (zero? (:exit (approve "--keep-threads"))))
+            (is (zero? (:exit (human "mr" "approve" ref))))
+            (is (str/includes? (:err (approve "--keep-threads")) "deprecated"))
             (is (false? (:resolved @state)))
             (is (approval?))
             (when (= :gitlab adapter)
               (testing "a full head from the plan cannot become a prefix on recheck"
                 (swap! state assoc :move-after-approval-check sha256-head)
                 (let [start (count @(:requests srv))]
-                  (is (= 3 (:exit (approve))))
+                  (is (= 3 (:exit (approve "--resolve"))))
                   (is (not-any? remote-write? (drop start @(:requests srv)))))
                 (swap! state dissoc :head :move-after-approval-check)))
             (let [start (count @(:requests srv))
-                  result (approve)
+                  result (approve "--resolve")
                   writes (filter remote-write? (drop start @(:requests srv)))]
               (is (zero? (:exit result)) (:err result))
-              (is (= (str ref " already approved; resolved " thread "\nHead: " merge-head) (:out result)))
+              (is (str/includes? (:out result) (str ref " already approved; resolved " thread)))
               (is (= [(if (= :gitlab adapter) :put :post)] (mapv :method writes)))
               (is (:resolved @state)))
             (swap! state assoc :resolved false)
@@ -1964,7 +2197,7 @@
               (reset! state {:resolved false :supported true :head head})
               (is (str/includes? (:out (agent "mr" "draft" "approve" ref)) (str "Head: " head)))
               (let [start (count @(:requests srv))
-                    result (human "mr" "approve" ref "--sha" (str/upper-case (subs head 0 12)) "--json")
+                    result (human "mr" "approve" ref "--sha" (str/upper-case (subs head 0 12)) "--resolve" "--json")
                     writes (filter remote-write? (drop start @(:requests srv)))]
                 (is (= head (:sha (as-json result))))
                 (is (= [:post (if (= :gitlab adapter) :put :post)] (mapv :method writes)))
@@ -1989,6 +2222,7 @@
       (tu/with-fake-server
         [srv (fn [{:keys [uri] :as request}]
                (case uri
+                 "/api/v4/user" [200 gitlab-viewer]
                  "/api/v4/projects" [200 [{:path_with_namespace @project}]]
                  "/api/v4/projects/group%2Fproject/merge_requests/12/approvals" [200 {:user_has_approved false}]
                  "/api/v4/projects/other%2Fproject/merge_requests/12" [200 {:iid 12 :title "Other"}]
@@ -2173,6 +2407,60 @@
                   (is (zero? (:exit r)) (:err r)))
                 (is (some #(= ["claude-1" "claude" "live"] ((juxt :id :agent :state) %))
                           (as-json (as-new "session" "list" "--json"))))))))))))
+
+(defn- gitlab-resolutions
+  "Serve several threads and optionally reject one update."
+  [state {:keys [method uri query] :as request}]
+  (cond
+    (str/ends-with? uri "/discussions")
+    [200 (mapv (fn [[id resolved]]
+                 {:id id :notes [{:id 1 :body (str "Check " id "\nMore detail")
+                                  :position {:new_path "export.clj" :new_line 7}
+                                  :resolvable true :resolved resolved}]})
+               (:threads @state))]
+    (= :put method)
+    (let [id (last (str/split uri #"/"))]
+      (swap! state update :sent conj id)
+      (if (= id (:fail @state))
+        [400 {}]
+        (do (swap! state assoc-in [:threads id] (= "true" (get (tu/query-params query) "resolved")))
+            [200 {:id id}])))
+    :else (gitlab-writes state request)))
+
+(deftest resolve-several-threads
+  (tu/with-isolated-config
+    (let [state (atom {:threads {"a" false "b" true "c" false "d" false} :sent []})]
+      (tu/with-fake-server [srv (partial gitlab-resolutions state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}}})
+              cli #(apply run-approved "--root" root "--by" "alice" "mr" %&)
+              ref "group/project!12"
+              draft (cli "draft" "resolve" ref "a,b" "c" "a")
+              out (:out draft)
+              write #(apply cli "resolve" ref (concat %& ["--draft-hash" (tu/draft-hash out) "--approved" "yes"]))]
+          (is (zero? (:exit draft)) (:err draft))
+          (is (= 1 (count (re-seq #"Draft hash:" out))))
+          (doseq [id ["a" "b" "c"]]
+            (is (str/includes? out (str "export.clj:7  Check " id))))
+          (is (not (str/includes? out "More detail")))
+          (is (str/includes? out "skip (already resolved)"))
+          (is (= 1 (:exit (cli "draft" "resolve" ref))))
+          (is (str/includes? (:err (write "a" "unknown")) "thread unknown not found"))
+          (is (= 3 (:exit (write "a" "c"))))
+          (is (= 3 (:exit (write "a" "b" "c" "--unresolve"))))
+          (is (empty? (:sent @state)))
+          (is (str/includes? (:out (write "a" "b" "c")) "b skipped, already resolved"))
+          (is (:no-op (as-json (cli "resolve" ref "a,b,c" "--json"))))
+          (is (= ["a" "c"] (:sent @state)))
+          (let [result (as-json (cli "resolve" ref "a,b,c,d" "--unresolve" "--approved" "yes" "--json"))]
+            (is (= ["a" "b" "c"] (:changed result)))
+            (is (= ["d"] (:skipped result))))
+          (swap! state assoc :fail "b" :sent [])
+          (let [{:keys [exit err]} (cli "resolve" ref "a,b,c" "--approved" "yes")]
+            (is (pos? exit))
+            (is (str/includes? err "thread b failed"))
+            (is (str/includes? err "Changed: a"))
+            (is (str/includes? err "Not changed: b, c"))
+            (is (= ["a" "b"] (:sent @state)))))))))
 
 (deftest gitlab-reply-to-general-comment
   (tu/with-isolated-config

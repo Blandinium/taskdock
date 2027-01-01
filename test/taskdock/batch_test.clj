@@ -744,7 +744,7 @@
           (is (str/includes? runs-text (str id "  done  2/2  feature  0/0/0")))
           ;; agent report columns without worktrees.
           (is (str/includes? report-text
-                             "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                             "ITEM  CHECKOUT  BRANCH  RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
           ;; agent report works strictly offline even if items and git repo are gone.
           (fs/delete-tree (fs/path root "done"))
           (let [r (command root "report" id "--json" "-q")]
@@ -757,7 +757,7 @@
             (spit (str ckpt-path) (pr-str (assoc-in saved [:items "T1" :worktree] "/tmp/wt/T1")))
             (let [wt-report (:out (command root "report" id "--full"))]
               (is (str/includes? wt-report
-                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
               (is (str/includes? wt-report "/tmp/wt/T1")))))))))
 
 (deftest workspace-inside-the-checkout

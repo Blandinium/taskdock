@@ -230,7 +230,7 @@
 
 (defn request!
   "Send one request through client c. opts: :method (:get), :path (appended to base) or :url,
-  :query (map), :body (encoded as JSON), :headers, :timeout-ms (30000 per attempt),
+  :query (map), :body (encoded as JSON), :upload-body (raw bytes), :headers, :timeout-ms (30000 per attempt),
   :omit-error-detail? (for endpoints that might echo submitted text), :error-hint (fn of
   status and parsed error body, returning extra guidance or nil), :retry-503? (default true
   for non-POST requests; set false for non-idempotent PUT/PATCH writes such as Redmine notes).
@@ -239,7 +239,7 @@
   recording, and return redirects without following them. A 429, or a 503 when :retry-503? is
   true, with Retry-After is retried up to *max-retries* times. Other non-2xx statuses throw
   with :http/status."
-  [c {:keys [method path url query body headers timeout-ms omit-error-detail? error-hint raw-log? retry-503?]
+  [c {:keys [method path url query body upload-body headers timeout-ms omit-error-detail? error-hint raw-log? retry-503?]
       :or {method :get timeout-ms 30000}}]
   (let [url (or url (str (:base c) path))
         retry-503? (if (some? retry-503?) (boolean retry-503?) (not= :post method))]
@@ -252,7 +252,7 @@
                                                      body (assoc "Content-Type" "application/json"))
                                           :query-params (some->> query (remove (comp nil? val))
                                                                  (map (fn [[k v]] [(name k) (str v)])) (into {}))
-                                          :body (some-> body json/generate-string)
+                                          :body (or upload-body (some-> body json/generate-string))
                                           :throw false
                                           :timeout timeout-ms}
                                    ;; A failed connect after a redirect would look like
@@ -291,7 +291,7 @@
           (<= 200 status 299)
           (let [ct (str (get-in resp [:headers "content-type"]))
                 b (:body resp)]
-            (when *recorder*
+            (when (and *recorder* (nil? upload-body))
               (*recorder* {:client-name (:name c) :method method :url (str (:uri resp)) :status status :body b}))
             ;; :request holds the auth headers: drop it, so no caller can print it.
             (assoc (dissoc resp :request) :body (if (and (str/includes? ct "json") (not (str/blank? (str b))))
@@ -321,6 +321,29 @@
   "request! and return only the parsed body."
   [c opts]
   (:body (request! c opts)))
+
+(defn upload!
+  "POST binary data through the same gate and retry checks as JSON. Upload responses
+  may contain temporary tokens, and error bodies may echo file contents."
+  [c opts data content-type]
+  (json! c (-> opts
+               (assoc :method :post :upload-body data :omit-error-detail? true)
+               (assoc-in [:headers "Content-Type"] content-type))))
+
+(defn multipart!
+  "Upload one or more snapshots as multipart file fields. Use the approved bytes
+  even if a local file changes during the write."
+  [c opts files]
+  (let [boundary (str (random-uuid))
+        out (java.io.ByteArrayOutputStream.)
+        emit #(.write out (.getBytes (str %) "UTF-8"))]
+    (doseq [{:keys [name data]} files]
+      (emit (str "--" boundary "\r\nContent-Disposition: form-data; name=\"file\"; filename=\""
+                 (str/replace name "\"" "%22") "\"\r\nContent-Type: application/octet-stream\r\n\r\n"))
+      (.write out data)
+      (emit "\r\n"))
+    (emit (str "--" boundary "--\r\n"))
+    (upload! c opts (.toByteArray out) (str "multipart/form-data; boundary=" boundary))))
 
 (defn status-of
   "The HTTP status an exception from request! carries (or :unreachable), else nil."

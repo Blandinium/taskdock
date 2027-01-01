@@ -141,6 +141,23 @@
       step [:publication step]
       :else [:completion (or (when (= :finish-verified-closed action) action) :complete)])))
 
+(defn- proposed-target [ws {:keys [item-facts live-item]} {:keys [action status]}]
+  (let [live (:state live-item)
+        saved (get-in item-facts [:completion :target-state])]
+    (case action
+      :reconcile-blocked-finished (policy/archived-stage live)
+      :finish-completing (cond
+                           (and (#{:review-only :existing-mr} (:mode item-facts))
+                                (= :in-progress live))
+                           (policy/target-completion-state (policy/live-done-at ws) item-facts)
+                           (and (= :blocked saved) (#{:done :dropped} live)) (policy/archived-stage live)
+                           :else (or saved :done))
+      :reconcile-external-finish :skipped
+      :finish-verified-closed :done
+      (or (when (not= :retry-item action) saved)
+          (when (not= :finished status)
+            (policy/target-completion-state (policy/live-done-at ws) item-facts))))))
+
 (defn- note-blocker [run-id {:keys [id publication]} proposed]
   (when (#{:post-ticket-note :retry-ticket-note :verify-ticket-note} proposed)
     (let [posted? (= :verify-ticket-note proposed)
@@ -166,10 +183,24 @@
                     (not (and (= :reconcile-external-finish action) (= :own-branch (:mode item-facts)))))
         ;; Cleanup after manual completion can outlive the remote branch.
         local-only? (policy/verified-shared-mr? item-facts (get-in input [:shared-branches (:repo item-facts)]))
-        remote (when (and check? (not local-only?) (not= :waiting-branch reason)
+        existing (:existing-mr item-facts)
+        expected (or (:push-intent publication) (:sha existing))
+        remote (when (and (not existing) check? (not local-only?) (not= :waiting-branch reason)
                           (not= :reconcile-blocked-finished action))
                  (remote-state offline? input))
-        mr (when (and check? (not local-only?)) (mr-state offline? host item-facts closed? live-item))
+        mr (when (and check? (not local-only?))
+             (if existing
+               (assoc (if offline?
+                        {:status :unknown :reason :offline}
+                        (try
+                          (let [actual (bplan/existing-mr! ws item-facts live-item)]
+                            (if (or (= (assoc existing :sha expected) actual)
+                                    (and (not (:pushed-sha publication)) (= existing actual)))
+                              {:status :match :sha (:sha actual)}
+                              {:status :conflict}))
+                          (catch Exception _ {:status :unknown :reason :unreachable})))
+                      :ref (:ref existing))
+               (mr-state offline? host item-facts closed? live-item)))
         decision (or (:decision req) d)
         [kind proposed] (proposal input decision mr remote)
         draft-error (when check? (note-blocker run-id item-facts proposed))
@@ -202,10 +233,8 @@
            {:verified-sha (when (policy/ready-verified? item-facts) (get-in execution [:ready :sha]))
             :live-state (:state live-item) :worktree (:tree d) :head (:head git-state)
             :remote remote :mr mr :mr-ref (or (:ref mr) (:mr summary)) :ticket ticket-note-target
-            :mr-branches (some-> (:mr publication) (select-keys [:repo :source :target]))
-            :target-state (or (when (not= :retry-item (:action decision))
-                                (get-in item-facts [:completion :target-state]))
-                              (when-not finished? (policy/target-completion-state (policy/live-done-at ws) item-facts)))
+            :mr-branches (some-> (or existing (:mr publication)) (select-keys [:repo :source :target]))
+            :target-state (proposed-target ws input decision)
             :kind (if blocked? :none kind) :action (if blocked? :blocked proposed)
             :reason reason :blockers blockers :uncertainties unknowns
             :worker-pid (some :pid (:obligations req))

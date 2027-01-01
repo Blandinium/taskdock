@@ -9,7 +9,9 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.quota :as bquota]
             [taskdock.batch.store :as bstore]
+            [taskdock.batch.review :as review]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -174,8 +176,12 @@
                 (str/join ", " (map pr-str (bgit/own-paths {:repo work-dir :workspace workspace}))) ". "
                 "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
                 "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
-                "Use [tests=not-run] instead if you skipped the tests. "))
-         "If any test failed reply BLOCKED tests failed. "
+                "Use [tests=not-run] instead if you skipped the tests. "
+                "If tests fail, reply READY <full HEAD SHA> [tests=baseline-failures] <comma-separated test identifiers> "
+                "only if you ran the same tests on the unchanged base commit " cursor-head
+                " and every failure occurred there in the same way. List all failing tests by name, without spaces or prose. "
+                "[tests=passed] is wrong in this case. For any new, different or unconfirmed failure reply BLOCKED tests failed. "))
+         (when (= :no-repo mode) "If any test failed reply BLOCKED tests failed. ")
          "If blocked reply BLOCKED <reason>. Put the reason first, before any explanation. "
          "Choose one exact reason from this list (" (str/join ", " blockers) "). Never include credentials.\n"
          (when (and cursor-head (not= cursor-head current-head))
@@ -356,23 +362,19 @@
         (.offer changed true)
         @writer))))
 
-(defn- record-worker-exit [run id agent provider-error]
-  ;; Publish the pause with the exit facts, before failure cleanup can free a
-  ;; lock for the scheduler. A sibling may supply a missing reset time later.
+(defn- record-worker-exit [run id agent provider-error pool]
+  ;; Publish exhaustion with the exit facts, before failure cleanup can free a
+  ;; lock for the scheduler.
   (let [fields (cond-> {:worker-ended (u/epoch-ms)}
                  provider-error (assoc :provider-error provider-error))
-        pause (:quota-pause run)
-        record-pause? (and (= :quota-exhausted (:category provider-error))
-                           (or (nil? pause)
-                               (and (:reset-at provider-error) (nil? (:reset-at pause)))))]
+        exhausted? (= :quota-exhausted (:category provider-error))]
     (-> run
         (assoc-in [:items id :execution :worker-proc] nil)
         (bstore/update-item-attempt id fields)
         (assoc-in [:items id :execution :worker-exited?] true)
-        (cond-> record-pause?
-          (assoc :quota-pause (merge {:agent agent :item id} (select-keys provider-error [:reset-at])))))))
+        (cond-> exhausted? (bquota/record-exhaustion pool agent id provider-error)))))
 
-(defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt]
+(defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt pool]
   ;; Only the adapter's allowlisted facts and runner-generated failure may reach history.
   ;; Process exceptions themselves can contain the prompt or other private data.
   (let [{:keys [answer failure provider-error]}
@@ -381,12 +383,11 @@
           (catch Exception e
             {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
              :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
-        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error)
+        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error pool)
         attempt (peek (get-in saved [:items item :history]))]
     (when failure
       (when (= item (get-in saved [:quota-pause :item]))
-        (u/warn! (bstore/describe-quota-pause (:quota-pause saved))
-                 "Wait for quota or resume with --agent AGENT."))
+        (u/warn! (bstore/describe-quota-pause (:id saved) (:quota-pause saved))))
       (let [{:keys [category http-status reset-at]} provider-error
             session (:session attempt)]
         (stop-worker! (str "worker process failed: " failure " (" (name category)
@@ -410,13 +411,37 @@
         (bgit/warn-paths! "not in the worker's commits" missing)
         (u/fail! u/exit-error "the commits leave out changes that were in the checkout")))))
 
+(defn- verify-commits! [target base-sha before sha found]
+  (let [own-branch? (= :own-branch (:mode target))]
+    (try
+      (policy/check! (= sha (bgit/head target)) "reported SHA differs from HEAD")
+      (when own-branch?
+        (policy/check! (bgit/descends? (:repo target) base-sha sha) "HEAD does not descend from base"))
+      (policy/check! (bgit/descends? (:repo target) before sha) "worker rewrote earlier commits")
+      (when own-branch?
+        (policy/check! (not= sha base-sha) "no new commits over base")
+        (when (not= before base-sha)
+          (bgit/check-no-own-paths-committed! target base-sha sha)))
+      (bgit/check-no-own-paths-committed! target before sha)
+      (check-recovered! (:repo target) before sha found)
+      ;; Preserve identities so a report can deduplicate overlapping branches offline.
+      ;; A missing statistic must never cause a verified worker to be rerun.
+      (when base-sha
+        (if (= base-sha sha)
+          []
+          (try
+            (str/split-lines (bgit/git (:repo target) "rev-list" (str base-sha ".." sha)))
+            (catch Exception _ nil))))
+      (catch Exception e
+        (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
+                      "Inspect the branch, commits and working tree")))))
+
 (defn- worker-result
   "Parse READY/BLOCKED and [tests=...] markers and verify Git state
   (HEAD, ancestry, own-paths, and recovered paths) for repository items."
   [{:keys [answer attempt]} target base-sha before found]
   (let [mode (:mode target)
         no-repo? (= :no-repo mode)
-        own-branch? (= :own-branch mode)
         [_ sha summary] (if no-repo?
                           (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
                             [answer nil (str/trim s)])
@@ -427,7 +452,7 @@
                         (re-find #"^BLOCKED ." (or answer ""))
                         (or (second (re-find blocker-pattern answer)) "other blocker"))]
       (stop-worker! (str "BLOCKED: " reason) (transcript-hint attempt)))
-    (when (= :malformed tests)
+    (when (or (= :malformed tests) (and no-repo? (= :baseline-failures tests)))
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (if no-repo?
       {:sha nil
@@ -437,33 +462,13 @@
                             :passed "; worker: tests passed"
                             :not-run "; worker: tests not run"
                             nil))}
-      (let [commit-shas
-            (try
-              (policy/check! (= sha (bgit/head target)) "reported SHA differs from HEAD")
-              (when own-branch?
-                (policy/check! (bgit/descends? (:repo target) base-sha sha) "HEAD does not descend from base"))
-              (policy/check! (bgit/descends? (:repo target) before sha) "worker rewrote earlier commits")
-              (when own-branch?
-                (policy/check! (not= sha base-sha) "no new commits over base")
-                (bgit/check-no-own-paths-committed! target base-sha sha))
-              (bgit/check-no-own-paths-committed! target before sha)
-              (check-recovered! (:repo target) before sha found)
-              ;; Preserve identities so a report can deduplicate overlapping branches offline.
-              ;; A missing statistic must never cause a verified worker to be rerun.
-              (when base-sha
-                (if (= base-sha sha)
-                  []
-                  (try
-                    (str/split-lines (bgit/git (:repo target) "rev-list" (str base-sha ".." sha)))
-                    (catch Exception _ nil))))
-              (catch Exception e
-                (stop-worker! (str "verification failed: " (if (u/exit-code e) (ex-message e) "cannot check HEAD"))
-                              "Inspect the branch, commits and working tree")))]
+      (let [commit-shas (verify-commits! target base-sha before sha found)]
         ;; Keep free-form prose out of history.
         (cond-> {:sha sha
                  :summary summary
                  :verification (str "clean HEAD"
                                     (case tests
+                                      :baseline-failures "; worker: baseline failures"
                                       :passed "; worker: tests passed"
                                       :not-run "; worker: tests not run"
                                       nil))}
@@ -509,12 +514,14 @@
 
 ;; ------------------------------------------------------------- unified worker execution
 
-(defn- run-worker-attempt!
-  "Shared worker launch, checkpointing, and post-worker verification pipeline used by all
-  three execution modes (:no-repo, :own-branch, :shared-branch)."
+(defn- launch-and-verify!
+  "Launch the worker and verify its reply against the checkout and item."
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
-           update-before-launch]}]
+           phase update-before-launch]}]
+  ;; A verified result can drift between scheduling and acquisition. Never
+  ;; turn a publication-only dispatch into an unadmitted worker launch.
+  (policy/check! (:worker-dispatch? ctx) (str id " changed since verification. Review before retrying."))
   (let [settings (:worker-settings ctx)
         scratch (if no-repo? work-dir (bstore/reset-scratch-dir! (:id @run-atom) id))
         log-offset (writes/audit-offset ws)
@@ -524,7 +531,7 @@
                    ;; Git setup can outlast a sibling's quota failure. Serialize
                    ;; admission with record-worker-exit so only workers already
                    ;; marked started can continue after the pause.
-                   (when (:quota-pause r)
+                   (when (bquota/stale-selection? ctx r)
                      (throw (ex-info "dispatch paused" {::dispatch-paused true})))
                    (let [r' (-> r
                                 ;; An explicit nil distinguishes a silent worker from a legacy attempt.
@@ -537,6 +544,7 @@
                                 (update-in [:items id :execution :first-writes-log-offset]
                                            #(if (some? %) % log-offset))
                                 (update-in [:items id :execution] dissoc :verify-failed)
+                                (assoc-in [:items id :execution :worker-digest] (policy/work-digest it))
                                 (assoc-in [:items id :execution :before-sha] before)
                                 (assoc-in [:items id :execution :ready] nil))]
                      (if update-before-launch (update-before-launch r') r'))))
@@ -550,7 +558,7 @@
                             :reasoning (:reasoning settings)
                             :workspace (:workspace updated)
                             :workspace-name (registered-workspace-name ctx ws)
-                            :grants (:grants updated-item)
+                            :grants (case phase :review #{} :resolve #{:commit} (:grants updated-item))
                             :repo work-dir
                             :branch branch
                             :by (get-in updated-item [:execution :by])
@@ -558,10 +566,41 @@
                             :on-start record-start!
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
-        p (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx)
-        reply (invoke-worker! run-atom save-lock worker-ctx p)
+        p (if phase
+            (str (review/prompt updated updated-item worker-ctx phase before
+                                (workspace-instructions (:workspace updated) (:agent worker-ctx)))
+                 (item/render (:doc it)))
+            (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
+        reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
+    (assoc result :work-digest verified-digest)))
+
+(defn- accept-commit!
+  "Recheck the reviewed commit under the item's locks. Preserve the worker's test outcome."
+  [facts it {:keys [target base-sha before retry-ctx]}]
+  (let [sha (:accept-sha retry-ctx)
+        digest (policy/work-digest it)
+        execution (:execution facts)]
+    (policy/check! (= sha before) "reviewed SHA differs from branch tip")
+    (policy/check! (not= sha base-sha) "no new commits over base")
+    ;; Older checkpoints predate the worker snapshot. Acceptance there covers
+    ;; the current item and the exact commit the user supplied.
+    (when-let [original (:worker-digest execution)]
+      (policy/check! (= original digest) "item changed since worker launch"))
+    {:sha sha :work-digest digest :accepted? true
+     :commit-shas (verify-commits! target base-sha (or (:before-sha execution) base-sha) sha [])
+     :summary "Accepted existing commit after worker blocker"
+     :verification "accepted existing commit"}))
+
+(defn- run-worker-attempt!
+  "Checkpoint verified work from a new worker or an explicitly accepted branch tip."
+  [{:keys [ws] :as ctx} run-atom save-lock id it {:keys [retry-ctx prompt-cursor-head] :as setup}]
+  (let [accept? (:accept-sha retry-ctx)
+        result (if accept?
+                 (accept-commit! (get-in @run-atom [:items id]) it setup)
+                 (launch-and-verify! ctx run-atom save-lock id it setup))
+        updated-item (get-in @run-atom [:items id])]
     (when (= :shared-branch (:mode updated-item))
       (when (:shared-mr updated-item)
         (policy/check! (not= prompt-cursor-head (:sha result)) "no new commits for shared MR item"))
@@ -570,11 +609,11 @@
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
                          (-> r
-                             (bstore/update-item-attempt id (select-keys result [:sha :verification]))
+                             (bstore/update-item-attempt id (cond-> (select-keys result [:sha :verification])
+                                                              accept? (assoc :kind :accept)))
                              (assoc-in [:items id :execution :stage] :verified)
                              (update-in [:items id :execution] dissoc :verify-failed :first-writes-log-offset)
-                             (assoc-in [:items id :execution :ready]
-                                       (assoc result :work-digest verified-digest)))))))
+                             (assoc-in [:items id :execution :ready] result))))))
 
 (defn- work-no-repo!
   "Prepare a clean scratch directory and run a :no-repo worker attempt."
@@ -736,11 +775,26 @@
               (assoc-in [:items id :execution :reflog-boundary] boundary)
               (assoc-in [:shared-branches repo :upstream] current)))}))))
 
+(defn- review-owner [it]
+  (fn [ws facts]
+    (let [live (check-owner! ws facts)]
+      (policy/check! (= (policy/work-digest it) (policy/work-digest live)) "item changed during review")
+      live)))
+
 (defn- work!
-  "Dispatch worker execution according to the item's mode (:no-repo, :own-branch, :shared-branch)."
+  "Dispatch worker execution according to the item's repository or review mode."
   [ctx run-atom save-lock id it recover? retry-ctx]
   (case (get-in @run-atom [:items id :mode])
     :no-repo (work-no-repo! ctx run-atom save-lock id it retry-ctx)
+    (:review-only :existing-mr)
+    (let [{:keys [worktree base mode]} (get-in @run-atom [:items id])
+          target {:repo worktree :branch "" :mode mode :workspace (:workspace @run-atom)}
+          launch! (fn [phase head]
+                    (launch-and-verify! ctx run-atom save-lock id it
+                                        {:phase phase :work-dir worktree :target target
+                                         :base-sha base :before head
+                                         :found (found-changes! (get-in @run-atom [:items id]) target recover?)}))]
+      (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?))
     :own-branch (work-own-branch! ctx run-atom save-lock id it recover? retry-ctx)
     :shared-branch (work-shared-branch! ctx run-atom save-lock id it recover? retry-ctx)))
 
@@ -1327,24 +1381,30 @@
   ;; :publication :mr :ref are reflected in completion text and the write-lock digest check.
   (let [published-item (get-in @run-atom [:items id])
         published-ready (get-in published-item [:execution :ready])
-        done-at (policy/live-done-at (if (:shared-mr published-item) (config/load-workspace (:root ws)) ws))
-        target-state (policy/target-completion-state done-at published-item)]
+        done-at (policy/live-done-at (if (or (:review-only? published-item) (:existing-mr published-item) (:shared-mr published-item)) (config/load-workspace (:root ws)) ws))
+        target-state (policy/target-completion-state done-at published-item)
+        live (check-owner! ws published-item)
+        ;; Only the final rewrite clears historical blocking metadata. Keep the
+        ;; original digest for all checks before the rewrite, including retries.
+        completion (cond-> {:stage :completing :target-state target-state}
+                     (:blocked-by live) (assoc :done-digest (policy/work-digest (update live :doc item/remove-field "Blocked by"))))]
+    (policy/check-review-receipt! published-item)
     (when expected-head
       (policy/check! (= expected-head (bgit/head target)) "local HEAD changed while publishing"))
-    (check-result! published-ready (check-owner! ws published-item))
+    (check-result! published-ready live)
     ;; Checkpoint :completing before the item transition so any crash before move,
     ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
     (if (= :done target-state)
       (let [result-text (policy/done-result-text published-item)]
         (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
-                           {:stage :completing :target-state :done})
+                           completion)
         ;; Recheck under the item write lock in case an edit raced the push.
         (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
                           (partial check-result! published-ready))]
           (u/warn! (:text r))))
       (let [reason-text (policy/blocked-reason-text done-at published-item)]
         (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
-                           {:stage :completing :target-state :blocked :reason reason-text})
+                           (assoc completion :reason reason-text))
         (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
                            (partial check-result! published-ready))]
           (u/warn! (:text r)))))
@@ -1365,7 +1425,7 @@
         reuse? (and (policy/ready-verified? after-acq)
                     (or (= (get-in after-acq [:execution :ready :work-digest]) claimed-digest)
                         post-link-match?))
-        _ (when (and (:shared-mr run) (policy/ready-verified? after-acq))
+        _ (when (and (or (:shared-mr run) (#{:review-only :existing-mr} mode)) (policy/ready-verified? after-acq))
             (policy/check! reuse? (str id " changed since verification")))
         _ (if reuse?
             (let [rec-kind (policy/recovery-kind after-acq cursor)]
@@ -1380,7 +1440,7 @@
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])
         {:keys [sha]} ready
-        target {:repo (bgit/item-work-dir verified-item) :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+        target {:repo (bgit/item-work-dir verified-item) :branch (if (#{:review-only :existing-mr} mode) "" branch) :workspace (:workspace run) :push? (:push? cursor)}]
     (if post-link-match?
       (check-owner! ws verified-item)
       (check-result! ready (check-owner! ws verified-item)))
@@ -1405,5 +1465,6 @@
             ;; A verified MR may already be merged with its source branch deleted.
             shared? (when-not (= :verified (get-in verified-item [:publication :stage]))
                       (publish-shared-mr! ctx run-atom save-lock id target))
+            (#{:review-only :existing-mr} mode) (review/publish! ws run-atom save-lock id (review-owner claimed))
             :else (publish! ctx run-atom save-lock id))
           (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

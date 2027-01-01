@@ -123,6 +123,10 @@
   (let [header "### T1 - Legacy\n\n- **Custom:** kept\n"
         answers "\n**Answers:** (2026-12-11 10:00)\n\n**Prompt:**\n\nAnswer text\n"
         doc (item/parse (crlf (str header answers)))]
+    (is (= {:prompt nil :answers [{:at "2026-12-11 10:00" :text "**Prompt:**\n\nAnswer text"}]
+            :status-notes []}
+           (item/content doc)))
+    (is (= (crlf (str header answers)) (item/render doc)))
     (is (= (crlf (str header "\n**Prompt:**\n\n> New prompt\n" answers))
            (item/render (item/replace-prompt doc "New prompt"))))))
 

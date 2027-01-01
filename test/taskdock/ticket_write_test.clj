@@ -532,6 +532,81 @@
                   (is (= (if (= deployment :cloud) (jira/text->adf text) text)
                          (:comment @state))))))))))))
 
+(deftest jira-attachments
+  (tu/with-isolated-config
+    (let [state (atom {})
+          change-file (atom nil)
+          upload? #(str/ends-with? (:uri %) "/attachments")
+          handler (fn [r]
+                    ;; Jira receives the comment before the attachment request.
+                    (when (and @change-file (= :post (:method r)) (str/ends-with? (:uri r) "/comment"))
+                      (spit @change-file "new"))
+                    (if (upload? r)
+                      (if (:reject @state)
+                        [403 "echoed file contents"]
+                        [200 [{:filename "a,b.log" :size 3} {:filename "test.sh" :size 2}]])
+                      (jira-handler state r)))]
+      (tu/with-fake-server [srv handler]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :jira :base-url (:url srv)
+                                                   :deployment :datacenter
+                                                   :create {:project "PROJ" :type "Task"}}}})
+              log (str (fs/path root "a,b.log"))
+              script (str (fs/path root "test.sh"))
+              args ["--text" "Details" "--attach" log "--attach" script]
+              note (into ["note" "PROJ-1"] args)
+              create (into ["create" "--title" "Example"] args)]
+          (spit log "abc")
+          (spit script "xy")
+          (let [draft (json/parse-string (:out (apply ticket root (conj note "--json"))) true)
+                attachments (get-in draft [:changes 0 :attachments])
+                digest "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]
+            (is (= {:name "a,b.log" :size 3 :sha256 digest} (first attachments)))
+            (is (= "test.sh" (:name (second attachments))))
+            (is (str/includes? (:out (apply ticket root create)) (str "a,b.log (3 bytes, SHA-256 " digest ")")))
+            (is (= 1 (:exit (apply ticket root (conj note :write)))))
+            (spit log "xyz")
+            (is (= 3 (:exit (apply ticket root (into note [:write "--approved" "Post" "--draft-hash"
+                                                           (:draft-hash draft)])))))
+            (is (not-any? upload? @(:requests srv)))
+            (reset! change-file log)
+            (doseq [cmd [note create]]
+              (spit log "abc")
+              (let [r (apply ticket root (into cmd [:write "--approved" "Post"]))]
+                (is (= 0 (:exit r)) (pr-str r))
+                (is (= attachments (get-in (last (audit root)) [:change :attachments])))))
+            (let [uploads (filter upload? @(:requests srv))]
+              (is (= ["/rest/api/2/issue/PROJ-1/attachments" "/rest/api/2/issue/PROJ-99/attachments"]
+                     (map :uri uploads)))
+              (doseq [{:keys [body headers]} uploads]
+                (is (= "no-check" (headers "x-atlassian-token")))
+                (is (str/starts-with? (headers "content-type") "multipart/form-data; boundary="))
+                (is (str/includes? body "name=\"file\"; filename=\"a,b.log\""))
+                (is (str/includes? body "\r\n\r\nabc\r\n"))
+                (is (str/includes? body "\r\n\r\nxy\r\n"))))
+            (with-redefs [http/multipart! (fn [& _] (throw (ex-info "timeout" {:http/outcome-unknown? true})))]
+              (doseq [cmd [note create]]
+                (let [r (apply ticket root (into cmd [:write "--approved" "Post"]))
+                      entry (last (audit root))]
+                  (is (= 4 (:exit r)) r)
+                  (is (some? (:ref entry)))
+                  (is (true? (get-in entry [:change :partial])))
+                  (is (true? (get-in entry [:change :unconfirmed]))))))
+            (swap! state assoc :reject true)
+            (let [r (apply ticket root (into create [:write "--approved" "Post"]))]
+              (is (= 4 (:exit r)))
+              (is (str/includes? (:err r) "PROJ-99 was created"))
+              (is (not (str/includes? (:err r) "echoed")))
+              (is (nil? (get-in (last (audit root)) [:change :unconfirmed])))
+              (is (true? (get-in (last (audit root)) [:change :partial]))))))))))
+
+(deftest github-refuses-attachments
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config cfg})]
+      (doseq [cmd [["note" "#42"] ["create" "--title" "Example"]]]
+        (let [r (apply ticket root (into cmd ["--text" "Details" "--attach" "missing"]))]
+          (is (= 1 (:exit r)))
+          (is (str/includes? (:err r) "--attach is unavailable for GitHub")))))))
+
 (deftest jira-create-validates-project-and-type
   (tu/with-isolated-config
     (let [state (atom {})]
@@ -980,6 +1055,27 @@
                       (:assignee_ids json) (assoc :assignees (mapv users (:assignee_ids json))))))]
 
       :else [404 {:message "not found"}])))
+
+(deftest gitlab-attachments
+  (tu/with-isolated-config
+    (let [state (atom {:iid 42 :web_url "https://example.com/alice/project/-/issues/42"})
+          markdown "[log](/uploads/123/result.log)"
+          handler (fn [r]
+                    (if (= "/api/v4/projects/alice%2Fproject/uploads" (:uri r))
+                      [201 {:markdown markdown}]
+                      (gitlab-write-handler state r)))]
+      (tu/with-fake-server [srv handler]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :gitlab :base-url (:url srv)
+                                                   :project "alice/default"
+                                                   :create {:project "alice/project" :labels ["test"]}}}})
+              log (str (fs/path root "result.log"))
+              args ["--text" "Details" "--attach" log :write "--approved" "Post"]]
+          (is (= 1 (:exit (apply ticket root "note" "alice/project#42" args))))
+          (spit log "details")
+          (doseq [cmd [["create" "--title" "Example"] ["note" "alice/project#42"]]]
+            (let [r (apply ticket root (into cmd args))]
+              (is (= 0 (:exit r)) (pr-str r))))
+          (is (= (str "Details\n\n" markdown) (:description @state) (get-in @state [:note :body]))))))))
 
 (deftest gitlab-ticket-writes
   (tu/with-isolated-config

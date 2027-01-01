@@ -110,7 +110,10 @@
      :url (tg/web-url c (:web_url mr))
      :draft (boolean (or (:draft mr) (:work_in_progress mr)))
      :updated (:updated_at mr)}
-    {:sha (:sha mr) :reviewers (:reviewers mr)}))
+    {:sha (:sha mr) :reviewers (:reviewers mr)
+     :author-id (get-in mr [:author :id]) :author (get-in mr [:author :username])
+     :source (:source_branch mr) :target (:target_branch mr)
+     :conflicts (or (:has_conflicts mr) (= "conflict" (:detailed_merge_status mr)))}))
 
 (defn- mr-path
   "The API path for a parsed merge request reference."
@@ -417,6 +420,8 @@
     (assoc base
            :title (str/replace-first raw-title draft-prefix "")
            :draft draft?
+           :same-project? (and (= "opened" (:state mr)) (some? (:source_project_id mr))
+                               (= (:source_project_id mr) (:target_project_id mr)))
            :sha (or (:sha mr) (get-in mr [:diff_refs :head_sha]))
            :text (:description mr)
            :source (:source_branch mr)
@@ -484,18 +489,19 @@
                     {:scope "all" :state "all" :source_branch source :target_branch target}))))
 
 (defn- list-mrs
-  "Read all merge request pages for a GitLab project, with optional filters."
-  [c cfg repo params]
+  "Read merge requests for a GitLab project, preserving pagination metadata."
+  [c cfg repo params & [opts]]
   (let [project (or (project-path cfg repo)
                     (u/fail! u/exit-error "give --repo as a GitLab project path or configured alias"))
-        path (str "/projects/" (http/enc project) "/merge_requests")]
-    (mapv (fn [mr]
-            (assoc (select-keys (->mr mr c) [:state :title])
-                   :ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
-                   :target (:target_branch mr)
-                   :source (:source_branch mr)
-                   :description (:description mr)))
-          (tg/paged c path (assoc params :scope "all")))))
+        path (str "/projects/" (http/enc project) "/merge_requests")
+        mrs (tg/paged c path (assoc params :scope "all") opts)]
+    (with-meta (mapv (fn [mr]
+                       (assoc (select-keys (->mr mr c) [:state :title])
+                              :ref (or (get-in mr [:references :full]) (str project "!" (:iid mr)))
+                              :target (:target_branch mr)
+                              :source (:source_branch mr)
+                              :description (:description mr)))
+                     mrs) (meta mrs))))
 
 (defn- find-mrs
   "Filter a project's merge requests by branch and/or title and description."
@@ -506,8 +512,9 @@
                repo)
         params (cond-> {:state (name state)}
                  source (assoc :source_branch source)
-                 search (assoc :search search))]
-    (mapv #(dissoc % :source :description) (list-mrs c cfg repo params))))
+                 search (assoc :search search))
+        mrs (list-mrs c cfg repo params (when-not (or source search) {:max-pages 1}))]
+    (with-meta (mapv #(dissoc % :source :description) mrs) (meta mrs))))
 
 (defn- title-body
   "Encode GitLab draft state only when the title or draft state changes."
@@ -536,6 +543,7 @@
   [c path {:keys [op thread text after]}]
   (let [discussion (when thread (str path "/discussions/" (http/enc thread)))
         request (case op
+                  (:close :reopen) {:method :put :path path :body {:state_event (name op)}}
                   :note {:method :post :path (str path "/notes") :body {:body text}}
                   :reply {:method :post :path (str discussion "/notes") :body {:body text}}
                   :resolve {:method :put :path discussion :query {:resolved after}})
@@ -897,11 +905,17 @@
                                   [] #(version-at c path sha %))
                 (:since opts))]
     (if since
-      (let [r (compare-files c path since sha)]
-        (when-not (= sha (:sha (http/json! c {:path path})))
+      (let [r (compare-files c path since sha)
+            result (diff/result c sha since (map diff-file (:diffs r))
+                                (or (:compare_timeout r) (:overflow r) (nil? (:diffs r))) opts)
+            commits (for [{:keys [id parent_ids title]} (:commits r)]
+                      {:sha id :parents parent_ids :title title})
+            result (diff/merge-warning result c commits #(map :id (tg/paged c (str path "/commits") {})))
+            after (http/json! c {:path path})]
+        (when-not (= (select-keys mr [:sha :target_branch :diff_refs])
+                     (select-keys after [:sha :target_branch :diff_refs]))
           (u/fail! u/exit-conflict "the merge request head changed while reading the diff; retry"))
-        (diff/result c sha since (map diff-file (:diffs r))
-                     (or (:compare_timeout r) (:overflow r) (nil? (:diffs r))) opts))
+        result)
       (let [files (:files (stable-diff c path mr sha))]
         (diff/result c sha nil files (or (:overflow mr) (diff/incomplete? (:changes_count mr) files)) opts)))))
 
@@ -978,6 +992,7 @@
         parse #(resolve-ref cfg search %)
         read-ref (fn [ref f] (fetch (parse ref) ref f))]
     {:kind :gitlab
+     :parse-ref (partial parse-ref cfg)
      :validate-text tg/validate-text
      :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))
@@ -1027,6 +1042,10 @@
                                                     (not unapprove) (assoc :body {:sha sha})))
                                    {})
                       (apply-write! @c (mr-path (parse-ref cfg ref)) plan)))
+     :find-review (fn [ref _sha text]
+                    (let [id (:id @viewer)]
+                      (some #(when (and id (= id (get-in % [:author :id])) (= text (:body %))) (:id %))
+                            (tg/paged @c (str (mr-path (parse-ref cfg ref)) "/notes") {}))))
      :verify-review (fn [{:keys [op ref event unapprove]} {:keys [note-only review-error]}]
                       (let [parsed (parse-ref cfg ref)]
                         (if (= :approve op)

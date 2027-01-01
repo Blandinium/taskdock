@@ -20,6 +20,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.quota :as bquota]
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -100,7 +101,9 @@
   (let [locks-dir (:locks-dir ws)
         existing-owner (get-in item-facts [:execution :by])
         waiter (get @waiters-atom id)
-        owner (or existing-owner (:by waiter) (str agent "-" (random-uuid)))
+        ;; Keep the FIFO ticket while other dispatches change the next adapter.
+        ;; Only a retained claim must keep its original owner across retries.
+        owner (or existing-owner (when (= agent (:agent waiter)) (:by waiter)) (str agent "-" (random-uuid)))
         needed (item-locks-for ws run item-facts it)
         all-locks (lock/list-locks locks-dir)
         ;; Never wait on a lock held by another item in this same run.
@@ -143,7 +146,7 @@
                              ;; Persist in waiters-atom before attempting lock/take! so cleanup
                              ;; hooks always see this entry on interruption or failure.
                              (swap! waiters-atom assoc id
-                                    {:by owner :since-ms since-ms :entry e :locks missing
+                                    {:by owner :agent agent :since-ms since-ms :entry e :locks missing
                                      :last-res (:last-res waiter) :last-key (:last-key waiter)})
                              e)))))
                 r (lock/take! locks-dir missing
@@ -158,7 +161,7 @@
                 (when (not= k (:last-key waiter))
                   (u/warn! (str id ": waiting for " (lock/wait-line r))))
                 (swap! waiters-atom assoc id
-                       {:by owner :since-ms since-ms :entry me :locks missing
+                       {:by owner :agent agent :since-ms since-ms :entry me :locks missing
                         :last-res r :last-key k})
                 r))))]
     (assoc acquire-res :take-id take-id :owner owner :needed needed :needed-set needed-set)))
@@ -251,8 +254,15 @@
                                                          (assoc-in [:execution :by] owner)
                                                          (assoc :locks needed)))]
                   (policy/check-ready! claimed)
-                  (when (= :pending (get-in @run-atom [:items id :execution :stage]))
-                    (bstore/swap-save! run-atom save-lock assoc-in [:items id :execution :stage] :acquired))
+                  ;; Reserve the turn on the scheduler thread, before concurrent
+                  ;; Git setup can reorder launches. Waiting and rollback cost no turn.
+                  (let [pending? (= :pending (get-in @run-atom [:items id :execution :stage]))]
+                    (when (or pending? (:turn-step ctx))
+                      (bstore/swap-save! run-atom save-lock
+                                         (fn [r]
+                                           (cond-> r
+                                             pending? (assoc-in [:items id :execution :stage] :acquired)
+                                             (:turn-step ctx) (update :agent-turn (fnil + 0) (:turn-step ctx)))))))
                   {:status :acquired
                    :owner owner
                    :claimed claimed
@@ -290,7 +300,7 @@
         (not ok)
         {:status :waiting}
 
-        (or (:quota-pause @run-atom) (fs/exists? stop-file))
+        (or (bquota/stale-selection? ctx @run-atom) (fs/exists? stop-file))
         (do
           (when (seq taken)
             (lock/release-taken! (:locks-dir ws) taken take-id))
@@ -339,6 +349,11 @@
                              (let [st (bgit/probe-git-state run cursor)]
                                (swap! git-cache assoc repo st)
                                st))))
+
+                       (:review-only :existing-mr)
+                       (when (fs/exists? (:worktree item-facts))
+                         (bgit/probe-git-state run {:repo (:worktree item-facts) :branch ""
+                                                    :head (:base item-facts)}))
 
                        :own-branch
                        (let [wt (:worktree item-facts)
@@ -466,14 +481,28 @@
                         dir)))))
           derived)))
 
+(defn- alternatives [run id admission]
+  ;; A reset can make an agent eligible for later work. Never cycle the same
+  ;; item back to an agent that already exhausted quota in this invocation.
+  (let [tried (into #{} (keep #(when (= id (:item %)) (:agent %))) (:quota-failures run))]
+    (filterv (complement tried) (:pool admission))))
+
 (defn- overlay-failed-in-pass
-  "Overlay per-item exceptions caught during this execute! pass onto derived statuses so
-  failed items are never retried within the same pass and paused cursors are derived."
-  [derived failed-in-pass]
-  (reduce-kv (fn [acc fid {:keys [exit]}]
-               (update acc fid assoc :status :failed :reason :execution-failed :exit exit))
-             derived
-             failed-in-pass))
+  "Keep execution errors terminal unless ordinary reconciliation allows a
+  quota retry without consent and an untried agent is available."
+  [run derived failed-in-pass admission]
+  (reduce-kv
+   (fn [acc id {:keys [exit]}]
+     (let [it (get-in run [:items id])
+           d (derived id)]
+       (if (and (= :quota-exhausted (get-in (peek (:history it)) [:provider-error :category]))
+                (policy/interrupted? it)
+                (= :runnable (:status d)) (= :run-item (:action d))
+                (not (:recover? d)) (not (:side-effect-retry? d))
+                (seq (alternatives run id admission)))
+         acc
+         (update acc id assoc :status :failed :reason :execution-failed :exit exit))))
+   derived failed-in-pass))
 
 (defn- apply-failure-isolation!
   "Apply per-mode lock isolation after an item fails:
@@ -488,7 +517,7 @@
         by (get-in item-facts [:execution :by])
         completing? (= :completing (get-in item-facts [:completion :stage]))
         release-all? (and (not completing?)
-                          (or (= :no-repo mode)
+                          (or (#{:no-repo :review-only :existing-mr} mode)
                               (and (= :own-branch mode)
                                    (or (some? (:worktree item-facts))
                                        (bgit/checkout-clean? (:workspace run) (:repo item-facts))))))]
@@ -553,6 +582,8 @@
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
                          (cond-> (update-in r [:items id :history] pop)
+                           ;; Subtract only this reservation. Siblings may have reserved later turns.
+                           (:turn-step ctx) (update :agent-turn - (:turn-step ctx))
                            fresh? (update-in [:items id :execution] assoc :stage :pending :by nil))))))
 
 (defn- launch-worker!
@@ -567,7 +598,9 @@
           (bexec/run-acquired-item! ctx run-atom save-lock id owner claimed recover? retry-ctx)
           (catch clojure.lang.ExceptionInfo e
             (if (::bexec/dispatch-paused (ex-data e))
-              (undo-setup! ctx run-atom save-lock it owner)
+              (do (undo-setup! ctx run-atom save-lock it owner)
+                  ;; A canceled setup never consumed the earlier failure.
+                  (swap! outcome assoc :err (:previous-failure ctx)))
               (throw e))))
         (catch Throwable e
           (reset! outcome {:item-id id
@@ -700,7 +733,7 @@
 (defn- validate-run-for-execute!
   "Validate loaded checkpoint, worker settings, resume flags, live workspace gates,
   :git-host config (when any active item opens an MR), and shared-branch push policies.
-  Returns {:parallel n :resume-opts ... :worker-settings ... :refreshed run}."
+  Returns {:parallel n :resume-opts ... :agent-settings ... :refreshed run}."
   [ctx ws loaded]
   (policy/check! (not= :done (:status loaded)) "run already complete")
   (policy/check! (not (get-in ctx [:opts :q])) "agent execution requires network access")
@@ -709,12 +742,19 @@
                          "--parallel must be an integer from 1 to 20")
         {:keys [agent reasoning]} (:opts ctx)
         ;; Provider-specific effort levels need not transfer to another CLI.
-        settings {:agent (or agent (:agent loaded))
-                  :reasoning (or reasoning (when (or (nil? agent) (= agent (:agent loaded)))
-                                             (:reasoning loaded)))}
-        _ (worker/validate! settings)
+        effort (or reasoning (when (or (nil? agent) (= agent (:agent loaded)))
+                               (:reasoning loaded)))
+        _ (when agent (worker/validate! {:agent agent :reasoning effort}))
+        limits (bplan/validate-limits! (map str/trim (str/split (:agent loaded) #",")) (:agent-limits loaded {}))
+        settings (assoc (bplan/agent-settings! (or agent (:agent loaded)) (:agent-strategy loaded) effort (:quota-reserve loaded))
+                        :agent-limits limits)
         _ (when agent (worker/check-available! agent))
         resume-opts (reconcile/parse-resume-opts! ws loaded (:opts ctx))
+        _ (when (#{:review-only :existing-mr} (:strategy loaded))
+            (policy/check! (empty? (:accept-commit resume-opts)) "cannot accept commits for reviews")
+            (doseq [id (:retry-item resume-opts)]
+              (policy/check! (not (policy/ready-verified? (get-in loaded [:items id])))
+                             "cannot discard a verified review")))
         _ (when (:shared-mr loaded)
             (policy/check! (empty? (:skip-item resume-opts)) "cannot skip items in a shared MR run")
             (doseq [id (:retry-item resume-opts)]
@@ -728,13 +768,22 @@
                                 skipping? (contains? (:skip-item resume-opts) item-id)]
                             (and (not skipping?) (or (not finished?) retrying?))))
         active-items (filter active-for-run? (:items loaded))]
+    ;; New pools were checked during planning. A resume that only publishes
+    ;; verified work or accepts reviewed commits needs no installed pool.
+    (when (and (next (:pool settings)) (not= :new (:status loaded))
+               (some (fn [[id it]]
+                       (and (not (get-in resume-opts [:accept-commit id]))
+                            (or (contains? (:retry-item resume-opts) id)
+                                (not (policy/ready-verified? it)))))
+                     active-items))
+      (doseq [member (:pool settings)] (worker/check-available! member)))
     (doseq [[_ it] active-items]
       (check-resume-item! ws loaded it))
     (bplan/check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
     (bgit/check-shared-branch-push-collisions! (:shared-branches loaded))
     {:parallel parallel
      :resume-opts resume-opts
-     :worker-settings settings
+     :agent-settings settings
      :refreshed (rederive-pending-locks! ws loaded)}))
 
 (defn- prune-waiters!
@@ -770,6 +819,53 @@
     :finish-verified-closed (reconcile/execute-finish-verified-closed! ctx run-atom save-lock item-id live-item)
     :finish-completing (reconcile/execute-finish-completing! ctx run-atom save-lock item-id live-item)))
 
+(defn- availability! [ctx run active]
+  (bquota/admission! (:quota-cache ctx)
+                     (assoc (:agent-settings ctx) :busy (frequencies (keep :agent (vals active))))
+                     (:quota-failures run)))
+
+(defn- dispatch-quota [rows]
+  ;; Keep only normalized observations from admission. Never persist probe
+  ;; diagnostics, account identifiers or the scheduler's live cache.
+  (when (seq rows)
+    (mapv (fn [row]
+            (assoc (select-keys row [:provider :pool :observed-at :status :remaining-percent])
+                   :windows (mapv #(select-keys % [:window :remaining-percent :resets-at])
+                                  (:windows row))))
+          rows)))
+
+(defn- dispatch-context [ctx run it admission turn]
+  ;; Publication-only recovery needs neither quota nor worker scratch access.
+  (let [{:keys [pool reasoning]} (:agent-settings ctx)
+        {:keys [agent turn-step]} (if admission
+                                    (bplan/assignment pool admission turn)
+                                    {:agent (first pool)})]
+    (when admission (bplan/validate-scratch! agent [it]))
+    (assoc ctx :worker-settings (cond-> {:agent agent :reasoning reasoning}
+                                  admission (assoc :quota (dispatch-quota (get-in @(:quota-cache ctx) [:rows agent]))))
+           :worker-dispatch? (some? admission) :quota-failures (:quota-failures run)
+           :turn-step turn-step)))
+
+(defn- save-pause! [run-atom save-lock snapshot item-id admission]
+  (let [{:keys [quota-failures quota-reserve quota-pause]} snapshot
+        pause (when (empty? (:pool admission))
+                (cond-> (if (and (seq quota-failures) (:single-agent? admission))
+                          (select-keys (peek quota-failures) [:agent :item])
+                          {:item item-id
+                           :reason (if (pos? (or quota-reserve 0))
+                                     (str "no agent with verified quota above " quota-reserve "% reserve")
+                                     "all agents exhausted their quota")})
+                  (:reset-at admission) (assoc :reset-at (:reset-at admission))))]
+    (when (not= pause quota-pause)
+      (bstore/swap-save! run-atom save-lock
+                         (fn [r]
+                           (cond
+                             (not= quota-failures (:quota-failures r)) r
+                             pause (assoc r :quota-pause pause)
+                             :else (dissoc r :quota-pause))))
+      (when pause (u/warn! (bstore/describe-quota-pause (:id snapshot) pause))))
+    (assoc snapshot :quota-pause pause)))
+
 (defn- scan-and-dispatch-pass!
   "Scan :order to run reconciliation actions and launch up to parallel workers without
   overlapping locks or execution directories."
@@ -784,11 +880,9 @@
          ad init-dirs
          prog? false]
     (reset! active-atom act)
-    ;; A worker can report exhaustion during this scan, before its completion
-    ;; reaches the queue. Consult the live checkpoint between dispatches.
-    (if (or (nil? item-id) (:quota-pause @run-atom))
+    (if (nil? item-id)
       {:resume-opts ro :active act :failed-in-pass fip
-       :active-locks al :active-dirs ad :progressed? prog? :stopped? (boolean (:quota-pause @run-atom))}
+       :active-locks al :active-dirs ad :progressed? prog? :stopped? false}
       (let [d (get derived item-id)
             it (get-in run [:items item-id])
             cursor (when (= :shared-branch (:mode it))
@@ -840,16 +934,36 @@
                    :active-locks al :active-dirs ad :progressed? true :stopped? false}))
 
               ;; :run-item: skip if no free worker slot or conflicts with active/failed items.
-              (or (>= (count act) parallel) conflicts?)
+              (or (>= (count act) parallel) conflicts?
+                  (and (:quota-pause run) (not (policy/ready-verified? it))
+                       (not (get-in ro [:accept-commit item-id]))))
               (recur more ro act fip al ad prog?)
 
               :else
-              (let [res (try
-                          ;; Reconciliation and publication can finish without a CLI.
-                          ;; A retry reset clears the verified result before this pass.
-                          (when-not (policy/ready-verified? it)
-                            (bplan/validate-scratch! (get-in ctx [:worker-settings :agent]) [it]))
-                          (try-acquire-and-claim! ctx run-atom save-lock item-id waiters-atom since-counter)
+              (let [accept-sha (get-in ro [:accept-commit item-id])
+                    worker? (not (or accept-sha (policy/ready-verified? it)))
+                    res (try
+                          (let [admission (when worker? (availability! ctx run act))
+                                eligible (when worker? (alternatives run item-id admission))
+                                available (when worker? (bplan/with-capacity (assoc admission :pool eligible)))]
+                            (cond
+                              (and worker? (empty? (:pool admission)))
+                              (do (save-pause! run-atom save-lock run item-id admission)
+                                  {:status :stopped})
+
+                              ;; A probe may have changed since derivation.
+                              (and worker? (empty? eligible))
+                              {:status :retry-acquire}
+
+                              ;; Saturation ends on completion. Keep scanning for items
+                              ;; with other failover options or publication-only work.
+                              (and worker? (empty? (:pool available)))
+                              {:status :at-capacity}
+
+                              :else
+                              (let [dispatch (dispatch-context ctx run it available (get @run-atom :agent-turn 0))]
+                                (assoc (try-acquire-and-claim! dispatch run-atom save-lock item-id waiters-atom since-counter)
+                                       :dispatch dispatch))))
                           (catch Throwable e
                             {:status :failed
                              :err (record-item-failure! ctx run-atom save-lock item-id e)}))]
@@ -863,6 +977,13 @@
                   {:resume-opts ro :active act :failed-in-pass fip
                    :active-locks al :active-dirs ad :progressed? true :stopped? false}
 
+                  :at-capacity
+                  (do
+                    (when (contains? @waiters-atom item-id)
+                      (dequeue-waiter! waiters-atom item-id)
+                      (swap! waiters-atom update item-id dissoc :last-res))
+                    (recur more ro act fip al ad prog?))
+
                   :waiting
                   ;; External lock contention: 0 locks, 0 slots consumed — keep scanning :order!
                   (recur more ro act fip al ad prog?)
@@ -875,17 +996,21 @@
                   (let [ro' (-> ro
                                 (update :recover-worktree disj item-id)
                                 (update :retry-item disj item-id))
-                        fut (launch-worker! ctx run-atom save-lock completion-q current-watch
+                        fut (launch-worker! (assoc (:dispatch res) :previous-failure (fip item-id))
+                                            run-atom save-lock completion-q current-watch
                                             it (:owner res) (:claimed res) recover?
-                                            {:side-effect-retry? side-effect-retry?
+                                            {:accept-sha accept-sha
+                                             :side-effect-retry? side-effect-retry?
                                              :audit-entries audit-entries})
                         act' (assoc act item-id {:future fut
+                                                 :agent (when worker?
+                                                          (get-in res [:dispatch :worker-settings :agent]))
                                                  :locks (:locks res)
                                                  :exec-dir (:exec-dir res)
                                                  :by (:owner res)})
                         al' (into al (:locks res))
                         ad' (cond-> ad (:exec-dir res) (conj (:exec-dir res)))]
-                    (recur more ro' act' fip al' ad' true)))))))))))
+                    (recur more ro' act' (dissoc fip item-id) al' ad' true)))))))))))
 
 (defn- dequeue-conflicting-waiters!
   "Apply slot-aware FIFO dequeuing after a dispatch pass so external sessions are never
@@ -990,8 +1115,8 @@
     (let [ctx (assoc ctx :args [id])
           ws (:ws ctx)
           loaded (bstore/load-run ctx)
-          {:keys [parallel resume-opts refreshed worker-settings]} (validate-run-for-execute! ctx ws loaded)
-          ctx (assoc ctx :worker-settings worker-settings)
+          {:keys [parallel resume-opts refreshed agent-settings]} (validate-run-for-execute! ctx ws loaded)
+          ctx (assoc ctx :agent-settings agent-settings :quota-cache (atom nil))
           stop-file (bstore/path id ".stop")
           _ (fsx/delete! stop-file)
           locks-dir (:locks-dir ws)
@@ -1000,9 +1125,8 @@
           save-lock (Object.)
           run-atom (atom (bstore/save! (-> refreshed
                                            bstore/interrupt-running-attempts
-                                           ;; Each invocation selects one agent for all workers.
                                            ;; Only a new exhaustion on this invocation stops dispatch.
-                                           (dissoc :failure :lock-waits :quota-pause)
+                                           (dissoc :failure :lock-waits :quota-pause :quota-failures)
                                            (assoc :status :running :pid (u/pid)))))
           completion-q (LinkedBlockingQueue.)
           active-atom (atom {})
@@ -1025,17 +1149,23 @@
           (reset! active-atom active)
           (let [[active failed-in-pass] (drain-completions! completion-q active failed-in-pass)
                 _ (reset! active-atom active)
-                stop-requested? (or (:quota-pause @run-atom) (fs/exists? stop-file))
+                stop-requested? (fs/exists? stop-file)
                 _ (when stop-requested?
                     (dequeue-all-waiters! waiters-atom)
                     (record-lock-waits! run-atom save-lock nil)
                     (reset! waiters-atom {}))
-                run @run-atom
+                snapshot @run-atom
+                admission (when (and (not stop-requested?) (or (:quota-pause snapshot) (seq (:quota-failures snapshot))))
+                            (availability! ctx snapshot active))
+                run (if admission
+                      (save-pause! run-atom save-lock snapshot (or (get-in snapshot [:quota-pause :item])
+                                                                   (:item (peek (:quota-failures snapshot)))) admission)
+                      snapshot)
                 raw-derived (derive-all ctx ws run ro (set (keys active)) failed-in-pass)
-                derived (overlay-failed-in-pass (if validate-resume?
-                                                  (update-vals raw-derived #(policy/recovery-status (:input %) %))
-                                                  raw-derived)
-                                                failed-in-pass)
+                derived (overlay-failed-in-pass run (if validate-resume?
+                                                      (update-vals raw-derived #(policy/recovery-status (:input %) %))
+                                                      raw-derived)
+                                                failed-in-pass admission)
                 live-map (into {} (map (fn [[k v]] [k (:live-item v)])) raw-derived)
                 new-warned (reduce (fn [seen item-id]
                                      (if-let [w (and (not (contains? seen item-id))
@@ -1055,7 +1185,7 @@
                     _ (prune-waiters! ws run derived live-map waiters-atom active parallel init-locks init-dirs)
                     {:keys [resume-opts active failed-in-pass active-locks active-dirs progressed? stopped?]}
                     (scan-and-dispatch-pass! ctx rt run derived live-map ro active failed-in-pass init-locks init-dirs)
-                    sleeping-waiters (dequeue-conflicting-waiters! run waiters-atom active parallel active-locks active-dirs stopped?)]
+                    sleeping-waiters (dequeue-conflicting-waiters! run waiters-atom active parallel active-locks active-dirs (or stopped? (:quota-pause run)))]
                 (record-lock-waits! run-atom save-lock sleeping-waiters)
                 (cond
                   (or stopped? progressed? (not (.isEmpty completion-q)))
@@ -1073,7 +1203,7 @@
                     (recur false resume-opts active'' failed'' new-warned))
 
                   :else
-                  (finalize-run! ctx run-atom save-lock id derived failed-in-pass false))))))
+                  (finalize-run! ctx run-atom save-lock id derived failed-in-pass (boolean (:quota-pause run))))))))
         (catch Throwable e
           (drain-active-on-error! id run-atom save-lock completion-q active-atom waiters-atom e)
           (throw e))

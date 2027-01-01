@@ -5,6 +5,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.exec :as bexec]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.store :as bstore]
@@ -209,6 +210,30 @@
         (let [preview (resume-draft root id)]
           (is (= ["configuration"] (get-in preview [:items 0 :blockers])))
           (is (nil? (:command preview))))))))
+
+(deftest resume-draft-predicts-manual-closures
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          targets ["done" "skipped" "blocked"]]
+      (set-done-at! root :manual)
+      (dotimes [i 3] (add! root (str "change " i)))
+      (with-redefs [worker/run (constantly "READY verified")]
+        (is (= 2 (:exit (command root "run" "codex" "--items" "T1-T3" "--no-repo" "--grant" "none")))))
+      (let [id (:id (latest root))]
+        (is (zero? (:exit (run-cli "done" "T1" "--root" root "--result" "finished"))))
+        (is (zero? (:exit (run-cli "drop" "T2" "--root" root "--result" "obsolete"))))
+        (doseq [flags [[] ["-q"]]]
+          (let [rows (:items (apply resume-draft root id flags))
+                text (:out (apply command root "resume" "draft" id flags))]
+            (is (= targets (mapv :target-state rows)))
+            (is (= ["done" "dropped" "blocked"] (mapv :live-state rows)))
+            (is (every? #(= "blocked" (get-in % [:outcomes :completion])) rows))
+            (is (str/includes? text "T1  completion  reconcile-blocked-finished  target=done"))
+            (is (str/includes? text "T2  completion  reconcile-blocked-finished  target=skipped"))
+            (is (str/includes? text "T3  none  wait  blocked  target=blocked"))
+            (is (= 3 (count (re-seq #"saved  .*completion=blocked" text))))))
+        (is (= 2 (:exit (command root "resume" id))) "T3 still waits")
+        (is (= targets (mapv #(get-in % [:outcomes :completion]) (:item-summaries (report root id)))))))))
 
 (deftest externally-blocked-then-unblocked-preserves-obligations
   (when (fs/which "git")
@@ -490,6 +515,10 @@
                 orig-move fsx/move!
                 orig-rewrite @#'files/rewrite-path!
                 orig-end cmd/session-end
+                _ (when (= boundary :state-3)
+                    (files/rewrite! (config/load-workspace root {} nil) "T1"
+                                    {:states #{:open} :verb "prepare"
+                                     :update #(item/set-field % "Blocked by" "old (unblocked)")}))
                 worker-fn (fn [{:keys [item]} _]
                             (swap! calls conj item)
                             (git "commit" "--allow-empty" "-qm" item)
@@ -519,7 +548,7 @@
                   ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
                   ws (config/load-workspace root {} nil)
                   t1-before (files/get-item! ws "T1")]
-              (is (= {:stage :completing :target-state :done} (get-in ckpt [:items "T1" :completion])) boundary)
+              (is (= {:stage :completing :target-state :done} (dissoc (get-in ckpt [:items "T1" :completion]) :done-digest)) boundary)
               (case boundary
                 :state-1
                 (do
@@ -533,6 +562,9 @@
                   (is (= by (:claimed-by t1-before)))
                   (is (nil? (:result t1-before)))
                   (is (some? (:phase t1-before)))
+                  (is (nil? (:reconcile-items run)))
+                  (is (str/includes? (:err (command root "reconcile" id)) "agent resume"))
+                  (is (= ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))))
                   (is (seq (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))))
 
                 :state-3
@@ -700,6 +732,7 @@
                   by (item-by run "T1")]
               (is (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1")))
               (is (zero? (:exit (apply run-cli (concat ext-cmd ["--root" root])))))
+              (is (= (name expected-stage) (get-in (resume-draft root id "-q") [:items 0 :target-state])))
               (set-done-at! root :commit)
               (with-redefs [worker/run worker-fn]
                 (let [r (command root "resume" id)]
@@ -1156,6 +1189,36 @@
             (is (= 1 (count @prompts)))
             (is (str/starts-with? (first @prompts) "Handle only T2"))
             (is (not (str/includes? (first @prompts) "left commits after")))))))))
+
+(deftest reconcile-interrupted-shared-branch
+  (when (fs/which "git")
+    (doseq [push? [false true]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              calls (atom [])]
+          (when push? (bare-origin!))
+          (with-redefs [worker/run (fn [_ _]
+                                     (git "commit" "--allow-empty" "-qm" "partial")
+                                     "BLOCKED needs a decision")]
+            (is (= 1 (:exit (start root "codex" "--grant" (if push? "commit,push" "commit"))))))
+          (let [run (latest root)
+                id (:id run)]
+            (is (zero? (:exit (run-cli "done" "--root" root "--by" (item-by run "T1")
+                                       "T1" "--result" "closed by hand"))))
+            (is (zero? (:exit (command root "reconcile" id "-q"))))
+            (with-redefs [worker/run (fn [{:keys [item]} _]
+                                       (swap! calls conj item)
+                                       (git "commit" "--allow-empty" "-qm" "second")
+                                       (ready))]
+              (when push?
+                (is (not (zero? (:exit (command root "resume" id)))))
+                (is (empty? @calls))
+                (is (empty? (git "ls-remote" "origin" "refs/heads/feature")))
+                (git "push" "-q" "origin" "feature"))
+              (let [r (command root "resume" id)]
+                (is (zero? (:exit r)) r))
+              (is (= ["T2"] @calls))
+              (is (= 2 (finished-count (latest root)))))))))))
 
 (deftest finished-by-hand-with-unpushed-commits
   (when (fs/which "git")
@@ -2057,3 +2120,106 @@
                 (is (not (str/includes? (:err r) "--retry-item T1")))
                 (is (= (:items run) (:items (latest root))))
                 (is (empty? @calls))))))))))
+
+(defn- retained-run!
+  "Build a waiting checkpoint with private scratch and a session for each synthetic item."
+  [root n]
+  (let [id (str (random-uuid))
+        order (mapv #(add! root (str "change " %)) (range n))
+        item (fn [item-id]
+               (let [by (str "worker-" item-id)]
+                 (session/create! by "codex")
+                 (bstore/reset-scratch-dir! id item-id)
+                 {:id item-id :mode :shared-branch :grants #{:commit :push :open-mr}
+                  :execution {:stage :verified :by by :ready {:work-digest "before-link"}}
+                  :publication {:stage :pushed}
+                  :completion {:stage :blocked :target-state :blocked}
+                  :history [{:by by :outcome :blocked}]}))]
+    (bstore/save! {:id id :workspace root :agent "codex" :order order :status :waiting
+                   :items (zipmap order (map item order))})))
+
+(deftest reconcile-manually-linked-batch
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          {:keys [id order] :as run} (retained-run! root 12)
+          saved #(config/read-edn-file (bstore/path id ".edn"))]
+      (doseq [item order]
+        (is (zero? (:exit (run-cli "link" item "--root" root "--mr" "owner/repo/pull/12"))))
+        (is (zero? (:exit (run-cli "done" item "--root" root "--result" "combined change")))))
+      (is (= order (:reconcile-items (latest root)) (:reconcile-items (report root id))))
+      (doseq [r [(command root "runs") (command root "report" id)]]
+        (is (str/includes? (:out r) (str "agent reconcile " id)))
+        (is (str/includes? (:out r) "0/12")))
+      (with-open [_ (bstore/acquire-run-lock! id)]
+        (is (str/includes? (:err (command root "reconcile" id)) "run already active")))
+      (is (= run (saved)))
+      (is (= 12 (count (:scratch (report root id)))))
+      (with-redefs [worker/run (fn [& _] (is false "launched a worker"))
+                    bexec/publish-git! (fn [& _] (is false "published commits"))]
+        (let [r (command root "reconcile" id "-q")]
+          (is (zero? (:exit r)) r)
+          (is (str/includes? (:out r) "done  12/12"))))
+      (let [final (saved)
+            rep (report root id)]
+        (is (= "done" (:status (latest root)) (:status rep)))
+        (is (= 12 (finished-count (latest root)) (get-in rep [:summary :outcomes :completed])))
+        (is (nil? (:reconcile-items rep)))
+        (is (zero? (get-in rep [:summary :outcomes :mr-verified])))
+        (is (not (fs/exists? (fs/path (bstore/folder) id))))
+        (doseq [item order]
+          (is (= :ended (:state (session/read-session (str "worker-" item)))))
+          (is (= (dissoc (get-in run [:items item]) :completion)
+                 (dissoc (get-in final [:items item]) :completion))))
+        (is (zero? (:exit (command root "reconcile" id))))
+        (is (= final (saved)))))))
+
+(deftest reconcile-partial-and-interrupted-cleanup
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          {:keys [id] :as run} (retained-run! root 3)
+          pending (assoc-in run [:items "T3" :completion] {:stage :pending})
+          saved #(config/read-edn-file (bstore/path id ".edn"))
+          cleanup bstore/cleanup-scratch-dir!]
+      (is (zero? (:exit (run-cli "done" "T1" "--root" root "--result" "finished"))))
+      (is (zero? (:exit (run-cli "drop" "T2" "--root" root "--result" "obsolete"))))
+      (bstore/save! (assoc-in pending [:items "T1" :execution]
+                              {:stage :worker-started :worker-exited? false :by "worker-T1"}))
+      (is (str/includes? (:err (command root "reconcile" id)) "running worker"))
+      (is (= 3 (count (:scratch (report root id)))))
+      (bstore/save! pending)
+      (with-redefs [bstore/cleanup-scratch-dir!
+                    (fn [run-id item]
+                      (cleanup run-id item)
+                      (when (= item "T2") (u/fail! u/exit-manual "interrupted")))]
+        (is (= u/exit-manual (:exit (command root "reconcile" id)))))
+      (is (= ["T2"] (:reconcile-items (latest root))))
+      (is (zero? (:exit (command root "reconcile" id))))
+      (let [partial (saved)]
+        (is (= :waiting (:status partial)))
+        (is (= [:done :skipped :pending]
+               (mapv #(get-in partial [:items % :completion :stage]) (:order run))))
+        (is (= (get-in pending [:items "T3"]) (get-in partial [:items "T3"])))
+        (is (= :live (:state (session/read-session "worker-T3"))))
+        (is (= [:T3] (keys (:scratch (report root id)))))
+        (is (zero? (:exit (command root "reconcile" id))))
+        (is (= partial (saved)))))))
+
+(deftest reconcile-interrupted-run-and-final-save
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          {:keys [id] :as run} (retained-run! root 2)
+          save bstore/save!]
+      (save (assoc run :status :running :pid 1))
+      (is (zero? (:exit (run-cli "done" "T1" "--root" root "--result" "finished"))))
+      (let [r (command root "reconcile" id "--json")]
+        (is (zero? (:exit r)) r)
+        (is (= "interrupted" (:status (json/parse-string (:out r) true)))))
+      (is (zero? (:exit (run-cli "done" "T2" "--root" root "--result" "finished"))))
+      (with-redefs [bstore/save! (fn [r]
+                                   (if (= :done (:status r))
+                                     (u/fail! u/exit-manual "interrupted")
+                                     (save r)))]
+        (is (= u/exit-manual (:exit (command root "reconcile" id)))))
+      (is (= [] (:reconcile-items (latest root))))
+      (is (zero? (:exit (command root "reconcile" id))))
+      (is (= "done" (:status (latest root)))))))

@@ -277,7 +277,7 @@
                              [])
                            (:activity run)))
                     (is (str/starts-with? (:out (command root "report" id))
-                                          (str id "  codex  " status "  ")))
+                                          (str id "  saved-agent=codex  " status "  ")))
                     (is (= saved (slurp (str checkpoint))))))]
       (testing "a missing lock leaves activity unconfirmed, regardless of PID visibility"
         (check "unknown" "running" 1 0)
@@ -1039,3 +1039,62 @@
           (is (= expected-ms (:worker-ms timing)))
           (is (= complete? (:complete? timing)))
           (is (= (not complete?) (:partial? timing))))))))
+
+(deftest executor-switch-and-publication-recovery
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          owner "antigravity-1"
+          item {:id "T1" :mode :own-branch :grants #{:commit :push :open-mr}
+                :execution {:stage :verified :by owner :ready {:sha "abc"}}
+                :completion {:stage :done}
+                :publication {:stage :verified :pushed-sha "abc" :mr {:ref "alice/app/pull/7"}}
+                :history [{:kind :worker :agent "antigravity" :by owner :outcome :failed
+                           :provider-error {:category :quota-exhausted} :started 0 :ended 10}
+                          {:kind :worker :agent "codex" :by owner :outcome :failed
+                           :verification "clean HEAD" :started 20 :ended 30
+                           :failure "MR creation failed"}
+                          {:kind :publication :by owner :outcome :done :started 40 :ended 50}]}
+          run {:workspace root :agent "antigravity" :status :done :order ["T1"] :items {"T1" item}}
+          id (write-checkpoint! run)
+          data (report root id)
+          [failed retry] (get-in data [:summary :agents])
+          text (:out (command root "report" id "--full"))]
+      (is (= "antigravity" (:agent data) (:agent failed)))
+      (is (= ["antigravity" "codex" nil] (mapv :executor (:attempts data))))
+      (is (every? #(= owner (:by %) (:claim-owner %)) (:attempts data)))
+      (is (= {:quota-exhausted 1} (:failures failed)))
+      (is (= ["codex" 1 1 1 {:verified 1} {} []]
+             ((juxt :agent :items :attempts :retries :outcomes :failures :quota) retry)))
+      (is (= 1 (get-in data [:summary :outcomes :completed])))
+      (is (= "alice/app/pull/7" (get-in data [:item-summaries 0 :mr])))
+      (is (not-any? :mr (:attempts data)))
+      (is (= 1 (count (re-seq #"alice/app/pull/7" text))))
+      (testing "immediate publication and recovered publication give the same worker totals"
+        (let [direct (-> run
+                         (update-in [:items "T1" :history] pop)
+                         (update-in [:items "T1" :history 1] #(-> % (assoc :outcome :done) (dissoc :failure))))
+              result (report root (write-checkpoint! direct))]
+          (is (= ["failed" "done"] (mapv :outcome (:attempts result))))
+          (is (= [failed retry] (get-in result [:summary :agents])))
+          (is (= "codex" (get-in result [:item-summaries 0 :executor])))
+          (is (not-any? :mr (:attempts result)))))
+      (doseq [label ["saved-agent=antigravity" "antigravity  antigravity-1" "codex  antigravity-1"
+                     "quota-exhausted=1" "codex  unknown"]]
+        (is (str/includes? text label) text)))))
+
+(deftest executor-overlap-legacy-and-quota-windows
+  (let [launch (fn [start end at reset pct]
+                 {:kind :worker :agent "codex" :started 0 :ended 100 :worker-started start :worker-ended end
+                  :outcome :done :verification "verified"
+                  :quota [{:provider "example" :pool "shared" :status "fresh" :observed-at at
+                           :windows [{:window "5h" :resets-at reset :remaining-percent pct}]}]})
+        run {:order ["T1" "T2" "T3"] :status :done :agent "codex"
+             :items {"T1" {:id "T1" :history [(launch 10 30 "2026-01-01T01:00:00Z" "2026-01-01T05:00:00Z" 70)
+                                              (launch 50 60 "2026-01-01T06:00:00Z" "2026-01-01T10:00:00Z" 99)]}
+                     "T2" {:id "T2" :history [(launch 20 40 "2026-01-01T02:00:00Z" "2026-01-01T05:00:00Z" 55)]}
+                     "T3" {:id "T3" :history [{:session "old" :outcome :failed}]}}}
+        [codex legacy] (get-in (bstore/report-data run) [:summary :agents])]
+    (is (= [2 3 1 40 50] ((juxt :items :attempts :retries :active-ms :worker-ms) codex)))
+    (is (= [-15 nil] (mapv :change-pp (:quota codex))))
+    (is (every? nil? (map :attributable-usage-pp (:quota codex))))
+    (is (= ["unknown" nil true []] ((juxt :agent :active-ms :partial? :quota) legacy)))))

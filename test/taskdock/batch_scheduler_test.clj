@@ -4,12 +4,17 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.exec :as bexec]
+            [taskdock.batch.plan :as plan]
+            [taskdock.batch.quota :as bquota]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.batch-test-util :refer [setup! command latest newest report finished-count item-by init-git-repo! git-in ready-in]]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.lock :as lock]
+            [taskdock.quota :as quota]
+            [taskdock.quota.probe :as probe]
             [taskdock.queue :as queue]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
@@ -22,6 +27,292 @@
 (defn- provider-failure! [event]
   (u/fail! 1 "private diagnostic" {::worker/failure "worker exited"
                                    ::worker/provider-error (failure/facts event)}))
+
+(deftest agent-pool-validation
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          checked (atom [])]
+      (add! root "audit" "--checkout" "none")
+      (with-redefs [worker/check-available! #(swap! checked conj %)]
+        (doseq [[pool & args] [["codex,codex"] ["codex,"] ["codex,,claude"] ["codex,unknown"]
+                               ["codex,claude" "--agent-strategy" "random"]
+                               ["codex" "--agent-limit" "claude=1"]
+                               ["codex" "--agent-limit" "unknown=2"]
+                               ["codex" "--agent-limit" "codex=1" "--agent-limit" "codex=2"]
+                               ["codex" "--agent-limit" "codex=0"]
+                               ["codex" "--agent-limit" "codex=-1"]
+                               ["codex" "--agent-limit" "codex=1.5"]
+                               ["codex" "--agent-limit" "codex"]
+                               ["codex" "--quota-reserve" "-1"]
+                               ["codex" "--quota-reserve" "101"]
+                               ["codex" "--quota-reserve" "5.5"]
+                               ["claude,codex" "--reasoning" "max"]
+                               ["codex,copilot" "--reasoning" "high"]]]
+          (let [r (apply command root "run" pool "--items" "T1" "--grant" "none" args)]
+            (is (= 1 (:exit r)) r)))
+        (is (empty? @checked))
+        (let [r (command root "run" "draft" "codex,claude,antigravity" "--items" "T1"
+                         "--grant" "none" "--agent-strategy" "ordered" "--reasoning" "high")]
+          (is (zero? (:exit r)) r)
+          (is (str/includes? (:out r) "codex,claude,antigravity  ordered"))
+          (is (= ["codex" "claude" "antigravity"] @checked))))
+      (with-redefs [fs/which #(when-not (= "agy" %) "available")]
+        (let [r (command root "run" "codex,antigravity" "--items" "T1" "--grant" "none")]
+          (is (str/includes? (:err r) "agy not found on PATH") r)))
+      (is (nil? (latest root)))))
+  (let [settings {:pool ["claude" "codex"] :busy {"codex" 1 "claude" 1}}]
+    (doseq [strategy ["ordered" "least-busy"]]
+      (is (= "claude" (plan/select-agent (assoc settings :agent-strategy strategy)))))))
+
+(defn- balance [pool pct]
+  {:provider "example" :pool pool :status "fresh" :remaining-percent pct})
+
+(deftest read-only-scheduling-draft
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          check-cli worker/check-available!
+          draft #(apply command root "run" "draft" %1 "--items" "T1-T3" "--grant" "none"
+                        "--parallel" "2" %&)
+          data #(-> % :out (json/parse-string true) :scheduling)
+          unexpected (fn [& _] (is false "unexpected side effect"))]
+      (add! root "first" "--checkout" "none")
+      (add! root "second" "--checkout" "none" "--waits-on" "T1")
+      (add! root "third" "--checkout" "none")
+      (with-redefs [worker/check-available! identity
+                    worker/run unexpected lock/take! unexpected bstore/save! unexpected
+                    fsx/create-exclusive! unexpected fsx/move! unexpected fsx/atomic-write! unexpected
+                    probe/live unexpected]
+        (let [r (draft "codex" "--agent-limit" "codex=1" "--json")]
+          (is (= [1 2 3] (mapv :wave (:assignments (data r)))))
+          (is (str/includes? (:out (draft "codex" "--agent-limit" "codex=1")) "worker-limit=1")))
+        (let [r (draft "codex,claude" "-q" "--json")
+              s (data r)]
+          (is (zero? (:exit r)) r)
+          (is (:offline s))
+          (is (= ["codex" "claude"] (:pool s)))
+          (is (= ["codex" "claude"] (get-in s [:assignments 0 :tied])))
+          (is (nil? (get-in s [:assignments 1 :tied])))
+          (is (= ["T1" "T3" "T2"] (mapv :item (:assignments s))))
+          (is (= [1 1 2] (mapv :wave (:assignments s))))
+          (is (= ["codex" "claude" "codex"] (mapv :agent (:assignments s)))))
+        (is (= "paused" (:status (data (draft "codex,claude" "-q" "--quota-reserve" "1" "--json")))))
+        (doseq [[strategy agents] [["ordered" ["codex" "codex" "codex"]]
+                                   ["least-busy" ["codex" "claude" "codex"]]
+                                   ["round-robin" ["codex" "claude" "codex"]]]]
+          (let [s (data (draft "codex,claude" "--agent-strategy" strategy "--json"))]
+            (is (= agents (mapv :agent (:assignments s))))))
+        (with-redefs [fs/which (constantly nil)
+                      worker/check-available! check-cli]
+          (let [r (draft "codex,claude" "-q" "--json")]
+            (is (= 1 (:exit r)))
+            (is (= "missing-cli" (:status (data r))))
+            (is (empty? (:assignments (data r))))
+            (is (str/includes? (:err r) "codex not found on PATH")))
+          (let [r (draft "codex" "--json")]
+            (is (zero? (:exit r)) r)
+            (is (nil? (data r)))))
+        (with-redefs [quota/report (fn [a _] [(if (= a "codex")
+                                                {:status "stale" :reason "old observation"}
+                                                (balance "monthly" 40))])]
+          (let [r (draft "codex,claude")]
+            (doseq [s ["old observation" "40%" "Estimate  T1  claude" "Ties" "rechecks availability"]]
+              (is (str/includes? (:out r) s) r)))
+          (let [s (data (draft "codex,claude" "--quota-reserve" "40" "--json"))]
+            (is (= ["unknown quota with positive reserve" "at or below reserve"]
+                   (mapv :exclusion (:agents s))))
+            (is (empty? (:assignments s)))))
+        (with-redefs [quota/report (fn [_ _] [{:status "exhausted"}])]
+          (let [s (data (draft "codex,claude" "--json"))]
+            (is (= "paused" (:status s)))
+            (is (every? #(= "exhausted" (:exclusion %)) (:agents s)))
+            (is (empty? (:assignments s))))))
+      (is (nil? (latest root))))))
+
+(deftest quota-preference
+  (let [pool ["claude" "codex" "copilot"]
+        pick (fn [reports busy]
+               (let [eligible (bquota/candidates {:agent-strategy "most-quota" :pool pool :busy busy} reports)]
+                 (when (seq (:pool eligible)) (plan/select-agent eligible))))
+        reports {"claude" [(balance "shared" 80)]
+                 "codex" [(balance "shared" 80)]
+                 "copilot" [(balance "other" 60)]}]
+    (is (= "claude" (pick reports {})))
+    (is (= "copilot" (pick reports {"claude" 1})))
+    (is (= "copilot" (pick {"codex" [(balance "a" 90) (balance "b" 10)]
+                            "copilot" [(balance "other" 60)]} {})))
+    (is (= "codex" (pick {"claude" [{:status "unknown"}] "codex" [(balance "a" 1)]} {})))
+    (is (= "codex" (pick {} {"claude" 1})))
+    (is (nil? (pick (zipmap pool (repeat [{:status "exhausted"}])) {})))))
+
+(deftest quota-admission-defaults
+  (let [reads (atom 0)
+        eligible (fn [pool strategy reserve]
+                   (:pool (bquota/eligible! (atom nil)
+                                            (plan/agent-settings! pool strategy nil reserve))))]
+    (with-redefs [quota/report (fn [_ _] (swap! reads inc) [{:status "unknown"}])]
+      (is (= ["codex"] (eligible "codex" nil nil)))
+      (is (= ["codex" "claude"] (eligible "codex,claude" "ordered" nil)))
+      (is (zero? @reads))
+      (is (empty? (eligible "codex" nil 1)))
+      (is (empty? (eligible "codex,claude" "ordered" 1)))
+      (is (= 3 @reads)))
+    (with-redefs [quota/report (fn [_ _] [(balance "a" 100)])]
+      (is (empty? (eligible "codex" nil 100)))
+      (is (= ["codex"] (eligible "codex" nil 99))))))
+
+(deftest quota-refresh
+  (let [start (java.time.Instant/parse "2030-01-01T00:00:00Z")
+        clock (atom start)
+        reads (atom [])
+        cache (atom nil)
+        settings {:pool ["codex" "antigravity"] :agent-strategy "most-quota" :busy {}}
+        pick #(plan/select-agent (bquota/eligible! cache settings))]
+    (with-redefs [u/utc-str #(str @clock)
+                  probe/live
+                  (fn [a]
+                    (swap! reads conj a)
+                    {:at @clock
+                     :value (if (= a "codex")
+                              {:ordinaryUsageAllowed true
+                               :rateLimits {:primary {:usedPercent 5}
+                                            :secondary (if (= start @clock)
+                                                         {:usedPercent 91 :resetsAt (str (.plusSeconds start 10))}
+                                                         {:usedPercent 20})}}
+                              {:command {:data {:groups [{:buckets [{:remaining_fraction 0.6}]}]}}})})]
+      (is (= "antigravity" (pick)))
+      (reset! clock (.plusSeconds start 9))
+      (is (= "antigravity" (pick)))
+      (is (= 2 (count @reads)))
+      (reset! clock (.plusSeconds start 10))
+      (is (= "codex" (pick)))
+      (is (= 4 (count @reads)))
+      (reset! clock (.plusSeconds start 70))
+      (is (= "codex" (pick)))
+      (is (= 6 (count @reads))))))
+
+(deftest quota-reserve-pause-and-resume
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          ws (config/load-workspace root {} nil)
+          pct (atom 20)
+          calls (atom [])]
+      (add! root "audit" "--checkout" "none")
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] (if (= a "codex") [(assoc (balance "a" @pct) :diagnostic "private")] [{:status "unknown"}]))
+                    worker/run (fn [{:keys [agent]} _] (swap! calls conj agent) "READY done")]
+        (let [r (command root "run" "claude,codex" "--items" "T1" "--grant" "none" "--quota-reserve" "20")
+              {:keys [id status]} (latest root)]
+          (is (= "paused" status) r)
+          (is (str/includes? (:out r) "verified quota above 20%"))
+          (is (= "most-quota" (:agent-strategy (report root id))))
+          (is (= :open (:state (files/get-item! ws "T1"))))
+          (reset! pct 19)
+          (is (zero? (:exit (command root "resume" id))))
+          (is (= "paused" (:status (latest root))))
+          (is (empty? @calls))
+          (reset! pct 21)
+          (is (zero? (:exit (command root "resume" id))))
+          (is (= ["codex"] @calls))
+          (let [data (with-redefs [quota/report (fn [& _] (throw (Exception. "offline")))] (report root id))]
+            (is (= 21 (get-in data [:attempts 0 :quota 0 :remaining-percent])))
+            (is (not (str/includes? (pr-str data) "private"))))
+          (is (= "done" (:status (latest root)))))))))
+
+(deftest serial-pool-fails-over-at-next-turn
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])]
+      (dotimes [i 2] (add! root (str "audit " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])
+                    worker/run (fn [{:keys [agent item by reasoning]} _]
+                                 (swap! calls conj [agent item by reasoning])
+                                 (when (= 1 (count @calls))
+                                   (provider-failure! {:code "quota_exhausted"}))
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude,antigravity" "--items" "T1,T2"
+                         "--grant" "none" "--reasoning" "high" "--agent-strategy" "round-robin")
+              {:keys [id agent agent-strategy]} (latest root)]
+          (is (zero? (:exit r)) r)
+          (is (= "codex,claude,antigravity" agent))
+          (is (= "round-robin" agent-strategy))
+          (is (= 3 (count @calls)))
+          (let [rows (:attempts (report root id))]
+            (is (= ["codex" "claude" "antigravity"] (mapv :agent rows)))
+            (is (= @calls (mapv (juxt :agent :item :by :reasoning) rows)))
+            (is (= (:by (first rows)) (:by (second rows))))
+            (is (every? #(= "high" (:reasoning %)) rows))))))))
+
+(deftest capped-pool-stop-and-resume
+  (doseq [strategy ["ordered" "round-robin" "least-busy" "most-quota"]]
+    (tu/with-isolated-config
+      (let [root (tu/make-ws)
+            active (atom {})
+            full (promise)]
+        (add! root "stop here" "--checkout" "none")
+        (dotimes [i 5]
+          (add! root (str "work " i) "--checkout" "none" "--waits-on" "T1"))
+        (with-redefs [worker/check-available! identity
+                      quota/report (fn [a _] [(balance a 80)])
+                      worker/run
+                      (fn [{:keys [id item agent]} _]
+                        (if (= "T1" item)
+                          (is (zero? (:exit (command root "stop" id))))
+                          (let [running (swap! active assoc item agent)]
+                            (try
+                              (is (<= (count running) 3))
+                              (is (<= (get (frequencies (vals running)) "codex" 0) 1))
+                              (when (= 3 (count running)) (deliver full (frequencies (vals running))))
+                              (is (= {"codex" 1 "claude" 2} (deref full 5000 nil)))
+                              (finally (swap! active dissoc item)))))
+                        "READY done")]
+          (let [r (command root "run" "codex,claude" "--items" "T1-T6" "--grant" "none"
+                           "--parallel" "3" "--agent-limit" "codex=1" "--agent-strategy" strategy)
+                run (latest root)]
+            (is (zero? (:exit r)) r)
+            (is (= "paused" (:status run)))
+            (is (= {:codex 1} (:agent-limits run)))
+            (is (zero? (:exit (command root "resume" (:id run)))))
+            (is (= 6 (finished-count (latest root))))))))))
+
+(deftest parallel-pool-locks-and-grants
+  (doseq [strategy ["ordered" "round-robin" "least-busy" "most-quota"]]
+    (tu/with-isolated-config
+      (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            ws (config/load-workspace root {} nil)
+            started (promise)]
+        (add! root "waiting" "--checkout" "none" "--resources" "staging-1")
+        (add! root "free" "--checkout" "none")
+        (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+        (with-redefs [worker/check-available! (constantly true)
+                      quota/report (fn [a _] [(balance a (if (= a "codex") 80 60))])
+                      worker/run
+                      (fn [{:keys [agent item by scratch grants]} prompt]
+                        (is (= agent (:agent (session/read-session by))))
+                        (is (str/starts-with? by (str agent "-")))
+                        (is (str/includes? prompt (str scratch)))
+                        (is (= by (:claimed-by (files/get-item! ws item))))
+                        (if (= "T2" item)
+                          (do
+                            (is (= :open (:state (files/get-item! ws "T1"))))
+                            (is (= "codex" agent))
+                            (is (empty? grants))
+                            (is (str/includes? prompt "No write gates"))
+                            (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" "ext-1"))))
+                            (is (deref started 10000 false)))
+                          (do
+                            (deliver started true)
+                            (is (= "copilot" agent))
+                            (is (= #{:deploy} grants))
+                            (is (str/includes? prompt "Workspace instructions from"))
+                            (is (str/includes? prompt "Authorized external gates: deploy"))
+                            (is (= by (:holder (first (lock/list-locks (:locks-dir ws))))))))
+                        "READY done")]
+          (let [r (command root "run" "codex,copilot" "--items" "T1,T2" "--parallel" "2"
+                           "--agent-limit" "codex=1" "--agent-limit" "copilot=1"
+                           "--agent-strategy" strategy "--grant" "T1=deploy" "--grant" "T2=none")]
+            (is (zero? (:exit r)) r)
+            (is (empty? (lock/list-locks (:locks-dir ws))))))))))
 
 (deftest serial-quota-pause-and-agent-override
   (tu/with-isolated-config
@@ -73,7 +364,8 @@
                                    "T1" (provider-failure! {:status 429 :reset_at "2030-01-02T03:04:05Z"})
                                    "T2" "BLOCKED service unavailable. Quota exhausted."
                                    "T3" "READY done"))]
-        (is (= 1 (:exit (command root "run" "codex" "--items" "T1-T3" "--grant" "none"))))
+        (is (= 1 (:exit (command root "run" "codex" "--items" "T1-T3" "--grant" "none"
+                                 "--parallel" "3" "--agent-limit" "codex=1"))))
         (let [run (latest root)]
           (is (nil? (:quota-pause run)))
           (is (= "throttled" (get-in run [:items :T1 :provider-error :category])))
@@ -164,7 +456,8 @@
             reset-scratch bstore/reset-scratch-dir!
             preparing (promise)]
         ;; T2 has its claim and locks, but no worker launch checkpoint yet.
-        (with-redefs [bstore/reset-scratch-dir!
+        (with-redefs [plan/assignment (fn [_ _ turn] {:agent "codex" :turn-step (if (zero? turn) 1 2)})
+                      bstore/reset-scratch-dir!
                       (fn [id item]
                         (when (= "T2" item)
                           (deliver preparing true)
@@ -176,7 +469,9 @@
                                    (provider-failure! {:code "quota_exhausted"}))]
           (is (= 1 (:exit (if retry? (command root "resume" (:id previous)) (start))))))
         (let [run (latest root)
-              it (get-in (config/read-edn-file (bstore/path (:id run) ".edn")) [:items "T2"])]
+              checkpoint (config/read-edn-file (bstore/path (:id run) ".edn"))
+              it (get-in checkpoint [:items "T2"])]
+          (is (= 1 (:agent-turn checkpoint)))
           (is (empty? (lock/list-locks (:locks-dir ws))))
           (is (= (item-by previous "T2") (item-by run "T2")))
           (is (= (if retry? :in-progress :open) (:state (files/get-item! ws "T2"))))
@@ -794,3 +1089,178 @@
         (let [run-done (assoc-in run [:items "T1" :completion :stage] :done)
               d (derive-all {:ws ws} ws run-done {} #{})]
           (is (= :runnable (get-in d ["T2" :status]))))))))
+
+(deftest shared-quota-exhaustion-and-restart
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          ws (config/load-workspace root {} nil)
+          calls (atom [])
+          reset-at "2035-01-01T00:00:00Z"
+          exhausted (atom true)]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none" "--resources" "staging-1"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance (if (= a "copilot") "other" "shared") 80)])
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (when @exhausted
+                                   (provider-failure! {:code "quota_exhausted"
+                                                       :reset_at (if (= agent "codex") "2036-01-01T00:00:00Z" reset-at)}))
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude,copilot" "--items" "T1,T2" "--grant" "none")
+              {:keys [id quota-pause]} (latest root)]
+          (is (= 1 (:exit r)) r)
+          (is (= [["codex" "T1"] ["copilot" "T1"]] @calls))
+          (is (= reset-at (:reset-at quota-pause)))
+          (is (str/includes? (:err r) reset-at))
+          (is (str/includes? (:out (command root "report" id)) "--agent"))
+          (is (= :open (:state (files/get-item! ws "T2"))))
+          (is (empty? (lock/list-locks (:locks-dir ws))))
+          (reset! exhausted false)
+          (is (zero? (:exit (command root "resume" id))))
+          (is (= [["codex" "T1"] ["codex" "T2"]] (drop 2 @calls)))
+          (is (nil? (:quota-pause (latest root)))))))))
+
+(deftest quota-retry-waits-for-capped-agent
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          capacity plan/with-capacity
+          started (promise)
+          saturated (promise)
+          calls (atom [])]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! identity
+                    quota/report (fn [a _] [(balance a 80)])
+                    plan/with-capacity (fn [admission]
+                                         (let [result (capacity admission)]
+                                           (when (and (= ["claude"] (:pool admission)) (empty? (:pool result)))
+                                             (deliver saturated true))
+                                           result))
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (case [agent item]
+                                   ["codex" "T1"] (do (is (deref started 5000 false))
+                                                      (provider-failure! {:code "quota_exhausted"}))
+                                   ["claude" "T2"] (do (deliver started true)
+                                                       (is (deref saturated 5000 false)))
+                                   nil)
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude" "--items" "T1-T2" "--grant" "none"
+                         "--parallel" "2" "--agent-strategy" "ordered" "--agent-limit" "codex=1,claude=1")]
+          (is (zero? (:exit r)) r)
+          (is (= [["claude" "T1"] ["claude" "T2"] ["codex" "T1"]] (sort @calls))))))))
+
+(deftest parallel-quota-failover
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])
+          sibling (promise)
+          retry-started (promise)]
+      (dotimes [i 3] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (case [agent item]
+                                   ["codex" "T1"] (do (is (deref sibling 5000 false))
+                                                      (provider-failure! {:code "quota_exhausted"}))
+                                   ["codex" "T2"] (do (deliver sibling true)
+                                                      (is (deref retry-started 5000 false)))
+                                   ["claude" "T1"] (deliver retry-started true)
+                                   nil)
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude" "--items" "T1-T3" "--grant" "none"
+                         "--parallel" "2" "--agent-strategy" "ordered")]
+          (is (zero? (:exit r)) r)
+          (is (= [["claude" "T1"] ["claude" "T3"] ["codex" "T1"] ["codex" "T2"]] (sort @calls)))
+          (is (= 3 (finished-count (latest root)))))))))
+
+(deftest quota-failover-requires-safe-reconciliation
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:gates {:grantable [:deploy]}}})
+          calls (atom [])]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (when (= "T1" item) (provider-failure! {:code "quota_exhausted"}))
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude" "--items" "T1,T2" "--grant" "deploy")]
+          (is (= 1 (:exit r)) r)
+          (is (str/includes? (:err r) "--retry-item T1"))
+          (is (= [["codex" "T1"] ["claude" "T2"]] @calls))
+          (is (= 4 (:exit (command root "resume" (:id (latest root))))))
+          (is (= 2 (count @calls))))))))
+
+(deftest worker-reset-refreshes-observations
+  (let [clock (atom "2030-01-01T00:00:00Z")
+        cache (atom nil)
+        reads (atom 0)
+        settings (plan/agent-settings! "codex,claude" "ordered" nil 0)
+        admit #(bquota/admission! cache settings [{:agent "codex" :item "T1" :reset-at "2030-01-01T00:00:10Z"}])]
+    (with-redefs [u/utc-str #(deref clock)
+                  quota/report (fn [a _] (swap! reads inc) [(balance a 80)])]
+      (is (= ["claude"] (:pool (admit))))
+      (reset! clock "2030-01-01T00:00:10Z")
+      (is (= ["codex" "claude"] (:pool (admit))))
+      (is (= 4 @reads)))))
+
+(deftest quota-failover-preserves-dirty-checkout
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            calls (atom [])
+            path (fs/path config/*cwd* "unfinished.txt")]
+        (with-redefs [worker/check-available! (constantly true)
+                      quota/report (fn [a _] [(balance a 80)])
+                      worker/run (fn [{:keys [agent]} _]
+                                   (swap! calls conj agent)
+                                   (spit (str path) "unfinished")
+                                   (provider-failure! {:code "quota_exhausted"}))]
+          (let [r (command root "run" "codex,claude" "--branch" "feature" "--items" "T1" "--grant" "commit")]
+            (is (= 1 (:exit r)) r)
+            (is (str/includes? (:err r) "--recover-worktree T1"))
+            (is (= 1 (:exit (command root "resume" (:id (latest root))))))
+            (is (= ["codex"] @calls))
+            (is (= "unfinished" (slurp (str path))))))))))
+
+(deftest pool-throttling-does-not-suspend-or-retry
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (when (= "T1" item) (provider-failure! {:status 429}))
+                                 "READY done")]
+        (is (= 1 (:exit (command root "run" "codex,claude" "--items" "T1,T2"
+                                 "--agent-strategy" "ordered" "--grant" "none"))))
+        (is (= [["codex" "T1"] ["codex" "T2"]] @calls))
+        (is (nil? (:quota-pause (latest root))))))))
+
+(deftest exhausted-pool-still-recovers-verified-publication
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])
+          publish bexec/publish-git!
+          publications (atom [])]
+      (dotimes [i 2] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] [(balance a 80)])]
+        ;; Leave T1 needing a worker and T2 verified but not yet published.
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (if (= "T1" item) (provider-failure! {:status 429}) "READY done"))
+                      bexec/publish-git! (fn [& _] (u/fail! 1 "interrupted publication"))]
+          (is (= 1 (:exit (command root "run" "codex,claude" "--items" "T1,T2" "--grant" "none")))))
+        (with-redefs [worker/run (fn [{:keys [agent item]} _]
+                                   (swap! calls conj [agent item])
+                                   (provider-failure! {:code "quota_exhausted"}))
+                      bexec/publish-git! (fn [run save-lock id]
+                                           (swap! publications conj id)
+                                           (publish run save-lock id nil))]
+          (let [r (command root "resume" (:id (latest root)))]
+            (is (= 1 (:exit r)) r)
+            (is (= [["codex" "T1"] ["claude" "T1"]] @calls))
+            (is (= ["T2"] @publications))
+            (is (= 1 (finished-count (latest root))) r)))))))

@@ -139,6 +139,40 @@
   [root words args & options]
   (apply tu/run-approved (concat ["ticket"] words ["--by" "redmine-test" "--root" root] args options)))
 
+(deftest redmine-attachments
+  (tu/with-isolated-config
+    (let [state (atom {})
+          serve (fn [{:keys [uri query] :as r}]
+                  (cond
+                    (= uri "/uploads.json") [201 {:upload {:token "temporary"}}]
+                    (= "attachments" (get (tu/query-params query) "include"))
+                    [200 {:issue {:attachments [{:id 7 :filename "result.log" :filesize 3}]}}]
+                    :else (handler state r)))]
+      (tu/with-fake-server [srv serve]
+        (let [root (tu/make-ws {:config {:tickets {:adapter :redmine :base-url (:url srv)
+                                                   :create {:project "proj" :type "Bug"}}}})
+              log (str (fs/path root "result.log"))]
+          (spit log "a\u0000b")
+          (doseq [[op args key] [["create" ["--title" "Example"] :created] ["note" ["#42"] :last-put]]]
+            (let [r (run-ticket root [op] args "--text" "Details" "--attach" log "--approved" "Post")]
+              (is (= 0 (:exit r)) (pr-str r))
+              (is (= [{:token "temporary" :filename "result.log"}] (:uploads (key @state))))))
+          (let [uploads (filter #(= "/uploads.json" (:uri %)) @(:requests srv))]
+            (is (= 2 (count uploads)))
+            (doseq [{:keys [method body query headers]} uploads]
+              (is (= :post method))
+              (is (= "result.log" ((tu/query-params query) "filename")))
+              (is (= "application/octet-stream" (headers "content-type")))
+              (is (= "a\u0000b" body))))
+          (swap! state assoc :validation-errors ["invalid temporary"])
+          (let [r (run-ticket root ["note"] ["#42"] "--text" "More" "--attach" log "--approved" "Post")
+                audit (slurp (str (fs/path root "writes.log")))]
+            (is (= 4 (:exit r)))
+            (is (not (str/includes? (:err r) "temporary")))
+            (is (not (str/includes? audit "temporary")))
+            (is (true? (get-in (json/parse-string (last (str/split-lines audit)) true)
+                               [:change :unconfirmed])))))))))
+
 (deftest redmine-built-in-fields
   (tu/with-isolated-config
     (let [state (atom {:extra-fields [{:id 14 :name "Priority" :trackers [{:id 4}]}]})]

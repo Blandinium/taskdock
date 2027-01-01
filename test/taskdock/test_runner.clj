@@ -12,6 +12,7 @@
     taskdock.cli-test
     taskdock.version-test
     taskdock.quota-test
+    taskdock.preflight-test
     taskdock.worker-test
     taskdock.batch-test
     taskdock.batch-report-test

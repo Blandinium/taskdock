@@ -1102,6 +1102,70 @@
                 (is (= 2 (get @calls "T2")) "T2 must run its recovery attempt")
                 (is (= "done" (get-in run2 [:items :T2 :completion :stage])))))))))))
 
+(deftest publish-baseline-or-reviewed-commit
+  (when (fs/which "git")
+    (doseq [blocked? [false true]]
+      (tu/with-isolated-config
+        (let [repos-parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (init-bare-and-clone! remote (fs/path repos-parent "backend") "main")
+              state (atom {:mrs [] :next-num 55
+                           :head-sha (fn [branch] (git-in remote "rev-parse" (str "refs/heads/" branch)))})]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [fake-url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [repos-parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at :mr-open}})
+                  _ (add! root "Reviewed change" "--checkout" "backend")
+                  attempt (atom 0)]
+              (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url fake-url :fetch-url (when br fake-url)})
+                            worker/run (fn [_ prompt]
+                                         (swap! attempt inc)
+                                         (is (str/includes? prompt "unchanged base commit"))
+                                         (is (str/includes? prompt "[tests=passed] is wrong"))
+                                         (spit (str (fs/path repo "app.txt")) "change")
+                                         (git-in repo "add" "app.txt")
+                                         (git-in repo "commit" "-qm" "Update app")
+                                         (if blocked?
+                                           "BLOCKED tests failed"
+                                           (str "READY " (git-in repo "rev-parse" "HEAD")
+                                                " [tests=baseline-failures] suite/a,suite/b")))]
+                (let [r (command root "run" "codex" "--branch-per-item" "--items" "T1"
+                                 "--grant" "commit,push,open-mr")
+                      id (:id (latest root))
+                      sha (git-in repo "rev-parse" "HEAD")
+                      summary (first (:item-summaries (report root id)))
+                      text (:out (command root "report" id))]
+                  (if blocked?
+                    (do
+                      (is (= 1 (:exit r)) r)
+                      (is (= "failed" (:tests summary)))
+                      (is (= sha (:blocked-sha summary)))
+                      (is (str/includes? text sha))
+                      (is (empty? (:mrs @state)))
+                      (is (= 1 (:exit (command root "resume" id "--accept-commit"
+                                               (str "T1=" (apply str (repeat 40 "0")))))))
+                      (let [file (str (fs/path root "config.edn"))
+                            cfg (config/read-edn-file file)]
+                        (spit file (pr-str (assoc-in cfg [:gates :grantable] [:commit :push])))
+                        (is (str/includes? (:err (command root "resume" id "--accept-commit" (str "T1=" sha)))
+                                           "not grantable: open-mr"))
+                        (is (empty? (:mrs @state)))
+                        (spit file (pr-str cfg)))
+                      (let [res (command root "resume" id "--accept-commit" (str "T1=" sha))]
+                        (is (zero? (:exit res)) res))
+                      (is (str/includes? (:out (command root "report" id)) (str "accepted commit  " sha)))
+                      (is (= "failed" (-> (report root id) :item-summaries first :tests))))
+                    (do
+                      (is (zero? (:exit r)) r)
+                      (is (= "baseline-failures" (:tests summary)))
+                      (is (= ["suite/a" "suite/b"] (:baseline-tests summary)))
+                      (is (str/includes? text "baseline-failures  suite/a, suite/b"))))
+                  (is (= 1 @attempt))
+                  (is (= 1 (count (:mrs @state))))
+                  (is (= sha (git-in remote "rev-parse" (str "refs/heads/" (:branch summary))))))))))))))
+
 (deftest retry-reopened-own-branch-preserves-publication-history
   (when (fs/which "git")
     (testing "retrying an unblocked :own-branch item preserves :pushed-sha and existing MR, pushes follow-up commit, and verifies existing MR without duplicating it"
@@ -2024,7 +2088,7 @@
                       ;; agent report shows MR ref in text and JSON!
                       (is (str/includes? rep-text (ref-of 12)))
                       (is (str/includes? rep-text (ref-of 13)))
-                      (is (= [(ref-of 12) (ref-of 13)] (mapv :mr (:attempts rep)))))
+                      (is (= [(ref-of 12) (ref-of 13)] (mapv :mr (:item-summaries rep)))))
 
                     ;; 2. :done-at :mr-merged blocks item with "waiting for merge of <mr-ref> (<sha>)"!
                     (set-done-at! root :mr-merged)
@@ -2778,6 +2842,14 @@
                   (is (zero? @pushes))
                   (spit path (pr-str saved)))
                 (is (= :in-progress (:state (files/get-item! ws "T1"))))
+                (let [checkpoint (bstore/path id ".edn")
+                      before (slurp (str checkpoint))]
+                  (with-redefs [bstore/closed-items (constantly {"T1" :done})]
+                    (is (nil? (:reconcile-items (newest root))))
+                    (let [r (command root "reconcile" id)]
+                      (is (= u/exit-manual (:exit r)) r)
+                      (is (str/includes? (:err r) "unpublished shared MR"))))
+                  (is (= before (slurp (str checkpoint)))))
                 (let [original (:doc (files/get-item! ws "T1"))]
                   (doseq [field ["Claimed" "Needs"]]
                     (files/rewrite! ws "T1" {:update #(item/set-field % field "changed")})
@@ -2804,6 +2876,18 @@
                 (swap! state update-in [:mrs 0] assoc :state "closed" :merged true)
                 (git-in remote "update-ref" "-d" "refs/heads/feature")
                 (is (= "complete" (get-in (resume-draft root id) [:items 1 :action])))
+                ;; Crash before the move, tighten the policy, then interrupt the
+                ;; block too. Both the new target and its reason must survive.
+                (with-redefs [cmd/done (fn [& _] (throw (ex-info "before done" {})))]
+                  (is (pos? (:exit (resume)))))
+                (set-done-at! root :manual)
+                (with-redefs [cmd/block (fn [& _] (throw (ex-info "before block" {})))]
+                  (is (pos? (:exit (resume)))))
+                (let [completion (get-in (config/read-edn-file (bstore/path id ".edn")) [:items "T2" :completion])]
+                  (is (= :blocked (:target-state completion)))
+                  (is (str/includes? (str (:reason completion)) "close manually")))
+                (is (= :in-progress (:state (files/get-item! ws "T2"))))
+                (set-done-at! root :mr-open)
                 (with-redefs [mr-write/link-mr! (fn [ws it & xs]
                                                   (let [res (apply link ws it xs)]
                                                     (when (= "T1" (:id it)) (throw (ex-info "interrupted" {})))
@@ -2820,3 +2904,296 @@
                   (let [it (files/get-item! ws id)]
                     (is (= :done (:state it)))
                     (is (= ["owner/repo/pull/12"] (item/related-entries (:related it))))))))))))))
+
+(defn- review-server [remote state {:keys [uri method json]}]
+  (let [path "/api/v3/repos/owner/repo/pulls/12"
+        reviews (str path "/reviews")
+        tip (git-in remote "rev-parse" "feature")]
+    (cond
+      (= uri path)
+      [200 {:number 12 :state (or (:status @state) "open")
+            :head {:ref "feature" :sha (or (:sha @state) tip)
+                   :repo {:full_name (or (:fork @state) "owner/repo")}}
+            :base {:ref "main" :repo {:full_name "owner/repo"}}}]
+      (= uri "/api/v3/user") [200 {:id 7}]
+      (= uri (str reviews "/1")) [200 (:review @state)]
+      (= uri reviews)
+      (if (= method :post)
+        (let [review (assoc json :state "COMMENTED" :id 1 :user {:id 7})]
+          (swap! state #(-> % (assoc :review review) (update :posts inc)))
+          (if (:lost? @state) [503 {}] [201 review]))
+        [200 [(:review @state)]])
+      :else [404 {}])))
+
+(deftest local-repository-review
+  (when (fs/which "git")
+    (doseq [change [:none :dirty :commit :manual :resume]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              repo (init-git-repo! (fs/path parent "backend"))
+              sha (git-in repo "rev-parse" "HEAD")
+              root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                         :gates {:grantable [:commit :mr-comment]}}})
+              draft #(command root "run" "draft" "codex" "--review-only" "--items" "T1" "--grant" %)]
+          (add! root "Inspect backend" "--checkout" "backend")
+          (doseq [bad ["commit" "mr-comment"]]
+            (is (not (zero? (:exit (draft bad))))))
+          (let [preview (draft "none")]
+            (is (zero? (:exit preview)) preview)
+            (is (every? #(str/includes? (:out preview) %) [sha "none" "done"])))
+          (with-redefs [worker/run
+                        (fn [{:keys [repo grants]} prompt]
+                          (is (empty? grants))
+                          (is (str/includes? prompt "Review only"))
+                          (is (= "" (git-in repo "branch" "--show-current")))
+                          (case change
+                            :dirty (spit (fs/file repo "new") "unexpected")
+                            :commit (do (spit (fs/file repo "new") "unexpected")
+                                        (git-in repo "add" "new")
+                                        (git-in repo "commit" "-qm" "Unexpected"))
+                            :manual (set-done-at! root :manual)
+                            nil)
+                          (str (ready-in repo) " Found a missing check"))]
+            (let [start #(command root "run" "codex" "--items" "T1" "--review-only" "--grant" "none")
+                  r (if (= :resume change)
+                      (with-redefs [cmd/done (fn [& _] (throw (ex-info "interrupted" {})))] (start))
+                      (start))
+                  id (:id (latest root))
+                  _ (when (= :resume change)
+                      (is (not (zero? (:exit r))))
+                      (set-done-at! root :manual)
+                      (is (str/includes? (:out (command root "resume" "draft" id)) "target=blocked"))
+                      (command root "resume" id))
+                  data (report root id)
+                  summary (first (:item-summaries data))]
+              (is (= sha (git-in repo "rev-parse" "HEAD")))
+              (if (#{:none :manual :resume} change)
+                (do
+                  (is (= sha (:reviewed-sha summary)))
+                  (is (= "local" (:review-status summary)))
+                  (is (= ["not-applicable" "not-applicable"] (mapv (:outcomes summary) [:push :mr])))
+                  (is (= 0 (get-in summary [:commits :commit-count])))
+                  (is (= (if (= :none change) "done" "blocked") (get-in summary [:outcomes :completion])) r)
+                  (is (str/includes? (:out (command root "report" id "-q")) (str "reviewed  " sha))))
+                (do (is (not (zero? (:exit r))) r)
+                    (is (nil? (:reviewed-sha summary)))
+                    (is (not= "done" (get-in summary [:outcomes :completion]))))))))))))
+
+(deftest pinned-source-push
+  (when (fs/which "git")
+    (let [remote (tu/temp-dir)
+          repo (init-bare-and-clone! remote (fs/path (tu/temp-dir) "backend"))
+          base (git-in repo "rev-parse" "HEAD")
+          commit! (fn [msg]
+                    (git-in repo "commit" "--allow-empty" "-qm" msg)
+                    (git-in repo "rev-parse" "HEAD"))
+          source (commit! "source")
+          tip (commit! "candidate")
+          ref "refs/heads/feature"]
+      (git-in repo "push" "-q" "origin" (str source ":" ref))
+      ;; The lease alone would allow a rewind. Ancestry must still hold.
+      (is (thrown-with-msg? Exception #"does not descend" (bgit/push-branch! repo base "feature" source)))
+      (is (= source (git-in remote "rev-parse" ref)))
+      (git-in remote "update-ref" ref base)
+      (is (thrown-with-msg? Exception #"git push failed" (bgit/push-branch! repo tip "feature" source)))
+      (is (= base (git-in remote "rev-parse" ref)))
+      (git-in remote "update-ref" "-d" ref)
+      (is (thrown-with-msg? Exception #"git push failed" (bgit/push-branch! repo tip "feature" source)))
+      (is (empty? (git-in repo "ls-remote" "origin" ref))))))
+
+(deftest existing-mr-review
+  (when (fs/which "git")
+    (doseq [conflict? [false true]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (init-bare-and-clone! remote (fs/path parent "backend"))
+              edit! (fn [s]
+                      (spit (fs/file repo "README.md") s)
+                      (git-in repo "commit" "-qam" s))
+              _ (git-in repo "branch" "feature")
+              _ (when conflict? (edit! "target") (git-in repo "push" "-q" "origin" "main"))
+              target (git-in repo "rev-parse" "main")
+              _ (git-in repo "checkout" "-q" "feature")
+              _ (edit! "source")
+              _ (git-in repo "push" "-q" "origin" "feature")
+              source (git-in repo "rev-parse" "HEAD")
+              _ (spit (fs/file repo "README.md") "private")
+              state (atom {:posts 0 :lost? true})
+              pushes (atom 0)
+              calls (atom [])
+              push! bgit/push-branch!]
+          (tu/with-fake-server [srv (partial review-server remote state)]
+            (let [url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [parent] :static ["device"]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :gates {:grantable [:commit :push :mr-comment]} :done-at :mr-open}})
+                  add-review! #(add! root % "--checkout" "backend" "--related" "owner/repo/pull/12" "--resources" "device")
+                  _ (add-review! "Review changes")
+                  _ (add-review! "Duplicate")
+                  agent (if conflict? "copilot" "codex")
+                  draft #(command root "run" "draft" "codex" "--existing-mr" "--items" % "--grant" "none")]
+              (spit (fs/file root "AGENTS.md") "Workspace review instructions")
+              (spit (fs/file root "RULES.md") "Workspace review rules")
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                            bgit/push-branch! (fn [& args]
+                                                (is (= source (nth args 3)))
+                                                (when (= 1 (swap! pushes inc))
+                                                  (throw (ex-info "push refused" {})))
+                                                (apply push! args)
+                                                (throw (ex-info "lost push response" {})))
+                            worker/run
+                            (fn [{:keys [repo scratch grants]} prompt]
+                              (when (= agent "copilot")
+                                (is (str/includes? prompt "Workspace review instructions"))
+                                (is (str/includes? prompt "Workspace review rules")))
+                              (is (= "" (git-in repo "branch" "--show-current")))
+                              (is (not (contains? grants :mr-comment)))
+                              (if (str/includes? prompt "Resolve conflicts only")
+                                (do
+                                  (swap! calls conj :resolve)
+                                  (is (= 1 (:exit (bgit/git-sh repo ["merge" "--no-commit" target]))))
+                                  (spit (fs/file repo "README.md") "resolved")
+                                  (git-in repo "commit" "-qam" "Resolve conflict"))
+                                (do
+                                  (swap! calls conj :review)
+                                  (is (= (git-in repo "rev-parse" "HEAD") (git-in remote "rev-parse" "feature")))
+                                  (is (str/includes? prompt (str target "...")))
+                                  (spit (fs/file scratch "review.md") "No findings.")))
+                              (ready-in repo))]
+                (let [preview (draft "T1")]
+                  (is (zero? (:exit preview)) preview)
+                  (is (every? #(str/includes? (:out preview) %) [source target "device" "feature"])))
+                (is (not (zero? (:exit (draft "T1-T2")))))
+                (doseq [bad [{:status "closed"} {:fork "alice/repo"} {:sha target}]]
+                  (swap! state merge bad)
+                  (is (not (zero? (:exit (draft "T1")))))
+                  (swap! state dissoc (first (keys bad))))
+                (is (nil? (latest root)))
+                (let [r (command root "run" agent "--existing-mr" "--items" "T1"
+                                 "--grant" "commit,push,mr-comment")
+                      id (:id (latest root))]
+                  (is (not (zero? (:exit r))) r)
+                  (when conflict?
+                    (is (= [:resolve] @calls))
+                    (is (= source (git-in remote "rev-parse" "feature")))
+                    (is (str/includes? (:out (command root "resume" "draft" id "--existing-mr")) "MR match"))
+                    (is (not (zero? (:exit (command root "resume" id "--existing-mr")))))
+                    (is (= 2 @pushes))
+                    (is (not= source (git-in remote "rev-parse" "feature")))
+                    (is (str/includes? (:out (command root "resume" "draft" id "--existing-mr")) "MR match"))
+                    (is (not (zero? (:exit (command root "resume" id "--existing-mr"))))))
+                  (is (= 1 (:posts @state)))
+                  (let [pending (first (:item-summaries (report root id)))]
+                    (is (= "uncertain" (:review-status pending)))
+                    (is (not= "done" (get-in pending [:outcomes :completion]))))
+                  (let [res (command root "resume" id)
+                        summary (first (:item-summaries (report root id)))]
+                    (is (zero? (:exit res)) res)
+                    (is (= "posted" (:review-status summary)))
+                    (is (= (get-in @state [:review :commit_id]) (:reviewed-sha summary)))
+                    (is (= (if conflict? 1 0) (get-in summary [:commits :commit-count])))
+                    (is (= (if conflict? "verified" "not-applicable") (get-in summary [:outcomes :push]))))
+                  (is (= (if conflict? [:resolve :review] [:review]) @calls))
+                  (is (= (if conflict? 2 0) @pushes))
+                  (is (= 1 (:posts @state)))
+                  (is (= (git-in remote "rev-parse" "feature") (get-in @state [:review :commit_id])))
+                  (is (= target (git-in remote "rev-parse" "main")))
+                  (is (= source (git-in repo "rev-parse" "HEAD")))
+                  (is (= "private" (slurp (fs/file repo "README.md"))))
+                  (is (= 1 (count (re-seq #"(?m)^worktree " (git-in repo "worktree" "list" "--porcelain"))))))))))))))
+
+(deftest existing-mr-publication-guards
+  (when (fs/which "git")
+    (doseq [change [:none :head :permission :missing :findings :refused]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (init-bare-and-clone! remote (fs/path parent "backend"))
+              _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+              sha (atom (git-in repo "rev-parse" "HEAD"))
+              note (atom nil)
+              refuse? (atom (= :refused change))
+              path "/api/v4/projects/group%2Fproject/merge_requests/12"
+              handler (fn [{:keys [uri method json]}]
+                        (cond
+                          (= uri path) [200 {:iid 12 :state "opened" :source_project_id 6 :target_project_id 6
+                                             :source_branch "topic" :target_branch "main" :sha @sha}]
+                          (and (= method :post) @refuse?) [422 {}]
+                          (= method :post) [201 (reset! note {:id 7 :body (:body json)})]
+                          (= uri (str path "/notes/7")) [200 @note]
+                          :else [404 {}]))]
+          (tu/with-fake-server [srv handler]
+            (let [url (fake-remote-url-for :gitlab srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                             :git-host (host-cfg-for :gitlab srv)
+                                             :gates {:grantable [:mr-comment]}}})
+                  file (fs/file root "config.edn")
+                  _ (add! root "Review" "--checkout" "backend" "--related" "group/project!12")
+                  _ (add! root "Missing" "--checkout" "backend")
+                  _ (add! root "Ambiguous" "--checkout" "backend" "--related" "group/project!12" "--related" "group/project!13")]
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                            worker/run (fn [{:keys [scratch repo grants]} _]
+                                         (is (empty? grants))
+                                         (when-not (= change :missing)
+                                           (spit (fs/file scratch "review.md") (if (= :findings change) "Missing guard." "No findings.")))
+                                         (case change
+                                           :permission (spit file (pr-str (assoc-in (config/read-edn-file file) [:gates :grantable] [:commit])))
+                                           :head (reset! sha (apply str (repeat 40 "a")))
+                                           nil)
+                                         (ready-in repo))]
+                (doseq [[id gates] [["T1" "commit,push"] ["T2" "none"] ["T3" "none"]]]
+                  (is (not (zero? (:exit (command root "run" "draft" "codex" "--existing-mr" "--items" id "--grant" gates))))))
+                (let [draft (command root "run" "draft" "codex" "--review-only" "--existing-mr" "--items" "T1" "--grant" "mr-comment")]
+                  (is (zero? (:exit draft)) draft)
+                  (is (every? #(str/includes? (:out draft) %) [@sha "mr-comment" "done"])))
+                (let [ok? (boolean (#{:none :findings} change))
+                      r (command root "run" "codex" "--review-only" "--existing-mr" "--items" "T1" "--grant" "mr-comment")
+                      summary (first (:item-summaries (report root (:id (latest root)))))]
+                  (is (= ok? (zero? (:exit r))) r)
+                  (is (= ok? (= "done" (get-in summary [:outcomes :completion]))))
+                  (is (= ok? (some? @note)))
+                  (when (= :refused change)
+                    (reset! refuse? false)
+                    (is (zero? (:exit (command root "resume" (:id (latest root))))))
+                    (is (some? @note)))
+                  (when ok?
+                    (is (= "posted" (:review-status summary)))
+                    (is (str/includes? (:body @note) (if (= :findings change) "Missing guard." "No findings.")))
+                    (is (str/includes? (:body @note) @sha))))))))))))
+
+(deftest existing-mr-parallel-local-reviews
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [parent (tu/temp-dir)
+            remote (tu/temp-dir)
+            repo (init-bare-and-clone! remote (fs/path parent "backend"))
+            sha (git-in repo "rev-parse" "HEAD")
+            _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/one" "HEAD:refs/heads/two")
+            duplicate? (atom true)
+            handler (fn [{:keys [uri]}]
+                      (let [n (parse-long (last (str/split uri #"/")))]
+                        [200 {:iid n :state "opened" :source_project_id 6 :target_project_id 6
+                              :source_branch (if (or @duplicate? (= 1 n)) "one" "two")
+                              :target_branch "main" :sha sha}]))
+            dirs (atom #{})
+            both (promise)]
+        (tu/with-fake-server [srv handler]
+          (let [url (fake-remote-url-for :gitlab srv)
+                root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                           :git-host (host-cfg-for :gitlab srv)}})
+                start #(command root "run" "codex" "--existing-mr" "--items" "T1-T2" "--parallel" "2" "--grant" "none")]
+            (doseq [n [1 2]]
+              (add! root (str "Review " n) "--checkout" "backend" "--related" (str "group/project!" n)))
+            (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                          worker/run (fn [{:keys [repo]} _]
+                                       (when (= 2 (count (swap! dirs conj repo))) (deliver both true))
+                                       (is (deref both 10000 false))
+                                       (ready-in repo))]
+              (is (not (zero? (:exit (start)))))
+              (is (empty? @dirs))
+              (reset! duplicate? false)
+              (let [r (start)]
+                (is (zero? (:exit r)) r)
+                (is (= 2 (count @dirs)))
+                (is (not-any? fs/exists? @dirs))))))))))

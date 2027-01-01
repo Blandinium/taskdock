@@ -360,24 +360,11 @@
                    (expect! (and (= 1 exit)
                                  (str/includes? err (str "taskdock mr approve '" ref "' --by ")))
                             err)))
-        ;; The root user wrote the MR; GitLab CE lets an author approve unless the project forbids it.
-        (check! "mr approve again resolves the open thread, then unapprove"
-                #(let [draft (run! "draft" "approve" ref)
-                       sha (:sha (http/json! c {:path path}))]
-                   (expect! (str/includes? draft thread) (str "draft does not list " thread ": " draft))
-                   (expect! (str/includes? (run! "approve" ref "--sha" sha "--keep-threads") " approved")
-                            "approval did not verify")
-                   (expect! (str/includes? (run! "approve" ref "--sha" sha) "already approved; resolved")
-                            "repeat approval did not resolve the thread")
-                   ;; GitLab keeps the resolved flag on each resolvable note of a discussion.
-                   (expect! (some (fn [d] (and (= thread (str (:id d)))
-                                               (every? :resolved (filter :resolvable (:notes d)))))
-                                  (http/json! c {:path (str path "/discussions")}))
-                            "the thread is still open after approval")
-                   (expect! (str/includes? (run! "approve" ref "--unapprove") "approval withdrawn")
-                            "unapprove did not verify")
-                   (expect! (str/includes? (run! "approve" ref "--unapprove") "nothing to withdraw")
-                            "repeat unapprove did not report a no-op"))))
+        ;; The token owner opened this MR. Refuse even if GitLab allows self-approval.
+        (check! "mr approve refuses the author"
+                #(let [{:keys [exit err]} (run-cli "mr" "approve" ref "--root" root "--by" "gitlab-it")]
+                   (expect! (and (= 1 exit) (str/includes? err "own merge request")) err)))
+        (check! "resolve the thread before merging" #(write! "resolve" thread)))
       (check! "mr merge requires a green pipeline and verifies the merged MR"
               #(let [mr (http/json! c {:path path})
                      refused (run-cli "mr" "draft" "merge" ref "--root" root "--by" "gitlab-it")]

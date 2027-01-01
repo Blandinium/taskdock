@@ -609,9 +609,19 @@
                     :body {:relation {:issue_to_id (num-of ref)
                                       :relation_type (if (= kind "blocked-by") "blocked" kind)}}}))))
 
+(defn- upload-file [c {:keys [name data]}]
+  (let [response (http/upload! c {:path "/uploads.json" :query {:filename name}}
+                               data "application/octet-stream")
+        token (get-in response [:upload :token])]
+    (when (str/blank? token)
+      (u/fail! u/exit-manual "Redmine returned no upload token"))
+    {:token token :filename name}))
+
 (defn- apply-write [c {:keys [op ref project-id tracker-id title text status-id assignee-id links
-                              after-title after-text parent-id same-status? custom-fields] :as plan}]
-  (let [custom (when (seq custom-fields)
+                              after-title after-text parent-id same-status? custom-fields uploads] :as plan}]
+  (let [;; An issue validation error might echo a temporary upload token.
+        c (cond-> c uploads (update :secrets into (map :token uploads)))
+        custom (when (seq custom-fields)
                  {:custom_fields (mapv #(select-keys % [:id :value]) custom-fields)})
         hint (partial blank-field-hint plan)]
     (case op
@@ -619,6 +629,7 @@
       :create
       (let [fields (cond-> {:project_id project-id :tracker_id tracker-id
                             :subject title :description text}
+                     uploads (assoc :uploads uploads)
                      parent-id (assoc :parent_issue_id parent-id)
                      (:priority-id plan) (assoc :priority_id (:priority-id plan)))
             id (get-in (http/json! c {:method :post :path "/issues.json" :error-hint hint
@@ -631,9 +642,10 @@
         (post-links! c (when id (str "#" id)) links))
       ;; PUT returns no journal ID. Snapshot IDs immediately before posting so a pre-existing
       ;; note with the same text cannot satisfy verification, even after a secondary write.
-      (let [journal-ids (when (= :note op) (set (map :id (:journals (issue! c ref "journals")))))
+      (let [before (when (= :note op) (issue! c ref (if uploads "journals,attachments" "journals")))
+            journal-ids (set (map :id (:journals before)))
             fields (case op
-                     :note {:notes text}
+                     :note (cond-> {:notes text} uploads (assoc :uploads uploads))
                      ;; Only the fields that change, so an unchanged one is not rewritten.
                      :edit (cond-> {}
                              (contains? plan :after-title) (assoc :subject after-title)
@@ -646,7 +658,7 @@
         (http/json! c (cond-> {:method :put :path (issue-path ref) :error-hint hint
                                :body {:issue (merge fields custom)}}
                         (= :note op) (assoc :retry-503? false)))
-        {:ref ref :journal-ids journal-ids}))))
+        {:ref ref :journal-ids journal-ids :attachment-ids (set (map :id (:attachments before)))}))))
 
 (defn- unsaved-defaults [defaults current]
   ;; The created issue lists the fields in scope and visible to the caller. A default
@@ -669,7 +681,7 @@
 
 (defn- verify-write [cfg c {:keys [op text status-id assignee-id after-title after-text parent-id custom-fields links]
                             :as plan}
-                     {:keys [ref journal-ids link-error]}]
+                     {:keys [ref journal-ids link-error attachment-ids]}]
   (when ref
     (let [issue (if (seq links)
                   (verify-links! c op ref links link-error)
@@ -678,6 +690,13 @@
           current (:custom_fields issue)
           {defaults true explicit false} (group-by #(= :default (:source %)) custom-fields)
           result {:ref ref :url url}]
+      ;; Ignore files already present before a note, even with the same name and size.
+      (when (seq (:attachments plan))
+        (let [saved (remove #(contains? attachment-ids (:id %)) (:attachments (issue! c ref "attachments")))
+              counts (frequencies (map (juxt :filename :filesize) saved))]
+          (doseq [[file n] (frequencies (map (juxt :name :size) (:attachments plan)))]
+            (when (< (get counts file 0) n)
+              (u/fail! u/exit-manual (str ref " read-back did not show attachment " (first file)))))))
       (when (and (fields-unchanged? explicit current)
                  (or (nil? (:read-key plan))
                      (= (:field-id plan) (get-in issue [(:read-key plan) :id]))))
@@ -750,6 +769,7 @@
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (some->> (num-of ref) (str "#")))
      :plan-write (fn [req] (plan-write cfg @c req))
+     :upload-file (fn [_ file] (upload-file @c file))
      :apply-write (fn [plan] (apply-write @c plan))
      :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
      :whoami (fn [] (:id (current-user @c)))}))

@@ -33,6 +33,9 @@
     the draft shows it.
     Use :noop? when already at the target. Adapter-specific data stays in the plan, e.g.
     a Jira transition and resolution, a Redmine status id or a GitHub label update.
+  - Optional for create and note, either `(:upload-file a) plan file` before the write
+    (its results become :uploads on the plan), or `(:attach-files a) ref files` after.
+    Each file has :name, :size, :sha256 and the approved bytes in :data.
   - `(:apply-write a) plan`: make a single write using that plan. Return a receipt including
     :ref for create and any identifiers needed to find the write (e.g. the new comment id).
   - `(:verify-write a) plan receipt`: read the result from the server. Return the public
@@ -139,6 +142,17 @@
                                  " values the way the ticket system expects, such as \"bug,ui\""))))
   q)
 
+(defn- query-pair [part]
+  (let [[k v] (map str/trim (str/split part #"=" 2))]
+    (when (or (str/blank? k) (nil? v)) (invalid-query!))
+    ;; Decode only runs of escapes for the hint. A plus or a lone % is literal.
+    (let [decoded (str/replace v #"(?:%[0-9a-fA-F]{2})+" #(java.net.URLDecoder/decode % "UTF-8"))]
+      (when (not= v decoded)
+        (u/warn! "--query: give values unencoded. If you meant"
+                 (json/generate-string (str k "=" decoded))
+                 "use that form. Sending the percent signs literally.")))
+    [k v]))
+
 (defn query-map
   "Take a Redmine or GitLab query map, or parse a JSON object, EDN map or key=value pairs."
   [q]
@@ -151,11 +165,7 @@
         ;; would match every ticket.
         (let [parts (remove str/blank? (str/split s #"&"))]
           (when (empty? parts) (invalid-query!))
-          (into {} (for [part parts
-                         :let [[k v] (str/split part #"=" 2)]]
-                     (if (or (str/blank? k) (nil? v))
-                       (invalid-query!)
-                       [(str/trim k) (str/trim v)]))))))))
+          (into {} (map query-pair) parts))))))
 
 (defn- refused?
   "true when the failed write certainly changed nothing: taskdock stopped it before sending

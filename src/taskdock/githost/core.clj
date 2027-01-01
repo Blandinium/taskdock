@@ -13,6 +13,7 @@
   In both lists an MR whose details cannot be read has :error and none of those keys.
   `(:mr-find a) repo source state search` returns a vector of {:ref :state :title :target}
   matching the source branch and/or title and description search, with :all for any state.
+  Without either filter it returns one page with :truncated? metadata when more remain.
   `(:mr-list a) repo state` lists MRs for :opened or :all, adding :source and :description
   for ticket searches.
   `(:mr-detail a) ref` returns the current head status and merge fields used by `mr wait`. Pass a second
@@ -41,7 +42,8 @@
   `:read-note` takes the MR ref and a note ID and returns {:id :text} for verification.
   The adapters live in taskdock.githost.{gitlab,github}."
   (:require [clojure.string :as str]
-            [taskdock.http :as http]))
+            [taskdock.http :as http])
+  (:import [java.net URI]))
 
 (def failed-check-states
   "Unsuccessful check states for both individual checks and the host's rollup."
@@ -90,6 +92,24 @@
        (map #(if (string? %) % (first %)))
        distinct
        vec))
+
+(defn- url-host-port
+  "The [host port] of a web ref, ignoring case. The port is nil when it is the scheme's default."
+  [ref]
+  (when-let [[_ scheme] (re-find #"^(https?)://" (str ref))]
+    (when-let [authority (try (some-> (URI. ref) .getAuthority str/lower-case)
+                              (catch java.net.URISyntaxException _ nil))]
+      (let [[_ host port] (re-matches #"(.*?)(?::(\d*))?" authority)]
+        [host (when-not (contains? #{nil "" ({"http" "80" "https" "443"} scheme)} port) port)]))))
+
+(defn same-host?
+  "Shorthand uses the configured host; full URLs must name the live MR's host. The live URL
+  has the configured port, which can be for the API only, so a browser URL may omit it."
+  [ref live-url]
+  (or (not (re-find #"^https?://" ref))
+      (when-let [[live-host live-port] (url-host-port live-url)]
+        (let [[host port] (url-host-port ref)]
+          (and (= live-host host) (or (nil? port) (= live-port port)))))))
 
 (defn valid-ref?
   "true when all of s (trimmed) is one merge-request ref."

@@ -1,6 +1,6 @@
 (ns taskdock.batch
   "CLI entrypoints for unattended agent runs (`agent run draft`, `agent run`, `agent runs`,
-  `agent report`, `agent stop`, `agent resume draft`, and `agent resume`).
+  `agent report`, `agent reconcile`, `agent stop`, `agent resume draft`, and `agent resume`).
 
   Implementation is split into focused sub-namespaces:
   - `taskdock.batch.policy`    pure checkpoint schema, completion/gate rules, status derivation
@@ -15,6 +15,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.preview :as preview]
+            [taskdock.batch.reconcile :as recovery]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -35,6 +36,11 @@
   "Combine the checkpoint with local worktree observations and resume checks."
   [ctx]
   (bstore/report ctx #(scheduler/derive-all ctx (:ws ctx) % {})))
+
+(defn reconcile
+  "Finalize externally closed items without dispatching any work."
+  [ctx]
+  (recovery/reconcile! ctx))
 
 (defn stop
   "Request a pause via a separate .stop file so it never races checkpoint writes."
@@ -66,7 +72,7 @@
         (if (:worktrees planned)
           (into {}
                 (map (fn [[item-id it]]
-                       [item-id (if (= :own-branch (:mode it))
+                       [item-id (if (#{:review-only :existing-mr :own-branch} (:mode it))
                                   (assoc it :worktree (bgit/planned-worktree-path (:worktree-dir planned) id item-id))
                                   it)]))
                 (:items planned))
@@ -82,12 +88,18 @@
                              :shared-branches checked-branches)))
     (scheduler/execute! ctx id)))
 
+(defn- resume-run [ctx]
+  (let [run (bstore/load-run ctx)]
+    (when (get-in ctx [:opts :existing-mr])
+      (policy/check! (= :existing-mr (:strategy run)) "expected an existing-MR run"))
+    run))
+
 (defn resume-draft
   "Preview recovery from current observations without acquiring the run or starting work."
   [ctx]
-  (preview/draft ctx (bstore/load-run ctx)))
+  (preview/draft ctx (resume-run ctx)))
 
 (defn resume
   "Continue a paused, waiting, failed or interrupted run from its saved checkpoint."
   [ctx]
-  (scheduler/execute! ctx (:id (bstore/load-run ctx))))
+  (scheduler/execute! ctx (:id (resume-run ctx))))

@@ -6,11 +6,15 @@
   Checkpoint EDN schema (saved in <state-dir>/runs/<run-id>.edn):
     {:id              uuid-string
      :workspace       canonical-workspace-path
-     :agent           \"codex\" | \"claude\" | \"copilot\" | \"opencode\" | \"antigravity\"
+     :agent           agent name or comma-separated pool in preference order
+     :quota-reserve   optional minimum remaining percentage for worker admission
+     :agent-strategy  optional selection policy, independent of Git :strategy
+     :agent-turn      round-robin cursor, including skipped agents
      :reasoning       level-or-nil
      :instructions    shared worker instructions (optional, private to the run)
-     :strategy        :shared-branch | :own-branch | :no-repo
+     :strategy        :shared-branch | :own-branch | :review-only | :existing-mr | :no-repo
      :parallel        1..20
+     :agent-limits    optional map of pool member names to positive worker limits
      :worktrees       boolean
      :worktree-dir    canonical-dir-or-nil
      :no-mr           boolean
@@ -21,13 +25,21 @@
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
      :lock-waits      {item-id wait-start-epoch-ms} (optional, for display only)
-     :quota-pause     {:item item-id :agent effective-agent :reset-at optional-utc} (cleared on resume)
+     :quota-failures  confirmed agent, item and optional reset per exhaustion (cleared on resume)
+     :quota-pause     item and admission reason or exhausted agent and optional reset (cleared on resume)
      :started         epoch-ms
      :updated         epoch-ms
      :failure         checkpoint-safe-string (only when :failed)
      :shared-branches {canonical-repo {:repo path :branch name :push? bool
                                        :order [item-id ...] :head sha :initial-head sha :upstream sha-or-nil}}
      :items           {item-id item-facts}}
+
+  :review-only pins local HEAD in :base. Both local and existing MR reviews record
+  :reviewed-sha in :execution :ready separately from any new :commit-shas.
+  Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
+  and :publish-review? separately from worker grants. Conflict resolution saves an
+  :execution :merge before :publication :push-intent. Only a verified review becomes
+  :ready. Publication then goes from :pending through optional :review-posting to :verified.
 
   Per-item fact map and state transitions:
     :execution   {:stage :pending -> :acquired -> :worker-started -> :verified
@@ -44,6 +56,7 @@
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
+                   :quota normalized admission observations for this worker (optional)
                    :last-event-ms epoch-ms-or-nil (absent before activity tracking)
                    :last-event fixed-keyword (optional)
                    :provider-error {:category :http-status :reset-at} (optional on worker failure)
@@ -122,21 +135,39 @@
         (str/replace trimmed mr-url-placeholder mr-url)
         (str mr-url "\n\n" trimmed)))))
 
+(defn baseline-tests
+  "Return the comma-separated test identifiers from a baseline failure marker."
+  [summary]
+  (when-let [[_ names] (re-matches #"\[tests=baseline-failures\] +(.+)" (or summary ""))]
+    (let [tests (str/split names #", *" -1)]
+      (when (every? #(re-matches #"(?U)(?=.*\w)[\w./:$#?!<>=+\[\]()-]+" %) tests)
+        tests))))
+
+(defn blocked-commit?
+  "Whether the last worker reported a blocker and left repository work pending review."
+  [{:keys [execution completion history mode]}]
+  (and (#{:own-branch :shared-branch} mode)
+       (= :pending (:stage completion))
+       (= :worker-started (:stage execution))
+       (:base-sha execution)
+       (str/starts-with? (or (:failure (last (filter #(= :worker (:kind %)) history))) "") "BLOCKED:")))
+
 (defn test-outcome
-  "Parse the optional [tests=passed|failed|not-run] marker from a worker's READY summary.
-  Returns :passed, :not-run, :failed, :malformed, or nil for a legacy summary with no marker."
+  "Parse the optional [tests=passed|failed|not-run|baseline-failures] marker from a worker's READY summary.
+  Returns :baseline-failures, :passed, :not-run, :failed, :malformed, or nil for a legacy summary with no marker."
   [summary]
   ;; Legacy replies without a marker confirm HEAD only. Never infer a pass
   ;; from prose, or treat a failed or malformed marker as a legacy reply.
   ;; Recognize whitespace mistakes before checking the exact spelling. A [tests]
   ;; heading in the prose after a marker is still ordinary text.
-  (let [markers (re-seq #"(?iU)^\s*(?:\[\s*tests\b|tests\s*=)|\[\s*tests\s*(?:[=:]|(?:passed|failed|not-run)\b)"
+  (let [markers (re-seq #"(?iU)^\s*(?:\[\s*tests\b|tests\s*=)|\[\s*tests\s*(?:[=:]|(?:passed|failed|not-run|baseline-failures)\b)"
                         (or summary ""))]
     (cond
       (str/blank? summary) :malformed
       (empty? markers) nil
       (re-find #"(?iU)\[\s*tests\s*=\s*failed\s*\]" summary) :failed
       (next markers) :malformed
+      (baseline-tests summary) :baseline-failures
       :else (if-let [[_ outcome] (re-matches #"\[tests=(passed|not-run)\] +\S.*" summary)]
               (keyword outcome)
               :malformed))))
@@ -277,7 +308,7 @@
   [{:keys [mode grants]}]
   (when (not= :no-repo mode)
     (cond
-      (contains? grants :open-mr) :mr-open
+      (or (= :existing-mr mode) (contains? grants :open-mr)) :mr-open
       (contains? grants :push) :push
       :else :commit)))
 
@@ -293,6 +324,14 @@
           :done
           :blocked)))))
 
+(defn check-review-receipt!
+  "Require a verified comment on the reviewed revision before completing a public review."
+  [{:keys [publish-review? publication execution]}]
+  (when publish-review?
+    (check! (and (= :verified (:stage publication)) (:review-id publication)
+                 (= (get-in execution [:ready :sha]) (get-in publication [:mr :sha])))
+            "review publication unverified")))
+
 (defn done-result-text
   "Build the one-line Result text for a verified item closing as :done."
   [item-facts]
@@ -301,6 +340,8 @@
         mr-ref (get-in item-facts [:publication :mr :ref])]
     (cond
       (= :no-repo mode) summary
+      (#{:review-only :existing-mr} mode) (str "Reviewed " sha (when mr-ref (str " " mr-ref))
+                                               (if (:publish-review? item-facts) " (posted) " " (local) ") summary)
       mr-ref (str sha " " mr-ref " " summary)
       :else (str sha " " summary))))
 
@@ -314,8 +355,10 @@
         sha (get-in item-facts [:execution :ready :sha])
         mr-ref (get-in item-facts [:publication :mr :ref])
         achieved (achieved-level item-facts)]
-    (if (= :no-repo mode)
-      "completed; confirm Done when and close manually"
+    (cond
+      (= :review-only mode) (str "Reviewed " sha " locally, confirm Done when and close manually")
+      (= :no-repo mode) "completed; confirm Done when and close manually"
+      :else
       (case policy
         :push
         (str sha " on " branch "; push manually")
@@ -333,7 +376,7 @@
 
         :manual
         (case achieved
-          :mr-open (str "MR opened (" mr-ref ", " sha "); confirm Done when and close manually")
+          :mr-open (str (if (= mode :existing-mr) "MR reviewed (" "MR opened (") mr-ref ", " sha "); confirm Done when and close manually")
           (str sha " on " branch "; confirm Done when and close manually"))
 
         (str sha " on " branch "; complete manually")))))
@@ -385,7 +428,11 @@
                       all-push? "pushing"
                       none-push? "committing"
                       :else "committing/pushing")]
-    (when (pos? n-blocked)
+    (cond
+      (zero? n-blocked) nil
+      (every? #(= :review-only (:mode %)) blocked-items)
+      (str "warning: done-at is " (name policy) ". " (plural n-blocked "item") " will be blocked after local review." dep-sentence)
+      :else
       (case policy
         :commit nil
 
@@ -403,6 +450,7 @@
 
         :mr-merged
         (let [lacks-mr? (some #(and (not= :no-repo (:mode %))
+                                    (not (:existing-mr %))
                                     (not (contains? (:grants %) :open-mr)))
                               blocked-items)]
           (cond
@@ -426,6 +474,11 @@
                dep-sentence))
 
         nil))))
+
+(defn archived-stage
+  "Completion stage when a runner-blocked item was closed outside the run."
+  [live-state]
+  (case live-state :done :done :dropped :skipped))
 
 (defn classify-completing
   "Classify live item state for 3-state crash recovery when :completion :stage is :completing.
@@ -459,7 +512,7 @@
       (and (= :done target-state) (= :done live-state))
       (cond
         (and (= by (:claimed-by live-item))
-             (= ready-digest live-digest)
+             (= (or (get-in item-facts [:completion :done-digest]) ready-digest) live-digest)
              (some? (:result live-item))
              (nil? (:phase live-item)))
         :state-3-cleanup
@@ -548,6 +601,9 @@
         note-needed? (and (post-mr-ticket-note? grants)
                           (not= :note-verified pub-stage))]
     (cond
+      (= mode :existing-mr)
+      (when (and (:publish-review? item-facts) (not= :verified pub-stage))
+        (if (= :review-posting pub-stage) :verify-review :post-review))
       (verified-shared-mr? item-facts cursor) (when (= :opened pub-stage) :link-mr)
       push-needed? :push
       mr-needed? (case pub-stage
@@ -1041,6 +1097,14 @@
                      (not= :completing comp-stage))
             (derive-liveness-failure dctx))
           (cond
+            (and (#{:review-only :existing-mr} (:mode item-facts)) (not skip?)
+                 (not (or (run-finished-stages comp-stage) (= :completing comp-stage)))
+                 (or (#{:done :dropped} live-state)
+                     (and (or (:merge execution) (ready-verified? item-facts))
+                          (not= live-digest (or (:work-digest ready) (get-in execution [:merge :work-digest]))))))
+            (fail-result :manual-reconciliation u/exit-manual
+                         {:type :manual-reconciliation :message (str id " changed during review. Inspect before skipping.")})
+
             (and (:shared-mr item-facts)
                  (not (or (shared-branch-finished-stages comp-stage) (= :completing comp-stage)))
                  (or (nil? live-item) (#{:done :dropped} live-state)

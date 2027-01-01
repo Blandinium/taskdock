@@ -121,7 +121,8 @@
         value? (map (fn [prev] (boolean (and prev (flag? prev) (not (re-find #"[\])]$" prev)))))
                     (cons nil ts))
         pos (keep (fn [[t v]] (when (and (not v) (not (flag? t))
-                                         (re-matches #"\[?[A-Z][A-Za-z:|]*\]?(\.\.\.)?" t))
+                                         ;; A repeated group can end in an optional word, as in [REF [SHA]]...
+                                         (re-matches #"\[?[A-Z][A-Za-z:|]*\]*(\.\.\.)?" t))
                                 t))
                   (map vector ts value?))]
     (if (some #(str/ends-with? % "...") pos) :many (count pos))))
@@ -399,6 +400,37 @@
         (is (= 3 (:exit (edit "--title" "Changed" "--prompt-file" prompt-file))))
         (is (str/starts-with? (:out (run-cli "show" "--root" root id)) (str "State: blocked\n\n### " id " - New title")))))))
 
+(deftest done-clears-blockers
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)]
+      (doseq [[reason mr] [["Open the MR manually" "widget!42"]
+                           ["Waiting for a review" nil]
+                           [nil nil]]]
+        (let [id (add! root "Completion" "--field" "Area=tools")
+              run (fn [verb & args] (apply run-cli verb "--root" root id args))]
+          (is (zero? (:exit (run "answer" "--by" "alice" "--text" "Keep  this note about Blocked by."))))
+          (when reason
+            (is (zero? (:exit (run "block" "--reason" reason))))
+            (is (str/includes? (:out (run "show")) reason)))
+          (when mr
+            (cmd/add-related! (config/load-workspace root) id [mr] {:produced [mr]}))
+          (let [before (item/parse (slurp (:out (run "path"))))
+                closed (run "done" "--result" "Finished")
+                stored (slurp (:out closed))
+                doc (item/parse stored)
+                shown (:out (run "show"))
+                result (str (u/date-str) ": Finished")]
+            (is (zero? (:exit closed)))
+            (is (= result (item/field doc "Result")))
+            (is (nil? (item/field doc "Blocked by")))
+            (when mr
+              (is (= mr (item/field doc "Related")))
+              (is (= [mr] (item/produced-mrs doc))))
+            (is (= (item/render (item/remove-field before "Blocked by"))
+                   (item/render (item/remove-field doc "Result"))))
+            (is (str/starts-with? shown "State: done ("))
+            (is (str/ends-with? shown (str "\n\n" (str/trimr stored))))))))))
+
 (deftest result-and-reason-files
   (tu/with-isolated-config
     (let [root (tu/make-ws)
@@ -490,6 +522,36 @@
       (is (zero? (:exit (run "edit" id "--prompt-file" file))))
       (is (str/includes? (slurp (:out (run "claim" id))) history)))))
 
+(deftest show-and-edit-keep-history-separate
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          id (add! root "Review")
+          run #(apply run-cli "--root" root "--by" "alice" %&)
+          show #(json/parse-string (:out (run "show" id "--json")) true)
+          prompt "Review\n\n**Answers:** (2030-01-01 09:00)\n\n**Status:** (2030-01-01 09:00)"
+          answer "First line\n\n> **Status:** (2030-01-01 09:00)\nLast line"
+          edit #(with-in-str % (run "edit" id "--prompt-file" "-"))]
+      (is (zero? (:exit (edit prompt))))
+      (is (= [[] []] ((juxt :answers :status-notes) (show))))
+      (doseq [[day text note] [[1 answer "Started\n\nMore work"] [2 "Yes" "Checked"]]]
+        (binding [u/*now* (java.time.LocalDateTime/of 2030 1 day 9 30)]
+          (is (zero? (:exit (run "claim" id))))
+          (is (zero? (:exit (run "answer" id "--text" text))))
+          (is (zero? (:exit (run "release" id "--note" note))))))
+      (let [it (show)
+            original (:out (run "show" id))]
+        (is (= prompt (:prompt it)))
+        (is (= [{:at "2030-01-01 09:30" :text answer}
+                {:at "2030-01-02 09:30" :text "Yes"}] (:answers it)))
+        (is (= [{:at "2030-01-01 09:30" :text "Started\n\nMore work"}
+                {:at "2030-01-02 09:30" :text "Checked"}] (:status-notes it)))
+        (is (str/includes? original answer))
+        (is (zero? (:exit (edit (str (:prompt it) "\nUpdated")))))
+        (is (= (str prompt "\nUpdated") (:prompt (show))))
+        (is (= (str/replace-first original (item/quote-prompt prompt)
+                                  (str (item/quote-prompt prompt) "\n> Updated"))
+               (:out (run "show" id))))))))
+
 (deftest release-keeps-status-out-of-fields-without-a-prompt
   (tu/with-isolated-config
     (let [root (tu/make-ws)
@@ -504,7 +566,8 @@
       (let [it (json/parse-string (:out (run "show" id "--json")) true)]
         (is (nil? (:granted it)))
         (is (nil? (:phase-line it)))
-        (is (str/includes? (str (:prompt it)) note))))))
+        (is (= "" (:prompt it)))
+        (is (= [note] (mapv :text (:status-notes it))))))))
 
 (deftest release-checks-the-claim-after-reading-the-note
   (tu/with-isolated-config
@@ -916,6 +979,7 @@
             (is (str/includes? (:out ref) "-Code work is done when its commit is verified locally."))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
             (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA"))
+            (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' REVIEWED_SHA 'gadget!7' OTHER_REVIEWED_SHA --by alice"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
             (is (str/includes? (:out ref) "nothing written; run taskdock refresh to rewrite"))
             (is (= before (slurp agents-path)) "refresh draft writes nothing"))

@@ -16,7 +16,7 @@
 
       > Fix the login page so that ...
 
-  Nothing outside the header, the field lines and the prompt is interpreted; it is kept as is."
+  Dated Answers and Status blocks follow the prompt. Keep their original lines when editing."
   (:require [clojure.string :as str]
             [taskdock.util :as u]))
 
@@ -177,14 +177,45 @@
                           (filter #(same-name? (:name %) name) (field-entries doc))))]
     (assoc doc :lines (vec (keep-indexed (fn [i l] (when-not (idxs i) l)) (:lines doc))))))
 
-(defn prompt
-  "The prompt text: lines after `**Prompt:**`, with the `> ` quote removed."
-  [doc]
+(defn- history-headings [doc]
+  ;; Match before removing prompt quotes. The preceding blank line belongs to the
+  ;; block so editing the prompt preserves the separator and its line ending.
+  (keep-indexed
+   (fn [i [blank heading]]
+     (when (str/blank? blank)
+       (when-let [[_ kind at] (re-matches #"\*\*(Answers|Status):\*\* \((\d{4}-\d{2}-\d{2} \d{2}:\d{2})\)" heading)]
+         {:idx i :key (if (= kind "Answers") :answers :status-notes) :at at})))
+   (partition 2 1 (text-lines doc))))
+
+(defn- body-lines [lines]
+  (->> lines (map strip-cr) (drop-while str/blank?) reverse (drop-while str/blank?) reverse))
+
+(defn- before-history [doc headings]
+  ;; A legacy item may have its only Prompt marker inside an answer.
+  (if-let [end (:idx (first headings))]
+    (update doc :lines subvec 0 end)
+    doc))
+
+(defn- prompt-text [doc]
   (when-let [i (prompt-index doc)]
-    ;; Drop blank lines at both ends, then strip the quote marker from each line.
-    (let [ls (->> (text-lines doc) (drop (inc i)) (drop-while str/blank?) reverse
-                  (drop-while str/blank?) reverse)]
-      (str/join "\n" (map #(str/replace-first % #"^> ?" "") ls)))))
+    (str/join "\n" (map #(str/replace-first % #"^> ?" "")
+                        (body-lines (subvec (:lines doc) (inc i)))))))
+
+(defn prompt
+  "The unquoted prompt before the first dated answer or status block, or nil without a marker."
+  [doc]
+  (prompt-text (before-history doc (history-headings doc))))
+
+(defn content
+  "The editable prompt and dated answers and status notes in file order for show --json."
+  [doc]
+  (let [lines (:lines doc)
+        headings (history-headings doc)]
+    (reduce (fn [result [{:keys [idx key at]} next-heading]]
+              (let [body (subvec lines (+ idx 2) (:idx next-heading))]
+                (update result key conj {:at at :text (str/join "\n" (body-lines body))})))
+            {:prompt (prompt-text (before-history doc headings)) :answers [] :status-notes []}
+            (partition 2 1 (concat headings [{:idx (count lines)}])))))
 
 (defn set-header-id
   "The doc with the id in its `### <ID> - <title>` line replaced. Used by `move`, which gives the
@@ -228,16 +259,10 @@
 (defn replace-prompt
   "Replace the prompt and keep answers and status notes. Add a prompt marker if missing."
   [doc prompt]
-  (let [;; History starts with a blank line and an unquoted, dated heading.
-        history-start (first (keep-indexed (fn [i [blank heading]]
-                                             (when (and (str/blank? blank)
-                                                        (re-matches #"\*\*(?:Answers|Status):\*\* \(\d{4}-\d{2}-\d{2} \d{2}:\d{2}\)" heading))
-                                               i))
-                                           (partition 2 1 (text-lines doc))))
-        lines (:lines doc)
-        history (when history-start (subvec lines history-start))
-        lines (if history-start (subvec lines 0 history-start) lines)
-        before-prompt (if-let [marker (prompt-index (assoc doc :lines lines))]
+  (let [prefix (before-history doc (history-headings doc))
+        lines (:lines prefix)
+        history (subvec (:lines doc) (count lines))
+        before-prompt (if-let [marker (prompt-index prefix)]
                         (subvec lines 0 (inc marker))
                         (let [last-line (peek lines)
                               lines (cond
@@ -247,7 +272,7 @@
                           (into lines (map #(mk-line doc %) ["" "**Prompt:**"]))))
         quoted (str/split (quote-prompt prompt) #"\n" -1)]
     (assoc doc :lines (into before-prompt (concat (map #(mk-line doc %) (cons "" quoted))
-                                                  (or history [""]))))))
+                                                  (if (seq history) history [""]))))))
 
 (defn append-block
   "Append a block at the end of the doc: a blank line, the heading line (such as

@@ -801,6 +801,13 @@
                     #(http/json! c {:method :post :path (str (api cfg) "/issueLink")
                                     :body (link-body k %)})))
 
+(defn- attach-files! [cfg c ref files]
+  (let [saved (http/multipart! c {:path (str (api cfg) "/issue/" (http/enc ref) "/attachments")
+                                  :headers {"X-Atlassian-Token" "no-check"}} files)]
+    (when-not (= (frequencies (map (juxt :name :size) files))
+                 (frequencies (map (juxt :filename :size) saved)))
+      (u/fail! u/exit-manual "Jira did not return all requested attachments"))))
+
 (defn- apply-write [cfg c {:keys [op ref project title labels components jira-type-id jira-comment
                                   jira-transition-id jira-resolution jira-assignee-id
                                   after-title jira-description parent jira-parent-field priority
@@ -960,6 +967,7 @@
      :refs (fn [text] (core/refs cfg text))
      :ref-key (fn [ref] (str/upper-case (str/trim ref)))
      :plan-write (fn [req] (plan-write cfg @c req))
+     :attach-files (fn [ref files] (attach-files! cfg @c ref files))
      :apply-write (fn [plan] (apply-write cfg @c plan))
      :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
      :whoami (fn [] (let [m (http/json! @c {:path (str (api cfg) "/myself")})]
