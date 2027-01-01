@@ -810,6 +810,16 @@
                      (assoc (:agent-settings ctx) :busy (frequencies (keep :agent (vals active))))
                      (:quota-failures run)))
 
+(defn- dispatch-quota [rows]
+  ;; Keep only normalized observations from admission. Never persist probe
+  ;; diagnostics, account identifiers or the scheduler's live cache.
+  (when (seq rows)
+    (mapv (fn [row]
+            (assoc (select-keys row [:provider :pool :observed-at :status :remaining-percent])
+                   :windows (mapv #(select-keys % [:window :remaining-percent :resets-at])
+                                  (:windows row))))
+          rows)))
+
 (defn- dispatch-context [ctx run it admission turn]
   ;; Publication-only recovery needs neither quota nor worker scratch access.
   (let [{:keys [pool reasoning]} (:agent-settings ctx)
@@ -817,7 +827,8 @@
                                     (bplan/assignment pool (assoc admission :pool (alternatives run (:id it) admission)) turn)
                                     {:agent (first pool)})]
     (when admission (bplan/validate-scratch! agent [it]))
-    (assoc ctx :worker-settings {:agent agent :reasoning reasoning}
+    (assoc ctx :worker-settings (cond-> {:agent agent :reasoning reasoning}
+                                  admission (assoc :quota (dispatch-quota (get-in @(:quota-cache ctx) [:rows agent]))))
            :worker-dispatch? (some? admission) :quota-failures (:quota-failures run)
            :turn-step turn-step)))
 

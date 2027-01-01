@@ -188,7 +188,7 @@
           calls (atom [])]
       (add! root "audit" "--checkout" "none")
       (with-redefs [worker/check-available! (constantly true)
-                    quota/report (fn [a _] (if (= a "codex") [(balance "a" @pct)] [{:status "unknown"}]))
+                    quota/report (fn [a _] (if (= a "codex") [(assoc (balance "a" @pct) :diagnostic "private")] [{:status "unknown"}]))
                     worker/run (fn [{:keys [agent]} _] (swap! calls conj agent) "READY done")]
         (let [r (command root "run" "claude,codex" "--items" "T1" "--grant" "none" "--quota-reserve" "20")
               {:keys [id status]} (latest root)]
@@ -203,6 +203,9 @@
           (reset! pct 21)
           (is (zero? (:exit (command root "resume" id))))
           (is (= ["codex"] @calls))
+          (let [data (with-redefs [quota/report (fn [& _] (throw (Exception. "offline")))] (report root id))]
+            (is (= 21 (get-in data [:attempts 0 :quota 0 :remaining-percent])))
+            (is (not (str/includes? (pr-str data) "private"))))
           (is (= "done" (:status (latest root)))))))))
 
 (deftest serial-pool-fails-over-at-next-turn

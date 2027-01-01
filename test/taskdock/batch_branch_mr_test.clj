@@ -2088,7 +2088,7 @@
                       ;; agent report shows MR ref in text and JSON!
                       (is (str/includes? rep-text (ref-of 12)))
                       (is (str/includes? rep-text (ref-of 13)))
-                      (is (= [(ref-of 12) (ref-of 13)] (mapv :mr (:attempts rep)))))
+                      (is (= [(ref-of 12) (ref-of 13)] (mapv :mr (:item-summaries rep)))))
 
                     ;; 2. :done-at :mr-merged blocks item with "waiting for merge of <mr-ref> (<sha>)"!
                     (set-done-at! root :mr-merged)

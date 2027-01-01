@@ -274,8 +274,7 @@
     :else :unknown))
 
 (defn- attempt-rows [run item-facts]
-  (let [{:keys [id checkout branch worktree publication history]} item-facts
-        mr-ref (get-in publication [:mr :ref])
+  (let [{:keys [id checkout branch worktree history]} item-facts
         attempts (seq history)
         known? (:started (first attempts))]
     (map-indexed
@@ -286,7 +285,11 @@
           :checkout checkout
           :branch branch
           :worktree worktree
-          :mr mr-ref
+          :executor (when (= :worker kind) agent)
+          :claim-owner by
+          :quota (:quota attempt)
+          :worker-started (:worker-started attempt)
+          :worker-ended (:worker-ended attempt)
           :retry (when known? n)
           :kind kind
           :worker-outcome (when (= :worker kind) (worker-attempt-outcome attempt))
@@ -296,7 +299,7 @@
                          (attempt-duration-ms {:started (:worker-started attempt) :ended (:worker-ended attempt)})
                          duration))
           ;; A session identifies a worker launch in older checkpoints.
-          :agent (or agent (when session (:agent run)))
+          :agent (or agent (when (and session (not (str/includes? (or (:agent run) "") ","))) (:agent run)))
           :reasoning (if agent reasoning (when session (:reasoning run)))
           :by by
           :session session
@@ -531,7 +534,8 @@
                                  :worktree (:worktree it)
                                  :mr (get-in it [:publication :mr :ref])
                                  :outcome outcome
-                                 :executor (:agent worker)
+                                 :executor (:executor worker)
+                                 :claim-owner (or (:by worker) (get-in it [:execution :by]))
                                  :outcomes (assoc (publication-outcomes it error)
                                                   :worker (item-worker-outcome it worker tests)
                                                   :completion (or (get-in it [:completion :stage]) :unknown))
@@ -611,7 +615,7 @@
        (sort-by :worker-ms >)
        (take slowest-worker-limit)
        (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome
-                                     :agent :worker-outcome])
+                                     :agent :executor :worker-outcome])
                      :duration-ms (:worker-ms %)))))
 
 (defn sanitize-item-for-report
@@ -728,6 +732,80 @@
        (when reset-at (str " (earliest known reset " reset-at ")"))
        ". After review, use taskdock agent resume " id " when quota returns or add --agent AGENT."))
 
+(defn- failure-category [{:keys [worker-outcome failure provider-error]}]
+  (when (= :failed worker-outcome)
+    (or (:category provider-error)
+        (cond
+          (str/starts-with? (or failure "") "BLOCKED:") :blocked
+          (str/starts-with? (or failure "") "verification failed:") :verification
+          (str/starts-with? (or failure "") "malformed worker reply") :malformed
+          :else :unknown))))
+
+(defn- quota-summary [workers]
+  ;; Compare only like windows within a known reset period. Cached readings
+  ;; can appear on many launches and other clients may spend the same balance.
+  (let [samples (for [{:keys [provider pool status observed-at windows] :as row} (mapcat :quota workers)
+                      :when (#{"fresh" "exhausted"} status)
+                      w (or (seq windows) [row])
+                      :when (number? (:remaining-percent w))]
+                  {:provider provider :pool pool :window (:window w) :resets-at (:resets-at w)
+                   :observed-at observed-at :remaining-percent (:remaining-percent w)})]
+    (mapv (fn [[key readings]]
+            (let [ordered (sort-by :observed-at (distinct readings))
+                  start (first ordered)
+                  end (last ordered)]
+              (assoc key :remaining-percent (:remaining-percent end)
+                     :observed-at (:observed-at end)
+                     :attributable-usage-pp nil
+                     :change-pp (when (and (:resets-at key) (:observed-at start)
+                                           (not= (:observed-at start) (:observed-at end)))
+                                  (- (:remaining-percent end) (:remaining-percent start))))))
+          (sort-by (comp (juxt :provider :pool :window :resets-at) key)
+                   (group-by #(select-keys % [:provider :pool :window :resets-at]) samples)))))
+
+(defn- agent-summaries [rows]
+  ;; Mark retries before grouping by executor so a switch still counts.
+  (let [workers (filter #(= :worker (:kind %)) rows)
+        indexed (mapcat (fn [launches]
+                          (map-indexed (fn [n row] (assoc row :retry? (pos? n))) launches))
+                        (vals (group-by :item workers)))]
+    (mapv (fn [[agent launches]]
+            (let [timed (filter :worker-ms launches)
+                  intervals (for [{:keys [worker-started worker-ended started ended]} timed]
+                              [(or worker-started started) (or worker-ended ended)])]
+              {:agent agent :items (count (distinct (map :item launches)))
+               :attempts (count launches) :retries (count (filter :retry? launches))
+               :outcomes (frequencies (map :worker-outcome launches))
+               :failures (frequencies (keep failure-category launches))
+               :active-ms (merge-intervals-ms intervals)
+               :worker-ms (when (seq timed) (reduce + (map :worker-ms timed)))
+               :partial? (not= (count timed) (count launches))
+               :quota (quota-summary launches)}))
+          (sort-by key (group-by #(or (:executor %) "unknown") indexed)))))
+
+(defn- frequencies-text [counts]
+  (if (seq counts)
+    (str/join "," (for [[k n] (sort-by (comp name key) counts)] (str (name k) "=" n)))
+    "-"))
+
+(defn- agent-lines [agents]
+  (when (seq agents)
+    (concat ["" "Workers by executor:"]
+            (report/table
+             (cons ["EXECUTOR" "ITEMS" "ATTEMPTS" "RETRIES" "ACTIVE" "WORKER" "OUTCOMES" "FAILURES"]
+                   (for [{:keys [agent items attempts retries active-ms worker-ms partial? outcomes failures]} agents]
+                     [agent items attempts retries (str (fmt-dur active-ms) (when partial? " partial"))
+                      (fmt-dur worker-ms) (frequencies-text outcomes) (frequencies-text failures)])) "")
+            ["Quota observed at dispatch (shared balances, usage unknown):"]
+            (for [{:keys [agent quota]} agents
+                  {:keys [provider pool window resets-at remaining-percent change-pp]} (or (seq quota) [nil])]
+              (str agent "  " (if remaining-percent
+                                (str (str/join "/" (keep identity [provider pool window]))
+                                     "  " remaining-percent "% remaining"
+                                     (when change-pp (str "  change=" change-pp "pp"))
+                                     (when resets-at (str "  reset=" resets-at)))
+                                "unknown"))))))
+
 (defn report-data
   "Build the structured offline report map for a normalized run checkpoint."
   [run]
@@ -752,6 +830,7 @@
             :shared-branches (:shared-branches run)
             :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
             :summary {:counts counts
+                      :agents (agent-summaries rows)
                       :outcomes (outcome-totals item-summaries)
                       :timing timing
                       :retries retries
@@ -761,13 +840,13 @@
             :attempts rows})))
 
 (defn- outcome-table [summaries]
-  (let [header ["ITEM" "EXECUTOR" "WORKER" "PUSH" "MR" "TICKET-NOTE" "COMPLETION"]
+  (let [header ["ITEM" "EXECUTOR" "WORKER" "PUSH" "MR" "TICKET-NOTE" "COMPLETION" "CLAIM-OWNER"]
         label #(if (= :not-applicable %) "n/a" (name %))]
     (report/table
      (cons header
-           (for [{:keys [item executor outcomes]} summaries]
-             (into [item (or executor "-")]
-                   (map (comp label outcomes) [:worker :push :mr :ticket-note :completion]))))
+           (for [{:keys [item executor outcomes claim-owner]} summaries]
+             (conj (into [item (or executor "-")]
+                         (map (comp label outcomes) [:worker :push :mr :ticket-note :completion])) (or claim-owner "-"))))
      "")))
 
 (defn- full-tables [{:keys [items item-summaries attempts]}]
@@ -789,11 +868,11 @@
                                 (or mr "-")
                                 (if (:partial? timing) "partial" "complete")]))
         attempt-header (str "ITEM  CHECKOUT  BRANCH  " (when has-worktrees? "WORKTREE  ")
-                            "MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
-        attempt-lines (for [{:keys [item checkout branch worktree mr retry kind agent by session
+                            "RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
+        attempt-lines (for [{:keys [item checkout branch worktree retry kind executor by session
                                     started ended duration-ms outcome sha verification failure worker-outcome]} attempts]
                         (let [cols (concat [item checkout branch] (when has-worktrees? [worktree])
-                                           [mr retry (some-> outcome name) agent by session
+                                           [retry (some-> outcome name) executor by session
                                             (timestamp started) (timestamp ended) sha verification failure
                                             (fmt-dur duration-ms) (name kind) (some-> worker-outcome name)])]
                           (str/join "  " (map #(or % "-") cols))))]
@@ -879,7 +958,7 @@
    (let [{:keys [counts timing retries commits slowest-workers outcomes]} summary
          {:keys [finished total]} counts
          {:keys [worker-success push-verified mr-verified ticket-note-verified completed]} outcomes
-         title-line (str id "  " agent (when-let [s (:agent-strategy data)] (str "  " s)) "  " (name status)
+         title-line (str id "  saved-agent=" agent (when-let [s (:agent-strategy data)] (str "  " s)) "  " (name status)
                          (when strategy (str "  " (name strategy)))
                          "  parallel=" parallel
                          "  " finished "/" total)]
@@ -892,8 +971,9 @@
                         (format-timing-line timing)
                         (format-retries-line retries)
                         (format-commits-line item-summaries commits)
-                        (format-slowest-line slowest-workers full?)
-                        ""
+                        (format-slowest-line slowest-workers full?)]
+                       (agent-lines (:agents summary))
+                       [""
                         "Outcomes:"]
                        (outcome-table item-summaries)
                        ["" "Items:"]

@@ -48,6 +48,7 @@
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
+                   :quota normalized admission observations for this worker (optional)
                    :last-event-ms epoch-ms-or-nil (absent before activity tracking)
                    :last-event fixed-keyword (optional)
                    :provider-error {:category :http-status :reset-at} (optional on worker failure)

@@ -2206,7 +2206,7 @@ taskdock agent runs [--json]
 
 #### `agent report`
 
-Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
+Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -2214,7 +2214,7 @@ taskdock agent report RUN [--full] [--json]
 
 | Flag | What it does |
 |---|---|
-| `--full` | show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts |
+| `--full` | show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts |
 
 #### `agent reconcile`
 
@@ -3637,6 +3637,29 @@ Each item counts once per step, even after retries. The header's finished count 
 includes skipped items. For example, if the fifth MR request times out after all five
 workers pass verification, the run stays `failed` with `Worker success: 5/5  Completed: 4/5`.
 
+The header's `saved-agent` (top-level `agent` in JSON) is the original agent or pool.
+For example, after a failed Antigravity launch, Codex can retry under the same
+Antigravity claim. The claim owner (`claim-owner`, also `by` on attempts) stays
+the same. Use `executor` for the agent that actually ran each worker. Older attempts
+with a session but no recorded executor can still show the saved single agent in
+`attempts[].agent` for compatibility. Their executor is unknown.
+
+**Workers by executor** (`summary.agents`) counts distinct items, worker launches,
+retries, worker outcomes and failure categories. The retry counts toward the agent
+that ran it, even on a switch. Both agents count the item in their workload.
+Publication and completion recovery add no launches. Per-agent active time merges
+overlapping worker intervals, while worker time adds them. Missing intervals leave
+partial totals. Older runs may only have whole-attempt times.
+
+When dispatch checks quota, the runner saves the chosen agent's normalized readings
+with the attempt. Reports use only those saved observations. Each agent's `quota`
+shows the last remaining percentage per provider, pool, window and reset time.
+`change-pp` is the change in percentage points from the first to last distinct
+observation within a known reset period. A single reading or missing reset leaves
+the change unknown. Other sessions can share the account, so `attributable-usage-pp`
+remains null. Missing or stale readings give no balance (`[]` in the
+summary when none are available).
+
 The **Outcomes** table shows the latest worker's executor and the saved outcome of
 each step in run order. A verified push stays verified through an uncertain MR open.
 An MR can be `opened` or `linked` and a ticket note can be `posted` before read-back
@@ -3702,7 +3725,8 @@ IDs and complete failure messages. Use `--json` for `summary`, `item-summaries` 
 includes `executor` and an `outcomes` object with `worker`, `push`, `mr`, `ticket-note`
 and `completion`. Attempt rows and the five slowest workers retain the attempt's
 `outcome` alongside `worker-outcome`. Recovery attempts launch no worker and have a
-null `worker-outcome`. The MR reference on an attempt is the item's current reference.
+null `worker-outcome`. The runner publishes for the item. Read the MR reference
+from `item-summaries[].mr` instead of the former `attempts[].mr`.
 
 Each item summary also includes `tests`, `failure` and `external-grants`.
 The saved `worktree` path stays separate from `live-worktree`
@@ -3728,7 +3752,7 @@ or `null` when unchecked, including for running, unconfirmed and completed runs.
   item. Partial runs and incomplete ranges leave the exact run total unknown.
   Commits are inapplicable for `--no-repo`.
 
-Attempt rows include checkout, branch, worktree when used, MR, retry count, worker agent, owner, session, UTC timestamps,
+Attempt rows include checkout, branch, worktree when used, retry count, executor, claim owner, session, UTC timestamps,
 SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
 
 When a worker replies `BLOCKED`, it must put a listed reason first. For example,
