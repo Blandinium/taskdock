@@ -6,6 +6,7 @@
             [babashka.process :as p]
             [clojure.string :as str]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.store.files :as files]
@@ -17,12 +18,32 @@
   {"GIT_TERMINAL_PROMPT" "0"
    "GIT_OPTIONAL_LOCKS" "0"})
 
+(def ^:dynamic ^:private *local-reads* nil)
+
+(defn- invoke-git [repo env options args]
+  (apply p/sh {:dir (str repo) :extra-env (merge git-base-env env)}
+         "git" (concat options args)))
+
+(defn- local-read [repo env options args]
+  (let [r (invoke-git repo (assoc env "GIT_NO_LAZY_FETCH" "1" "GIT_ALLOW_PROTOCOL" "")
+                      (concat ["-c" "core.fsmonitor=false"] options) args)]
+    ;; Status can exit successfully after warning that a directory was unreadable.
+    (when (= "status" (first args))
+      (policy/check! (str/blank? (:err r)) "incomplete Git status"))
+    r))
+
+(defn with-local-reads
+  "Reuse local Git results across report counts and resume checks. Never fetch
+  missing objects in a partial clone or launch a filesystem monitor for a report."
+  [f]
+  (binding [*local-reads* (memoize local-read)]
+    (f)))
+
 (defn git-sh
   "Run git in repo with prompts and optional locks disabled, returning the babashka.process map."
   ([repo args] (git-sh repo nil nil args))
   ([repo env options args]
-   (apply p/sh {:dir (str repo) :extra-env (merge git-base-env env)}
-          "git" (concat options args))))
+   ((or *local-reads* invoke-git) repo env options args)))
 
 (defn run-git
   "Run git command in repo, failing with exit 1 on nonzero exit without echoing remote URLs."
@@ -283,6 +304,27 @@
   [{:keys [worktree repo]}]
   (or worktree repo))
 
+(defn worktree-state
+  "Summarize a live checkout without returning changed names, Git diagnostics or file data.
+  A removed private worktree must never fall back to the main checkout or a parent repo."
+  [workspace dir]
+  (try
+    (cond
+      (str/blank? dir) {:state :unknown}
+      (java.nio.file.Files/notExists (fs/path dir) (make-array java.nio.file.LinkOption 0))
+      {:state :missing}
+      (not= (str (fs/canonicalize dir)) (git-toplevel! dir "checkout"))
+      {:state :inaccessible}
+      :else
+      (let [found (changes {:repo dir :workspace workspace})
+            ;; A staged deletion and its untracked replacement have separate status records.
+            paths (set (map second found))
+            untracked (into #{} (keep (fn [[xy path]] (when (= "??" xy) path))) found)]
+        {:state (if (seq paths) :dirty :clean)
+         :changed-files (count paths)
+         :untracked (count untracked)}))
+    (catch Exception _ {:state :inaccessible})))
+
 (defn canonicalize-existing-prefix
   "Canonicalize p if it exists, or canonicalize its deepest existing ancestor and re-join
   the remaining relative components so planned paths match fs/canonicalize once created."
@@ -389,7 +431,7 @@
   (first (str/split entry #" " 2)))
 
 (defn- log-boundary [entries]
-  {:size (count entries) :digest (policy/text-digest (str/join "\n" entries))})
+  {:size (count entries) :digest (u/text-digest (str/join "\n" entries))})
 
 (defn shared-log-boundary
   "Pin the pre-worker log without saving commit subjects in the checkpoint."
@@ -426,10 +468,9 @@
                       :else (policy/check! false "worker amended a commit on a shared branch or rewrote its history"))))
                 cursor-head (rseq (subvec entries 0 offset)))))))
 
-(defn check-own-history!
-  "Require the attempt start and published history to survive in sha. Return the live
-  branch tip so publication can also check whether this run owns the remote branch."
-  [{:keys [repo branch execution publication grants]} sha]
+(defn check-local-history!
+  "Require the base, attempt start and previously pushed history to survive in sha."
+  [{:keys [repo branch execution publication]} sha]
   (let [{:keys [before-sha base-sha]} execution
         pushed (:pushed-sha publication)]
     (policy/check! (and base-sha (descends? repo base-sha sha))
@@ -438,12 +479,20 @@
                    "worker rewrote earlier commits")
     ;; A deleted remote ref must not erase evidence of an earlier push on retry.
     (when pushed
-      (policy/check! (descends? repo pushed sha) "HEAD lost a previously pushed commit"))
-    (when (or (contains? grants :push) (some #{"origin"} (git-remotes repo)))
-      (let [current (remote {:repo repo :branch branch :push? true})]
-        (policy/check! (or (str/blank? current) (descends? repo current sha))
-                       "HEAD lost commits on the remote branch")
-        current))))
+      (policy/check! (descends? repo pushed sha) "HEAD lost a previously pushed commit"))))
+
+(defn check-own-history!
+  "Check local history and return the live tip after checking remote ancestry."
+  [{:keys [repo branch execution grants] :as facts} sha]
+  (check-local-history! facts sha)
+  (when (or (contains? grants :push) (some #{"origin"} (git-remotes repo)))
+    (let [read-tip #(remote {:repo repo :branch branch :push? true})
+          current (if (and (contains? grants :push) (= :verified (:stage execution)))
+                    (pubdiag/attempt! :check-push read-tip)
+                    (read-tip))]
+      (policy/check! (or (str/blank? current) (descends? repo current sha))
+                     "HEAD lost commits on the remote branch")
+      current)))
 
 (defn remote-tracking-ref
   "If base names a remote-tracking ref (<remote>/<branch> or refs/remotes/<remote>/<branch>)

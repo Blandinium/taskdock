@@ -232,13 +232,21 @@
                                  (or (= :approval (:basis before)) (= (:basis before) (:basis now)))))
                           planned current))))
 
+(defn write-refused?
+  "Only a known pre-send refusal or a redirect/client rejection permits a fresh
+  MR or ticket note write. An earlier uncertain attempt always takes precedence."
+  [e]
+  (let [{:http/keys [status refused? outcome-unknown? timeout?]} (ex-data e)]
+    (and (not outcome-unknown?) (not timeout?)
+         (or (true? refused?)
+             (and (u/exit-code e) (integer? status) (<= 300 status 499))))))
+
 (defn apply-checked!
   "Run an authorized write while its claim and the basis of each gate still hold.
   Recheck before calling the adapter and on every HTTP write, including retries.
   If a recheck stops a write that an earlier attempt may have made, call record-unconfirmed!,
   which clears the cache and audits the write, before failing."
   [ws it checks check-gates write! record-unconfirmed!]
-  (require-gates! checks)
   ;; A slow lookup or Retry-After can outlast a claim or a workspace permission.
   ;; Refresh the gates without changing the adapter or target of the approved plan.
   (let [recheck! (fn []
@@ -250,7 +258,13 @@
                        (cmd/check-claim! it current))
                      (when-not (still-authorized? checks (check-gates ws current))
                        (u/fail! u/exit-conflict (str (when it (str (:id it) " ")) "authorization changed")))))]
-    (recheck!)
+    ;; Mark preflight explicitly. An arbitrary exception after entering the adapter
+    ;; (even one with a local exit code) is not proof that nothing was sent.
+    (try
+      (require-gates! checks)
+      (recheck!)
+      (catch Exception e
+        (throw (ex-info (ex-message e) (assoc (ex-data e) :http/refused? true) e))))
     (try
       (binding [http/*before-write* recheck!]
         (write!))
@@ -269,4 +283,4 @@
   [verify-write plan receipt ref]
   (or (verify-write plan receipt)
       (u/fail! u/exit-manual (str "read-back did not show the " (name (:op plan))
-                                  " write for " ref))))
+                                  " write for " ref) {:writes/mismatch? true})))

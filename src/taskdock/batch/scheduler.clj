@@ -19,6 +19,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -270,7 +271,7 @@
 
 (defn- try-acquire-and-claim!
   "Non-blocking, lock-decoupled acquisition and claim for one :run-item candidate:
-  acquires effective locks (or records waiter without holding slots), rechecks .stop,
+  acquires effective locks (or records waiter without holding slots), rechecks dispatch,
   and claims/prepares the item."
   [{:keys [ws] :as ctx} run-atom save-lock id waiters-atom since-counter]
   (let [run @run-atom
@@ -289,7 +290,7 @@
         (not ok)
         {:status :waiting}
 
-        (fs/exists? stop-file)
+        (or (:quota-pause @run-atom) (fs/exists? stop-file))
         (do
           (when (seq taken)
             (lock/release-taken! (:locks-dir ws) taken take-id))
@@ -399,19 +400,6 @@
                  (assoc acc id (assoc d :live-item live-item :input input))))
              {} (:order run)))))
 
-(defn- try-lock!
-  "Acquire an exclusive OS lock on channel, treating same-JVM OverlappingFileLockException
-  identically to a busy lock."
-  [^java.nio.channels.FileChannel channel]
-  (try
-    (.tryLock channel)
-    (catch IllegalStateException e
-      ;; OverlappingFileLockException extends IllegalStateException and is not exposed
-      ;; by name in babashka's SCI class table.
-      (if (= "java.nio.channels.OverlappingFileLockException" (.getName (class e)))
-        nil
-        (throw e)))))
-
 (defn- rederive-pending-locks!
   "On resume, re-derive and validate effective :locks from live item :resources for every
   item still in :execution :stage :pending (preserving planned :mode, :checkout and :worktrees)."
@@ -517,22 +505,20 @@
   ([ctx run-atom save-lock id ^Throwable e fallback-kind]
    (let [saved @run-atom
          item-facts (get-in saved [:items id])
-         reason (reconcile/safe-failure-reason e item-facts)]
+         reason (reconcile/safe-failure-reason e item-facts)
+         error (::pubdiag/error (ex-data e))
+         now (u/epoch-ms)
+         fields (cond-> {:outcome :failed :ended now :failure reason}
+                  error (assoc :publication-error error))]
      (apply-failure-isolation! ctx saved item-facts)
      (bstore/swap-save! run-atom save-lock
                         (fn [r]
                           (let [attempts (get-in r [:items id :history])]
                             (if (= :running (:outcome (peek attempts)))
-                              (bstore/update-item-attempt r id {:outcome :failed
-                                                                :ended (u/epoch-ms)
-                                                                :failure reason})
-                              (let [now (u/epoch-ms)]
-                                (bstore/append-item-attempt r id {:by (get-in item-facts [:execution :by])
-                                                                  :started now
-                                                                  :ended now
-                                                                  :outcome :failed
-                                                                  :kind fallback-kind
-                                                                  :failure reason}))))))
+                              (bstore/update-item-attempt r id fields)
+                              (bstore/append-item-attempt r id
+                                                          (assoc fields :by (get-in item-facts [:execution :by])
+                                                                 :started now :kind fallback-kind))))))
      {:item-id id
       :exception e
       :reason reason
@@ -551,15 +537,38 @@
       (recur (apply-completion state done))
       state)))
 
+(defn- undo-setup!
+  "A sibling exhausted quota during setup. Return a fresh claim to the queue,
+  retaining any prepared branch facts. A retry keeps its existing claim and
+  recovery obligations. Neither case counts as a worker attempt."
+  [ctx run-atom save-lock {:keys [id execution]} owner]
+  (let [run @run-atom
+        fresh? (and (= :pending (:stage execution)) (nil? (:by execution)))]
+    (if fresh?
+      (do
+        (cmd/release (assoc ctx :by owner :args [id] :opts {}))
+        (session/end! owner)
+        (bstore/cleanup-scratch-dir! (:id run) id))
+      (apply-failure-isolation! ctx run (get-in run [:items id])))
+    (bstore/swap-save! run-atom save-lock
+                       (fn [r]
+                         (cond-> (update-in r [:items id :history] pop)
+                           fresh? (update-in [:items id :execution] assoc :stage :pending :by nil))))))
+
 (defn- launch-worker!
   "Launch the worker/verify/publish/complete pipeline for an already-acquired item on a
   background thread. Always pushes its outcome onto completion-q and cancels @current-watch
   in finally so the scheduler wakes immediately without waiting for safety-wake-ms."
-  [ctx run-atom save-lock completion-q current-watch id owner claimed recover? retry-ctx]
+  [ctx run-atom save-lock completion-q current-watch {:keys [id] :as it} owner claimed recover? retry-ctx]
   (future
     (let [outcome (atom {:item-id id :err nil})]
       (try
-        (bexec/run-acquired-item! ctx run-atom save-lock id owner claimed recover? retry-ctx)
+        (try
+          (bexec/run-acquired-item! ctx run-atom save-lock id owner claimed recover? retry-ctx)
+          (catch clojure.lang.ExceptionInfo e
+            (if (::bexec/dispatch-paused (ex-data e))
+              (undo-setup! ctx run-atom save-lock it owner)
+              (throw e))))
         (catch Throwable e
           (reset! outcome {:item-id id
                            :err (record-item-failure! ctx run-atom save-lock id e)}))
@@ -591,15 +600,16 @@
                              (reduce (fn [acc fid]
                                        (let [ob (first (:obligations (get derived fid)))
                                              by (get-in acc [:items fid :execution :by])]
-                                         (bstore/append-item-attempt acc fid
-                                                                     {:by by :started now :ended now
-                                                                      :outcome :failed
-                                                                      ;; A blocked resume never attempted publication.
-                                                                      :kind :check
-                                                                      :failure (reconcile/safe-obligation-reason ob)})))
+                                         ;; A blocked resume is a check, never another post.
+                                         (bstore/append-item-attempt
+                                          acc fid
+                                          (cond-> {:by by :started now :ended now :outcome :failed
+                                                   :kind :check :failure (reconcile/safe-obligation-reason ob)}
+                                            (= :uncertain-ticket-note (:type ob))
+                                            (assoc :publication-error (::pubdiag/error (pubdiag/data :unconfirmed-note)))))))
                                      r derived-only-ids)))))
     ;; Keep detailed diagnostics (including audit metadata and file names) on stderr.
-    ;; Only the primary, sanitized reason belongs in the checkpoint.
+    ;; Each attempt keeps safe facts. The run summary names only the primary error.
     (let [first-id (first failed-ids)
           failure-message (fn [fid]
                             (if-let [e (:exception (failed-in-pass fid))]
@@ -676,6 +686,17 @@
 
 ;; ------------------------------------------------------------- scheduler pass & main loop
 
+(defn check-resume-item!
+  "Check saved grants and publication targets against the live workspace before recovery."
+  [ws run {:keys [id grants ticket-note-target] :as it}]
+  (bplan/check-item-grants! ws it (:no-mr run))
+  (when (contains? grants :open-mr)
+    (bplan/parse-git-host-config! (get-in ws [:config :git-host])))
+  (when (policy/post-mr-ticket-note? grants)
+    (let [tcfg (get-in ws [:config :tickets])]
+      (bplan/check-ticket-tracker! (:ticket-tracker run) tcfg)
+      (bplan/check-planned-ticket-target! tcfg id ticket-note-target))))
+
 (defn- validate-run-for-execute!
   "Validate loaded checkpoint, worker settings, resume flags, live workspace gates,
   :git-host config (when any active item opens an MR), and shared-branch push policies.
@@ -708,15 +729,7 @@
                             (and (not skipping?) (or (not finished?) retrying?))))
         active-items (filter active-for-run? (:items loaded))]
     (doseq [[_ it] active-items]
-      (bplan/check-item-grants! ws it (:no-mr loaded)))
-    (when (some #(contains? (:grants (val %)) :open-mr) active-items)
-      (bplan/parse-git-host-config! (get-in ws [:config :git-host])))
-    (let [note-items (filter #(policy/post-mr-ticket-note? (:grants (val %))) active-items)]
-      (when (seq note-items)
-        (let [tcfg (get-in ws [:config :tickets])]
-          (bplan/check-ticket-tracker! (:ticket-tracker loaded) tcfg)
-          (doseq [[id it] note-items]
-            (bplan/check-planned-ticket-target! tcfg id (:ticket-note-target it))))))
+      (check-resume-item! ws loaded it))
     (bplan/check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
     (bgit/check-shared-branch-push-collisions! (:shared-branches loaded))
     {:parallel parallel
@@ -771,9 +784,11 @@
          ad init-dirs
          prog? false]
     (reset! active-atom act)
-    (if-not item-id
+    ;; A worker can report exhaustion during this scan, before its completion
+    ;; reaches the queue. Consult the live checkpoint between dispatches.
+    (if (or (nil? item-id) (:quota-pause @run-atom))
       {:resume-opts ro :active act :failed-in-pass fip
-       :active-locks al :active-dirs ad :progressed? prog? :stopped? false}
+       :active-locks al :active-dirs ad :progressed? prog? :stopped? (boolean (:quota-pause @run-atom))}
       (let [d (get derived item-id)
             it (get-in run [:items item-id])
             cursor (when (= :shared-branch (:mode it))
@@ -833,7 +848,7 @@
                           ;; Reconciliation and publication can finish without a CLI.
                           ;; A retry reset clears the verified result before this pass.
                           (when-not (policy/ready-verified? it)
-                            (worker/validate-scratch! (get-in ctx [:worker-settings :agent]) [it]))
+                            (bplan/validate-scratch! (get-in ctx [:worker-settings :agent]) [it]))
                           (try-acquire-and-claim! ctx run-atom save-lock item-id waiters-atom since-counter)
                           (catch Throwable e
                             {:status :failed
@@ -861,7 +876,7 @@
                                 (update :recover-worktree disj item-id)
                                 (update :retry-item disj item-id))
                         fut (launch-worker! ctx run-atom save-lock completion-q current-watch
-                                            item-id (:owner res) (:claimed res) recover?
+                                            it (:owner res) (:claimed res) recover?
                                             {:side-effect-retry? side-effect-retry?
                                              :audit-entries audit-entries})
                         act' (assoc act item-id {:future fut
@@ -899,8 +914,17 @@
                      (when (and (:last-res w)
                                 (not (some active-locks (:locks w)))
                                 (not (contains? active-dirs (item-exec-dir it))))
-                       w)))
+                       (assoc w :item wid))))
                  @waiters-atom)))))
+
+(defn- record-lock-waits! [run-atom save-lock sleeping-waiters]
+  ;; FIFO age survives a full worker pool. Only count time actually waiting
+  ;; for locks, and never write queue entries or holder details to the run.
+  (let [previous (:lock-waits @run-atom)
+        now (u/epoch-ms)
+        waits (into {} (map (fn [{:keys [item]}] [item (get previous item now)])) sleeping-waiters)]
+    (when (not= (or previous {}) waits)
+      (bstore/swap-save! run-atom save-lock assoc :lock-waits waits))))
 
 (defn- sleep-for-lock-change!
   "Block on one shared cancellable file watcher until a waited lock clears, a worker finishes,
@@ -962,12 +986,7 @@
   ;; An OS lock also releases on a crash. Re-read inside it so concurrent resumes
   ;; cannot replay a stale checkpoint with the same claim owner.
   (fsx/ensure-dir! (bstore/folder))
-  (with-open [channel (java.nio.channels.FileChannel/open
-                       (bstore/path id ".lock")
-                       (into-array java.nio.file.OpenOption
-                                   [java.nio.file.StandardOpenOption/CREATE
-                                    java.nio.file.StandardOpenOption/WRITE]))]
-    (policy/check! (try-lock! channel) "run already active")
+  (with-open [_ (bstore/acquire-run-lock! id)]
     (let [ctx (assoc ctx :args [id])
           ws (:ws ctx)
           loaded (bstore/load-run ctx)
@@ -981,7 +1000,9 @@
           save-lock (Object.)
           run-atom (atom (bstore/save! (-> refreshed
                                            bstore/interrupt-running-attempts
-                                           (dissoc :failure)
+                                           ;; Each invocation selects one agent for all workers.
+                                           ;; Only a new exhaustion on this invocation stops dispatch.
+                                           (dissoc :failure :lock-waits :quota-pause)
                                            (assoc :status :running :pid (u/pid)))))
           completion-q (LinkedBlockingQueue.)
           active-atom (atom {})
@@ -1004,9 +1025,10 @@
           (reset! active-atom active)
           (let [[active failed-in-pass] (drain-completions! completion-q active failed-in-pass)
                 _ (reset! active-atom active)
-                stop-requested? (fs/exists? stop-file)
+                stop-requested? (or (:quota-pause @run-atom) (fs/exists? stop-file))
                 _ (when stop-requested?
                     (dequeue-all-waiters! waiters-atom)
+                    (record-lock-waits! run-atom save-lock nil)
                     (reset! waiters-atom {}))
                 run @run-atom
                 raw-derived (derive-all ctx ws run ro (set (keys active)) failed-in-pass)
@@ -1034,6 +1056,7 @@
                     {:keys [resume-opts active failed-in-pass active-locks active-dirs progressed? stopped?]}
                     (scan-and-dispatch-pass! ctx rt run derived live-map ro active failed-in-pass init-locks init-dirs)
                     sleeping-waiters (dequeue-conflicting-waiters! run waiters-atom active parallel active-locks active-dirs stopped?)]
+                (record-lock-waits! run-atom save-lock sleeping-waiters)
                 (cond
                   (or stopped? progressed? (not (.isEmpty completion-q)))
                   (recur false resume-opts active failed-in-pass new-warned)

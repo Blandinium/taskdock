@@ -13,6 +13,13 @@
 (def exit-conflict 3)    ; someone else got there first: claimed, moved, holds the lock
 (def exit-manual 4)      ; state is inconsistent and a person has to fix it
 
+(defn text-digest
+  "Base64 SHA-256 digest of arbitrary text (never exposes prose)."
+  [text]
+  (.encodeToString (java.util.Base64/getEncoder)
+                   (.digest (java.security.MessageDigest/getInstance "SHA-256")
+                            (.getBytes (str text) "UTF-8"))))
+
 (defn shell-quote
   "Quote a single argument for a Bourne-style shell."
   [s]

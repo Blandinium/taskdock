@@ -9,7 +9,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
+            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report resume-draft set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.write :as mr-write]
@@ -623,6 +623,45 @@
   (git-in upstream "commit" "-qm" "Advance target")
   (git-in upstream "push" "-q" "origin" (str "HEAD:refs/heads/" branch))
   (git-in upstream "rev-parse" "HEAD"))
+
+(deftest resume-draft-closed-own-branches
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [parent (tu/temp-dir)
+            repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "backend"))
+            root (tu/make-ws {:config {:resources {:git-repos-under [parent]}}})]
+        (add! root "First" "--checkout" "backend")
+        (add! root "Second" "--checkout" "backend")
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (if (= "T1" item)
+                                     (do (git-in repo "commit" "--allow-empty" "-qm" "change")
+                                         (ready-in repo))
+                                     "BLOCKED tests failed"))
+                      bgit/push-branch! (fn [& _] (throw (ex-info "push failed" {})))]
+          (is (= 1 (:exit (command root "run" "codex" "--branch-per-item"
+                                   "--items" "T1,T2" "--grant" "commit,push")))))
+        (let [run (latest root)
+              id (:id run)
+              branch (get-in run [:items :T1 :branch])
+              sha (get-in run [:items :T1 :execution :ready :sha])
+              dropped (get-in run [:items :T2 :branch])]
+          (is (zero? (:exit (run-cli "done" "T1" "--root" root "--by" (item-by run "T1") "--result" "closed"))))
+          (is (zero? (:exit (run-cli "drop" "T2" "--root" root "--by" (item-by run "T2") "--result" "dropped"))))
+          (git-in repo "checkout" "-q" "main")
+          (git-in repo "push" "-q" "origin" (str "HEAD:refs/heads/" dropped))
+          (git-in repo "branch" "-D" branch)
+          (doseq [tip [nil "main"]]
+            (when tip (git-in repo "branch" branch tip))
+            (let [preview (resume-draft root id)]
+              (is (= ["git-state"] (get-in preview [:items 0 :blockers])))
+              (is (nil? (:command preview)))))
+          (git-in repo "branch" "-f" branch sha)
+          (let [preview (resume-draft root id)]
+            (is (= "push" (get-in preview [:items 0 :action])))
+            (is (= "reconcile-external-finish" (get-in preview [:items 1 :action])))
+            (is (nil? (get-in preview [:items 1 :remote])))
+            (is (some? (:command preview))))
+          (is (zero? (:exit (command root "resume" id)))))))))
 
 (deftest target-drift-during-dirty-recovery
   (when (fs/which "git")
@@ -1419,6 +1458,8 @@
                 (is (= "done" (:status run)))
                 (is (= 2 (finished-count run)))
                 (is (not= (get @worker-dirs "T1") (get @worker-dirs "T2")))
+                (doseq [item ["T1" "T2"]]
+                  (is (not (fs/exists? (bstore/scratch-dir (:id run) item)))))
                 ;; Both branches pushed to remote!
                 (is (zero? (:exit (p/sh {:dir remote} "git" "show-ref" "--verify" "--quiet"
                                         "refs/heads/parallel-worktree-one"))))
@@ -1536,7 +1577,7 @@
                     run-id (:id run)
                     wt1 (get-in run [:items :T1 :worktree])
                     wt2 (get-in run [:items :T2 :worktree])
-                    rep-text (:out (command root "report" run-id "-q"))
+                    rep-text (:out (command root "report" run-id "--full" "-q"))
                     rep-json (report root run-id)]
                 (is (= [:T1] (keys (:scratch rep-json))))
                 (is (str/includes? rep-text (get-in rep-json [:scratch :T1])))
@@ -1644,19 +1685,25 @@
                   (is (not (fs/exists? wt2))))))
 
             ;; 3. --skip-item leaves a dirty worktree on disk (with stderr warning) and removes a clean one!
-            (with-redefs [worker/run (fn [{:keys [item repo]} _]
+            (with-redefs [worker/run (fn [{:keys [item repo scratch]} _]
+                                       (spit (str (fs/path scratch "build.log")) item)
                                        (when (= "T3" item)
                                          (spit (str (fs/path repo "dirty-skip.txt")) "keep me\n"))
                                        "BLOCKED tests failed")]
               (is (= 1 (:exit (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
                                        "--worktree-dir" (str wt-base) "--items" "T3,T4" "--grant" "commit")))))
             (let [run3 (newest root)
+                  scratch (:scratch (report root (:id run3)))
                   wt3 (get-in run3 [:items :T3 :worktree])
                   wt4 (get-in run3 [:items :T4 :worktree])]
+              (is (= #{:T3 :T4} (set (keys scratch))))
+              (doseq [[item dir] scratch]
+                (is (= (name item) (slurp (str (fs/path dir "build.log"))))))
               (is (fs/exists? wt3))
               (is (fs/exists? wt4))
               (let [r (command root "resume" (:id run3) "--skip-item" "T3,T4")]
                 (is (zero? (:exit r)) r)
+                (is (not-any? fs/exists? (vals scratch)))
                 (is (= "done" (:status (newest root))))
                 (is (fs/exists? wt3) "dirty worktree must NEVER be force-removed on --skip-item")
                 (is (str/includes? (:err r) wt3))
@@ -2019,6 +2066,68 @@
                           (is (= :open-failed (get-in ckpt [:items "T4" :publication :stage])))
                           (is (some? backend)))))))))))))))
 
+(deftest reconcile-checkpointed-mr-fields
+  (let [fields {:title "Fix login" :text "First\r\nSecond" :reviewers ["alice"]}
+        mr {:repo "owner/repo" :source "fix" :target "main" :sha "abc"}
+        live (merge mr fields {:ref "owner/repo/pull/12" :state :opened
+                               :text "First\nSecond" :reviewers ["Alice"]})
+        host {:mr-fields (constantly live) :find-open-candidates (constantly [live])}]
+    (doseq [expected [fields (mr-write/checkpoint-fields host fields)]]
+      (let [plan (assoc mr :fields expected)]
+        (is (= :match (:status (mr-write/reconcile-open! host plan))))
+        (is (mr-write/verify-mr! host plan {:ref (:ref live)}))
+        (doseq [field [:title :text]]
+          (let [changed (assoc host :find-open-candidates (constantly [(assoc live field "changed")]))]
+            (is (= :conflict (:status (mr-write/reconcile-open! changed plan))))))))))
+
+(deftest unconfirmed-mr-diagnostics
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos (tu/temp-dir)
+            _ (init-bare-and-clone! (tu/temp-dir) (fs/path repos "backend") "main")
+            state (atom {:mrs []})]
+        (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+          (let [url (fake-remote-url-for :github srv)
+                root (tu/make-ws {:config {:resources {:git-repos-under [repos]}
+                                           :gates {:grantable [:commit :push :open-mr]}
+                                           :git-host (host-cfg-for :github srv)}})
+                ws (config/load-workspace root {} nil)
+                host (bplan/host-adapter! ws)]
+            (doseq [[id category facts] [["T1" :timeout {:http/status :unreachable :http/timeout? true}]
+                                         ["T2" :unknown {:http/status "422 private status"}]
+                                         ["T3" :unknown {}]]]
+              (add! root (str "Unconfirmed " id) "--checkout" "backend")
+              (let [calls (atom 0)
+                    send! (fn [_]
+                            (swap! calls inc)
+                            (u/fail! 1 "private exception HTTP 401 timeout"
+                                     (assoc facts :body "private body" :category "private category"
+                                            :request {:headers "private headers"})))]
+                (with-redefs [bplan/mr-remote-urls! (fn [_ br] {:push-url url :fetch-url (when br url)})
+                              bplan/host-adapter! (constantly (assoc host :apply-write send!))
+                              worker/run (fn [{:keys [repo]} _]
+                                           (spit (str (fs/path repo "change")) id)
+                                           (git-in repo "add" "change")
+                                           (git-in repo "commit" "-qm" "Fix behavior\n\nprivate description")
+                                           (ready-in repo))]
+                  (let [result (command root "run" "codex" "--branch-per-item" "--items" id
+                                        "--grant" "commit,push,open-mr")
+                        run (newest root)
+                        path (bstore/path (:id run) ".edn")
+                        saved (config/read-edn-file path)
+                        attempt (get-in saved [:items id :history 0])]
+                    (is (= u/exit-manual (:exit result)) result)
+                    (is (= :opening (get-in saved [:items id :publication :stage])))
+                    (is (= "MR creation outcome uncertain" (:failure attempt)))
+                    (is (= {:operation :create-mr :category category :outcome :unknown :next-action :reconcile-mr}
+                           (:publication-error attempt)))
+                    (is (true? (get-in (last (writes/read-audit-since ws 0)) [:change :unconfirmed])))
+                    (doseq [out [(:err result) (slurp (str path)) (pr-str run)
+                                 (pr-str (report root (:id run))) (:out (command root "report" (:id run) "--full"))]]
+                      (is (not (str/includes? out "private "))))
+                    (is (= u/exit-manual (:exit (command root "resume" (:id run)))))
+                    (is (= 1 @calls))))))))))))
+
 (deftest mr-open-crash-and-resume-state-machine
   (when (fs/which "git")
     (testing "confirmed 4xx (:open-failed) retries create on plain resume without re-running worker"
@@ -2053,6 +2162,9 @@
                     (is (= 1 (:exit r1)) r1)
                     (is (str/includes? (:err r1) "target origin/release unavailable"))
                     (is (= :open-failed (get-in ckpt1 [:items "T1" :publication :stage])))
+                    (is (= {:operation :create-mr :category :rejected :http-status 422
+                            :outcome :rejected :next-action :review-and-resume}
+                           (get-in ckpt1 [:items "T1" :history 0 :publication-error])))
                     (is (empty? (writes/read-audit-since ws 0)))
                     ;; Fix server to accept create -> plain resume creates MR without re-running worker!
                     (swap! state assoc :post-mode nil)
@@ -2101,11 +2213,70 @@
                         ckpt1 (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
                     (is (= u/exit-manual (:exit r1)) r1)
                     (is (= :opening (get-in ckpt1 [:items "T1" :publication :stage])))
+                    (let [before (count @(:requests srv))
+                          repo (get-in ckpt1 [:items "T1" :repo])
+                          observe #(vector (git-in repo "status" "--porcelain")
+                                           (git-in repo "worktree" "list" "--porcelain")
+                                           (git-in remote "show-ref"))
+                          original (observe)
+                          preview (resume-draft root run-id)
+                          row (first (:items preview))
+                          text (:out (command root "resume" "draft" run-id))]
+                      (is (= ["publication" "retry-mr" "none" "match"]
+                             [(:kind row) (:action row) (get-in row [:mr :status]) (get-in row [:remote :status])]))
+                      (is (= (:verified-sha row) (:head row) (get-in row [:remote :sha])))
+                      (is (= (str "taskdock --root " (u/shell-quote root) " agent resume " run-id " --retry-item T1")
+                             (:command preview)))
+                      (is (str/includes? text (:command preview)))
+                      (is (str/includes? text "only if no MR was created"))
+                      (is (= original (observe)))
+                      (is (every? #(= :get (:method %)) (drop before @(:requests srv)))))
+                    (with-redefs [bgit/remote (constantly (apply str (repeat 40 "a")))]
+                      (let [preview (resume-draft root run-id)]
+                        (is (= ["remote-changed"] (get-in preview [:items 0 :blockers])))
+                        (is (empty? (get-in preview [:items 0 :recovery-flags])))
+                        (is (nil? (:command preview)))))
+                    (with-redefs [bgit/remote (fn [& _] (is false "offline remote check"))
+                                  bplan/host-adapter! (fn [& _] (is false "offline host lookup"))]
+                      (let [before (count @(:requests srv))
+                            preview (resume-draft root run-id "-q")
+                            row (first (:items preview))]
+                        (is (= before (count @(:requests srv))))
+                        (is (= "unknown" (get-in row [:remote :status]) (get-in row [:mr :status])))
+                        (is (= "reconcile-mr" (:action row)))
+                        (is (empty? (:recovery-flags row)))
+                        (is (nil? (:command preview)))))
+                    (let [error {:operation "create-mr" :category "server-error" :http-status 503
+                                 :outcome "unknown" :next-action "reconcile-mr"}
+                          data (report root run-id)]
+                      (is (= error (get-in data [:attempts 0 :publication-error])))
+                      (is (= error (get-in data [:item-summaries 0 :publication-error])))
+                      (is (= error (get-in (newest root) [:items :T1 :publication-error])))
+                      (doseq [out [(:out (command root "report" run-id))
+                                   (:out (command root "report" run-id "--full"))]]
+                        (is (str/includes? out "create-mr  server-error HTTP 503  write=unknown"))
+                        (is (str/includes? out "Resume to reconcile"))))
+                    ;; A read failure, even with retry consent, cannot authorize a second POST.
+                    (with-redefs [mr-write/reconcile-open!
+                                  (fn [& _] (u/fail! 1 "private lookup error" {:http/status :unreachable}))]
+                      (let [preview (resume-draft root run-id)]
+                        (is (= {:status "unknown" :reason "unreachable"} (get-in preview [:items 0 :mr])))
+                        (is (nil? (:command preview)))
+                        (is (not (str/includes? (pr-str preview) "private lookup error"))))
+                      (let [before (count @(:requests srv))
+                            r (command root "resume" run-id "--retry-item" "T1")]
+                        (is (= 1 (:exit r)))
+                        (is (= before (count @(:requests srv))))
+                        (is (= {:operation "reconcile-mr" :category "transport"
+                                :outcome "unknown" :next-action "reconcile-mr"}
+                               (:publication-error (peek (:attempts (report root run-id))))))
+                        (is (not (str/includes? (:err r) "private lookup error")))))
                     ;; Plain resume must NOT auto-create (zero POSTs) and stops with exit 4!
                     (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
                           r2 (command root "resume" run-id)]
                       (is (= u/exit-manual (:exit r2)) r2)
                       (is (str/includes? (:err r2) "--retry-item T1"))
+                      (is (= "no-match" (get-in (newest root) [:items :T1 :publication-error :category])))
                       (is (= posts-before (count (filter #(= :post (:method %)) @(:requests srv))))
                           "plain resume in :opening must be strictly read-only"))
                     ;; Explicit --retry-item T1 retries MR create WITHOUT re-running worker!
@@ -2113,6 +2284,9 @@
                     (let [r3 (command root "resume" run-id "--retry-item" "T1")]
                       (is (zero? (:exit r3)) r3)
                       (is (= 1 @worker-calls) "worker must NOT re-run on :opening --retry-item")
+                      (is (nil? (get-in (newest root) [:items :T1 :publication-error])))
+                      (is (not (str/includes? (:out (command root "report" run-id)) "HTTP 503")))
+                      (is (str/includes? (:out (command root "report" run-id "--full")) "HTTP 503"))
                       (is (= :done (:state (files/get-item! ws "T1"))))))
 
                   ;; Case B: 503 AFTER server created the MR -> plain resume adopts, audits, links, verifies, completes!
@@ -2122,6 +2296,15 @@
                         run-id (:id (newest root))
                         posts-before (count (filter #(= :post (:method %)) @(:requests srv)))]
                     (is (= u/exit-manual (:exit r1)) r1)
+                    (let [preview (resume-draft root run-id)
+                          row (first (:items preview))]
+                      (is (= ["publication" "adopt-mr" "match" "owner/repo/pull/13"]
+                             [(:kind row) (:action row) (get-in row [:mr :status]) (:mr-ref row)]))
+                      (is (= [] (:recovery-flags row)))
+                      ;; Resume must query the host again even after a successful draft.
+                      (swap! state update :mrs #(conj (pop %) (assoc (peek %) :state "closed")))
+                      (is (= u/exit-manual (:exit (command root "resume" run-id))))
+                      (swap! state update :mrs #(conj (pop %) (assoc (peek %) :state "open"))))
                     (swap! state assoc :post-mode nil)
                     (let [r2 (command root "resume" run-id)
                           audit (writes/read-audit-since ws 0)]
@@ -2144,10 +2327,17 @@
                         t3-mr (last (:mrs @state))]
                     (is (= u/exit-manual (:exit r1)) r1)
                     ;; C1: Partial fields (missing reviewer "bob") -> conflict exit 4 even with --retry-item!
+                    (let [preview (resume-draft root run-id)
+                          row (first (:items preview))]
+                      (is (= "conflict" (get-in row [:mr :status])))
+                      (is (= ["mr-conflict"] (:blockers row)))
+                      (is (empty? (:recovery-flags row)))
+                      (is (nil? (:command preview))))
                     (let [rc (command root "resume" run-id "--retry-item" "T3")]
                       (is (= u/exit-manual (:exit rc)) rc)
                       (is (str/includes? (:err rc) "owner/repo/pull/14"))
-                      (is (str/includes? (:err rc) "reviewers")))
+                      (is (str/includes? (:err rc) "reviewers"))
+                      (is (= "conflict" (get-in (newest root) [:items :T3 :publication-error :category]))))
                     ;; C2: Closed match -> conflict exit 4!
                     (swap! state update :mrs #(conj (pop %) (assoc t3-mr :state "closed" :requested_reviewers [{:login "bob"}])))
                     (let [rc (command root "resume" run-id "--retry-item" "T3")]
@@ -2207,6 +2397,9 @@
                           ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
                       (is (= 1 (:exit r1)) r1)
                       (is (= :opened (get-in ckpt [:items "T1" :publication :stage])))
+                      (is (= {:operation :link-mr :category :unknown :outcome :confirmed :next-action :check-link}
+                             (get-in ckpt [:items "T1" :history 0 :publication-error])))
+                      (is (not (str/includes? (pr-str ckpt) "simulated crash before link")))
                       (is (some? (get-in ckpt [:items "T1" :publication :post-link-digest])))))
                   (let [run-id (:id (newest root))
                         posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
@@ -2256,6 +2449,8 @@
                         ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
                     (is (= u/exit-manual (:exit r1)) r1)
                     (is (= :linked (get-in ckpt [:items "T4" :publication :stage])))
+                    (is (= {:operation :verify-mr :category :mismatch :outcome :confirmed :next-action :verify-mr}
+                           (get-in ckpt [:items "T4" :history 0 :publication-error])))
                     (swap! state assoc :verify-fail? false)
                     (let [posts-before (count (filter #(= :post (:method %)) @(:requests srv)))
                           w-before @worker-calls]
@@ -2397,6 +2592,8 @@
                   (is (= 4 (:exit r1)) r1)
                   (is (= 1 (count (:mrs @state))))
                   (is (= "opening" (get-in run1 [:items :T1 :publication :stage])))
+                  (is (= "audit-failed" (get-in run1 [:items :T1 :publication-error :category])))
+                  (is (not (re-find #"MR body|MR subject|disk full" (slurp (str (bstore/path (:id run1) ".edn"))))))
                   (is (str/includes? (first @prompts) "Make one clean commit whose subject and body will be used as the merge request title and description"))
                   ;; Resume adopts existing MR without creating a duplicate, audits it, links, and closes!
                   (with-redefs [worker/run (fn [& _] (is false "must not re-run worker"))]
@@ -2606,11 +2803,13 @@
                                          [:items "T2" :publication :stage])))
                 (swap! state update-in [:mrs 0] assoc :state "closed" :merged true)
                 (git-in remote "update-ref" "-d" "refs/heads/feature")
+                (is (= "complete" (get-in (resume-draft root id) [:items 1 :action])))
                 (with-redefs [mr-write/link-mr! (fn [ws it & xs]
                                                   (let [res (apply link ws it xs)]
                                                     (when (= "T1" (:id it)) (throw (ex-info "interrupted" {})))
                                                     res))]
                   (is (pos? (:exit (resume)))))
+                (is (= "link-mr" (get-in (resume-draft root id) [:items 0 :action])))
                 (let [r (resume)]
                   (is (zero? (:exit r)) r))
                 (is (= 1 @pushes))

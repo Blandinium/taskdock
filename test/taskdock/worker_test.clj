@@ -166,7 +166,9 @@
                 {:category :unknown}]]]
         (testing (str agent " " expected)
           (let [saved (atom nil)
-                batch {:agent agent :repo config/*cwd* :on-session #(reset! saved %)}
+                activity (atom [])
+                batch {:agent agent :repo config/*cwd* :on-session #(reset! saved %)
+                       :on-event #(swap! activity conj %)}
                 fake (fn [opts & _]
                        (process opts "bb" "-e"
                                 "(slurp *in*) (println (first *command-line-args*)) (System/exit 3)"
@@ -174,6 +176,8 @@
                 error (with-redefs [p/process fake]
                         (try (worker/run batch "private prompt") nil (catch Exception e e)))]
             (is (= expected (::worker/provider-error (ex-data error))))
+            (is (= (count events) (count @activity)))
+            (is (every? #{:session :message :result :step :error :other} @activity))
             (is (not (str/includes? (str error (ex-data error)) "private")))
             (when (= "thread.started" (:type (first events))) (is (= session @saved)))))))))
 
@@ -201,6 +205,7 @@
     (let [process p/process
           thread (str (random-uuid))
           session (atom nil)
+          activity (atom [])
           message "Work on this item only.\nNo questions."]
       (with-redefs [p/process
                     (fn [opts & args]
@@ -216,8 +221,20 @@
                                                (println \"[unfinished\")"
                                (nth args 6) (json/generate-string {:type "thread.started" :thread_id thread})))]
         (is (= message (worker/run {:agent "codex" :repo config/*cwd* :reasoning "high"
-                                    :on-session #(reset! session %)} message)))
+                                    :on-session #(reset! session %)
+                                    :on-event #(swap! activity conj %)} message)))
+        (is (= [:session] @activity) "ignore non-JSON diagnostics")
         (is (= thread @session))))))
+
+(deftest opencode-activity-omits-provider-text
+  (tu/with-isolated-config
+    (let [activity (atom [])
+          out (str (lines {:type "tool_use" :part {:output "private command output"}}
+                          {:type "private event name"}) "\n" (step "final" "READY done" "stop"))]
+      (with-redefs [p/process (fake-opencode (constantly [out 0]))]
+        (is (= "READY done" (worker/run {:agent "opencode" :repo config/*cwd*
+                                         :on-event #(swap! activity conj %)} "test")))
+        (is (= [:tool :other :step :message :step] @activity))))))
 
 (deftest copilot-batch
   (when (fs/which "git")
@@ -258,7 +275,7 @@
         (with-redefs [p/process (fake-copilot (constantly failed))]
           (is (= 1 (:exit (command root "run" "copilot" "--branch" "feature" "--items" "T1" "--grant" "commit")))))
         (let [id (:id (latest root))]
-          (is (str/includes? (:out (command root "report" id)) first-id))
+          (is (str/includes? (:out (command root "report" id "--full")) first-id))
           (with-redefs [p/process (fake-copilot (constantly resumed))]
             (is (zero? (:exit (command root "resume" id)))))
           (let [attempts (:attempts (report root id))]
@@ -375,7 +392,7 @@
             checkpoint (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
             attempt (first (:attempts (report root id)))
             listing (:out (command root "runs"))
-            text (:out (command root "report" id))]
+            text (:out (command root "report" id "--full"))]
         (is (= 1 (:exit r)))
         (is (= (assoc facts :category :quota-exhausted)
                (get-in checkpoint [:items "T1" :history 0 :provider-error])))
@@ -384,6 +401,91 @@
           (doseq [expected ["exit 3: status ERROR" "quota-exhausted" "HTTP 429" reset session]]
             (is (str/includes? out expected))))
         (is (not (str/includes? (str checkpoint run attempt r listing text) "private")))))))
+
+(def ^:private denial-notice
+  (str "Edit required the private approval that headless mode cannot prompt for, so it was auto-denied. "
+       "Add an allow-rule under permissions.allow in settings.json (e.g. private)"))
+
+(defn- with-notice [script]
+  ;; The diagnostic can arrive after stdout closes.
+  (str script " (flush) (.close System/out) (binding [*out* *err*] (println " (pr-str denial-notice) "))"))
+
+(deftest antigravity-confirmation-in-reports
+  (when (fs/which "git")
+    (doseq [[notice? native?] [[true true] [false true] [false false]]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              session (when native? (str (random-uuid)))
+              commentary (ready)
+              script (antigravity-output
+                      {:event "init" :conversation_id (or session "private invalid ID")}
+                      (antigravity-response 1 commentary)
+                      {:event "step_update"
+                       :step_update {:step_type "tool" :step_index 2 :state "DONE" :tool_name "private"
+                                     :tool_info {:parameters {:path "private"} :output denial-notice}}}
+                      (antigravity-success {:response commentary}))
+              r (with-redefs [p/process (fake-antigravity (constantly (cond-> script notice? with-notice)))]
+                  (start root "antigravity" "--grant" "commit"))
+              run (latest root)
+              id (:id run)
+              checkpoint (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
+              attempt (first (:attempts (report root id)))
+              category (if notice? :permission :unknown)
+              listing (:out (command root "runs"))
+              text (:out (command root "report" id "--full"))]
+          (is (= 1 (:exit r)))
+          (is (zero? (finished-count run)))
+          (is (= {:category category} (get-in checkpoint [:items "T1" :history 0 :provider-error])))
+          (is (= {:category (name category)} (:provider-error attempt) (get-in run [:items :T1 :provider-error])))
+          (doseq [out [(:err r) (:failure attempt) listing text]]
+            (is (str/includes? out "transcript"))
+            (is (str/includes? out (if session (str "agy --resume " session)
+                                       (str "taskdock session " (item-by run "T1")))))
+            (when-not session (is (not (str/includes? out "agy --resume"))))
+            (is (str/includes? out (if notice? "tool permission denied" "missing final answer")))
+            (when-not notice?
+              (is (str/includes? out "whether a tool needed confirmation"))
+              (is (not (str/includes? out "permission denied")))))
+          (is (not (str/includes? (str checkpoint run attempt r listing text) "private"))))))))
+
+(deftest antigravity-denial-and-cancellation
+  (tu/with-isolated-config
+    (let [batch {:agent "antigravity" :repo config/*cwd*}
+          canceled {:event "result" :result {:status "CANCELED"}}
+          tool (fn [error] {:event "step_update"
+                            :step_update {:step_type "tool" :step_index 2 :state "DONE"
+                                          :tool_info {:error error :parameters {:path "private"}}}})
+          denied (tool {:type "PERMISSION_DENIED" :message "private"})
+          commentary (antigravity-response 1 "READY private")
+          answer (antigravity-response 3 "READY verified")]
+      (doseq [[script expected category]
+              [[(antigravity-output commentary canceled) "status CANCELED" :unknown]
+               [(with-notice (antigravity-output commentary canceled)) "status CANCELED" :permission]
+               [(antigravity-output (assoc-in canceled [:result :error] "PERMISSION_DENIED: private"))
+                "status CANCELED" :permission]
+               [(antigravity-output commentary denied (antigravity-success {:response "READY private"}))
+                "tool permission denied" :permission]
+               [(antigravity-output (tool {:message "tool call denied: confirmation declined: private"}) canceled)
+                "status CANCELED" :permission]
+               [(antigravity-output (assoc-in canceled [:result :error] "headless soft-deny tool confirmation"))
+                "tool permission denied" :permission]
+               [(str "(binding [*out* *err*] (println \"Print mode: soft-denying tool confirmation private at step 1\")) "
+                     (antigravity-output canceled))
+                "status CANCELED" :permission]
+               [(str (antigravity-output denied) " (System/exit 7)") "exit 7" :permission]
+               [(antigravity-output (tool {:type "CANCELED" :message "private"}) (antigravity-success))
+                "missing final answer" :unknown]
+               [(antigravity-output denied {:event "result" :result {:status "ERROR" :error "HTTP 429 private"}})
+                "status ERROR" :throttled]]]
+        (with-redefs [p/process (fake-antigravity (constantly script))]
+          (let [e (try (worker/run batch "test") nil (catch Exception e e))]
+            (is (= category (:category (::worker/provider-error (ex-data e)))))
+            (is (str/includes? (ex-message e) expected))
+            (is (not (str/includes? (str e (ex-data e)) "private"))))))
+      (testing "a later final answer can recover from a soft denial"
+        (let [script (with-notice (antigravity-output commentary denied answer (antigravity-success)))]
+          (with-redefs [p/process (fake-antigravity (constantly script))]
+            (is (= "READY verified" (worker/run batch "test")))))))))
 
 (deftest antigravity-session-on-retry
   (when (fs/which "git")
@@ -403,7 +505,7 @@
             (is (str/includes? (:err r) (str "worker session " first-id)))
             (is (not (str/includes? (:err r) "private")))))
         (let [id (:id (latest root))]
-          (is (str/includes? (:out (command root "report" id)) first-id))
+          (is (str/includes? (:out (command root "report" id "--full")) first-id))
           (with-redefs [p/process (fake-antigravity (constantly resumed))]
             (is (zero? (:exit (command root "resume" id)))))
           (let [attempts (:attempts (report root id))]
@@ -528,13 +630,14 @@
               (is (not (str/includes? (str (ex-message val) (ex-data val)) "private")))
               (is (not (str/includes? (str (ex-message val) (ex-data val)) "namespaces"))))
             (is (= id @saved)))))
-      (testing "warning stops a running worker promptly and still saves its session ID"
+      (testing "even after a denial, the warning stops the worker promptly and preserves its session ID"
         (let [id (str (random-uuid))
               saved (atom nil)
               script (str "(println " (pr-str (lines {:event "init" :conversation_id id
                                                       :init {:permission_mode "request-review"}})) ") "
                           "(flush) "
-                          "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                          "(binding [*out* *err*] (println " (pr-str denial-notice) ") "
+                          "(println " (pr-str warning) ") (flush)) "
                           "(Thread/sleep 60000)")
               [[kind val] proc] (run-bounded {:agent "antigravity" :repo config/*cwd*
                                               :on-session #(reset! saved %)} script)]
@@ -725,7 +828,10 @@
   (when (fs/which "git")
     (doseq [[answer expected]
             [["BLOCKED tests failed" "BLOCKED: tests failed"]
-             ["BLOCKED tests failed token=private" "BLOCKED: other blocker"]
+             ["BLOCKED tests failed token=private" "BLOCKED: tests failed"]
+             ["BLOCKED cannot verify. private" "BLOCKED: cannot verify"]
+             ["BLOCKED private tests failed" "BLOCKED: other blocker"]
+             ["BLOCKED unrelated changes private" "BLOCKED: other blocker"]
              ["READY private" "malformed worker reply"]
              [(str "READY " (apply str (repeat 40 "0")) " private") "verification failed"]
              [nil "opencode run failed with exit 1: provider.auth"]]]
@@ -733,7 +839,8 @@
         (let [root (setup!)
               remote (tu/temp-dir)
               calls (atom 0)
-              reply (fn [_]
+              reply (fn [prompt]
+                      (is (str/includes? prompt "Put the reason first"))
                       (swap! calls inc)
                       [(str (step "first" "private transcript" "tool-calls") "\n"
                             (if answer (step "last" answer "stop")
@@ -753,12 +860,42 @@
               (is (str/includes? (:err r) failure))
               (is (str/includes? listing (str "0/2  feature  0/1/1  " failure)))
               (is (str/includes? failure expected))
+              (when (str/starts-with? expected "BLOCKED:")
+                (is (str/includes? failure (str "taskdock session " (item-by run "T1"))))
+                (is (str/includes? failure "transcript"))
+                (is (not (str/includes? failure "opencode --session"))))
               (is (str/includes? failure (str "agent resume " id)))
               (is (str/includes? (-> detail :attempts first :failure) expected))
               (is (not (str/includes? (str r state listing detail) "private")))
               (is (empty? (git "ls-remote" "origin")))
               (is (fs/exists? (fs/path root "in-progress" "T1.md")))
               (is (fs/exists? (fs/path root "open" "T2.md"))))))))))
+
+(deftest blocked-worker-session
+  (doseq [[agent prefix] [["codex" "codex resume "]
+                          ["claude" "claude --resume "]
+                          ["copilot" "copilot --resume="]
+                          ["opencode" "opencode --session "]
+                          ["antigravity" "agy --resume "]]]
+    (tu/with-isolated-config
+      (let [root (tu/make-ws)
+            session (if (= "opencode" agent) "ses_example01" (str (random-uuid)))]
+        (add! root "first")
+        (with-redefs [worker/run (fn [{:keys [on-session]} prompt]
+                                   (is (str/includes? prompt "Put the reason first"))
+                                   (on-session session)
+                                   "BLOCKED cannot verify: private\nmore private text")]
+          (let [r (command root "run" agent "--no-repo" "--items" "T1" "--grant" "none")
+                {:keys [id failure]} (latest root)
+                detail (report root id)
+                text (:out (command root "report" id "--full"))]
+            (is (= 1 (:exit r)))
+            (doseq [message [(:err r) failure (-> detail :attempts first :failure) text]]
+              (is (str/includes? message "BLOCKED: cannot verify"))
+              (is (str/includes? message (str "worker session " session)))
+              (is (str/includes? message "transcript"))
+              (is (str/includes? message (str prefix session))))
+            (is (not (str/includes? (str r failure detail text) "private")))))))))
 
 (deftest refuse-failed-or-invalid-test-markers
   (when (fs/which "git")
@@ -842,7 +979,7 @@
             (is (nil? (:failure (latest root))))
             (is (= 3 (count @calls)))
             (let [detail (report root id)
-                  text (:out (command root "report" id))
+                  text (:out (command root "report" id "--full"))
                   [failed resumed] (:attempts detail)]
               (is (= "ses_example01" (:session failed)))
               (is (= "ses_example02" (:session resumed)))

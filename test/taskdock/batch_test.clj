@@ -75,6 +75,82 @@
         (is (= 1 (:exit (start root "codex" "--grant" "commit" "-q"))))
         (is (nil? (latest root)))))))
 
+(deftest shared-instructions-preflight
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          _ (add! root "first")
+          config-file (fs/path root "config.edn")
+          path (fs/path config/*cwd* "shared notes.md")
+          invalid (fs/path config/*cwd* "invalid.txt")
+          args ["codex" "--no-repo" "--items" "T1" "--grant" "none" "--instructions-file"]
+          draft #(apply command root "run" "draft" (concat args %&))
+          start-run #(apply command root "run" (conj args %))]
+      (spit (str config-file) (pr-str (assoc (config/read-edn-file config-file) :locks-dir "new-locks")))
+      (with-redefs [worker/run (fn [& _] (is false "unexpected worker"))]
+        (spit (str path) "Private draft instructions")
+        (let [text (draft "shared notes.md")
+              data (draft path "--json")]
+          (is (zero? (:exit text)) text)
+          (is (zero? (:exit data)) data)
+          (is (str/includes? (:out text) "shared-instructions=yes"))
+          (is (:shared-instructions (json/parse-string (:out data) true)))
+          (is (not (str/includes? (str text data) "Private draft instructions"))))
+        (is (not (fs/exists? (fs/path root "new-locks"))))
+        (is (= 1 (:exit (draft path "--instructions-file" path))))
+        (spit (str path) " \n")
+        (fs/write-bytes invalid (byte-array [(byte -1)]))
+        (doseq [file ["missing.md" config/*cwd* path invalid]
+                result [(draft file) (start-run file)]]
+          (is (= 1 (:exit result)) result)
+          (is (str/includes? (:err result) "--instructions-file")))
+        (is (not (fs/exists? (fs/path (config/state-dir) "runs"))))
+        (is (fs/exists? (fs/path root "open" "T1.md")))))))
+
+(deftest shared-instructions-survive-resume
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          _ (add! root "first")
+          _ (add! root "second" "--waits-on" "T1")
+          ws (config/load-workspace root {} nil)
+          path (str (fs/path config/*cwd* "shared.md"))
+          instructions "Private batch guidance\n  Check \"café\".\n"
+          seen (atom [])
+          check-output (fn [exit result]
+                         (is (= exit (:exit result)) result)
+                         (is (not (str/includes? (str result) "Private batch guidance"))))]
+      (spit path instructions :encoding "UTF-8")
+      (with-redefs [worker/run (fn [{:keys [item]} prompt]
+                                 (swap! seen conj [item prompt])
+                                 (if (< (count @seen) 3)
+                                   "BLOCKED service unavailable"
+                                   "READY [tests=passed] verified"))]
+        (check-output 1 (command root "run" "codex" "--items" "T1-T2" "--no-repo" "--grant" "none"
+                                 "--instructions-file" path "--json"))
+        (let [id (:id (latest root))
+              checkpoint (fs/path (config/state-dir) "runs" (str id ".edn"))]
+          ;; Save the text once for the run, outside per-item facts and attempt history.
+          (is (= 1 (count (re-seq #"Private batch guidance" (slurp (str checkpoint))))))
+          (spit path "Replacement guidance")
+          (check-output 1 (command root "resume" id))
+          (fs/delete path)
+          (check-output 0 (command root "resume" "draft" id "--json"))
+          (check-output 0 (command root "resume" id "--json"))
+          (doseq [args [["runs"] ["runs" "--json"] ["report" id "--full"] ["report" id "--json"]]]
+            (check-output 0 (apply command root args)))))
+      (is (= ["T1" "T1" "T1" "T2"] (mapv first @seen)))
+      (doseq [[id prompt] @seen]
+        (let [it (files/get-item! ws id)
+              original (str "Prompt for " (:title it))]
+          (is (= 1 (count (re-seq #"Private batch guidance" prompt))))
+          (is (str/includes? prompt instructions))
+          (is (not (str/includes? prompt "Replacement guidance")))
+          (is (str/includes? prompt "No write gates are authorized"))
+          (is (str/includes? prompt "READY [tests=passed]"))
+          (is (str/includes? prompt "BLOCKED tests failed"))
+          (is (str/includes? prompt original))
+          (is (= original (item/prompt (:doc it))))
+          (is (not (str/includes? (item/render (:doc it)) "Private batch guidance"))))))))
+
 (deftest filtered-priority-order
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -505,21 +581,53 @@
             (with-redefs [worker/run (fn [_ _] (ready))]
               (is (zero? (:exit (command root "resume" id)))))))))))
 
+(deftest scratch-outside-checkout
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            state (fs/path config/*cwd* "state")
+            alias (when-not (tu/windows?)
+                    (fs/create-sym-link (fs/path (tu/temp-dir) "alias") config/*cwd*))]
+        (doseq [dir (cond-> [state] alias (conj (fs/path alias "state")))]
+          (binding [config/*state-dir* dir]
+            (let [draft (command root "run" "draft" "codex" "--branch" "feature"
+                                 "--items" "T1" "--grant" "commit")]
+              (is (= 1 (:exit draft)) draft)
+              (is (str/includes? (:err draft) "TASKDOCK_STATE_DIR"))
+              (is (not (fs/exists? state))))))))))
+
 (deftest failed-worker
   (when (fs/which "git")
     (tu/with-isolated-config
       (let [root (setup!)
             attempts (atom 0)]
-        (with-redefs [worker/run (fn [_ _] (swap! attempts inc) "READY 123 wrong")]
+        (with-redefs [worker/run (fn [{:keys [scratch repo]} prompt]
+                                   (swap! attempts inc)
+                                   (is (fs/absolute? scratch))
+                                   (is (not (fs/starts-with? (fs/real-path scratch) repo)))
+                                   (is (str/includes? prompt (str "private scratch directory " scratch)))
+                                   (is (str/includes? prompt "Never put these files in the checkout"))
+                                   (when-not (tu/windows?)
+                                     (is (= "rwx------" (fs/posix->str (fs/posix-file-permissions scratch)))))
+                                   (spit (str (fs/path scratch "build.log")) "failed attempt")
+                                   "READY 123 wrong")]
           (is (= 1 (:exit (start root "codex" "--grant" "commit"))))
           (is (= 1 @attempts))
           (is (= "failed" (:status (latest root))))
           (is (fs/exists? (fs/path root "open" "T2.md")))
           (is (fs/exists? (fs/path root "in-progress" "T1.md"))))
-        (with-redefs [worker/run (fn [_ _] (ready))]
-          (let [r (command root "resume" (:id (latest root)))]
-            (is (zero? (:exit r)) r)
-            (is (= "done" (:status (latest root))))))))))
+        (let [id (:id (latest root))
+              scratch (get-in (report root id) [:scratch :T1])]
+          (is (= "failed attempt" (slurp (str (fs/path scratch "build.log")))))
+          (with-redefs [worker/run (fn [{:keys [item] dir :scratch} _]
+                                     (when (= "T1" item)
+                                       (is (= scratch dir))
+                                       (is (empty? (fs/list-dir dir))))
+                                     (ready))]
+            (let [r (command root "resume" id)]
+              (is (zero? (:exit r)) r)
+              (is (= "done" (:status (latest root))))
+              (is (not (fs/exists? scratch))))))))))
 
 (deftest deferred-after-failure
   (when (fs/which "git")
@@ -609,16 +717,28 @@
                 id (deref entered 10000 nil)]
             (is (some? id))
             (try
+              (with-redefs [u/pid-alive? (constantly false)]
+                (is (= "running" (:status (latest root)) (:status (report root id)))))
               (let [r (command root "resume" id)]
                 (is (= 1 (:exit r)) r)
                 (is (str/includes? (:err r) "run already active")))
+              ;; Check the actual OS lock after in-process inspection and resume.
+              ;; A JVM can still report overlap after losing the lock on POSIX.
+              (let [external #(tu/result (apply tu/spawn (tu/env) "agent" "--root" root %&))
+                    runs (external "runs" "--json")
+                    report (external "report" id "--json")
+                    resume (external "resume" id)]
+                (is (= "running" (:status (first (json/parse-string (:out runs) true)))
+                       (:status (json/parse-string (:out report) true))))
+                (is (= 1 (:exit resume)) resume)
+                (is (str/includes? (:err resume) "run already active") resume))
               (finally
                 (deliver release true)))
             (is (zero? (:exit (deref fut 15000 nil))))))
 
         (let [id (:id (latest root))
               runs-text (:out (command root "runs"))
-              report-text (:out (command root "report" id))
+              report-text (:out (command root "report" id "--full"))
               ckpt-path (fs/path (config/state-dir) "runs" (str id ".edn"))]
           ;; agent runs format: RUN-ID  STATUS  FINISHED/TOTAL  TARGET-SUMMARY  ACTIVE/WAITING/FAILED
           (is (str/includes? runs-text (str id "  done  2/2  feature  0/0/0")))
@@ -635,7 +755,7 @@
           ;; When any item has :worktree, report includes the WORKTREE column.
           (let [saved (config/read-edn-file ckpt-path)]
             (spit (str ckpt-path) (pr-str (assoc-in saved [:items "T1" :worktree] "/tmp/wt/T1")))
-            (let [wt-report (:out (command root "report" id))]
+            (let [wt-report (:out (command root "report" id "--full"))]
               (is (str/includes? wt-report
                                  "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
               (is (str/includes? wt-report "/tmp/wt/T1")))))))))
@@ -1345,6 +1465,7 @@
             _ (add! root "first" "--resources" "repo")
             _ (add! root "second" "--resources" "repo")
             remote (bare-origin!)
+            path (str (fs/path (tu/temp-dir) "checks.md"))
             ws (config/load-workspace root {} nil)
             seen (atom {})]
         (testing "writes/item-grants returns empty set for Granted: none (...)"
@@ -1352,6 +1473,7 @@
             (is (= #{} (writes/item-grants {:doc doc})))))
 
         (testing "push never appears in Granted: on disk, and per-item worker grants are isolated and reflected in prompts"
+          (spit path "Check the public diff.")
           (with-redefs [worker/run (fn [{:keys [item]} prompt]
                                      (let [it (files/get-item! ws item)
                                            raw-granted (item/field (:doc it) "Granted")]
@@ -1361,6 +1483,7 @@
                                      (git "commit" "--allow-empty" "-qm" item)
                                      (ready))]
             (let [r (command root "run" "codex" "--branch" "feature" "--items" "T1,T2"
+                             "--instructions-file" path
                              "--grant" "T1=commit,push" "--grant" "T2=commit,push,deploy,ticket-create")]
               (is (zero? (:exit r)) r)))
           (is (= #{:commit} (get-in @seen ["T1" :parsed])))
@@ -1370,6 +1493,9 @@
           ;; Prompts reflect only each item's own worker-authorized gates and runner boundaries.
           (let [p1 (get-in @seen ["T1" :prompt])
                 p2 (get-in @seen ["T2" :prompt])]
+            (doseq [prompt [p1 p2]]
+              (is (= 1 (count (re-seq #"Check the public diff\." prompt))))
+              (is (str/includes? prompt "READY <full HEAD SHA>")))
             (is (str/includes? p1 "Only local scoped commits are authorized for you"))
             (is (not (str/includes? p1 "deploy")))
             (is (not (str/includes? p1 "--item T1")))

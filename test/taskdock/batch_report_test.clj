@@ -3,19 +3,28 @@
   retries vs publication/completion recovery, verified commits, partial/paused/resumed runs,
   unchanged HEAD, repeated SHAs, and legacy/incomplete checkpoints."
   (:require [babashka.fs :as fs]
+            [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [bare-origin! command failing-origin! git git-in
-                                              init-bare-and-clone! latest newest
-                                              ready ready-in report setup! start]]
+            [taskdock.batch-test-util :as fixture :refer [bare-origin! command failing-origin! git git-in
+                                                          init-bare-and-clone! latest newest
+                                                          ready ready-in report setup! start]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.test-util :as tu :refer [add!]]
             [taskdock.util :as u]
             [taskdock.worker :as worker]))
+
+(deftest setup-failure-preserves-publication-error
+  (let [error {:category :conflict}
+        facts {:history [{:kind :publication :publication-error error} {:kind :setup}]}]
+    (is (= error (:publication-error (bstore/sanitize-item-for-report facts))))
+    (is (nil? (:publication-error
+               (bstore/sanitize-item-for-report (update facts :history conj {:kind :publication})))))))
 
 (defn- write-checkpoint!
   "Write a synthetic checkpoint map directly to <state-dir>/runs/<id>.edn and return its id."
@@ -25,6 +34,279 @@
         path (fs/path dir (str id ".edn"))]
     (spit (str path) (pr-str (assoc run :id id)))
     id))
+
+(deftest interrupted-checkout-live-changes
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (fixture/tracked-files!)
+            _ (fixture/write! "replaced" "original")
+            _ (fixture/write! "unchanged" "original")
+            _ (git "add" "replaced" "unchanged")
+            _ (git "commit" "-qm" "Track files")
+            id (fixture/interrupt! root "commit"
+                                   #(do (fixture/partial-work!)
+                                        (fixture/write! "staged.txt" "private change")
+                                        (fixture/write! "assets/second" "private contents")
+                                        (git "rm" "--cached" "replaced")
+                                        (fixture/write! ".taskdock.edn" "{}")))
+            ;; An ordinary status would refresh the cached stat data for this file.
+            _ (fs/set-last-modified-time (fs/path config/*cwd* "unchanged") 1000)
+            index (git "ls-files" "--debug")
+            saved (slurp (str (bstore/path id ".edn")))
+            calls (atom 0)
+            sh p/sh
+            data (with-redefs [p/sh (fn [opts & args]
+                                      (when (some #{"status"} args)
+                                        (swap! calls inc)
+                                        (is (= "0" (get-in opts [:extra-env "GIT_OPTIONAL_LOCKS"])))
+                                        (is (= "1" (get-in opts [:extra-env "GIT_NO_LAZY_FETCH"]))))
+                                      (apply sh opts args))]
+                   (report root id))
+            [first-item waiting] (:item-summaries data)
+            dir (get-in data [:items :T1 :repo])]
+        (is (= 1 @calls) "shared items and recovery use one Git status")
+        (is (= {:state "dirty" :path dir :changed-files 5 :untracked 3}
+               (:live-worktree first-item) (:live-worktree waiting)))
+        (is (= [["--recover-worktree"] []] (mapv :recovery-flags (:item-summaries data))))
+        (is (nil? (get-in data [:items :T1 :live-worktree])))
+        (doseq [args [[] ["--full"] ["--json"]]]
+          (let [{:keys [exit out err]} (apply command root "report" id "-q" args)]
+            (is (zero? exit))
+            (is (not (re-find #"private change|private contents|staged.txt|assets/|replaced" (str out err))))
+            (when-not (= args ["--json"])
+              (is (str/includes? out (str "T1,T2  live worktree  dirty  5 changed (3 untracked)  " dir)))
+              (is (str/includes? out "--recover-worktree T1")))))
+        (with-open [_ (bstore/acquire-run-lock! id)]
+          (let [active (report root id)]
+            (is (= "running" (:status active)))
+            (is (every? nil? (map :recovery-flags (:item-summaries active))))))
+        (is (= index (git "ls-files" "--debug")))
+        (is (= saved (slurp (str (bstore/path id ".edn")))))))))
+
+(deftest legacy-worktree-observations
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            repo (str (fs/canonicalize config/*cwd*))
+            run {:workspace root :agent "codex" :items ["T1"] :index 0 :status :failed
+                 :attempted true :repo repo :head (git "rev-parse" "HEAD") :branch "feature"}
+            id (write-checkpoint! run)
+            summary #(first (:item-summaries (report root %)))]
+        (is (= {:path repo :state "clean" :changed-files 0 :untracked 0}
+               (:live-worktree (summary id))))
+        (is (= [] (:recovery-flags (summary id))))
+        (fixture/write! "nested/file" "unfinished")
+        (is (= ["--recover-worktree"] (:recovery-flags (summary id))))
+        (let [other (summary (write-checkpoint! (assoc run :branch "other")))]
+          (is (= "dirty" (get-in other [:live-worktree :state])))
+          (is (= "git-state" (:recovery-blocker other)))
+          (is (empty? (:recovery-flags other))))
+        (doseq [[dir state] [[nil "unknown"]
+                             [(str (fs/path repo "gone")) "missing"]
+                             [(str (fs/path repo "nested")) "inaccessible"]
+                             [(tu/temp-dir) "inaccessible"]]]
+          (let [it (summary (write-checkpoint! (assoc run :repo dir)))]
+            (is (= {:state state :path dir} (:live-worktree it)))
+            (is (empty? (:recovery-flags it)))))
+        (let [sh p/sh]
+          (with-redefs [p/sh (fn [opts & args]
+                               (if (some #{"status"} args)
+                                 {:exit 0 :out "" :err "private warning"}
+                                 (apply sh opts args)))]
+            (let [it (summary id)]
+              (is (= "inaccessible" (get-in it [:live-worktree :state])))
+              (is (nil? (:recovery-flags it)))
+              (is (not (str/includes? (str it) "private warning"))))))
+        (with-redefs [bgit/git-sh (fn [& _] (throw (ex-info "private diagnostic" {})))]
+          (let [data (report root id)]
+            (is (= "inaccessible" (get-in data [:item-summaries 0 :live-worktree :state])))
+            (is (not (str/includes? (str data) "private diagnostic")))))))))
+
+(deftest no-repo-recovery-without-git
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          item (add! root "Review" "--checkout" "none")
+          id (write-checkpoint! {:workspace root :status :failed :order [item]
+                                 :items {item {:id item :mode :no-repo :grants #{:deploy}
+                                               :execution {:stage :worker-started}}}})]
+      (with-redefs [bgit/git-sh (fn [& _] (is false "Unexpected Git probe"))]
+        (let [it (first (:item-summaries (report root id)))
+              out (:out (command root "report" id))]
+          (is (= {:state "no-repo" :path nil} (:live-worktree it)))
+          (is (= ["--retry-item"] (:recovery-flags it)))
+          (is (str/includes? out "--retry-item T1"))
+          (is (not (str/includes? out "--recover-worktree"))))))))
+
+(deftest compact-and-full-offline-reports
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          mr "example-group/long-project-name/pull/42"
+          failure "BLOCKED: tests failed. See the transcript of worker session example-session"
+          id (write-checkpoint!
+              {:workspace root :agent "codex" :status :failed :started 0 :updated 65000
+               :order ["T2" "T1" "T3" "T4" "T5"]
+               :items
+               {"T2" {:id "T2" :mode :own-branch
+                      :grants #{:commit :push :open-mr :ticket-note :ticket-update :deploy :custom}
+                      :execution {:stage :verified :ready {:summary "[tests=passed] private remarks"}}
+                      :publication {:mr {:ref mr :people-error "private provider message"}}
+                      :completion {:stage :done}
+                      :history [{:kind :worker :started 0 :ended 60000 :outcome :done
+                                 :verification "clean HEAD; worker: tests passed"}]}
+                "T1" {:id "T1" :mode :no-repo :grants #{:ticket-note}
+                      :execution {:stage :verified :ready {:summary "[tests=not-run] private explanation"}}
+                      :completion {:stage :done}
+                      :history [{:kind :worker :started 60000 :ended 62000 :outcome :done
+                                 :verification "verified; worker: tests not run"}]}
+                "T3" {:id "T3" :history [{:kind :worker :started 62000 :ended 65000
+                                          :outcome :failed :failure failure}]}
+                "T4" {:id "T4" :completion {:stage :skipped}}
+                "T5" {:id "T5" :completion {:stage :blocked}}}})
+          short (:out (command root "report" id))
+          full (:out (command root "report" id "--full"))
+          data (report root id)
+          table (-> short (str/split #"Items:\n") last (str/split #"\n\n") first str/split-lines)]
+      (doseq [out [short full (str data)]]
+        (is (not (str/includes? out "private"))))
+      (doseq [out [short full]]
+        (is (= ["Worker reply in Result: taskdock show T2" "Worker reply in Result: taskdock show T1"]
+               (filter #(str/includes? % "taskdock show") (str/split-lines out))))
+        (is (= ["T2  External gates granted (use unknown): custom, deploy"]
+               (filter #(str/includes? % "External gates") (str/split-lines out)))))
+      (is (= ["custom" "deploy"] (get-in data [:item-summaries 0 :external-grants])))
+      (is (= ["passed" "not-run" "failed" nil nil] (mapv :tests (:item-summaries data))))
+      (is (= ["verified" "verified" "failed" "skipped" "unknown"]
+             (mapv #(get-in % [:outcomes :worker]) (:item-summaries data))))
+      (is (= 3 (get-in data [:summary :counts :finished])))
+      (is (= 2 (get-in data [:summary :outcomes :completed])))
+      (is (= 6 (count table)))
+      (is (every? #(<= (count %) 80) table))
+      (is (= ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"] (str/split (first table) #" +")))
+      (is (re-find #"T2 +done +1m00s +….*pull/42 +passed +-" short))
+      (is (re-find #"T1 +done +2s +- +not-run +-" short))
+      (is (re-find #"T3 +failed +3s +- +failed +BLOCKED:" short))
+      (doseq [detail ["WORKER-RETRIES" "Attempts:" "VERIFICATION" "WORKER-OUTCOME" mr failure]]
+        (is (not (str/includes? short detail)))
+        (is (str/includes? full detail))))))
+
+(deftest verified-workers-before-uncertain-publication
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          order ["T1" "T2" "T3" "T4" "T5"]
+          item (fn [id]
+                 (let [done? (not= id "T5")
+                       sha (str "abc" (last id))]
+                   {:id id :mode :own-branch :grants #{:commit :push :open-mr :ticket-note}
+                    :execution {:stage :verified :base-sha "base"
+                                :ready {:sha sha :commit-shas [sha] :summary "private"}}
+                    :publication {:stage (if done? :note-verified :opening) :pushed-sha sha}
+                    :completion {:stage (if done? :done :pending)}
+                    :history [{:kind :worker :agent "claude" :by "codex-1" :session id
+                               :started 0 :ended 1000 :sha sha :verification "clean HEAD"
+                               :outcome (if done? :done :failed)}]}))
+          id (write-checkpoint! {:workspace root :agent "codex" :order order :status :failed
+                                 :items (zipmap order (map item order))})
+          path (str (bstore/path id ".edn"))
+          saved (slurp path)
+          data (report root id)
+          fifth (last (:item-summaries data))]
+      (is (= "failed" (:status data) (:outcome fifth) (:outcome (last (:attempts data)))))
+      (is (= 1 (get-in data [:summary :counts :failed])))
+      (is (= {:worker-success 5 :push-verified 5 :mr-verified 4 :ticket-note-verified 4 :completed 4}
+             (get-in data [:summary :outcomes])))
+      (is (= {:worker "verified" :push "verified" :mr "uncertain" :ticket-note "pending" :completion "pending"}
+             (:outcomes fifth)))
+      (is (= "claude" (:executor fifth)))
+      (is (= "verified" (:worker-outcome (last (:attempts data)))
+             (:worker-outcome (last (get-in data [:summary :slowest-workers])))))
+      (doseq [text [(:out (command root "report" id)) (:out (command root "report" id "--full"))]]
+        (is (str/includes? text "Worker success: 5/5  Completed: 4/5"))
+        (is (re-find #"T5 +claude +verified +verified +uncertain +pending +pending" text))
+        (is (not (str/includes? text "private"))))
+      (is (= saved (slurp path))))))
+
+(deftest publication-progress-requires-verification
+  (let [outcomes (fn [stage completion]
+                   (let [item {:id "T1" :mode :own-branch :grants #{:commit :push :open-mr :ticket-note}
+                               :execution {:stage :verified :ready {:sha "abc"}}
+                               :publication {:stage stage :pushed-sha "abc" :mr {:ref "app!1"}}
+                               :completion {:stage completion}}]
+                     (get-in (bstore/report-data {:order ["T1"] :status :failed :items {"T1" item}})
+                             [:item-summaries 0 :outcomes])))]
+    ;; A reset can keep the old pushed SHA and MR reference.
+    (is (= {:worker :verified :push :pending :mr :pending :ticket-note :pending :completion :pending}
+           (outcomes :pending :pending)))
+    (is (= {:worker :verified :push :verified :mr :skipped :ticket-note :skipped :completion :skipped}
+           (outcomes :pushed :skipped)))
+    (doseq [[stage mr note] [[:open-failed :failed :pending]
+                             [:opened :opened :pending]
+                             [:linked :linked :pending]
+                             [:verified :verified :pending]
+                             [:note-missing :verified :failed]
+                             [:note-failed :verified :failed]
+                             [:note-posted :verified :posted]]]
+      (is (= [mr note] ((juxt :mr :ticket-note) (outcomes stage :pending))) (name stage)))))
+
+(deftest runner-lock-evidence
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (write-checkpoint!
+              {:workspace root :agent "codex" :strategy :no-repo
+               :status :running :pid (u/pid) :order ["T1"]
+               :items {"T1" {:id "T1" :mode :no-repo
+                             :history [{:kind :worker :started 1000 :outcome :running}]}}})
+          checkpoint (bstore/path id ".edn")
+          saved (slurp (str checkpoint))
+          lock-file (bstore/path id ".lock")
+          check (fn [status outcome active failed]
+                  (let [run (latest root)
+                        data (report root id)]
+                    (is (= status (:status run) (:status data)))
+                    (is (= {:finished 0 :total 1 :active active :waiting 0 :failed failed}
+                           (:counts run) (get-in data [:summary :counts])))
+                    (is (= outcome (get-in data [:attempts 0 :outcome])
+                           (get-in data [:item-summaries 0 :outcome])))
+                    (is (= (str id "  " status "  0/1  no-repo  " active "/0/" failed
+                                (when (= "running" status)
+                                  "\n  T1  worker  elapsed=-  last-event=unknown  silent=-"))
+                           (:out (command root "runs"))))
+                    (is (= (if (= "running" status)
+                             [{:item "T1" :phase "worker" :elapsed-ms nil :last-event nil
+                               :last-event-ms nil :silent-ms nil :inactive nil}]
+                             [])
+                           (:activity run)))
+                    (is (str/starts-with? (:out (command root "report" id))
+                                          (str id "  codex  " status "  ")))
+                    (is (= saved (slurp (str checkpoint))))))]
+      (testing "a missing lock leaves activity unconfirmed, regardless of PID visibility"
+        (check "unknown" "running" 1 0)
+        (with-redefs [u/pid-alive? (constantly false)]
+          (check "unknown" "running" 1 0))
+        (is (not (fs/exists? lock-file))))
+      (testing "the lock is held even when the PID is hidden"
+        (with-open [_ (bstore/acquire-run-lock! id)]
+          (with-redefs [u/pid-alive? (constantly false)]
+            (check "running" "running" 1 0))))
+      (testing "a free lock proves interruption even if the PID has been reused"
+        (check "interrupted" "interrupted" 0 1)
+        (with-redefs [u/pid-alive? (constantly false)]
+          (check "interrupted" "interrupted" 0 1))
+        (is (zero? (fs/size lock-file)))))))
+
+(deftest activity-after-worker-exit
+  (let [it {:id "T1" :mode :own-branch :grants #{:push}
+            :execution {:stage :worker-started :worker-exited? true}
+            :history [{:kind :worker :outcome :running :started 0 :worker-started 50
+                       :worker-ended 200 :last-event-ms 100 :last-event :message}]}
+        activity (fn [item]
+                   (:activity (bstore/run-summary {:status :running :order ["T1"] :items {"T1" item}})))]
+    (with-redefs [bstore/visible-status :status u/epoch-ms (constantly 900000)]
+      (doseq [[phase item] [[:verification it]
+                            [:publication (assoc-in it [:execution :stage] :verified)]
+                            [:completion (assoc-in it [:completion :stage] :completing)]
+                            [:setup (update it :history conj {:kind :setup :outcome :running :started 0})]]]
+        (is (= [{:item "T1" :phase phase :elapsed-ms 900000}] (activity item)))))))
 
 (deftest report-parallel-timing-slowest-workers-and-pause-gap
   (testing "elapsed vs active vs worker time across overlapping parallel workers and a pause gap"
@@ -110,7 +392,9 @@
       (is (= 0 (:unchanged-items commits)))
       ;; Text includes summary lines and omits private summary prose.
       (is (str/includes? text "Timing: elapsed=14m31s  active=4m30s  worker=8m15s"))
-      (is (str/includes? text "Slowest workers: T4 2m30s (done, session=s4), T1 2m00s (done, session=s1)"))
+      (is (str/includes? text "Slowest workers: T4 2m30s, T1 2m00s"))
+      (is (str/includes? (bstore/format-report data true)
+                         "Slowest workers: T4 2m30s (verified, session=s4), T1 2m00s (verified, session=s1)"))
       (is (str/includes? text "Commits: 7 verified (6/6 changed, 0 unchanged, 6 distinct HEADs)"))
       (is (not (str/includes? text "secret"))))))
 
@@ -141,7 +425,7 @@
                             :outcome :failed :failure "BLOCKED: tests failed"}
                            {:by "w1" :kind :check :started 40000 :ended 40000
                             :outcome :failed :failure "working tree has changes, inspect before continuing"}
-                           {:by "w1" :session "s2" :kind :worker :started 50000 :ended 140000
+                           {:by "w1" :session "s2" :agent "claude" :kind :worker :started 50000 :ended 140000
                             :outcome :failed :sha "bbbb" :verification "clean HEAD; worker: tests passed"
                             :failure "MR creation failed"}
                            {:by "w1" :kind :publication :started 200000 :ended 210000
@@ -158,6 +442,15 @@
               commits (get-in data [:summary :commits])
               slowest (get-in data [:summary :slowest-workers])
               item-sum (first (:item-summaries data))]
+          (is (nil? (get-in data [:attempts 2 :publication-error])) "legacy failure has no inferred cause")
+          (is (= :passed (:tests item-sum)))
+          (is (= "claude" (:executor item-sum)))
+          (is (= [:failed nil :verified nil nil] (mapv :worker-outcome (:attempts data))))
+          (is (= ["codex" nil "claude" nil nil] (mapv :agent (:attempts data))))
+          (is (= {:worker-success 1 :push-verified 1 :mr-verified 1 :ticket-note-verified 0 :completed 1}
+                 (get-in data [:summary :outcomes])))
+          (is (nil? (:failure item-sum)))
+          (is (not (str/includes? text "BLOCKED: tests failed")))
           (is (= [:worker :check :worker :publication :completion]
                  (mapv :kind (:attempts data)))
               (str "with-kinds?=" with-kinds?))
@@ -221,6 +514,8 @@
       (is (= 2 (get-in s1 [:commits :commit-count])))
       (is (nil? (get-in s2 [:commits :commit-count])))
       (is (= :pending (:outcome s2)))
+      (is (= {:worker :pending :push :not-applicable :mr :not-applicable
+              :ticket-note :not-applicable :completion :pending} (:outcomes s2)))
       (is (nil? (get-in s2 [:timing :elapsed-ms])))
       (is (str/includes? text "(partial)"))
       (is (str/includes? text "Commits: 2 verified so far (1/2 repo items verified, 1 changed, 0 unchanged; partial)"))))
@@ -244,10 +539,13 @@
                   :publication {:stage :pending}
                   :completion {:stage :pending}
                   :history [{:by "w1" :kind :worker :started 2000 :outcome :running}]}}}
-          interrupted-data (with-redefs [u/pid-alive? (constantly false)]
+          interrupted-data (tu/with-isolated-config
+                             (fs/create-dirs (bstore/folder))
+                             (fs/create-file (bstore/path (:id interrupted-run) ".lock"))
                              (bstore/report-data interrupted-run))
           interrupted-text (bstore/format-report interrupted-data)]
       (is (= :interrupted (:status interrupted-data)))
+      (is (= :interrupted (get-in interrupted-data [:item-summaries 0 :outcomes :worker])))
       (is (= 1 (get-in interrupted-data [:summary :timing :incomplete-attempts])))
       (is (nil? (get-in interrupted-data [:summary :timing :active-ms])))
       (is (empty? (get-in interrupted-data [:summary :slowest-workers])))
@@ -297,15 +595,18 @@
           attempt (first (:attempts data))]
       (is (= reason (:failure attempt) (:failure (bstore/run-summary run))))
       (is (nil? (:provider-error attempt)))
-      (is (str/includes? (bstore/format-report data) reason))))
+      (is (str/includes? (bstore/format-report data true) reason))))
 
   (testing "v1 legacy checkpoint without timestamps or history never invents timing, retries or commit counts"
     (let [v1-no-ts (policy/normalize-run
                     {:workspace "/tmp/ws" :id "00000000-0000-0000-0000-000000000010"
-                     :agent "codex" :items ["T1" "T2"] :index 1 :status :failed :by "alice"
+                     :agent "codex" :items ["T1" "T2"] :index 1 :status :failed :by "alice" :push true
                      :ready {:summary "private"}})
           data (bstore/report-data v1-no-ts)
           text (bstore/format-report data)]
+      (is (= {:worker :unknown :push :unknown :mr :not-applicable :ticket-note :not-applicable
+              :completion :done} (get-in data [:item-summaries 0 :outcomes])))
+      (is (every? nil? (map :executor (:item-summaries data))))
       (is (nil? (get-in data [:summary :timing :elapsed-ms])))
       (is (nil? (get-in data [:summary :timing :active-ms])))
       (is (true? (get-in data [:summary :timing :partial?])))
@@ -356,7 +657,7 @@
                            :completion {:stage :done :target-state :done}
                            :history [{:by "w3" :started 36000 :ended 50000 :outcome :done :sha "bbb" :verification "clean HEAD"}]}}}
           data (bstore/report-data older-v2)
-          text (bstore/format-report data)
+          text (bstore/format-report data true)
           [s1 s2 s3] (:item-summaries data)
           commits (get-in data [:summary :commits])]
       ;; T1 changed HEAD (aaa -> bbb), exact count unknown (could be 1 or more).
@@ -379,6 +680,30 @@
       (is (str/includes? text "Commits: unknown exact count (3/3 repo items verified, 1 changed HEAD, 2 unchanged HEAD, 1 distinct HEAD; incomplete checkpoint)"))
       (is (str/includes? text "T1  shared-branch  done"))
       (is (str/includes? text "  1+  bbb  -")))))
+
+(deftest failed-push-read-back
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (bare-origin!)
+            pushed? (atom false)
+            push bgit/push-branch!
+            remote bgit/remote]
+        (with-redefs [worker/run (fn [_ _] (ready))
+                      bgit/push-branch! (fn [& args] (apply push args) (reset! pushed? true))
+                      bgit/remote (fn [target]
+                                    (if @pushed?
+                                      (throw (ex-info "private Git output" {}))
+                                      (remote target)))]
+          (is (= 1 (:exit (command root "run" "codex" "--branch" "feature"
+                                   "--items" "T1" "--grant" "commit,push")))))
+        (let [run (latest root)]
+          (is (= {:operation "verify-push" :category "unknown" :outcome "unknown" :next-action "check-remote"}
+                 (get-in run [:items :T1 :publication-error])))
+          (is (not (str/includes? (slurp (str (bstore/path (:id run) ".edn"))) "private Git output")))
+          (with-redefs [bgit/push-branch! (fn [& _] (is false "already pushed"))
+                        worker/run (fn [& _] (is false "already verified"))]
+            (is (zero? (:exit (command root "resume" (:id run)))))))))))
 
 (deftest report-end-to-end-unchanged-head-push-recovery-branch-per-item-and-no-repo
   (when (fs/which "git")
@@ -405,6 +730,9 @@
               (is (str/includes? (:err r) "git push failed")))
             (let [id (:id (latest root))
                   partial-rep (report root id)]
+              (is (= {:operation "push" :category "unknown" :outcome "unknown" :next-action "check-remote"}
+                     (get-in partial-rep [:attempts 0 :publication-error])))
+              (is (= "uncertain" (get-in partial-rep [:item-summaries 0 :outcomes :push])))
               ;; T1 verified with 0 commits, push failed before T1 finished (or on T1).
               (is (false? (get-in partial-rep [:summary :commits :exact?])))
               (is (nil? (get-in partial-rep [:summary :commits :commit-count]))))
@@ -416,6 +744,8 @@
                     text (:out (command root "report" id "-q"))
                     by-item (into {} (map (juxt :item identity)) (:item-summaries rep))]
                 (is (= "done" (:status rep)))
+                (is (= {:worker-success 3 :push-verified 3 :mr-verified 0 :ticket-note-verified 0 :completed 3}
+                       (get-in rep [:summary :outcomes])))
                 ;; T1: 0 commits (unchanged HEAD), 0 worker retries, 1 publication recovery (push failed -> resumed).
                 (is (= 0 (get-in by-item ["T1" :commits :commit-count])))
                 (is (false? (get-in by-item ["T1" :commits :head-changed])))
@@ -502,6 +832,10 @@
                   (is (false? (get-in rep [:summary :commits :applicable?])))
                   (is (= 0 (get-in rep [:summary :commits :repo-items])))
                   (is (= 2 (get-in rep [:summary :commits :no-repo-items])))
+                  (is (= 2 (get-in rep [:summary :outcomes :worker-success])))
+                  (is (= {:worker "verified" :push "not-applicable" :mr "not-applicable"
+                          :ticket-note "not-applicable" :completion "done"}
+                         (get-in rep [:item-summaries 0 :outcomes])))
                   (is (nil? (get-in rep [:summary :commits :commit-count])))
                   (is (= 1 (get-in rep [:summary :retries :worker-retries])))
                   (is (= 0 (get-in rep [:summary :retries :recovery-attempts])))
@@ -698,7 +1032,7 @@
                                :history history}}}
             {:keys [summary item-summaries] :as data} (bstore/report-data run)
             row (first (filter #(str/starts-with? % "T1  no-repo  ")
-                               (str/split-lines (bstore/format-report data))))]
+                               (str/split-lines (bstore/format-report data true))))]
         (is (str/ends-with? row (if complete? "  complete" "  partial")))
         (doseq [timing (map :timing [summary (first item-summaries)])]
           (is (= 2 (:closed-attempts timing)))

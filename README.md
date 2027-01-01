@@ -2098,7 +2098,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2110,6 +2110,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--sha
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
+| `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--no-mr` | never open a merge request (already the default) |
@@ -2126,10 +2127,10 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--sha
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2141,6 +2142,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
+| `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--no-mr` | never open a merge request (already the default) |
@@ -2157,18 +2159,30 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr
 
 #### `agent runs`
 
-Show local batches for this workspace.
+Show local batches for this workspace. For running batches, show lock waits, each active item's phase, elapsed time and latest worker event. Flag 10 minutes of silence without stopping the worker. A running checkpoint shows unknown if the run lock cannot be checked.
 
 ```text
-taskdock agent runs
+taskdock agent runs [--json]
 ```
 
 #### `agent report`
 
-Summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents, provider failures, quota reset times and retained scratch directories.
+Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
-taskdock agent report RUN [--json]
+taskdock agent report RUN [--full] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--full` | show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts |
+
+#### `agent resume draft`
+
+Preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again.
+
+```text
+taskdock agent resume draft RUN [-q] [--json]
 ```
 
 #### `agent resume`
@@ -3238,13 +3252,24 @@ taskdock agent run draft claude --where Batch=search --branch-per-item --worktre
 taskdock agent run claude --where Batch=search --branch-per-item --worktrees --parallel 3 \
   --grant commit,push,open-mr --mr-draft --reviewer alice
 
-# Local commits only or repo-free items
-taskdock agent run opencode --where Batch=search --branch feat/search --grant commit
+# Local commits with shared instructions, or repo-free items
+taskdock agent run opencode --where Batch=search --branch feat/search --grant commit --instructions-file ../checks.md
 taskdock agent run codex --items T10,T11 --no-repo --grant none
 ```
 
 The agent is `codex`, `claude`, `copilot`, `opencode` or `antigravity`. Codex, Claude and
 Antigravity take `--reasoning`.
+
+Use `--instructions-file F` for directions that apply to every item, such as which tests
+to run. Give a nonblank UTF-8 file, relative to the directory you run the command from
+or by absolute path. `agent run draft` checks the file without saving or displaying its
+contents. `agent run` reads it again before claiming any item and saves the text in the
+local run checkpoint. `agent resume` uses that copy even if the file changes or disappears.
+
+Each worker receives the shared text once per attempt, followed by the original item.
+The item prompt, approval gates, runner restrictions and READY/BLOCKED protocol stay
+unchanged. Taskdock omits the instructions from logs and reports. Keep secrets out of
+the file since the checkpoint and worker transcripts can contain the text.
 
 `--items` keeps the order you give; a range includes every ID between its endpoints.
 `--where Batch=search` selects matching open items in dependency order (ready items by
@@ -3279,13 +3304,20 @@ The runner tells repository workers, including replacements, to use `git status`
 and `git rev-parse` for metadata. Reading `.git` directly can trigger a permission prompt,
 even when it is a file in a linked worktree.
 
-Repository workers get a fresh directory at `<state>/runs/<run-id>/work/<item-id>` for
-logs, temporary scripts and drafts. The runner names it in the prompt and adds just that
-directory with `--add-dir` (OpenCode uses a per-process permission rule). Install a CLI
-that supports these options. Existing sandbox and organization policies still apply.
-Only the runner posts a post-MR `ticket-note.md` draft. `agent report` lists retained
-directories after failure or blocking. A replacement worker starts with an empty folder.
-Completion or skipping removes the folder. Repo-free workers already start there.
+Each worker gets a private scratch directory at `<state>/runs/<run-id>/work/<item-id>`.
+Keep `TASKDOCK_STATE_DIR` outside the batch's checkouts. The runner checks this when
+planning a run and gives the worker the full path for build logs, message drafts and
+temporary test scripts. The post-MR draft `ticket-note.md` goes in the same folder.
+Only the runner posts it. Repo-free workers start in their scratch directory.
+
+For repository workers, the runner adds just that directory with `--add-dir` (OpenCode
+uses a per-process permission rule). Install a CLI that supports these options.
+Existing sandbox and organization policies still apply.
+
+If a repository item fails or blocks, `agent report` shows the retained directory. Save any logs
+you need before retrying. A replacement worker starts with an empty directory.
+Resuming publication without a new worker preserves any pending draft. The runner
+removes the directory when the item finishes or is skipped.
 
 - **Codex**: `codex exec --approve-for-me` requires a CLI with automatic approval review (adds
   `--skip-git-repo-check` for repo-free items). Use `--reasoning` to set the effort for the
@@ -3328,6 +3360,19 @@ Completion or skipping removes the folder. Repo-free workers already start there
   rules) as well as project hooks, MCP servers and plugins, so check that your settings allow
   the worker to edit, run checks and commit without asking, and only run it in a checkout you
   trust. See [Antigravity's headless mode reference](https://antigravity.google/docs/cli/headless).
+
+  Antigravity can deny a tool that needs confirmation and still exit 0. If the turn
+  ends without a final answer or `agy` reports `CANCELED`, taskdock checks for an explicit
+  denial in the tool error, result error or headless notice on stderr. A confirmed denial
+  appears as `permission` in `agent report`. A cancellation or missing answer alone stays
+  `unknown`. Commentary before a tool call never counts as completion. A later completed
+  answer with `SUCCESS` can still pass verification.
+
+  For `missing final answer`, open the transcript with the reported `agy --resume` command
+  when available. Check whether a tool such as Edit or ReadFile needed confirmation.
+  Review the affected path and the CLI's permission rules before retrying. A taskdock
+  grant does not answer a CLI prompt. Failure reports omit tool arguments, suggested
+  allow rules and raw diagnostics.
 
 #### Grants and completion
 
@@ -3410,16 +3455,92 @@ these files and tells the worker to leave them out. Keep a workspace inside a co
 of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 
 ```sh
-taskdock agent runs
-taskdock agent report RUN [--json]
+taskdock agent runs [--json]
+taskdock agent report RUN [--full] [--json]
 taskdock agent stop RUN
+taskdock agent resume draft RUN [-q] [--json]
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
-Use the run ID printed at startup. `agent report` reads only the local checkpoint. It shows
-run totals, the five slowest workers, a summary for each item in run order and the full
-attempt history. Use `--json` for `summary`, `item-summaries` and `attempts`, with durations
-in milliseconds. The report omits worker replies and logs.
+Use the run ID printed at startup. Both `agent runs` and `agent report` are read-only and
+work offline. When a checkpoint says `running`, both commands check the local run lock.
+A held lock means `running`, even if a sandbox hides the runner's PID. A free lock means
+`interrupted`, even if another process has reused that PID. If the lock file is missing or
+cannot be checked, the status is `unknown` and the counts and attempts reflect the last
+checkpoint. `agent resume` must acquire the exclusive lock before it can continue a run.
+
+`agent runs` lists activity below each running batch in item order, including all
+parallel workers. `lock-wait` measures time waiting for external locks while a slot is
+available. `worker` measures time since launch. During setup, verification, publication
+and completion, elapsed time covers the current attempt.
+
+Each worker shows the last observed CLI event category and UTC time. After **10 minutes**
+without an event, `agent runs` flags that worker as `INACTIVE`. Silence starts at launch
+until the first event. A new event clears the warning. A long tool call can be quiet.
+The warning never fails a run or stops a worker. Taskdock saves only a fixed label and
+the observation time for activity, combining bursts of events about once a second.
+It computes silence when you read the run, without polling.
+
+In `--json`, the run's `activity` array gives `item`, `phase` and `elapsed-ms`. Worker rows
+also include `last-event`, `last-event-ms` (Unix milliseconds), `silent-ms` and `inactive`.
+Before the first event the event fields are null. Older checkpoints without event
+tracking show `unknown` with null silence and inactivity values.
+
+`agent report` counts **worker success** when the runner verified the work, including
+repo-free results and unchanged HEADs. **Completed** counts only items marked `done`.
+Each item counts once per step, even after retries. The header's finished count still
+includes skipped items. For example, if the fifth MR request times out after all five
+workers pass verification, the run stays `failed` with `Worker success: 5/5  Completed: 4/5`.
+
+The **Outcomes** table shows the latest worker's executor and the saved outcome of
+each step in run order. A verified push stays verified through an uncertain MR open.
+An MR can be `opened` or `linked` and a ticket note can be `posted` before read-back
+confirms it as `verified`. An unconfirmed write shows `uncertain`. A completion policy
+can leave a verified item `blocked`.
+
+- `pending` means the step is still ahead. `skipped` means the run moved past the item.
+- `n/a` (`not-applicable` in JSON) means the runner has no such step. This includes
+  publication for repo-free work and ticket notes without an `open-mr` grant.
+- `unknown` means the checkpoint lacks enough evidence, as can happen with older runs.
+
+The **Items** table gives the overall outcome, elapsed duration, MR, worker-reported
+test status and the latest attempt's failure. A dash under `TESTS` means the worker
+reported no test status. Long MR references and failure messages are shortened to fit.
+
+The **live worktree** lines show what is on disk now. Items sharing a checkout share
+one line. The path is the private worktree when assigned, otherwise the checkout.
+`dirty` counts distinct changed paths, including untracked files. A staged file edited
+again counts once. A rename counts as a deletion and an addition. The same exclusions
+as for the runner apply. `clean` means zero changes. A `missing` directory may have
+been cleaned up or never created. An `inaccessible` tree, an `unknown` path in an old
+checkpoint and a `no-repo` item have no count. The check leaves the Git index alone
+and omits changed filenames and file contents.
+
+For a stopped run, the report checks local items, worker liveness, Git and the write
+audit using the same rules as resume. Review any listed blockers and inspect the edits
+and external effects before passing `--retry-item` or `--recover-worktree`. Resume checks
+again and may need more information from the server. The report never contacts it.
+
+Below the table, each done item has a command such as `taskdock show OPS12`. Read the
+item's **Result** for the worker's reply, including any caveats about testing. The report
+omits reply text and worker logs in every format because they can contain credentials.
+It lists external gates granted to the worker per item, such as `deploy`. The runner
+cannot tell whether the worker used them.
+
+Use `--full` for detailed item summaries and the full attempt history, including session
+IDs and complete failure messages. Use `--json` for `summary`, `item-summaries` and
+`attempts`, with durations in milliseconds. `summary.outcomes` gives `worker-success`,
+`push-verified`, `mr-verified`, `ticket-note-verified` and `completed`. Each item summary
+includes `executor` and an `outcomes` object with `worker`, `push`, `mr`, `ticket-note`
+and `completion`. Attempt rows and the five slowest workers retain the attempt's
+`outcome` alongside `worker-outcome`. Recovery attempts launch no worker and have a
+null `worker-outcome`. The MR reference on an attempt is the item's current reference.
+
+Each item summary also includes `tests`, `failure` and `external-grants`.
+The saved `worktree` path stays separate from `live-worktree`
+(`path`, `state` and, when known, `changed-files` and `untracked`). Each summary also
+includes `recovery-blocker` and `recovery-flags`. The flags are an array of option names
+or `null` when unchecked, including for running, unconfirmed and completed runs.
 
 - **Elapsed** runs from batch start to the last checkpoint, including waits and pauses. For
   an item it spans the first attempt's start through the last attempt's end, including gaps.
@@ -3442,6 +3563,13 @@ in milliseconds. The report omits worker replies and logs.
 Attempt rows include checkout, branch, worktree when used, MR, retry count, worker agent, owner, session, UTC timestamps,
 SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
 
+When a worker replies `BLOCKED`, it must put a listed reason first. For example,
+`BLOCKED cannot verify. The service timed out.` appears as `BLOCKED: cannot verify`.
+An unlisted reason appears as `other blocker`. Taskdock discards any explanation because
+it may contain credentials. The failure line points to the worker session's transcript
+and shows the command to reopen it when available. If the CLI supplied no session ID,
+the line gives the taskdock session ID instead.
+
 When a worker process fails, the failure line includes a category and a session to check.
 Use the worker's native session ID when available. Otherwise the line names the taskdock
 session. In `agent report RUN --json`, each failed worker launch has a `provider-error`
@@ -3456,6 +3584,68 @@ object in `attempts`. `agent runs --json` shows it on the item if its latest att
 The runner keeps the failure string for older checkpoints. It records no raw provider
 messages, request or response bodies, or worker stderr in failure reports.
 
+When a worker reports `quota-exhausted`, the runner **pauses dispatch** for the agent
+used by this invocation. It leaves unstarted items open, gives up their places in the
+lock queue and lets active workers finish. The run ends as `failed` because the worker
+failed. The failed item keeps its claim and follows the usual lock and recovery rules.
+Throttling and other item failures still allow independent work to continue.
+
+`agent runs` and `agent report` show the affected agent, item and reset time when known
+(`quota-pause` in JSON). After reviewing the failure, use `taskdock agent resume RUN`
+when quota returns, or `taskdock agent resume RUN --agent claude` to switch agents for
+this invocation. Include any required recovery flags. Resume clears the dispatch pause
+and keeps earlier errors in the attempt history.
+
+When the runner fails to push, open or link an MR, post a ticket note, verify a write
+or reconcile an uncertain MR, `agent report` shows the failed step and a safe next action.
+For example, after a timeout during MR creation you might see
+
+```text
+T1  create-mr  timeout  write=unknown  Resume to reconcile against the host before retrying
+```
+
+In JSON, `attempts` retains each `publication-error`. The item summary and `agent runs --json`
+keep the current failure visible if a local check blocks resume before work starts.
+Use `--full` to see earlier failures after recovery.
+Older checkpoints still show their saved failure messages.
+
+- `operation` identifies the step. `category` distinguishes a timeout, transport failure,
+  HTTP server error, confirmed rejection, local refusal or read-back mismatch. It is
+  `unknown` when the runner has no reliable cause. `http-status` is optional.
+- `outcome` describes the remote write. A write can be `not-sent`, `rejected`, `confirmed`
+  or `unknown`. A confirmed MR or ticket note can still fail linking or verification.
+- `next-action` gives recovery guidance. Resume checks the remote branch before pushing
+  and looks up uncertain MRs before attempting another create. If no MR matches, confirm
+  it was never created before using `--retry-item ID`. Resolve conflicting matches manually.
+  For an uncertain note, inspect the ticket and `writes.log` first. Use `--retry-item ID`
+  only if the note is absent. All writes still require their gates.
+
+Use `taskdock agent resume draft RUN` before choosing recovery flags. It shows saved
+worker, push, MR, ticket note and completion outcomes alongside live item, worktree
+and remote branch checks. Each row says whether a worker would start, publication
+would continue from verified work, or the item would finish, wait or need attention.
+The draft never starts workers, changes local state or writes to a remote.
+
+After an uncertain MR open, the draft searches the host by source and target branch.
+
+| Observation | What to do |
+|---|---|
+| One matching open MR | Resume without a retry flag to adopt it and continue publication. |
+| No match | Check for delayed creation. Only after confirming absence, use `--retry-item ID` to retry the open with the verified commit. |
+| Conflicting or multiple MRs | Resolve the conflict before resuming. A retry flag cannot override it. |
+| Lookup failed or skipped with `-q` | The result remains unknown. Run the draft again online. |
+
+For an uncertain ticket note, inspect the ticket and `writes.log` yourself. Only if the
+note is absent, use `--retry-item ID` to repeat just that step. Neither publication
+retry starts another worker. A retry for stale work can start one.
+
+With `--json`, `items` lists the saved `outcomes`, live checks, proposed `kind` and
+`action`, `uncertainties`, `blockers` and `recovery-flags` in run order. Review the
+guidance before using the workspace-qualified `command`. When a blocker or unknown
+remote check prevents a recommendation, `command` is null and `draft-command` lets
+you check again. A draft grants no permission. Actual resume reads the checkpoint
+and checks live state again, including another host lookup for an uncertain open.
+
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
 reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.
 
@@ -3468,7 +3658,7 @@ its existing claim owner. The report header shows the run default. Older attempt
 a recorded agent show that default only when a CLI session was recorded. Recovery flags
 are still required where applicable, and verified publication steps are reused.
 
-- **Failure isolation (`--parallel N`):** A failed `--branch` item pauses only that checkout's
+- **Failure isolation (`--parallel N`):** Except on quota exhaustion, a failed `--branch` item pauses only that checkout's
   shared branch while independent checkouts keep running. In `--branch-per-item` or `--no-repo`
   mode, a clean failure (or any private worktree failure) releases locks so sibling items can
   continue; a dirty in-place failure retains its locks until recovered.
