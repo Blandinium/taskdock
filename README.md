@@ -2130,10 +2130,10 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 
 #### `agent run draft`
 
-Preview a batch without claiming, locking, saving or launching workers. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
+Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -2146,6 +2146,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
+| `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
@@ -2160,15 +2161,15 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
-| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees or --existing-mr; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2181,6 +2182,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
+| `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
@@ -2195,7 +2197,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
-| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees or --existing-mr; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent runs`
@@ -2231,21 +2233,26 @@ taskdock agent reconcile RUN [--json]
 Preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again.
 
 ```text
-taskdock agent resume draft RUN [-q] [--json]
+taskdock agent resume draft RUN [--existing-mr] [-q] [--json]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--existing-mr` | require a saved existing-MR run |
 
 #### `agent resume`
 
 Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
-taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
+taskdock agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
 ```
 
 | Flag | What it does |
 |---|---|
 | `--accept-commit` | accept a reviewed commit after a worker reports BLOCKED. Use ID=full-SHA, comma list, repeatable. Reuse the saved grants without rerunning the worker |
 | `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent or pool) |
+| `--existing-mr` | require a saved existing-MR run and continue its pinned revisions |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
 | `--retry-item` | item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable |
@@ -3294,6 +3301,12 @@ Choose how to run the items.
   live `:done-at` policy. A failed worker leaves the batch unpublished. Resume the run
   to continue from verified commits. Shared MR runs do not support skipping items or
   post-MR ticket notes.
+- **Existing MR** (`--existing-mr`) reviews one linked open GitHub PR or GitLab MR per item.
+  The online draft checks the source project, branch, head and target against `origin`
+  without fetching or creating worktrees. Forks, duplicate sources, missing or ambiguous
+  links and mismatched heads stop planning. Each worker gets a detached worktree even
+  if the source is checked out locally. Explicit resources still lock. Use
+  `--worktree-dir DIR` to choose the parent directory.
 - **Branch per item** (`--branch-per-item`): create a dedicated branch per repo item from
   `--base REF`, the item's `Base:` field, or `origin/HEAD`, in that order. Set the new branch name
   with `taskdock set T1 branch feat/search` or let taskdock derive it from the title and,
@@ -3316,6 +3329,10 @@ grants and add MR creation, use this entry in `config.edn`:
 ```
 
 ```sh
+# Review linked MRs, resolving conflicts and posting findings when permitted
+taskdock agent run draft codex --items T1-T3 --existing-mr --parallel 2 --grant commit,push,mr-comment
+taskdock agent run codex --items T1-T3 --existing-mr --parallel 2 --grant commit,push,mr-comment
+
 # Shared branch, one push and one MR for the whole batch
 taskdock agent run draft codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
 taskdock agent run codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
@@ -3514,13 +3531,34 @@ removes the directory when the item finishes or is skipped.
   grant does not answer a CLI prompt. Failure reports omit tool arguments, suggested
   allow rules and raw diagnostics.
 
+#### Existing MR reviews
+
+Use `--grant none` for local reviews of clean MRs. The runner checks for conflicts with
+`git merge-tree --write-tree`. With both `commit,push`, a worker can resolve conflicts
+by merging the pinned target into the source. The runner verifies both parents and
+pushes only the merge commit to the source, without force. Without both grants a conflict
+stops that item. The target branch stays untouched.
+
+A fresh worker reviews the diff only after Git and the open MR agree on the source head.
+Grant `mr-comment` only if the workspace allows it and you want the runner to publish
+the worker's `review.md` as a comment identifying that revision. The runner rechecks
+the claim, grants, source and target before publication. A changed revision stops the
+item. The verified open MR meets `:done-at :mr-open`.
+
+Use `agent resume draft RUN --existing-mr` and `agent resume RUN --existing-mr` to
+check and continue the saved mode. The flag is optional on resume. After an interrupted
+push the saved merge must be visible on Git and the MR. After an interrupted comment
+the runner looks for the same review by the authenticated account. If it cannot
+confirm a write, inspect the host before skipping the item. It never retries an
+uncertain write automatically.
+
 #### Grants and completion
 
 Give a default with `--grant GATES`. An item-specific list replaces that default, so repeat
 every gate the item needs. For example, `--grant commit --grant T2=commit,push` allows only
 T2 to publish in a branch-per-item run.
 
-- Repo items require `commit`. Items sharing a branch in the same checkout must agree on `push`.
+- Repo items outside `--existing-mr` require `commit`. Items sharing a branch in the same checkout must agree on `push`.
 - Repo-free items reject `commit`, `push` and `open-mr`. Use `--grant none` for read-only work.
 - `open-mr` requires `push` and either `--branch-per-item` or `--shared-mr` and conflicts with `--no-mr`.
   With `--branch-per-item`, the runner asks for one commit and uses its subject and body as the MR title and description.
@@ -3570,7 +3608,7 @@ refs. If the remote target is unavailable, the warning labels any cached compari
 possibly stale. Local bases are checked locally. If Git cannot simulate the merge, the
 runner reports that separately. These checks are advisory. They never rebase, change
 the saved base, index or working tree, or alter publication gates and retry rules.
-`agent run draft` and `agent report` do no live target checks.
+For branch-per-item runs, `agent run draft` and `agent report` do no live target checks.
 
 The runner performs all requested publication steps before applying the workspace's current
 `:done-at` setting. Check `END-STATE` in the preview. A blocked item holds up its dependents.

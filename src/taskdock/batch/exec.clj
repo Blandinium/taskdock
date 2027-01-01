@@ -11,6 +11,7 @@
             [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.store :as bstore]
+            [taskdock.batch.review :as review]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -517,7 +518,7 @@
   "Launch the worker and verify its reply against the checkout and item."
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
-           update-before-launch]}]
+           phase update-before-launch]}]
   ;; A verified result can drift between scheduling and acquisition. Never
   ;; turn a publication-only dispatch into an unadmitted worker launch.
   (policy/check! (:worker-dispatch? ctx) (str id " changed since verification. Review before retrying."))
@@ -557,7 +558,7 @@
                             :reasoning (:reasoning settings)
                             :workspace (:workspace updated)
                             :workspace-name (registered-workspace-name ctx ws)
-                            :grants (:grants updated-item)
+                            :grants (case phase :review #{} :resolve #{:commit} (:grants updated-item))
                             :repo work-dir
                             :branch branch
                             :by (get-in updated-item [:execution :by])
@@ -565,7 +566,9 @@
                             :on-start record-start!
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
-        p (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx)
+        p (if phase
+            (str (review/prompt updated updated-item worker-ctx phase before) (item/render (:doc it)))
+            (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
         reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
@@ -770,11 +773,26 @@
               (assoc-in [:items id :execution :reflog-boundary] boundary)
               (assoc-in [:shared-branches repo :upstream] current)))}))))
 
+(defn- review-owner [it]
+  (fn [ws facts]
+    (let [live (check-owner! ws facts)]
+      (policy/check! (= (policy/work-digest it) (policy/work-digest live)) "item changed during MR review")
+      live)))
+
 (defn- work!
   "Dispatch worker execution according to the item's mode (:no-repo, :own-branch, :shared-branch)."
   [ctx run-atom save-lock id it recover? retry-ctx]
   (case (get-in @run-atom [:items id :mode])
     :no-repo (work-no-repo! ctx run-atom save-lock id it retry-ctx)
+    :existing-mr
+    (let [{:keys [worktree base]} (get-in @run-atom [:items id])
+          target {:repo worktree :branch "" :mode :existing-mr :workspace (:workspace @run-atom)}
+          launch! (fn [phase head]
+                    (launch-and-verify! ctx run-atom save-lock id it
+                                        {:phase phase :work-dir worktree :target target
+                                         :base-sha base :before head
+                                         :found (found-changes! (get-in @run-atom [:items id]) target recover?)}))]
+      (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?))
     :own-branch (work-own-branch! ctx run-atom save-lock id it recover? retry-ctx)
     :shared-branch (work-shared-branch! ctx run-atom save-lock id it recover? retry-ctx)))
 
@@ -1361,7 +1379,7 @@
   ;; :publication :mr :ref are reflected in completion text and the write-lock digest check.
   (let [published-item (get-in @run-atom [:items id])
         published-ready (get-in published-item [:execution :ready])
-        done-at (policy/live-done-at (if (:shared-mr published-item) (config/load-workspace (:root ws)) ws))
+        done-at (policy/live-done-at (if (or (:existing-mr published-item) (:shared-mr published-item)) (config/load-workspace (:root ws)) ws))
         target-state (policy/target-completion-state done-at published-item)]
     (when expected-head
       (policy/check! (= expected-head (bgit/head target)) "local HEAD changed while publishing"))
@@ -1414,7 +1432,7 @@
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])
         {:keys [sha]} ready
-        target {:repo (bgit/item-work-dir verified-item) :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
+        target {:repo (bgit/item-work-dir verified-item) :branch (if (= mode :existing-mr) "" branch) :workspace (:workspace run) :push? (:push? cursor)}]
     (if post-link-match?
       (check-owner! ws verified-item)
       (check-result! ready (check-owner! ws verified-item)))
@@ -1439,5 +1457,6 @@
             ;; A verified MR may already be merged with its source branch deleted.
             shared? (when-not (= :verified (get-in verified-item [:publication :stage]))
                       (publish-shared-mr! ctx run-atom save-lock id target))
+            (= mode :existing-mr) (review/publish! ws run-atom save-lock id (review-owner claimed))
             :else (publish! ctx run-atom save-lock id))
           (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

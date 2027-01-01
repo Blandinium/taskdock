@@ -596,7 +596,9 @@
 
 (def ^:private object-id #"[0-9a-f]{40}|[0-9a-f]{64}")
 
-(defn- live-target-sha [repo {:keys [branch] :as target}]
+(defn live-target-sha
+  "Return the exact remote branch tip, or nil if missing or unreadable."
+  [repo {:keys [branch] :as target}]
   ;; ls-remote patterns can also match a suffix. Only accept the exact branch.
   (let [ref (str "refs/heads/" branch)]
     (try

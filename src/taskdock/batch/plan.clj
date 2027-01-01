@@ -128,19 +128,28 @@
 (defn check-item-grants!
   "Verify an item's resolved grant set against live workspace gates and execution mode
   compatibility (no silent gate dropping)."
-  [ws {:keys [id mode grants shared-mr]} no-mr?]
+  [ws {:keys [id mode grants shared-mr publish-review?]} no-mr?]
+  (when publish-review? (check-gates! ws #{:mr-comment}))
   (check-gates! ws grants)
-  (if (= :no-repo mode)
+  (cond
+    (= :existing-mr mode)
+    (do
+      (policy/check! (set/subset? grants #{:commit :push :mr-comment})
+                     (str id ": --existing-mr accepts only commit,push,mr-comment or none"))
+      (policy/check! (= (contains? grants :commit) (contains? grants :push))
+                     (str id ": conflict resolution requires both commit and push")))
+
+    (= :no-repo mode)
     (when-let [bad (seq (sort (set/intersection grants policy/repo-only-gates)))]
       (u/fail! u/exit-error
                (str id ": repo-only gate(s) not allowed in no-repo mode: "
                     (str/join ", " (map name bad)))))
-    (do
-      (policy/check! (contains? grants :commit) (str id ": repo items require commit in --grant"))
-      (when (contains? grants :open-mr)
-        (policy/check! (or (= :own-branch mode) shared-mr) (str id ": open-mr requires --branch-per-item or --shared-mr"))
-        (policy/check! (contains? grants :push) (str id ": open-mr requires push in --grant"))
-        (policy/check! (not no-mr?) "cannot combine --no-mr with open-mr in --grant")))))
+    :else (do
+            (policy/check! (contains? grants :commit) (str id ": repo items require commit in --grant"))
+            (when (contains? grants :open-mr)
+              (policy/check! (or (= :own-branch mode) shared-mr) (str id ": open-mr requires --branch-per-item or --shared-mr"))
+              (policy/check! (contains? grants :push) (str id ": open-mr requires push in --grant"))
+              (policy/check! (not no-mr?) "cannot combine --no-mr with open-mr in --grant")))))
 
 (defn check-shared-branch-push-policy!
   "Ensure every item sharing a :shared-branch cursor agrees on whether :push is granted.
@@ -193,10 +202,10 @@
 (defn derive-effective-locks!
   "Compute validated effective resource locks for an item from its planned :mode, :checkout
   and private-worktree flag (:worktrees? or :worktree) plus its live :resources. Never strips
-  declared Resources. Private worktrees (:own-branch with :worktrees? or :worktree) omit the
+  declared Resources. Private worktrees omit the
   Checkout: repo resource lock while preserving every declared resource in Resources verbatim."
   [ws {:keys [mode checkout worktree worktrees?]} live-resources]
-  (let [private-worktree? (and (= :own-branch mode) (or (boolean worktrees?) (some? worktree)))]
+  (let [private-worktree? (and (#{:existing-mr :own-branch} mode) (or (boolean worktrees?) (some? worktree)))]
     (if (or (= :no-repo mode) private-worktree?)
       (vec (distinct (config/check-resources! ws live-resources)))
       (cmd/effective-locks! ws {:resources live-resources :checkout checkout}))))
@@ -445,6 +454,53 @@
     (parse-git-host-config! hcfg)
     (or (githost/adapter hcfg)
         (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))))
+
+(defn existing-mr!
+  "Resolve exactly one linked MR and require a same-project origin and matching Git heads.
+  Keep only public identity and immutable revision facts in the checkpoint."
+  [ws {:keys [id repo]} live]
+  (let [host (host-adapter! ws)
+        info (parse-git-host-config! (get-in ws [:config :git-host]))
+        refs (distinct (mapcat (:refs host) (item/related-entries (:related live))))
+        _ (policy/check! (= 1 (count refs)) (str id ": expected exactly one linked MR"))
+        ref (githost/pin-ref! host (first refs) false)
+        _ (when (re-find #"^https?://" ref)
+            (let [uri (try (URI. ref) (catch Exception _ nil))]
+              (policy/check! (and uri (nil? (.getUserInfo uri))
+                                  (= (:host info) (some-> uri .getHost str/lower-case))
+                                  (= (:port info) (when (pos? (.getPort uri)) (str (.getPort uri)))))
+                             (str id ": wrong MR host"))))
+        key ((:ref-key host) ref)
+        [project number] (str/split (or key "") #"[!#]")
+        {:keys [push-url fetch-url]} (mr-remote-urls! repo "origin")
+        _ (policy/check! (and (seq number) (re-matches #"[1-9][0-9]*" number)
+                              (apply = (map str/lower-case
+                                            [project (match-git-host-project! info "origin push URL" push-url)
+                                             (match-git-host-project! info "origin fetch URL" fetch-url)])))
+                         (str id ": MR does not match origin"))
+        {:keys [state same-project? source target sha] :as mr} ((:mr-fields host) key)
+        _ (policy/check! (and (= :opened state) same-project?
+                              (= (str/lower-case key) (some-> (:ref mr) str/lower-case)))
+                         (str id ": expected an open same-project MR (forks unsupported)"))
+        _ (policy/check! (and (not= source target)
+                              (every? #(and (string? %) (bgit/valid-branch-name? repo %)
+                                            (zero? (:exit (bgit/git-sh repo ["check-ref-format" (str "refs/heads/" %)]))))
+                                      [source target]))
+                         (str id ": invalid MR branches"))
+        tip #(bgit/live-target-sha repo {:remote "origin" :branch % :mr? true})
+        target-sha (tip target)]
+    (policy/check! (and (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
+                        (= sha (tip source)))
+                   (str id ": MR and Git heads disagree or branch missing"))
+    {:host info :ref key :repo project :source source :sha sha :target target :target-sha target-sha}))
+
+(defn- plan-review [facts ws live]
+  (let [mr (existing-mr! ws facts live)]
+    ;; The publication grant never enters worker permissions or worker retry policy.
+    (-> facts
+        (assoc :existing-mr mr :branch (:source mr) :base (:sha mr)
+               :publish-review? (contains? (:grants facts) :mr-comment))
+        (update :grants disj :mr-comment))))
 
 ;; ------------------------------------------------------------- post-MR ticket note config & targeting
 
@@ -818,7 +874,8 @@
         parallel (if (contains? opts :parallel) (:parallel opts) 1)
         branch (when (contains? opts :branch) (cmd/opt! ctx :branch))
         branch-per-item? (boolean (:branch-per-item opts))
-        worktrees? (boolean (:worktrees opts))
+        existing? (boolean (:existing-mr opts))
+        worktrees? (or existing? (boolean (:worktrees opts)))
         has-worktree-dir? (contains? opts :worktree-dir)
         has-prefix-opt? (contains? opts :branch-prefix)
         has-base-opt? (contains? opts :base)
@@ -830,6 +887,9 @@
         has-any-mr-opt? (or has-target-opt? mr-draft? has-reviewer-opt? has-assignee-opt?)]
     (policy/check! (and (integer? parallel) (<= 1 parallel 20))
                    "--parallel must be an integer from 1 to 20")
+    (when existing?
+      (policy/check! (not (or branch branch-per-item? no-mr? (:shared-mr opts) (:q opts)))
+                     "--existing-mr requires online access and cannot combine with another branch or MR strategy"))
     (when no-repo?
       (policy/check! (not (or branch branch-per-item? worktrees? has-worktree-dir?
                               has-prefix-opt? has-base-opt? has-any-mr-opt? has-ticket-opt?))
@@ -837,7 +897,7 @@
     (policy/check! (not (and branch branch-per-item?))
                    "cannot combine --branch and --branch-per-item")
     (when worktrees?
-      (policy/check! branch-per-item? "--worktrees requires --branch-per-item"))
+      (policy/check! (or existing? branch-per-item?) "--worktrees requires --branch-per-item"))
     (when has-worktree-dir?
       (policy/check! worktrees? "--worktree-dir requires --worktrees"))
     (when has-prefix-opt?
@@ -883,7 +943,7 @@
                             (bgit/valid-branch-name? (:root ws) target-opt))
                        (str "invalid --target branch: " target-opt)))
       {:settings settings :no-mr? no-mr? :no-repo? no-repo? :parallel parallel
-       :branch branch :branch-per-item? branch-per-item? :worktrees? worktrees?
+       :branch branch :existing? existing? :branch-per-item? branch-per-item? :worktrees? worktrees?
        :worktree-dir worktree-dir :branch-prefix branch-prefix :base-opt base-opt
        :target-opt target-opt :mr-draft? mr-draft? :has-any-mr-opt? has-any-mr-opt?
        :has-ticket-opt? has-ticket-opt?
@@ -892,10 +952,12 @@
 (defn- validate-item-strategies!
   "Refuse Branch:/Base: fields on :no-repo items or without --branch-per-item, and require
   an explicit branch strategy whenever any selected item targets a repository."
-  [order raw-items resolved {:keys [branch branch-per-item?]}]
+  [order raw-items resolved {:keys [branch branch-per-item? existing?]}]
   (doseq [id order
           :let [it (get raw-items id)
                 mode (:mode (get resolved id))]]
+    (when existing?
+      (policy/check! (= :repo mode) (str id ": --existing-mr requires a repository")))
     (when (or (:branch it) (:base it))
       (let [field (if (:branch it) "Branch" "Base")]
         (cond
@@ -907,7 +969,7 @@
                    (str id " sets " field " which requires --branch-per-item"
                         (when branch (str " (cannot be used with --branch " branch ")"))))))))
   (let [repo-ids (vec (filter #(not= :no-repo (:mode (get resolved %))) order))]
-    (when (and (nil? branch) (not branch-per-item?) (seq repo-ids))
+    (when (and (nil? branch) (not existing?) (not branch-per-item?) (seq repo-ids))
       (u/fail! u/exit-error
                (str "repository items (" (str/join ", " repo-ids)
                     ") require --branch NAME or --branch-per-item (or pass --no-repo / --checkout ID=none / set Checkout: none for repo-free execution)")))))
@@ -987,10 +1049,10 @@
     text))
 
 (defn- build-plan
-  "Build and validate the complete offline execution plan for `agent run` and `agent run draft`."
+  "Build and validate the execution plan for `agent run` and `agent run draft`."
   [{:keys [opts] :as ctx}]
   (let [ws (cmd/ws! ctx)
-        {:keys [settings no-mr? no-repo? parallel branch branch-per-item? worktrees?
+        {:keys [settings no-mr? no-repo? parallel branch branch-per-item? existing? worktrees?
                 worktree-dir branch-prefix base-opt target-opt mr-draft? has-any-mr-opt?
                 has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
         {:keys [pool agent-strategy reasoning]} settings
@@ -1008,11 +1070,12 @@
                               [id (resolve-item-target! ws repos (get raw-items id)
                                                         {:no-repo? no-repo?
                                                          :override (get checkout-overrides id)
-                                                         :has-branch-strategy? (boolean (or branch branch-per-item?))
+                                                         :has-branch-strategy? (boolean (or branch branch-per-item? existing?))
                                                          :cwd-repo-delay cwd-repo-delay})]))
                        order)
         _ (validate-item-strategies! order raw-items resolved popts)
         strategy (cond
+                   existing? :existing-mr
                    branch-per-item? :own-branch
                    branch :shared-branch
                    :else :no-repo)
@@ -1030,6 +1093,7 @@
         final-mode-for (fn [id]
                          (cond
                            (= :no-repo (:mode (get resolved id))) :no-repo
+                           existing? :existing-mr
                            branch-per-item? :own-branch
                            :else :shared-branch))
         ;; Validate every item's grants and mode compatibility before checking :git-host
@@ -1093,12 +1157,17 @@
                                                                         :mr-config mr-cfg
                                                                         :ticket-note-target ticket-target
                                                                         :worktrees? worktrees?})
-                                       shared? (assoc :shared-mr true))])))
+                                       shared? (assoc :shared-mr true)
+                                       existing? (plan-review ws it))])))
                         order)
         own-branches (if branch-per-item?
                        (resolve-own-branches! ws order raw-items pre-items branch-prefix (:kind host-info))
                        {})
         items (reduce-kv (fn [acc id b] (assoc-in acc [id :branch] b)) pre-items own-branches)
+        _ (when existing?
+            (let [sources (for [{:keys [existing-mr]} (vals items)]
+                            [(str/lower-case (:repo existing-mr)) (:source existing-mr)])]
+              (policy/check! (= (count sources) (count (set sources))) "duplicate MR source branch in batch")))
         shared-branches (build-shared-branch-cursors! order items branch)
         warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
     (doseq [agent pool]
@@ -1157,10 +1226,11 @@
     (str/join "," (sort (map name grants)))
     "none"))
 
-(defn- mr-col [{:keys [mr-config]}]
-  (if mr-config
-    (str (if (:draft? mr-config) "draft" "yes") "->" (:target mr-config))
-    "no"))
+(defn- mr-col [{:keys [mr-config existing-mr]}]
+  (cond
+    existing-mr (str (:ref existing-mr) "->" (:target existing-mr) "@" (:target-sha existing-mr))
+    mr-config (str (if (:draft? mr-config) "draft" "yes") "->" (:target mr-config))
+    :else "no"))
 
 (defn- draft-mr-header [{:keys [mr mr-options]}]
   (if-not mr
@@ -1278,12 +1348,13 @@
                     (when-let [r (:quota-reserve planned)] (str "  reserve=" r "%"))
                     "  parallel=" parallel
                     (when (:instructions planned) "  shared-instructions=yes")
-                    "  " (draft-mr-header planned) "  " (or reasoning "default") "  " (count order) " items")
+                    "  " (if (= strategy :existing-mr) "review existing MRs" (draft-mr-header planned)) "  " (or reasoning "default") "  " (count order) " items")
         cols (if has-ticket-note?
                "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  TICKET-NOTE  END-STATE  TITLE"
                "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  END-STATE  TITLE")
         rows (for [id order
                    :let [{:keys [locks grants branch base title ticket-note-target] :as it} (get items id)
+                         grants (cond-> grants (:publish-review? it) (conj :mr-comment))
                          end-state (policy/target-completion-state done-at it)]]
                (str/join "  " (if has-ticket-note?
                                 [id
@@ -1315,9 +1386,9 @@
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
                                                              (select-keys [:id :mode :checkout :repo :worktree
-                                                                           :branch :base :grants :locks :title])
-                                                             (update :grants #(vec (sort (map name %))))
-                                                             (assoc :mr (boolean (:mr-config it))
+                                                                           :branch :base :grants :locks :title :existing-mr])
+                                                             (update :grants #(vec (sort (map name (cond-> % (:publish-review? it) (conj :mr-comment))))))
+                                                             (assoc :mr (boolean (or (:mr-config it) (:existing-mr it)))
                                                                     :end-state (policy/target-completion-state done-at it)))
                                                    (:mr-config it) (assoc :mr-config (:mr-config it))
                                                    (:ticket-note-target it) (assoc :ticket-note-target (:ticket-note-target it)))])

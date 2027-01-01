@@ -931,6 +931,13 @@
          :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
                  (= :unavailable read-back) (assoc :read-back read-back))}))))
 
+(defn post-review!
+  "Publish a runner-verified comment through the normal gate, audit and read-back path."
+  [{:keys [host check-gates ws] :as env} by it ref sha text]
+  (when-let [validate (:validate-text host)] (validate text))
+  (apply-plan! env by it nil (check-gates ws it)
+               {:op :review :ref ref :sha sha :event "COMMENT" :text text}))
+
 (defn- approve-and-resolve!
   "Apply and verify approval first, then attempt each planned thread and report partial results."
   [{:keys [host] :as env} by it checks {:keys [ref threads sha already-approved] :as plan}]

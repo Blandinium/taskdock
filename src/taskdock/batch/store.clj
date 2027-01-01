@@ -473,6 +473,7 @@
         error (if (= :unknown outcome) :uncertain :failed)]
     {:push (cond
              (= :no-repo mode) :not-applicable
+             (= :existing-mr mode) (cond pushed :verified (:push-intent publication) :uncertain :else :not-applicable)
              (policy/pushed-or-beyond-stages stage)
              (if (and sha pushed (not= sha pushed)) :unknown :verified)
              (#{:check-push :push :verify-push} operation) error
@@ -481,7 +482,7 @@
            (#{:no-repo :shared-branch} mode) :not-applicable
            (policy/mr-verified-or-beyond-stages stage) :verified
            (#{:opened :linked} stage) stage
-           (= :opening stage) :uncertain
+           (#{:opening :review-posting} stage) :uncertain
            (= :open-failed stage) :failed
            (#{:plan-mr :create-mr :reconcile-mr} operation) error
            :else (planned (contains? grants :open-mr)))
@@ -1055,6 +1056,7 @@
     (cond
       (and has-no-repo? has-repo?) "mixed"
       (and has-no-repo? (not has-repo?)) "no-repo"
+      (= :existing-mr strategy) "existing-mr"
       (= :own-branch strategy) (if (seq branch-prefix) (str branch-prefix "*") "own-branch")
       (= :shared-branch strategy)
       (let [branches (distinct (keep :branch (vals shared-branches)))]

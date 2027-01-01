@@ -417,6 +417,8 @@
     (assoc base
            :title (str/replace-first raw-title draft-prefix "")
            :draft draft?
+           :same-project? (and (= "opened" (:state mr)) (some? (:source_project_id mr))
+                               (= (:source_project_id mr) (:target_project_id mr)))
            :sha (or (:sha mr) (get-in mr [:diff_refs :head_sha]))
            :text (:description mr)
            :source (:source_branch mr)
@@ -1027,6 +1029,10 @@
                                                     (not unapprove) (assoc :body {:sha sha})))
                                    {})
                       (apply-write! @c (mr-path (parse-ref cfg ref)) plan)))
+     :find-review (fn [ref _sha text]
+                    (let [id (:id @viewer)]
+                      (some #(when (and id (= id (get-in % [:author :id])) (= text (:body %))) (:id %))
+                            (tg/paged @c (str (mr-path (parse-ref cfg ref)) "/notes") {}))))
      :verify-review (fn [{:keys [op ref event unapprove]} {:keys [note-only review-error]}]
                       (let [parsed (parse-ref cfg ref)]
                         (if (= :approve op)

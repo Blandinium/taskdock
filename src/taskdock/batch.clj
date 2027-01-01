@@ -72,7 +72,7 @@
         (if (:worktrees planned)
           (into {}
                 (map (fn [[item-id it]]
-                       [item-id (if (= :own-branch (:mode it))
+                       [item-id (if (#{:existing-mr :own-branch} (:mode it))
                                   (assoc it :worktree (bgit/planned-worktree-path (:worktree-dir planned) id item-id))
                                   it)]))
                 (:items planned))
@@ -88,12 +88,18 @@
                              :shared-branches checked-branches)))
     (scheduler/execute! ctx id)))
 
+(defn- resume-run [ctx]
+  (let [run (bstore/load-run ctx)]
+    (when (get-in ctx [:opts :existing-mr])
+      (policy/check! (= :existing-mr (:strategy run)) "expected an existing-MR run"))
+    run))
+
 (defn resume-draft
   "Preview recovery from current observations without acquiring the run or starting work."
   [ctx]
-  (preview/draft ctx (bstore/load-run ctx)))
+  (preview/draft ctx (resume-run ctx)))
 
 (defn resume
   "Continue a paused, waiting, failed or interrupted run from its saved checkpoint."
   [ctx]
-  (scheduler/execute! ctx (:id (bstore/load-run ctx))))
+  (scheduler/execute! ctx (:id (resume-run ctx))))

@@ -180,10 +180,22 @@
                     (not (and (= :reconcile-external-finish action) (= :own-branch (:mode item-facts)))))
         ;; Cleanup after manual completion can outlive the remote branch.
         local-only? (policy/verified-shared-mr? item-facts (get-in input [:shared-branches (:repo item-facts)]))
-        remote (when (and check? (not local-only?) (not= :waiting-branch reason)
+        existing (:existing-mr item-facts)
+        expected (or (:push-intent publication) (:sha existing))
+        remote (when (and (not existing) check? (not local-only?) (not= :waiting-branch reason)
                           (not= :reconcile-blocked-finished action))
                  (remote-state offline? input))
-        mr (when (and check? (not local-only?)) (mr-state offline? host item-facts closed? live-item))
+        mr (when (and check? (not local-only?))
+             (if existing
+               (assoc (if offline?
+                        {:status :unknown :reason :offline}
+                        (try
+                          (if (= (assoc existing :sha expected) (bplan/existing-mr! ws item-facts live-item))
+                            {:status :match :sha expected}
+                            {:status :conflict})
+                          (catch Exception _ {:status :unknown :reason :unreachable})))
+                      :ref (:ref existing))
+               (mr-state offline? host item-facts closed? live-item)))
         decision (or (:decision req) d)
         [kind proposed] (proposal input decision mr remote)
         draft-error (when check? (note-blocker run-id item-facts proposed))
@@ -216,7 +228,7 @@
            {:verified-sha (when (policy/ready-verified? item-facts) (get-in execution [:ready :sha]))
             :live-state (:state live-item) :worktree (:tree d) :head (:head git-state)
             :remote remote :mr mr :mr-ref (or (:ref mr) (:mr summary)) :ticket ticket-note-target
-            :mr-branches (some-> (:mr publication) (select-keys [:repo :source :target]))
+            :mr-branches (some-> (or existing (:mr publication)) (select-keys [:repo :source :target]))
             :target-state (proposed-target ws input decision)
             :kind (if blocked? :none kind) :action (if blocked? :blocked proposed)
             :reason reason :blockers blockers :uncertainties unknowns

@@ -556,6 +556,14 @@
             (do (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing")
                 (bgit/check-shared-amends! item-facts (:head cursor) sha))))
 
+        :existing-mr
+        (do
+          (policy/check! (= sha (bgit/head {:repo worktree :branch "" :workspace (:workspace run)}))
+                         "detached HEAD changed while completing")
+          (policy/check! (= (assoc (:existing-mr item-facts) :sha sha)
+                            (bplan/existing-mr! ws item-facts pre-live))
+                         "MR changed while completing"))
+
         :own-branch
         (do
           (bgit/check-own-history! item-facts sha)

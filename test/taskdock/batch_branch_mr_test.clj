@@ -2884,3 +2884,182 @@
                   (let [it (files/get-item! ws id)]
                     (is (= :done (:state it)))
                     (is (= ["owner/repo/pull/12"] (item/related-entries (:related it))))))))))))))
+
+(defn- review-server [remote state {:keys [uri method json]}]
+  (let [path "/api/v3/repos/owner/repo/pulls/12"
+        reviews (str path "/reviews")
+        tip (git-in remote "rev-parse" "feature")]
+    (cond
+      (= uri path)
+      [200 {:number 12 :state (or (:status @state) "open")
+            :head {:ref "feature" :sha (or (:sha @state) tip)
+                   :repo {:full_name (or (:fork @state) "owner/repo")}}
+            :base {:ref "main" :repo {:full_name "owner/repo"}}}]
+      (= uri "/api/v3/user") [200 {:id 7}]
+      (= uri (str reviews "/1")) [200 (:review @state)]
+      (= uri reviews)
+      (if (= method :post)
+        (let [review (assoc json :state "COMMENTED" :id 1 :user {:id 7})]
+          (swap! state #(-> % (assoc :review review) (update :posts inc)))
+          (if (:lost? @state) [503 {}] [201 review]))
+        [200 [(:review @state)]])
+      :else [404 {}])))
+
+(deftest existing-mr-review
+  (when (fs/which "git")
+    (doseq [conflict? [false true]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (init-bare-and-clone! remote (fs/path parent "backend"))
+              edit! (fn [s]
+                      (spit (fs/file repo "README.md") s)
+                      (git-in repo "commit" "-qam" s))
+              _ (git-in repo "branch" "feature")
+              _ (when conflict? (edit! "target") (git-in repo "push" "-q" "origin" "main"))
+              target (git-in repo "rev-parse" "main")
+              _ (git-in repo "checkout" "-q" "feature")
+              _ (edit! "source")
+              _ (git-in repo "push" "-q" "origin" "feature")
+              source (git-in repo "rev-parse" "HEAD")
+              _ (spit (fs/file repo "README.md") "private")
+              state (atom {:posts 0 :lost? conflict?})
+              calls (atom [])
+              push! bgit/push-branch!]
+          (tu/with-fake-server [srv (partial review-server remote state)]
+            (let [url (fake-remote-url-for :github srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [parent] :static ["device"]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :gates {:grantable [:commit :push :mr-comment]} :done-at :mr-open}})
+                  add-review! #(add! root % "--checkout" "backend" "--related" "owner/repo/pull/12" "--resources" "device")
+                  _ (add-review! "Review changes")
+                  _ (add-review! "Duplicate")
+                  draft #(command root "run" "draft" "codex" "--existing-mr" "--items" % "--grant" "none")]
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                            bgit/push-branch! (fn [& args]
+                                                (apply push! args)
+                                                (throw (ex-info "lost push response" {})))
+                            worker/run
+                            (fn [{:keys [repo scratch grants]} prompt]
+                              (is (= "" (git-in repo "branch" "--show-current")))
+                              (is (not (contains? grants :mr-comment)))
+                              (if (str/includes? prompt "Resolve conflicts only")
+                                (do
+                                  (swap! calls conj :resolve)
+                                  (is (= 1 (:exit (bgit/git-sh repo ["merge" "--no-commit" target]))))
+                                  (spit (fs/file repo "README.md") "resolved")
+                                  (git-in repo "commit" "-qam" "Resolve conflict"))
+                                (do
+                                  (swap! calls conj :review)
+                                  (is (= (git-in repo "rev-parse" "HEAD") (git-in remote "rev-parse" "feature")))
+                                  (is (str/includes? prompt (str target "...")))
+                                  (spit (fs/file scratch "review.md") "No findings.")))
+                              (ready-in repo))]
+                (let [preview (draft "T1")]
+                  (is (zero? (:exit preview)) preview)
+                  (is (every? #(str/includes? (:out preview) %) [source target "device" "feature"])))
+                (is (not (zero? (:exit (draft "T1-T2")))))
+                (doseq [bad [{:status "closed"} {:fork "alice/repo"} {:sha target}]]
+                  (swap! state merge bad)
+                  (is (not (zero? (:exit (draft "T1")))))
+                  (swap! state dissoc (first (keys bad))))
+                (is (nil? (latest root)))
+                (let [r (command root "run" "codex" "--existing-mr" "--items" "T1"
+                                 "--grant" (if conflict? "commit,push,mr-comment" "mr-comment"))
+                      id (:id (latest root))]
+                  (if conflict?
+                    (do
+                      (is (not (zero? (:exit r))) r)
+                      (is (= [:resolve] @calls))
+                      (is (str/includes? (:out (command root "resume" "draft" id "--existing-mr")) "MR match"))
+                      (is (not (zero? (:exit (command root "resume" id "--existing-mr")))))
+                      (is (= 1 (:posts @state)))
+                      (let [res (command root "resume" id)]
+                        (is (zero? (:exit res)) res)))
+                    (is (zero? (:exit r)) r))
+                  (is (= (if conflict? [:resolve :review] [:review]) @calls))
+                  (is (= 1 (:posts @state)))
+                  (is (= (git-in remote "rev-parse" "feature") (get-in @state [:review :commit_id])))
+                  (is (= target (git-in remote "rev-parse" "main")))
+                  (is (= source (git-in repo "rev-parse" "HEAD")))
+                  (is (= "private" (slurp (fs/file repo "README.md"))))
+                  (is (= 1 (count (re-seq #"(?m)^worktree " (git-in repo "worktree" "list" "--porcelain"))))))))))))))
+
+(deftest existing-mr-publication-guards
+  (when (fs/which "git")
+    (doseq [change [:none :head :permission]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (init-bare-and-clone! remote (fs/path parent "backend"))
+              _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+              sha (atom (git-in repo "rev-parse" "HEAD"))
+              note (atom nil)
+              path "/api/v4/projects/group%2Fproject/merge_requests/12"
+              handler (fn [{:keys [uri method json]}]
+                        (cond
+                          (= uri path) [200 {:iid 12 :state "opened" :source_project_id 6 :target_project_id 6
+                                             :source_branch "topic" :target_branch "main" :sha @sha}]
+                          (= method :post) [201 (reset! note {:id 7 :body (:body json)})]
+                          (= uri (str path "/notes/7")) [200 @note]
+                          :else [404 {}]))]
+          (tu/with-fake-server [srv handler]
+            (let [url (fake-remote-url-for :gitlab srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                             :git-host (host-cfg-for :gitlab srv)
+                                             :gates {:grantable [:mr-comment]}}})
+                  file (fs/file root "config.edn")
+                  _ (add! root "Review" "--checkout" "backend" "--related" "group/project!12")
+                  _ (add! root "Missing" "--checkout" "backend")
+                  _ (add! root "Ambiguous" "--checkout" "backend" "--related" "group/project!12" "--related" "group/project!13")]
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                            worker/run (fn [{:keys [scratch repo grants]} _]
+                                         (is (empty? grants))
+                                         (spit (fs/file scratch "review.md") "No findings.")
+                                         (case change
+                                           :permission (spit file (pr-str (assoc-in (config/read-edn-file file) [:gates :grantable] [:commit])))
+                                           :head (reset! sha (apply str (repeat 40 "a")))
+                                           nil)
+                                         (ready-in repo))]
+                (doseq [[id gates] [["T1" "commit,push"] ["T2" "none"] ["T3" "none"]]]
+                  (is (not (zero? (:exit (command root "run" "draft" "codex" "--existing-mr" "--items" id "--grant" gates))))))
+                (let [r (command root "run" "codex" "--existing-mr" "--items" "T1" "--grant" "mr-comment")]
+                  (is (= (= change :none) (zero? (:exit r))) r)
+                  (is (= (= change :none) (some? @note)))
+                  (when @note (is (str/includes? (:body @note) @sha))))))))))))
+
+(deftest existing-mr-parallel-local-reviews
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [parent (tu/temp-dir)
+            remote (tu/temp-dir)
+            repo (init-bare-and-clone! remote (fs/path parent "backend"))
+            sha (git-in repo "rev-parse" "HEAD")
+            _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/one" "HEAD:refs/heads/two")
+            duplicate? (atom true)
+            handler (fn [{:keys [uri]}]
+                      (let [n (parse-long (last (str/split uri #"/")))]
+                        [200 {:iid n :state "opened" :source_project_id 6 :target_project_id 6
+                              :source_branch (if (or @duplicate? (= 1 n)) "one" "two")
+                              :target_branch "main" :sha sha}]))
+            dirs (atom #{})
+            both (promise)]
+        (tu/with-fake-server [srv handler]
+          (let [url (fake-remote-url-for :gitlab srv)
+                root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                           :git-host (host-cfg-for :gitlab srv)}})
+                start #(command root "run" "codex" "--existing-mr" "--items" "T1-T2" "--parallel" "2" "--grant" "none")]
+            (doseq [n [1 2]]
+              (add! root (str "Review " n) "--checkout" "backend" "--related" (str "group/project!" n)))
+            (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                          worker/run (fn [{:keys [repo]} _]
+                                       (when (= 2 (count (swap! dirs conj repo))) (deliver both true))
+                                       (is (deref both 10000 false))
+                                       (ready-in repo))]
+              (is (not (zero? (:exit (start)))))
+              (is (empty? @dirs))
+              (reset! duplicate? false)
+              (let [r (start)]
+                (is (zero? (:exit r)) r)
+                (is (= 2 (count @dirs)))
+                (is (not-any? fs/exists? @dirs))))))))))

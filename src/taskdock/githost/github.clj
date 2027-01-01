@@ -932,7 +932,7 @@
                          {:pullRequestReviewThreadId thread :body text})
     :review (if (seq comments)
               (write-inline! c parsed plan)
-              (submit-review! c parsed event text nil nil))
+              (submit-review! c parsed event text (:sha plan) nil))
     :approve (if unapprove
                (loop [[review & more] (own-approvals c parsed) dismissed []]
                  (if review
@@ -975,6 +975,8 @@
      :mr-fields (fn [ref]
                   (fetch ref #(when-let [pr (rest-pull @c %)]
                                 (assoc (->mr pr) :text (:body pr) :node-id (:node_id pr)
+                                       :same-project? (and (= "open" (:state pr)) (some? (get-in pr [:head :repo :full_name]))
+                                                           (= (get-in pr [:head :repo :full_name]) (get-in pr [:base :repo :full_name])))
                                        :sha (get-in pr [:head :sha])
                                        :source (get-in pr [:head :ref])
                                        :target (get-in pr [:base :ref])
@@ -1015,6 +1017,9 @@
                         note (http/json! @c {:path (str "/repos/" repo "/issues/comments/" (http/enc id))
                                              :omit-error-detail? true})]
                     {:id (:id note) :text (:body note)}))
+     :find-review (fn [ref sha text]
+                    (some #(when (and (= sha (:commit_id %)) (= "COMMENTED" (:state %)) (= text (:body %))) (:id %))
+                          (own-reviews @c (parse-ref ref))))
      :verify-review (fn [{:keys [ref event text unapprove sha]} {:keys [id]}]
                       (let [parsed (parse-ref ref)]
                         (if unapprove

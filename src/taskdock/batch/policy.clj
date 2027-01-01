@@ -12,7 +12,7 @@
      :agent-turn      round-robin cursor, including skipped agents
      :reasoning       level-or-nil
      :instructions    shared worker instructions (optional, private to the run)
-     :strategy        :shared-branch | :own-branch | :no-repo
+     :strategy        :shared-branch | :own-branch | :existing-mr | :no-repo
      :parallel        1..20
      :agent-limits    optional map of pool member names to positive worker limits
      :worktrees       boolean
@@ -33,6 +33,11 @@
      :shared-branches {canonical-repo {:repo path :branch name :push? bool
                                        :order [item-id ...] :head sha :initial-head sha :upstream sha-or-nil}}
      :items           {item-id item-facts}}
+
+  Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
+  and :publish-review? separately from worker grants. Conflict resolution saves an
+  :execution :merge before :publication :push-intent. Only a verified review becomes
+  :ready. Publication then goes from :pending through optional :review-posting to :verified.
 
   Per-item fact map and state transitions:
     :execution   {:stage :pending -> :acquired -> :worker-started -> :verified
@@ -301,7 +306,7 @@
   [{:keys [mode grants]}]
   (when (not= :no-repo mode)
     (cond
-      (contains? grants :open-mr) :mr-open
+      (or (= :existing-mr mode) (contains? grants :open-mr)) :mr-open
       (contains? grants :push) :push
       :else :commit)))
 
@@ -357,7 +362,7 @@
 
         :manual
         (case achieved
-          :mr-open (str "MR opened (" mr-ref ", " sha "); confirm Done when and close manually")
+          :mr-open (str (if (= mode :existing-mr) "MR reviewed (" "MR opened (") mr-ref ", " sha "); confirm Done when and close manually")
           (str sha " on " branch "; confirm Done when and close manually"))
 
         (str sha " on " branch "; complete manually")))))
@@ -427,6 +432,7 @@
 
         :mr-merged
         (let [lacks-mr? (some #(and (not= :no-repo (:mode %))
+                                    (not (:existing-mr %))
                                     (not (contains? (:grants %) :open-mr)))
                               blocked-items)]
           (cond
@@ -577,6 +583,9 @@
         note-needed? (and (post-mr-ticket-note? grants)
                           (not= :note-verified pub-stage))]
     (cond
+      (= mode :existing-mr)
+      (when (and (:publish-review? item-facts) (not= :verified pub-stage))
+        (if (= :review-posting pub-stage) :verify-review :post-review))
       (verified-shared-mr? item-facts cursor) (when (= :opened pub-stage) :link-mr)
       push-needed? :push
       mr-needed? (case pub-stage
@@ -1070,6 +1079,14 @@
                      (not= :completing comp-stage))
             (derive-liveness-failure dctx))
           (cond
+            (and (:existing-mr item-facts) (not skip?)
+                 (not (or (run-finished-stages comp-stage) (= :completing comp-stage)))
+                 (or (#{:done :dropped} live-state)
+                     (and (or (:merge execution) (ready-verified? item-facts))
+                          (not= live-digest (or (:work-digest ready) (get-in execution [:merge :work-digest]))))))
+            (fail-result :manual-reconciliation u/exit-manual
+                         {:type :manual-reconciliation :message (str id " changed during MR review. Inspect before skipping.")})
+
             (and (:shared-mr item-facts)
                  (not (or (shared-branch-finished-stages comp-stage) (= :completing comp-stage)))
                  (or (nil? live-item) (#{:done :dropped} live-state)
