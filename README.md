@@ -862,12 +862,19 @@ On GitLab, clear any existing draft notes on that MR first.
 Older GitLab versions publish all drafts for the account on that MR, so avoid adding drafts in
 another session while submitting the review.
 
-The GitLab adapter also supports private inline drafts internally. For example, it can leave
-both comments from `comments.json` above in the assigned reviewer's pending review. It checks
-that the reviewer has no existing drafts and verifies each new draft against the reviewed
-diff. If staging stops partway through, inspect the pending notes in GitLab before retrying.
-The adapter leaves them in place. There is no CLI command for private staging.
-`mr draft review` previews locally and `mr review` submits the review.
+Both adapters also support private inline drafts internally. There is no CLI command for
+private staging. `mr draft review` previews locally and `mr review` submits the review.
+
+On GitHub, for example, the adapter can put both comments from `comments.json` above in
+one pending review at the reviewed commit. It leaves any existing pending review for the
+authenticated account untouched and stops. After creation it checks the reviewer, pending
+state, commit and each comment's text and position, then returns the review and comment IDs.
+It never submits, dismisses or deletes the review or posts a public comment.
+
+On GitLab the adapter checks that the assigned reviewer has no existing drafts and
+verifies each new draft against the reviewed diff. On either host, if the result is
+uncertain, inspect the pending review before retrying. The adapter leaves drafts in place
+and reports the reviewed SHA and any known IDs for recovery.
 
 ### Blocks
 

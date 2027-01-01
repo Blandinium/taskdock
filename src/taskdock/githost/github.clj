@@ -13,7 +13,8 @@
             [taskdock.githost.review :as review]
             [taskdock.http :as http]
             [taskdock.tickets.github :as tg]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (defn parse-ref
   "A PR ref -> {:repo \"owner/repo\" :num 123}, or {:error why}."
@@ -576,7 +577,7 @@
 (defn- review-user
   "Identify the account making the requests."
   [c]
-  (let [user (http/json! c {:path "/user"})]
+  (let [user (http/json! c {:path "/user" :omit-error-detail? true})]
     (when-not (:id user)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user"))
     user))
@@ -836,7 +837,8 @@
   (let [files (tg/paged c (str (pull-path repo num) "/files"))]
     ;; Check the head after the paged read, so a push during the read is caught.
     (check-head! c parsed sha)
-    {:comments (diff/resolve-lines
+    {:sha sha
+     :comments (diff/resolve-lines
                 (map diff-file files)
                 comments (partial http/visible-text c))}))
 
@@ -858,6 +860,12 @@
                                   :body (assoc (first comments) :commit_id sha)
                                   :omit-error-detail? true}) [:id]))))
 
+(defn- inline-signature [note]
+  ;; A later push can move a comment. Compare the line at the reviewed commit.
+  (assoc (select-keys note [:path :side])
+         :line (or (:original_line note) (:line note))
+         :body (some-> (:body note) (str/replace #"\r\n?" "\n"))))
+
 (defn- verify-inline
   "Compare the submitted pins, using original coordinates if a push moved the diff."
   [c {:keys [repo num]} {:keys [op sha comments]} id]
@@ -868,17 +876,126 @@
                    (filterv #(= id (:pull_request_review_id %))
                             (tg/paged c (str (pull-path repo num) "/comments")))
                    [(http/json! c {:path (str (pull-path repo nil) "/comments/" id)
-                                   :omit-error-detail? true})])
-          signature (fn [comment] (update comment :body #(some-> % (str/replace #"\r\n?" "\n"))))]
+                                   :omit-error-detail? true})])]
       ;; When a later push moves a comment, GitHub updates commit_id and line but keeps what
       ;; was posted in original_commit_id and original_line, so compare those when present.
       ;; Counting with frequencies means two identical comments need two matches.
       (and (every? #(= sha (or (:original_commit_id %) (:commit_id %))) actual)
            (or (= :review op) (= id (:id (first actual))))
-           (= (frequencies (map (comp signature inline-body) comments))
-              (frequencies (map #(signature (assoc (select-keys % [:path :side :body])
-                                                   :line (or (:original_line %) (:line %))))
-                                actual)))))))
+           (= (frequencies (map (comp inline-signature inline-body) comments))
+              (frequencies (map inline-signature actual)))))))
+
+(defn- review-rows
+  "An absent or malformed page cannot prove that the reviewer has no pending work.
+  Save comment IDs page by page in case a later request fails."
+  [c path & [receipt]]
+  (tg/paged c path {}
+            (fn [page]
+              (when-not (and (sequential? page) (every? map? page))
+                (u/fail! u/exit-conflict "GitHub did not return a review collection"))
+              (when receipt
+                (vswap! receipt update :comment-ids into (filter pos-int? (map :id page))))
+              page)))
+
+(defn- check-private-head! [c parsed {:keys [ref sha]}]
+  (let [pr (rest-pull c parsed)]
+    (when-not (and (= "open" (:state pr)) (= sha (get-in pr [:head :sha]))
+                   (core/same-host? (str/trim ref) (:html_url pr)))
+      (u/fail! u/exit-conflict "GitHub did not confirm the open pull request at the reviewed head"))))
+
+(defn- check-private-review! [c parsed {:keys [reviewer-id] :as plan}]
+  (when-not (= reviewer-id (:id (review-user c)))
+    (u/fail! u/exit-conflict "GitHub did not confirm the authenticated reviewer"))
+  ;; A pending review belongs to the account and PR, even across pushes.
+  (doseq [{:keys [state user]} (review-rows c (review-path parsed))]
+    (when (and (= "PENDING" state) (= reviewer-id (:id user)))
+      (u/fail! u/exit-conflict "You already have a pending GitHub review on this pull request"))
+    (when (or (not (string? state)) (str/blank? state)
+              (and (= "PENDING" state) (not (pos-int? (:id user)))))
+      (u/fail! u/exit-conflict "GitHub did not identify the review state or pending reviewer")))
+  (check-private-head! c parsed plan))
+
+(defn- confirm-pending! [{:keys [review-id sha reviewer-id]} review]
+  (when-not (and (pos-int? review-id) (= review-id (:id review))
+                 (= reviewer-id (get-in review [:user :id]))
+                 (= "PENDING" (:state review)) (nil? (:submitted_at review))
+                 (= sha (:commit_id review)))
+    (u/fail! u/exit-manual "GitHub did not confirm the pending review, reviewer and commit")))
+
+(defn- pending-comment
+  "The review collection can omit line and side. Read that exact comment by ID
+  instead of assuming pending comments appear in the PR's public conversation."
+  [c {:keys [repo]} {:keys [reviewer-id sha review-id]} {:keys [id] :as row}]
+  (let [note (if (and (:side row) (or (:original_line row) (:line row)))
+               row
+               (http/json! c {:path (str (pull-path repo nil) "/comments/" id)
+                              :omit-error-detail? true}))]
+    (when-not (and (= id (:id note)) (= reviewer-id (get-in note [:user :id]))
+                   (= review-id (:pull_request_review_id note))
+                   (= sha (or (:original_commit_id note) (:commit_id note))))
+      (u/fail! u/exit-manual "GitHub did not confirm the comment owner, review and commit"))
+    note))
+
+(defn- pending-ids
+  "Match pins in plan order. Consume each ID once, even for identical comments
+  returned in a different order across pages."
+  [expected notes]
+  (let [by-pin (group-by inline-signature (sort-by :id notes))]
+    (loop [[pin & more] (map inline-signature expected) remaining by-pin ids []]
+      (if pin
+        (if-let [note (first (get remaining pin))]
+          (recur more (update remaining pin next) (conj ids (:id note)))
+          (u/fail! u/exit-manual "GitHub did not confirm the pending comment text and positions"))
+        ids))))
+
+(defn- stage-inline-review!
+  "Create a single private review. Keep the pinned revision and known IDs on
+  uncertainty. Never retry a possibly accepted POST or alter an existing review."
+  [c {:keys [ref sha reviewer-id comments text event] :as plan}]
+  (let [{:keys [error] :as parsed} (parse-ref ref)
+        path (review-path parsed)
+        pins (mapv inline-body comments)
+        receipt (volatile! {:ref (ref-key ref) :sha sha :reviewer-id reviewer-id
+                            :review-id nil :comment-ids []})
+        authorize! http/*before-write*]
+    (when error (u/fail! u/exit-error error))
+    (when-not (and (pos-int? reviewer-id) (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str sha))
+                   (nil? text) (nil? event) (seq pins)
+                   (every? (fn [{:keys [body path line]}]
+                             (and (string? body) (not (str/blank? body))
+                                  (string? path) (not (str/blank? path)) (pos-int? line))) pins))
+      (u/fail! u/exit-error "private review needs a reviewer ID, full SHA and only resolved inline comments"))
+    (try
+      ;; Omit event entirely. GitHub interprets even COMMENT as immediate submission.
+      ;; Recheck on a 429 retry too, with the caller's live gate check last.
+      (let [review (binding [http/*before-write* (fn []
+                                                   (check-private-review! c parsed plan)
+                                                   (when authorize! (authorize!)))]
+                     (http/json! c {:method :post :path path :omit-error-detail? true
+                                    :body {:commit_id sha :comments pins}}))]
+        (when (pos-int? (:id review)) (vswap! receipt assoc :review-id (:id review)))
+        (confirm-pending! @receipt review))
+      (let [review-url (str path "/" (:review-id @receipt))
+            rows (review-rows c (str review-url "/comments") receipt)]
+        (when-not (= (count pins) (count rows) (count (set (:comment-ids @receipt))))
+          (u/fail! u/exit-manual "GitHub did not return one unique ID per comment"))
+        (let [notes (mapv #(pending-comment c parsed @receipt %) rows)]
+          (vswap! receipt assoc :comment-ids (pending-ids pins notes)))
+        ;; Check for a concurrent push or submission during the paged reads.
+        (confirm-pending! @receipt (http/json! c {:path review-url :omit-error-detail? true}))
+        (check-private-head! c parsed plan)
+        @receipt)
+      (catch Exception e
+        ;; A rejected position is final. A 404 during read-back says nothing
+        ;; about whether the earlier create succeeded.
+        (when (or (:http/refused? (ex-data e))
+                  (and (nil? (:review-id @receipt)) (writes/write-refused? e)))
+          (throw e))
+        (u/fail! u/exit-manual
+                 (str "Check the pending GitHub review before retrying."
+                      (when (and (u/exit-code e) (nil? (http/status-of e)))
+                        (str " " (ex-message e))))
+                 {:receipt @receipt :http/outcome-unknown? true})))))
 
 (defn- confirm-no-checks!
   "Check the base repository for suites on the PR head, even for a fork PR."
@@ -992,6 +1109,9 @@
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
      :mr-diff (fn [ref opts] (fetch ref #(mr-diff @c % opts)))
      :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
+     :stage-inline-review! (fn [plan]
+                             ;; Pending review responses contain private comment text.
+                             (binding [http/*recorder* nil] (stage-inline-review! @c plan)))
      :verify-inline (fn [{:keys [ref] :as plan} {:keys [id]}]
                       (verify-inline @c (parse-ref ref) plan id))
      :mr-fields (fn [ref]
