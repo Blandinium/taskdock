@@ -33,6 +33,9 @@
     the draft shows it.
     Use :noop? when already at the target. Adapter-specific data stays in the plan, e.g.
     a Jira transition and resolution, a Redmine status id or a GitHub label update.
+  - Optional for create and note, either `(:upload-file a) plan file` before the write
+    (its results become :uploads on the plan), or `(:attach-files a) ref files` after.
+    Each file has :name, :size, :sha256 and the approved bytes in :data.
   - `(:apply-write a) plan`: make a single write using that plan. Return a receipt including
     :ref for create and any identifiers needed to find the write (e.g. the new comment id).
   - `(:verify-write a) plan receipt`: read the result from the server. Return the public

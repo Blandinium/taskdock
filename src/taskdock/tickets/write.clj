@@ -7,8 +7,10 @@
   `taskdock ticket draft` and ask before `taskdock ticket`. The write still checks the gates
   (grants on --item, or --approved) before it changes anything. The draft prints a hash of the
   planned change. The write plans again and refuses when --draft-hash names another change."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
             [taskdock.commands :as cmd]
+            [taskdock.fsx :as fsx]
             [taskdock.lookups :as lookups]
             [taskdock.tickets.core :as tickets]
             [taskdock.util :as u]
@@ -93,6 +95,18 @@
     (if (and default-project (not= default-project project) (re-matches #"#\d+" ref))
       (str default-project ref)
       ref)))
+
+(defn- snapshot [file]
+  (let [path (fsx/expand-home file)
+        name (fs/file-name path)]
+    (when-not (and (fs/regular-file? path) (fs/readable? path))
+      (u/fail! u/exit-error (str "cannot read --attach file " file)))
+    (when (re-find #"[\p{Cntrl}\\]" name)
+      (u/fail! u/exit-error "invalid --attach filename"))
+    (let [data (fs/read-all-bytes path)
+          digest (.digest (java.security.MessageDigest/getInstance "SHA-256") data)]
+      {:name name :size (alength data) :data data
+       :sha256 (apply str (map #(format "%02x" %) digest))})))
 
 (defn- request [ctx tcfg op]
   (if (= :create op)
@@ -184,7 +198,7 @@
 
 (defn- audit-entry
   "The writes.log entry for a plan and the receipt of its write."
-  [{:keys [by approved item]} checks plan ref {:keys [accepted-links unconfirmed-links link-error unconfirmed]}]
+  [{:keys [by approved item]} checks plan ref {:keys [accepted-links unconfirmed-links link-error attachment-error unconfirmed]}]
   (let [gate (op-gate (:op plan))
         bases (into {} (map (juxt :gate :basis)) checks)
         basis (bases gate)
@@ -194,7 +208,8 @@
              :change (cond-> (audit-change plan)
                        (seq accepted-links) (assoc :links accepted-links)
                        (seq unconfirmed-links) (assoc :unconfirmed-links unconfirmed-links)
-                       link-error (assoc :partial true)
+                       (:attachments plan) (assoc :attachments (:attachments plan))
+                       (or link-error attachment-error) (assoc :partial true)
                        unconfirmed (assoc :unconfirmed true)
                        (seq (:custom-fields plan))
                        (assoc :custom-fields (mapv #(select-keys % [:id :name])
@@ -282,10 +297,42 @@
         ref (or (:ref receipt) (:ref plan))]
     (writes/verify! (:verify-write adapter) plan receipt ref)))
 
+(defn- write-with-files! [{:keys [apply-write upload-file attach-files]} {:keys [files] :as plan}]
+  ;; Redmine and GitLab need upload results in the ticket request. Even if that
+  ;; request is refused, earlier uploads may already exist and need an audit.
+  (let [uploaded (volatile! 0)
+        receipt (try
+                  (apply-write
+                   (cond-> plan
+                     upload-file
+                     (assoc :uploads (mapv (fn [file]
+                                             (let [result (upload-file plan file)]
+                                               (vswap! uploaded inc)
+                                               result))
+                                           files))))
+                  (catch Exception e
+                    (if (and (zero? @uploaded) (writes/write-refused? e))
+                      (throw e)
+                      (u/fail! u/exit-manual
+                               (str (if upload-file "Files may have been uploaded. " "")
+                                    "Check the ticket before retrying. "
+                                    (ex-message e))
+                               {:http/outcome-unknown? true}))))]
+    ;; Jira needs an existing ticket. Keep its receipt so a failed attachment
+    ;; still records the ticket on the item and audits the successful write.
+    (if (and attach-files (:ref receipt))
+      (try
+        (attach-files (:ref receipt) files)
+        receipt
+        (catch Exception e (assoc receipt :attachment-error (or (ex-message e) "Upload failed"))))
+      receipt)))
+
 (defn- apply-plan! [{:keys [ws adapter item check-gates] :as env} checks plan]
   (let [forget! #(lookups/forget-ticket! {:ws ws :tcfg (get-in ws [:config :tickets]) :tickets adapter} %)
         receipt (writes/apply-checked!
-                 ws item checks check-gates #((:apply-write adapter) plan)
+                 ws item checks check-gates #(if (:files plan)
+                                               (write-with-files! adapter plan)
+                                               ((:apply-write adapter) plan))
                  (fn []
                    (forget! (:ref plan))
                    (writes/append-audit! ws (audit-entry env checks plan (:ref plan) {:unconfirmed true}))))
@@ -302,6 +349,11 @@
     (let [{:keys [error path]} (when (and item ref (= :create (:op plan)))
                                  (link-created! env ref))
           result (try
+                   (when-let [failure (:attachment-error receipt)]
+                     (u/fail! u/exit-manual
+                              (str ref (if (= :create (:op plan)) " was created" " comment was posted")
+                                   ", but attachments could not be confirmed. Check before retrying. " failure
+                                   (when-let [link (:link-error receipt)] (str " Link failed: " link)))))
                    (writes/verify! (:verify-write adapter) plan receipt ref)
                    (catch Exception e
                      (if error
@@ -378,7 +430,7 @@
                  ;; and a status change can replace more labels than :before names.
                  [:field :before :before-id :after :jira-transition-id :jira-resolution
                   :jira-assignee-id :assignee-id :status-id :field-id :label-changes])]
-    (cond-> (select-keys plan (into [:op :ref] fields))
+    (cond-> (select-keys plan (into [:op :ref :attachments] fields))
       (:ref plan) (update :ref canonical)
       (:parent plan) (update :parent canonical)
       (seq (:links plan)) (assoc :links (mapv #(update (select-keys % [:kind :ref]) :ref canonical)
@@ -425,6 +477,8 @@
                 (when (and (not noop?) (not= op :create)) (custom-field-lines plan))
                 (apply str (map #(str "\nWarning: " %) (:warnings plan)))
                 (when follow-up (str "\nComment:\n" (:text follow-up)))
+                (apply str (for [{:keys [name size sha256]} (:attachments plan)]
+                             (str "\nAttachment: " name " (" size " bytes, SHA-256 " sha256 ")")))
                 (when (seq checks)
                   (str "\nGates:\n"
                        (str/join "\n" (map (fn [{:keys [gate granted forbidden]}]
@@ -439,7 +493,7 @@
                                    :before :after :label-changes
                                    :before-title :after-title :before-text :after-text
                                    :parent :parent-title :priority :assignee :assignee-display :assignee-default
-                                   :links :duplicates :field :custom-fields :missing-fields :warnings])
+                                   :attachments :links :duplicates :field :custom-fields :missing-fields :warnings])
                   plans)
             :gates checks}}))
 
@@ -492,7 +546,13 @@
             (u/fail! u/exit-error (str "ticket " (name op)
                                        " is not available for this ticket system")))
         _ (when (= :create op) (check-create-opts! adapter req opts))
-        plan ((:plan-write adapter) req)
+        files (when (seq (:attach opts))
+                (when-not (or (:upload-file adapter) (:attach-files adapter))
+                  (u/fail! u/exit-error (str "--attach is unavailable for "
+                                             (if (= :github (:adapter tcfg)) "GitHub issues" "this ticket system"))))
+                (mapv snapshot (:attach opts)))
+        plan (cond-> ((:plan-write adapter) req)
+               files (assoc :files files :attachments (mapv #(dissoc % :data) files)))
         ;; Refuse a duplicate before the gates: a granted gate must not create it either.
         _ (when (and (= :write mode) (seq (:duplicates plan)) (not (:allow-duplicate opts)))
             (u/fail! u/exit-error (str "an open ticket has the same title: "

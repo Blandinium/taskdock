@@ -483,6 +483,23 @@ $ taskdock ticket note PROJ-123 --text "Fixed: the session timeout now comes fro
 Comment: https://example.atlassian.net/browse/PROJ-123?focusedCommentId=201#comment-201
 ```
 
+On Redmine, Jira and GitLab, repeat `--attach FILE` on `ticket note` or `ticket create`
+and its draft. GitHub issues do not support this option.
+
+```sh
+taskdock ticket draft note '#123' --text-file note.txt --attach result.log --attach test.sh --item T1
+```
+
+The draft lists each filename, byte count and SHA-256 digest without uploading anything.
+The draft hash covers those details in order. Pass the same files to the write. A change
+to the contents invalidates the hash even if the size stays the same. Attachments use
+the same gate as the text and their metadata goes into `writes.log`.
+
+Redmine uploads files before saving the issue. GitLab uploads to the project and appends
+Markdown links to the text. If the ticket write fails, those uploads may remain on the
+server. Jira attaches files to the issue after creating it or posting the comment. If
+that step fails, check the issue before retrying to avoid duplicate tickets or comments.
+
 After each write taskdock reads the ticket back to check the change took. Every applied write
 gets a line in `writes.log` in the workspace: the time in UTC (`2026-12-22T12:18:53Z`), the
 session, the item, the ticket, the change, and the grant or your words. For a new ticket, the
@@ -1788,13 +1805,14 @@ taskdock ticket mrs REF [--repo R]... [--state opened|all]
 Show the draft of a new ticket; writes nothing.
 
 ```text
-taskdock ticket draft create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID]
+taskdock ticket draft create --title T (--text T | --text-file F) [--attach FILE]... [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--component` | components, comma list; repeatable (Jira) |
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
 | `--item` | item whose grants the draft checks |
@@ -1814,11 +1832,12 @@ taskdock ticket draft create --title T (--text T | --text-file F) [--project P] 
 Show the draft of a ticket comment; writes nothing.
 
 ```text
-taskdock ticket draft note REF (--text T | --text-file F) [--item ID]
+taskdock ticket draft note REF (--text T | --text-file F) [--attach FILE]... [--item ID]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--item` | item whose grants the draft checks |
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
@@ -1897,7 +1916,7 @@ taskdock ticket draft link REF TYPE:REF [--item ID]
 Create a ticket; checks the gates first.
 
 ```text
-taskdock ticket create --title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID] [--draft-hash HASH] [--approved WORDS]
+taskdock ticket create --title T (--text T | --text-file F) [--attach FILE]... [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate] [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
@@ -1905,6 +1924,7 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 | `--allow-duplicate` | create even when an open ticket in the project has the same title |
 | `--approved` | the user's approval in their words |
 | `--assignee` | assignee: a name, an email, an alias from :users, me or none (Jira) |
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--component` | components, comma list; repeatable (Jira) |
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--field` | custom field by name or ID, NAME=VALUE; repeatable (Redmine only) |
@@ -1925,12 +1945,13 @@ taskdock ticket create --title T (--text T | --text-file F) [--project P] [--typ
 Post a ticket comment; checks the gates first.
 
 ```text
-taskdock ticket note REF (--text T | --text-file F) [--item ID] [--draft-hash HASH] [--approved WORDS]
+taskdock ticket note REF (--text T | --text-file F) [--attach FILE]... [--item ID] [--draft-hash HASH] [--approved WORDS]
 ```
 
 | Flag | What it does |
 |---|---|
 | `--approved` | the user's approval in their words |
+| `--attach` | attach FILE (repeatable, Redmine, Jira and GitLab) |
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--text` | full text |

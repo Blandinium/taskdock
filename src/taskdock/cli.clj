@@ -94,6 +94,9 @@
 
 (def ticket-text-spec {:text (s "full text") :text-file (s "file with the full text, or - for stdin")})
 
+(def ^:private ticket-attachment-spec
+  (assoc ticket-text-spec :attach (many "attach FILE (repeatable, Redmine, Jira and GitLab)")))
+
 (defn- agent-spawn
   "`agent spawn -n N AGENT [filters]`: check the filters the way next and claim would, then
   start the sessions (taskdock.agents/spawn)."
@@ -119,10 +122,10 @@
 ;; :spec and the plan; only the write adds --approved and --draft-hash. See
 ;; taskdock.tickets.write for why a draft has its own command rather than a flag.
 (def ^:private ticket-verbs
-  [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate]"
+  [{:verb "create" :max-args 0 :args "--title T (--text T | --text-file F) [--attach FILE]... [--project P] [--type T] [--label L]... [--component C]... [--mention REF]... [--parent REF] [--link TYPE:REF]... [--priority P] [--assignee USER] [--field NAME=VALUE]... [--allow-duplicate]"
     :what "a new ticket" :draft ticket-write/draft-create :write ticket-write/create
     :write-desc "create a ticket"
-    :spec (merge ticket-text-spec
+    :spec (merge ticket-attachment-spec
                  {:title (s "ticket title") :project (s "project") :type (s "ticket type (Redmine tracker name, required unless configured)")
                   :label (many "labels, comma list; repeatable")
                   :component (many "components, comma list; repeatable (Jira)")
@@ -133,9 +136,9 @@
                   :assignee (s "assignee: a name, an email, an alias from :users, me or none (Jira)")
                   :field (many "custom field by name or ID, NAME=VALUE; repeatable (Redmine only)")
                   :allow-duplicate (b "create even when an open ticket in the project has the same title")})}
-   {:verb "note" :max-args 1 :args "REF (--text T | --text-file F)"
+   {:verb "note" :max-args 1 :args "REF (--text T | --text-file F) [--attach FILE]..."
     :what "a ticket comment" :draft ticket-write/draft-note :write ticket-write/note
-    :write-desc "post a ticket comment" :spec ticket-text-spec}
+    :write-desc "post a ticket comment" :spec ticket-attachment-spec}
    {:verb "edit" :max-args 1 :args "REF [--title T] [--text T | --text-file F]"
     :what "a title or description change" :draft ticket-write/draft-edit :write ticket-write/edit
     :write-desc "replace a ticket's title or description"

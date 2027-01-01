@@ -265,7 +265,16 @@
         :status (merge plan (status-plan cfg issue target))
         :assign (merge plan (assignee-plan cfg c issue target))))))
 
-(defn- apply-write [cfg c {:keys [op ref project title text labels body]}]
+(defn- upload-file [cfg c {:keys [project ref]} file]
+  (let [target (or project (:project (parse-ref (:project cfg) ref)))
+        path (str "/projects/" (http/enc target) "/uploads")
+        markdown (:markdown (http/multipart! c {:path path} [file]))]
+    (when (str/blank? markdown)
+      (u/fail! u/exit-manual "GitLab returned no upload link"))
+    (validate-text markdown)
+    markdown))
+
+(defn- post-write [cfg c {:keys [op ref project title text labels body]}]
   (if (= :create op)
     (let [issue (http/json! c {:method :post :path (issues-path project)
                                :body (cond-> {:title title :description text}
@@ -279,20 +288,28 @@
         (do (http/json! c {:method :put :path path :body body})
             {:ref ref})))))
 
+(defn- apply-write [cfg c {:keys [text uploads] :as plan}]
+  (if (seq uploads)
+    (let [posted (str text "\n\n" (str/join "\n\n" uploads))]
+      (assoc (post-write cfg c (assoc plan :text posted)) :posted-text posted))
+    (post-write cfg c plan)))
+
 (defn- verify-write [cfg c {:keys [op text after body gitlab-state gitlab-status-labels]}
-                     {:keys [ref comment-id]}]
+                     {:keys [ref comment-id posted-text]}]
   (when-let [{:keys [project num] :as parsed} (and ref (parse-ref (:project cfg) ref))]
     (let [path (issue-path parsed)]
       (if (= :note op)
         (when comment-id
           (let [note (http/json! c {:path (str path "/notes/" comment-id)})]
-            (when (and (= comment-id (:id note)) (= text (:body note)))
+            (when (and (= comment-id (:id note)) (= (or posted-text text) (:body note)))
               {:ref ref :comment-id comment-id
                :url (str (web-base cfg) "/" project "/-/issues/" num "#note_" comment-id)})))
         (let [issue (http/json! c {:path path})
               result {:ref ref :url (web-url c (:web_url issue))}]
           (case op
-            :create (when (= num (:iid issue)) result)
+            :create (when (and (= num (:iid issue))
+                               (or (nil? posted-text) (= (lf posted-text) (lf (:description issue)))))
+                      result)
             ;; Only the fields sent are checked; the description compares without line endings.
             :edit (when (and (or (not (contains? body :title)) (= (:title body) (:title issue)))
                              (or (not (contains? body :description))
@@ -313,6 +330,7 @@
      :ops #{:create :note :edit :status :assign}
      :show (fn [ref] (show-issue cfg @c ref))
      :plan-write (fn [req] (plan-write cfg @c req))
+     :upload-file (fn [plan file] (upload-file cfg @c plan file))
      :apply-write (fn [plan] (apply-write cfg @c plan))
      :verify-write (fn [plan receipt] (verify-write cfg @c plan receipt))
      :search (fn [q _opts] (search* @c (core/query-map q)))
