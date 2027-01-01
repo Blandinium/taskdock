@@ -61,3 +61,117 @@
     (doseq [entries [nil {} [nil] [(dissoc added :file)] [(assoc added :text " \t")]
                      [(assoc added :text false)] [(assoc added :extra true)]]]
       (is (thrown? Exception (validate entries))))))
+
+(def ^:private review
+  {:version 2 :reviewed-sha sha :scope "All changed files"
+   :change-summary "Adds a parser." :rationale "Checked the parser and callers."
+   :complete true :certain true :findings [] :prior-concerns []})
+
+(def ^:private blocker
+  (assoc added :id "empty-input" :severity "blocking" :evidence "Empty input throws."))
+
+(def ^:private minor
+  (assoc added :id "doc" :severity "minor" :text "Update the docs."
+         :evidence "The example still uses the old syntax."))
+
+(def ^:private suggestion
+  {:id "names" :severity "suggestion" :text "Rename the argument."
+   :evidence "Callers all use a different name."})
+
+(defn- assess
+  ([doc] (assess doc pinned))
+  ([doc patch] (findings/validate-review sha patch (json/generate-string doc))))
+
+(deftest advisory-verdicts
+  (doseq [[fields verdict counts]
+          [[{:advice "REQUEST CHANGES"} "APPROVE" {}]
+           [{:findings [minor] :advice "APPROVE"} "COMMENT" {"minor" 1}]
+           [{:prior-concerns [suggestion]} "COMMENT" {"suggestion" 1}]
+           [{:findings [blocker minor suggestion] :advice "COMMENT"}
+            "REQUEST CHANGES" {"blocking" 1 "minor" 1 "suggestion" 1}]
+           [{:prior-concerns [blocker] :advice "APPROVE"} "REQUEST CHANGES" {"blocking" 1}]
+           [{:complete false :findings [blocker]} "INCONCLUSIVE" {"blocking" 1}]
+           [{:certain false :prior-concerns [blocker]} "INCONCLUSIVE" {"blocking" 1}]
+           [{:certain false :advice "APPROVE"} "INCONCLUSIVE" {}]]]
+    (let [result (assess (merge review fields))]
+      (is (= verdict (:verdict result)) (pr-str fields))
+      (is (= counts (:counts result)) (pr-str fields))
+      (is (not (str/blank? (:explanation result))))
+      (when (get counts "blocking")
+        (is (str/includes? (:explanation result) (:id blocker)))
+        (is (str/includes? (:explanation result) (:evidence blocker))))))
+  (doseq [kind ["correctness" "security" "data-loss"]]
+    (let [result (assess (assoc review :findings [(assoc minor :defect kind)]))]
+      (is (= "REQUEST CHANGES" (:verdict result)))
+      (is (= "blocking" (get-in result [:findings 0 :severity]))))))
+
+(deftest incomplete-evidence-cannot-approve
+  (doseq [field [:scope :change-summary :rationale :complete :certain :findings :prior-concerns]]
+    (is (= "INCONCLUSIVE" (:verdict (assess (dissoc review field)))) (name field)))
+  (doseq [patch [nil {:sha sha} (dissoc pinned :sha) (assoc pinned :warnings ["truncated"])
+                 (update-in pinned [:files 0] dissoc :patch)
+                 (assoc-in pinned [:files 0 :warning] "missing patch")]]
+    (let [result (assess (assoc review :findings [blocker]) patch)]
+      (is (= "INCONCLUSIVE" (:verdict result)))
+      (is (false? (:complete result)))
+      (is (= [blocker] (:local-findings result)))
+      (is (empty? (:findings result))))))
+
+(deftest only-current-new-lines-are-stageable
+  (let [deleted (assoc minor :file "drop" :side "old")
+        context (assoc minor :id "context" :file "new name" :line 8)
+        prior (assoc minor :id "prior")
+        result (assess (assoc review :findings [deleted suggestion context] :prior-concerns [prior]))]
+    (is (= [deleted context] (:findings result)))
+    (is (= [suggestion] (:local-findings result)))
+    (is (= [prior] (:prior-concerns result)))
+    (is (= {"minor" 3 "suggestion" 1} (:counts result))))
+  (doseq [entry [(dissoc blocker :file :side :line) (assoc blocker :line 2)
+                 (assoc blocker :file "absent") (assoc blocker :side "old")
+                 (assoc blocker :file "old name" :side "old" :line 5)]]
+    (let [result (assess (assoc review :findings [entry minor]))]
+      (is (= [minor] (:findings result)))
+      (is (= [entry] (:local-findings result)))
+      (is (= "REQUEST CHANGES" (:verdict result))))))
+
+(deftest stable-concern-identity
+  (let [result (assess (assoc review :findings [blocker minor minor]
+                              :prior-concerns [blocker blocker]))]
+    (is (= [minor] (:findings result)))
+    (is (= [blocker] (:prior-concerns result)))
+    (is (= {"blocking" 1 "minor" 1} (:counts result))))
+  (is (thrown-with-msg? Exception #"conflicting"
+                        (assess (assoc review :findings [blocker]
+                                       :prior-concerns [(assoc blocker :severity "minor")])))))
+
+(deftest malformed-reviews
+  (doseq [field [:findings :prior-concerns]
+          entries [nil {} [nil] [(dissoc blocker :id)] [(assoc blocker :id "bad id")]
+                   [(assoc blocker :id 42)] [(assoc blocker :evidence " ")]
+                   [(dissoc blocker :evidence)] [(assoc blocker :text false)]
+                   [(assoc blocker :severity "high")] [(dissoc blocker :severity)]
+                   [(assoc blocker :defect "other")] [(assoc blocker :extra true)]
+                   [(assoc blocker :file "../add")] [(dissoc blocker :side)]
+                   [(assoc blocker :line 0)] [(assoc blocker :line "1")]]]
+    (is (thrown? Exception (assess (assoc review field entries))) (pr-str [field entries])))
+  (doseq [fields [{:version 1} {:version 3} {:reviewed-sha "abc"}
+                  {:scope " "} {:change-summary 1} {:rationale "bad\u0000text"}
+                  {:certain "true"} {:complete 1} {:advice "MERGE"} {:verdict "APPROVE"}]]
+    (is (thrown? Exception (assess (merge review fields))) (pr-str fields)))
+  (is (thrown? Exception (assess review (assoc pinned :sha (apply str (repeat 40 "b"))))))
+  (let [raw (json/generate-string review)]
+    (is (thrown? Exception (findings/validate sha pinned raw)))
+    (doseq [bad [nil "[]" (str raw raw) (str/replace raw "\"findings\"" "\"findings\":[],\"findings\"")]]
+      (is (thrown? Exception (findings/validate-review sha pinned bad))))))
+
+(deftest documented-advisory-review
+  (let [raw (second (re-find #"(?s)#### Private advisory reviews .*?```json\s+(.*?)```"
+                             (slurp "README.md")))
+        head "0123456789abcdef0123456789abcdef01234567"
+        patch {:sha head :files [{:new-path "src/input.clj" :old-path "src/input.clj"
+                                  :patch "@@ -11,0 +12 @@\n+(defn parse [row] (nth row 0))"}]}
+        result (findings/validate-review head patch raw)]
+    (is (= "REQUEST CHANGES" (:verdict result)))
+    (is (= ["name-records"] (mapv :id (:findings result))))
+    (is (= ["empty-input"] (mapv :id (:prior-concerns result))))
+    (is (str/includes? (:explanation result) "empty-input"))))

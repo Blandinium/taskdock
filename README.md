@@ -3887,6 +3887,66 @@ a validated copy under the run's private state directory after scratch cleanup.
 checkpoint and report. Without `--draft-review`, local summaries and public
 `review.md` reviews work as before.
 
+#### Private advisory reviews (version 2)
+
+The local `taskdock.batch.findings/validate-review` function accepts a full head
+SHA, the pinned diff and a version 2 JSON string. The runner still requests
+version 1. This example reviews a change that adds line 12 of `src/input.clj`.
+
+```json
+{
+  "version": 2,
+  "reviewed-sha": "0123456789abcdef0123456789abcdef01234567",
+  "scope": "Input parsing and its callers in the full diff",
+  "change-summary": "The parser now accepts a list of records.",
+  "rationale": "The empty input case still fails before validation runs.",
+  "complete": true,
+  "certain": true,
+  "findings": [
+    {"id": "name-records", "severity": "suggestion",
+     "text": "Name the argument records to match the caller.",
+     "evidence": "The caller passes a list to an argument named row.",
+     "file": "src/input.clj", "side": "new", "line": 12}
+  ],
+  "prior-concerns": [
+    {"id": "empty-input", "severity": "blocking", "defect": "correctness",
+     "text": "Check for empty input before indexing the list.",
+     "evidence": "The parser still reads index zero when the list is empty."}
+  ]
+}
+```
+
+List new concerns in `findings` and only outstanding earlier concerns in
+`prior-concerns`. Give both arrays explicitly, using `[]` when empty. Reuse
+the same stable `id` across reviews. Start it with a letter or digit and use
+ASCII letters, digits, dots, underscores or hyphens. Identical repeats count
+once and stay with the prior concerns if listed in both arrays. Conflicting
+entries for one ID fail validation.
+
+Each concern needs actionable `text`, supporting `evidence` and a severity of
+`blocking`, `minor` or `suggestion`. For a defect requiring correction, set
+`defect` to `correctness`, `security` or `data-loss`. These always count as
+blocking. Give all three line fields as in version 1 or omit all three.
+Malformed concerns fail validation. Only new findings verified against a
+current diff line appear in the result's `findings`. Other new concerns go in
+`local-findings`. Prior concerns always stay local.
+
+The result includes severity counts, a verdict and an explanation identifying
+blockers and their evidence. The first matching rule wins.
+
+| Evidence and outstanding concerns | Local verdict |
+|---|---|
+| Incomplete evidence or diff, missing review context or lists, or uncertain assessment | INCONCLUSIVE |
+| Any blocker, including an earlier one with no new findings | REQUEST CHANGES |
+| Only minor concerns or suggestions | COMMENT |
+| Complete, certain review with no concerns | APPROVE |
+
+Set `complete` to false for missing evidence and `certain` to false for an
+uncertain assessment. Optional worker `advice` may name any verdict in the
+table and cannot override these rules. The example yields REQUEST CHANGES
+because `empty-input` remains open. The validator never stages comments or
+submits a verdict.
+
 #### Grants and completion
 
 Give a default with `--grant GATES`. An item-specific list replaces that default, so repeat
