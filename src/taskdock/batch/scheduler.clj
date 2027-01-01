@@ -378,8 +378,9 @@
                                  (:shared-mr run)
                                  ;; Dependencies within a combined MR wait for verified commits.
                                  (remove #(let [it (get-in run [:items (:id %)])]
-                                            (or (= :awaiting-mr (get-in it [:completion :stage]))
-                                                (some? (get-in it [:publication :mr :ref]))))))))
+                                            (if (= :awaiting-mr (get-in it [:completion :stage]))
+                                              (policy/staged-work-valid? it (local (:id %)))
+                                              (some? (get-in it [:publication :mr :ref]))))))))
                      clear-base? (and (not active?) (#{:open :in-progress} (:state live-item))
                                       (reconcile/clear-retry-base? item-facts))
                      git-state (when-not active?

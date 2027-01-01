@@ -1356,7 +1356,13 @@
           (stage-shared-item! ctx run-atom save-lock id owner cursor sha))
         (do
           (cond
-            earlier? (publish-mr! ctx run-atom save-lock id)
+            ;; The final item already verified this receipt. The MR may have merged
+            ;; since then, so only recover the local link, including old :linked checkpoints.
+            earlier? (do
+                       (when (= :opened (get-in verified-item [:publication :stage]))
+                         (link-mr-step! ws run-atom save-lock id verified-item))
+                       (when (= :linked (get-in @run-atom [:items id :publication :stage]))
+                         (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified)))
             shared? (publish-shared-mr! ctx run-atom save-lock id target)
             :else (publish! ctx run-atom save-lock id))
           (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

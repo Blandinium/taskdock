@@ -193,19 +193,38 @@
                   (not (and (= :skipped stage) (:explicit-skip? comp)))
                   (#{:open :in-progress} (:state live-item))))))
 
+(defn ready-verified?
+  "Whether :execution :ready carries a valid verified work-digest (rejecting legacy
+  checkpoints that saved a failed or malformed test marker)."
+  [{:keys [execution]}]
+  (let [{:keys [stage ready]} execution]
+    (and (= :verified stage)
+         (some? (:work-digest ready))
+         (not (#{:failed :malformed} (test-outcome (:summary ready)))))))
+
+(defn staged-work-valid?
+  "An unlocked staged item can satisfy dependencies only while its verified claim is intact."
+  [it live]
+  (and (= :awaiting-mr (get-in it [:completion :stage]))
+       (ready-verified? it)
+       (= :in-progress (:state live))
+       (= (get-in it [:execution :by]) (:claimed-by live))
+       (:doc live)
+       (= (get-in it [:execution :ready :work-digest]) (work-digest live))))
+
 (defn shared-branch-head-id
-  "The first item ID in a shared-branch cursor's :order that has not legitimately advanced
-  (either :completion :stage is not in #{:done :blocked :skipped}, or live-items shows state
-  drift on that item), or nil when every item on the branch has advanced."
+  "First item still needing work, or nil if all have advanced. With live items, stop
+  at reopened items and staged claims whose owner or work has changed."
   ([items cursor]
    (shared-branch-head-id items cursor nil))
   ([items cursor live-items]
    (first (remove (fn [id]
                     (let [it (get items id)
                           live (when live-items (live-items id))]
-                      (and (contains? (conj shared-branch-finished-stages :awaiting-mr)
-                                      (get-in it [:completion :stage]))
-                           (not (item-drifted? it live)))))
+                      (if (= :awaiting-mr (get-in it [:completion :stage]))
+                        (or (nil? live-items) (staged-work-valid? it live))
+                        (and (shared-branch-finished-stages (get-in it [:completion :stage]))
+                             (not (item-drifted? it live))))))
                   (:order cursor)))))
 
 (defn shared-branch-paused?
@@ -236,15 +255,6 @@
                  (some? before-sha)
                  (some? (:sha ready))
                  (some? pushed-sha)))))
-
-(defn ready-verified?
-  "Whether :execution :ready carries a valid verified work-digest (rejecting legacy
-  checkpoints that saved a failed or malformed test marker)."
-  [{:keys [execution]}]
-  (let [{:keys [stage ready]} execution]
-    (and (= :verified stage)
-         (some? (:work-digest ready))
-         (not (#{:failed :malformed} (test-outcome (:summary ready)))))))
 
 ;; ------------------------------------------------------------- :done-at policy & 3-state :completing
 
