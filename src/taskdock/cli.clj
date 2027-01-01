@@ -372,7 +372,7 @@
      {:cmd ["refs"] :max-args 1 :group "Views" :usage "refs ID" :desc "the item's ticket and MR refs with their live state" :run views/refs :id-arg true :spec {}}
      {:cmd ["tickets"] :group "Views" :usage "tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]" :desc "tickets by target version or project line, with the items that cover them"
       :run views/tickets :spec {:versions (many "whole version or project line names to show, comma list; repeatable")
-                                :query (s "override :tickets :query: Jira: JQL; GitHub: search qualifiers; Redmine and GitLab: key=value&key=value, JSON object or EDN map")
+                                :query (s "override :tickets :query: Jira: JQL; GitHub: search qualifiers; Redmine and GitLab: key=value&key=value (unencoded), JSON object or EDN map. Redmine tickets created since January 31, 2026: --query 'status_id=*&created_on=>=2026-01-31'")
                                 :all-workspaces (b "every registered workspace that has a ticket system: one block per ticket config and query")}}
      {:cmd ["mrs"] :group "Views" :usage "mrs [--reviewing [--hide-approved]] [--all-workspaces]" :desc "your open merge requests grouped by who needs to act, with reasons, reviewers and items" :run views/mrs
       :spec {:reviewing (b "show first reviews, approvals, changes requested, reasons to re-check and requests waiting on the author")

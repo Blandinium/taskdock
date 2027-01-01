@@ -497,6 +497,19 @@
     (is (= {"a" "b"} (tickets/query-map "a=b&")))
     (is (= {"a" "b" "c" "d"} (tickets/query-map "&a=b&&c=d")))))
 
+(deftest query-percent-encoding
+  (let [err (java.io.StringWriter.)]
+    (binding [*err* err]
+      (is (= {"created_on" ">=2026-01-31" "search" "50%"}
+             (tickets/query-map "created_on=>=2026-01-31&search=50%")))
+      (is (= {"search" "%20"} (tickets/query-map "{\"search\":\"%20\"}")))
+      (is (empty? (str err)))
+      (is (= {"status_id" "*" "created_on" "%3E%3d2026-01-31"}
+             (tickets/query-map "status_id=*&created_on=%3E%3d2026-01-31")))
+      (is (re-find #"--query.*unencoded.*created_on=>=2026-01-31" (str err)))
+      (is (= {"search" "C++%20at 50%"} (tickets/query-map "search=C++%20at 50%")))
+      (is (str/includes? (str err) "search=C++ at 50%")))))
+
 (deftest query-values-must-be-single
   (doseq [q ["{\"labels\":[\"bug\",\"ui\"]}" "{:labels [\"bug\" \"ui\"]}" {:labels ["bug" "ui"]}
              "{\"not\":{\"labels\":\"bug\"}}"]]

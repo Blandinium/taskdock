@@ -1277,7 +1277,7 @@ taskdock tickets [--versions 8.1,9.0]... [--query Q] [--all-workspaces]
 | Flag | What it does |
 |---|---|
 | `--all-workspaces` | every registered workspace that has a ticket system: one block per ticket config and query |
-| `--query` | override :tickets :query: Jira: JQL; GitHub: search qualifiers; Redmine and GitLab: key=value&key=value, JSON object or EDN map |
+| `--query` | override :tickets :query: Jira: JQL; GitHub: search qualifiers; Redmine and GitLab: key=value&key=value (unencoded), JSON object or EDN map. Redmine tickets created since January 31, 2026: --query 'status_id=*&created_on=>=2026-01-31' |
 | `--versions` | whole version or project line names to show, comma list; repeatable |
 
 #### `mrs`
@@ -2603,6 +2603,16 @@ language:
 | Redmine | a map of `/issues.json` parameters, or `{"query_id" 12}` for a saved query | `key=value&key=value`, a JSON object or an EDN map |
 | GitHub | search qualifiers, a string | the same |
 | GitLab | a map of `/issues` parameters | `key=value&key=value`, a JSON object or an EDN map |
+
+Give `key=value` values unencoded. For example, to list open and closed Redmine tickets
+created on or after January 31, 2026, run
+
+```sh
+taskdock tickets --query 'status_id=*&created_on=>=2026-01-31'
+```
+
+Taskdock encodes values for the request. If you write `%3E%3D` for `>=`, it warns and
+shows the decoded form. It still searches for the literal text `%3E%3D`.
 
 In a map or JSON object, each value must be a single value. Write several values the way the
 system expects them, such as `{"labels":"bug,ui"}` on GitLab; a list exits 1.

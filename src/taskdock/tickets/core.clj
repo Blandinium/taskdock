@@ -139,6 +139,17 @@
                                  " values the way the ticket system expects, such as \"bug,ui\""))))
   q)
 
+(defn- query-pair [part]
+  (let [[k v] (map str/trim (str/split part #"=" 2))]
+    (when (or (str/blank? k) (nil? v)) (invalid-query!))
+    ;; Decode only runs of escapes for the hint. A plus or a lone % is literal.
+    (let [decoded (str/replace v #"(?:%[0-9a-fA-F]{2})+" #(java.net.URLDecoder/decode % "UTF-8"))]
+      (when (not= v decoded)
+        (u/warn! "--query: give values unencoded. If you meant"
+                 (json/generate-string (str k "=" decoded))
+                 "use that form. Sending the percent signs literally.")))
+    [k v]))
+
 (defn query-map
   "Take a Redmine or GitLab query map, or parse a JSON object, EDN map or key=value pairs."
   [q]
@@ -151,11 +162,7 @@
         ;; would match every ticket.
         (let [parts (remove str/blank? (str/split s #"&"))]
           (when (empty? parts) (invalid-query!))
-          (into {} (for [part parts
-                         :let [[k v] (str/split part #"=" 2)]]
-                     (if (or (str/blank? k) (nil? v))
-                       (invalid-query!)
-                       [(str/trim k) (str/trim v)]))))))))
+          (into {} (map query-pair) parts))))))
 
 (defn- refused?
   "true when the failed write certainly changed nothing: taskdock stopped it before sending
