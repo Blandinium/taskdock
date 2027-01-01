@@ -1,5 +1,5 @@
 (ns taskdock.batch.review
-  "Detached existing-MR worktrees, verified source updates and review publication.
+  "Detached repository reviews, verified source updates and review publication.
   Keep the original MR immutable. A verified merge is the only alternate source tip."
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
@@ -16,15 +16,17 @@
   "Give each worker one role and keep public review text separate from the summary."
   [{:keys [workspace instructions]} {:keys [id existing-mr publish-review?]} {:keys [by scratch]} phase head]
   (let [{:keys [ref target-sha]} existing-mr]
-    (str "Handle only " id " (" ref ") as " by " in this detached worktree at " head ". Read " workspace
+    (str "Handle only " id (when ref (str " (" ref ")")) " as " by " in this detached worktree at " head ". Read " workspace
          " workspace and repository instructions. Use " scratch " for temporary files. "
          "Do not read .git directly. Use git status and git rev-parse. No questions, branch changes, pushes, remote writes or Taskdock state changes. The runner owns publication. "
          (if (= :resolve phase)
            (str "Resolve conflicts only. Merge " target-sha " into HEAD with git merge --no-ff --no-commit "
                 target-sha ". Finish any interrupted merge of that target. Stage resolved files by name, test and "
                 "make one merge commit. Never amend. Leave review to the next worker. ")
-           (str "Review only. Do not edit or commit. Review git diff " target-sha "..." head
-                " including conflict resolutions. "
+           (str "Review only. Do not edit or commit. "
+                (if ref
+                  (str "Review git diff " target-sha "..." head " including conflict resolutions. ")
+                  (str "Review the repository at " head ". "))
                 (when publish-review?
                   (str "Write the public findings or a no-findings statement to " (fs/path scratch "review.md")
                        ". Omit credentials, private paths and item IDs. "))))
@@ -41,7 +43,7 @@
   (git/with-git-meta-lock repo
     (fn []
       ;; Fetch objects without changing the caller's FETCH_HEAD, tags or tracking refs.
-      (doseq [sha (distinct [head (:target-sha existing-mr)])]
+      (doseq [sha (distinct (keep identity [head (:target-sha existing-mr)]))]
         (when-not (git/git-commit-exists? repo sha)
           (git/git repo "fetch" "--no-write-fetch-head" "--refmap=" "--no-tags"
                    "--no-recurse-submodules" "--no-prune" "origin" sha)))
@@ -60,15 +62,17 @@
   [ws facts owner! expected]
   (let [fresh (config/load-workspace (:root ws))
         live (owner! fresh facts)
-        actual (plan/existing-mr! fresh facts live)
+        actual (when (:existing-mr facts) (plan/existing-mr! fresh facts live))
         ;; Network reads can outlast the claim or a permission.
         current (config/load-workspace (:root ws))]
     (policy/check! (= (get-in current [:config :git-host]) (get-in fresh [:config :git-host]))
                    "git host changed during verification")
     (owner! current facts)
     (plan/check-item-grants! current facts false)
-    (policy/check! (= (assoc (:existing-mr facts) :sha expected) actual)
-                   "MR source, target or head changed")
+    (if-let [mr (:existing-mr facts)]
+      (policy/check! (= (assoc mr :sha expected) actual) "MR source, target or head changed")
+      (policy/check! (= expected (:base facts) (git/git (:repo facts) "rev-parse" "HEAD"))
+                     "checkout HEAD changed"))
     current))
 
 (defn- resolve! [run-atom save-lock facts launch!]
@@ -101,9 +105,10 @@
 (defn work!
   "Resolve conflicts when necessary, verify any push, then request a fresh review."
   [ws run-atom save-lock id owner! launch! recover?]
-  (let [{:keys [repo worktree existing-mr execution publication branch] :as facts} (get-in @run-atom [:items id])
-        {:keys [sha]} existing-mr
+  (let [{:keys [repo worktree execution publication branch] :as facts} (get-in @run-atom [:items id])
+        sha (:base facts)
         saved (get-in execution [:merge :sha])
+        _ (policy/check! (not (and saved (:review-only? facts))) "unexpected merge in review-only run")
         head (or saved sha)
         target {:repo worktree :workspace (:workspace @run-atom) :branch ""}
         ;; After a lost push response accept only the recorded candidate on both Git and host.
@@ -114,7 +119,8 @@
     (policy/check! (= head (if (and recover? (not saved)) (git/branch-head target) (git/head target)))
                    "unexpected detached HEAD")
     (store/swap-save! run-atom save-lock assoc-in [:items id :execution :base-sha] sha)
-    (let [merge-sha (or saved (resolve! run-atom save-lock facts launch!))
+    (let [merge-sha (when-not (:review-only? facts)
+                      (or saved (resolve! run-atom save-lock facts launch!)))
           tip (or merge-sha sha)]
       (when (and merge-sha (not (:push-intent publication)))
         (check-live! ws facts owner! sha)
@@ -127,13 +133,16 @@
         (store/swap-save! run-atom save-lock assoc-in [:items id :publication :pushed-sha] tip))
       (let [result (launch! :review tip)
             _ (policy/check! (= tip (:sha result)) "review worker changed HEAD")
+            ;; The target's existing commits are reachable through the second parent.
+            ;; Only the verified merge itself was created by this run.
+            ready (assoc result :reviewed-sha tip :commit-shas (if merge-sha [merge-sha] []))
             digest (when (:publish-review? facts) (u/text-digest (review-text (:id @run-atom) id tip)))]
         (store/swap-save! run-atom save-lock
                           (fn [run]
                             (-> run
                                 (store/update-item-attempt id (select-keys result [:sha :verification]))
                                 (assoc-in [:items id :execution :stage] :verified)
-                                (assoc-in [:items id :execution :ready] (assoc result :review-digest digest)))))))))
+                                (assoc-in [:items id :execution :ready] (assoc ready :review-digest digest)))))))))
 
 (defn publish!
   "Reconcile a lost review receipt by authenticated author, exact text and revision.
@@ -148,6 +157,8 @@
                                 "review HEAD changed before publication")
                  (check-live! ws facts owner! sha))
         fresh (check!)]
+    (policy/check! (= sha (or (get-in execution [:merge :sha]) (:base facts)))
+                   "unexpected reviewed revision")
     (when-not (= :verified (:stage publication))
       (let [receipt
             (when publish-review?
@@ -170,6 +181,8 @@
                                                     :check-gates checks}
                                                    (:by execution) (owner! fresh facts) ref sha text)
                             [:data :id])))))]
-        (store/swap-save! run-atom save-lock update-in [:items id :publication] assoc
-                          :stage :verified :mr {:ref ref :sha sha} :review-id receipt)
+        (policy/check! (or (not publish-review?) receipt) "missing review receipt")
+        (store/swap-save! run-atom save-lock update-in [:items id :publication] merge
+                          (cond-> {:stage :verified}
+                            ref (assoc :mr {:ref ref :sha sha} :review-id receipt)))
         (check!)))))

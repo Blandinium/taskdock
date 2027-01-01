@@ -132,6 +132,9 @@
   (when publish-review? (check-gates! ws #{:mr-comment}))
   (check-gates! ws grants)
   (cond
+    (= :review-only mode)
+    (policy/check! (empty? grants) (str id ": local --review-only requires --grant none"))
+
     (= :existing-mr mode)
     (do
       (policy/check! (set/subset? grants #{:commit :push :mr-comment})
@@ -205,7 +208,7 @@
   declared Resources. Private worktrees omit the
   Checkout: repo resource lock while preserving every declared resource in Resources verbatim."
   [ws {:keys [mode checkout worktree worktrees?]} live-resources]
-  (let [private-worktree? (and (#{:existing-mr :own-branch} mode) (or (boolean worktrees?) (some? worktree)))]
+  (let [private-worktree? (and (#{:review-only :existing-mr :own-branch} mode) (or (boolean worktrees?) (some? worktree)))]
     (if (or (= :no-repo mode) private-worktree?)
       (vec (distinct (config/check-resources! ws live-resources)))
       (cmd/effective-locks! ws {:resources live-resources :checkout checkout}))))
@@ -875,7 +878,8 @@
         branch (when (contains? opts :branch) (cmd/opt! ctx :branch))
         branch-per-item? (boolean (:branch-per-item opts))
         existing? (boolean (:existing-mr opts))
-        worktrees? (or existing? (boolean (:worktrees opts)))
+        review? (boolean (:review-only opts))
+        worktrees? (or review? existing? (boolean (:worktrees opts)))
         has-worktree-dir? (contains? opts :worktree-dir)
         has-prefix-opt? (contains? opts :branch-prefix)
         has-base-opt? (contains? opts :base)
@@ -887,6 +891,8 @@
         has-any-mr-opt? (or has-target-opt? mr-draft? has-reviewer-opt? has-assignee-opt?)]
     (policy/check! (and (integer? parallel) (<= 1 parallel 20))
                    "--parallel must be an integer from 1 to 20")
+    (when review?
+      (policy/check! (not (or branch branch-per-item? (:shared-mr opts))) "--review-only cannot change branches"))
     (when existing?
       (policy/check! (not (or branch branch-per-item? no-mr? (:shared-mr opts) (:q opts)))
                      "--existing-mr requires online access and cannot combine with another branch or MR strategy"))
@@ -897,7 +903,7 @@
     (policy/check! (not (and branch branch-per-item?))
                    "cannot combine --branch and --branch-per-item")
     (when worktrees?
-      (policy/check! (or existing? branch-per-item?) "--worktrees requires --branch-per-item"))
+      (policy/check! (or review? existing? branch-per-item?) "--worktrees requires --branch-per-item"))
     (when has-worktree-dir?
       (policy/check! worktrees? "--worktree-dir requires --worktrees"))
     (when has-prefix-opt?
@@ -943,7 +949,7 @@
                             (bgit/valid-branch-name? (:root ws) target-opt))
                        (str "invalid --target branch: " target-opt)))
       {:settings settings :no-mr? no-mr? :no-repo? no-repo? :parallel parallel
-       :branch branch :existing? existing? :branch-per-item? branch-per-item? :worktrees? worktrees?
+       :branch branch :review? review? :existing? existing? :branch-per-item? branch-per-item? :worktrees? worktrees?
        :worktree-dir worktree-dir :branch-prefix branch-prefix :base-opt base-opt
        :target-opt target-opt :mr-draft? mr-draft? :has-any-mr-opt? has-any-mr-opt?
        :has-ticket-opt? has-ticket-opt?
@@ -952,12 +958,12 @@
 (defn- validate-item-strategies!
   "Refuse Branch:/Base: fields on :no-repo items or without --branch-per-item, and require
   an explicit branch strategy whenever any selected item targets a repository."
-  [order raw-items resolved {:keys [branch branch-per-item? existing?]}]
+  [order raw-items resolved {:keys [branch branch-per-item? existing? review?]}]
   (doseq [id order
           :let [it (get raw-items id)
                 mode (:mode (get resolved id))]]
-    (when existing?
-      (policy/check! (= :repo mode) (str id ": --existing-mr requires a repository")))
+    (when (or existing? review?)
+      (policy/check! (= :repo mode) (str id ": review requires a repository")))
     (when (or (:branch it) (:base it))
       (let [field (if (:branch it) "Branch" "Base")]
         (cond
@@ -969,7 +975,7 @@
                    (str id " sets " field " which requires --branch-per-item"
                         (when branch (str " (cannot be used with --branch " branch ")"))))))))
   (let [repo-ids (vec (filter #(not= :no-repo (:mode (get resolved %))) order))]
-    (when (and (nil? branch) (not existing?) (not branch-per-item?) (seq repo-ids))
+    (when (and (nil? branch) (not review?) (not existing?) (not branch-per-item?) (seq repo-ids))
       (u/fail! u/exit-error
                (str "repository items (" (str/join ", " repo-ids)
                     ") require --branch NAME or --branch-per-item (or pass --no-repo / --checkout ID=none / set Checkout: none for repo-free execution)")))))
@@ -1052,7 +1058,7 @@
   "Build and validate the execution plan for `agent run` and `agent run draft`."
   [{:keys [opts] :as ctx}]
   (let [ws (cmd/ws! ctx)
-        {:keys [settings no-mr? no-repo? parallel branch branch-per-item? existing? worktrees?
+        {:keys [settings no-mr? no-repo? parallel branch branch-per-item? existing? review? worktrees?
                 worktree-dir branch-prefix base-opt target-opt mr-draft? has-any-mr-opt?
                 has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
         {:keys [pool agent-strategy reasoning]} settings
@@ -1070,12 +1076,13 @@
                               [id (resolve-item-target! ws repos (get raw-items id)
                                                         {:no-repo? no-repo?
                                                          :override (get checkout-overrides id)
-                                                         :has-branch-strategy? (boolean (or branch branch-per-item? existing?))
+                                                         :has-branch-strategy? (boolean (or branch branch-per-item? existing? review?))
                                                          :cwd-repo-delay cwd-repo-delay})]))
                        order)
         _ (validate-item-strategies! order raw-items resolved popts)
         strategy (cond
                    existing? :existing-mr
+                   review? :review-only
                    branch-per-item? :own-branch
                    branch :shared-branch
                    :else :no-repo)
@@ -1094,11 +1101,15 @@
                          (cond
                            (= :no-repo (:mode (get resolved id))) :no-repo
                            existing? :existing-mr
+                           review? :review-only
                            branch-per-item? :own-branch
                            :else :shared-branch))
         ;; Validate every item's grants and mode compatibility before checking :git-host
         ;; or MR flags so mode/grant errors report directly even without :git-host configured.
         _ (doseq [id order]
+            (when review?
+              (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment})
+                             (str id ": --review-only forbids implementation grants")))
             (check-item-grants! ws {:id id :mode (final-mode-for id) :shared-mr shared? :grants (get resolved-grants id)} no-mr?))
         any-open-mr? (boolean (some #(contains? % :open-mr) (vals resolved-grants)))
         any-ticket-note? (boolean (some policy/post-mr-ticket-note? (vals resolved-grants)))
@@ -1158,6 +1169,8 @@
                                                                         :ticket-note-target ticket-target
                                                                         :worktrees? worktrees?})
                                        shared? (assoc :shared-mr true)
+                                       review? (assoc :review-only? true)
+                                       (= :review-only final-mode) (assoc :base (bgit/git repo "rev-parse" "--verify" "HEAD^{commit}"))
                                        existing? (plan-review ws it))])))
                         order)
         own-branches (if branch-per-item?
@@ -1348,7 +1361,10 @@
                     (when-let [r (:quota-reserve planned)] (str "  reserve=" r "%"))
                     "  parallel=" parallel
                     (when (:instructions planned) "  shared-instructions=yes")
-                    "  " (if (= strategy :existing-mr) "review existing MRs" (draft-mr-header planned)) "  " (or reasoning "default") "  " (count order) " items")
+                    "  " (case strategy
+                           :review-only "review checkout HEAD"
+                           :existing-mr (if (:review-only? (items (first order))) "review only, no conflict resolution" "review existing MRs")
+                           (draft-mr-header planned)) "  " (or reasoning "default") "  " (count order) " items")
         cols (if has-ticket-note?
                "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  TICKET-NOTE  END-STATE  TITLE"
                "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  END-STATE  TITLE")
@@ -1386,7 +1402,7 @@
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
                                                              (select-keys [:id :mode :checkout :repo :worktree
-                                                                           :branch :base :grants :locks :title :existing-mr])
+                                                                           :branch :base :grants :locks :title :existing-mr :review-only? :publish-review?])
                                                              (update :grants #(vec (sort (map name (cond-> % (:publish-review? it) (conj :mr-comment))))))
                                                              (assoc :mr (boolean (or (:mr-config it) (:existing-mr it)))
                                                                     :end-state (policy/target-completion-state done-at it)))

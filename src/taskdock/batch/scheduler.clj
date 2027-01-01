@@ -350,7 +350,7 @@
                                (swap! git-cache assoc repo st)
                                st))))
 
-                       :existing-mr
+                       (:review-only :existing-mr)
                        (when (fs/exists? (:worktree item-facts))
                          (bgit/probe-git-state run {:repo (:worktree item-facts) :branch ""
                                                     :head (:base item-facts)}))
@@ -517,7 +517,7 @@
         by (get-in item-facts [:execution :by])
         completing? (= :completing (get-in item-facts [:completion :stage]))
         release-all? (and (not completing?)
-                          (or (#{:no-repo :existing-mr} mode)
+                          (or (#{:no-repo :review-only :existing-mr} mode)
                               (and (= :own-branch mode)
                                    (or (some? (:worktree item-facts))
                                        (bgit/checkout-clean? (:workspace run) (:repo item-facts))))))]
@@ -748,11 +748,11 @@
                         :agent-limits limits)
         _ (when agent (worker/check-available! agent))
         resume-opts (reconcile/parse-resume-opts! ws loaded (:opts ctx))
-        _ (when (= :existing-mr (:strategy loaded))
-            (policy/check! (empty? (:accept-commit resume-opts)) "cannot accept commits for MR reviews")
+        _ (when (#{:review-only :existing-mr} (:strategy loaded))
+            (policy/check! (empty? (:accept-commit resume-opts)) "cannot accept commits for reviews")
             (doseq [id (:retry-item resume-opts)]
               (policy/check! (not (policy/ready-verified? (get-in loaded [:items id])))
-                             "cannot discard a verified MR review")))
+                             "cannot discard a verified review")))
         _ (when (:shared-mr loaded)
             (policy/check! (empty? (:skip-item resume-opts)) "cannot skip items in a shared MR run")
             (doseq [id (:retry-item resume-opts)]

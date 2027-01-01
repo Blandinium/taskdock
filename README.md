@@ -2133,7 +2133,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -2156,12 +2156,13 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
-| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees or --existing-mr; default &lt;state-dir>/worktrees) |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees, --review-only or --existing-mr; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent run`
@@ -2169,7 +2170,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2192,12 +2193,13 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
-| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees or --existing-mr; default &lt;state-dir>/worktrees) |
+| `--worktree-dir` | base directory for private Git worktrees (requires --worktrees, --review-only or --existing-mr; default &lt;state-dir>/worktrees) |
 | `--worktrees` | run each --branch-per-item repo item in an isolated Git worktree (requires --branch-per-item) |
 
 #### `agent runs`
@@ -3301,6 +3303,9 @@ Choose how to run the items.
   live `:done-at` policy. A failed worker leaves the batch unpublished. Resume the run
   to continue from verified commits. Shared MR runs do not support skipping items or
   post-MR ticket notes.
+- **Review only** (`--review-only`) pins the checkout's committed HEAD in a private
+  detached worktree. Add `--existing-mr` to review the linked MR head instead.
+  The worker gets no write grants, even when the runner will post a comment.
 - **Existing MR** (`--existing-mr`) reviews one linked open GitHub PR or GitLab MR per item.
   The online draft checks the source project, branch, head and target against `origin`
   without fetching or creating worktrees. Forks, duplicate sources, missing or ambiguous
@@ -3531,19 +3536,38 @@ removes the directory when the item finishes or is skipped.
   grant does not answer a CLI prompt. Failure reports omit tool arguments, suggested
   allow rules and raw diagnostics.
 
-#### Existing MR reviews
+#### Repository and existing MR reviews
 
-Use `--grant none` for local reviews of clean MRs. The runner checks for conflicts with
+```sh
+taskdock agent run draft codex --items T1 --review-only --grant none
+taskdock agent run codex --items T1 --review-only --grant none
+
+taskdock agent run draft codex --items T2 --review-only --existing-mr --grant mr-comment
+taskdock agent run codex --items T2 --review-only --existing-mr --grant mr-comment
+```
+
+The draft shows the pinned revision, grants and expected end state. Use `--grant none`
+to keep findings local in either example. A checkout review covers committed files
+and meets `:done-at :commit`. Stricter policies leave it blocked. The runner checks
+that the checkout HEAD still matches and the detached worktree is clean and unchanged.
+With `--review-only --existing-mr`, the worker reviews the pinned diff even if it
+has merge conflicts. Neither form creates a commit, pushes or opens a new MR.
+
+With `--existing-mr` alone, the runner checks for conflicts with
 `git merge-tree --write-tree`. With both `commit,push`, a worker can resolve conflicts
 by merging the pinned target into the source. The runner verifies both parents and
 pushes only the merge commit to the source, without force. Without both grants a conflict
-stops that item. The target branch stays untouched.
+stops that item. A clean merge check goes straight to review without a commit or push.
+The target branch stays untouched.
 
 A fresh worker reviews the diff only after Git and the open MR agree on the source head.
 Grant `mr-comment` only if the workspace allows it and you want the runner to publish
 the worker's `review.md` as a comment identifying that revision. The runner rechecks
 the claim, grants, source and target before publication. A changed revision stops the
-item. The verified open MR meets `:done-at :mr-open`.
+item. A public review requires verified publication even when the worker finds
+nothing. The verified open MR meets `:done-at :mr-open`. `agent report` shows
+the reviewed SHA and whether the review is local, pending, uncertain or posted.
+An unchanged revision counts as zero new commits.
 
 Use `agent resume draft RUN --existing-mr` and `agent resume RUN --existing-mr` to
 check and continue the saved mode. The flag is optional on resume. After an interrupted
@@ -3558,7 +3582,7 @@ Give a default with `--grant GATES`. An item-specific list replaces that default
 every gate the item needs. For example, `--grant commit --grant T2=commit,push` allows only
 T2 to publish in a branch-per-item run.
 
-- Repo items outside `--existing-mr` require `commit`. Items sharing a branch in the same checkout must agree on `push`.
+- Repo items outside `--existing-mr` and `--review-only` require `commit`. Items sharing a branch in the same checkout must agree on `push`.
 - Repo-free items reject `commit`, `push` and `open-mr`. Use `--grant none` for read-only work.
 - `open-mr` requires `push` and either `--branch-per-item` or `--shared-mr` and conflicts with `--no-mr`.
   With `--branch-per-item`, the runner asks for one commit and uses its subject and body as the MR title and description.

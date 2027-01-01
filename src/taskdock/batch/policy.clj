@@ -12,7 +12,7 @@
      :agent-turn      round-robin cursor, including skipped agents
      :reasoning       level-or-nil
      :instructions    shared worker instructions (optional, private to the run)
-     :strategy        :shared-branch | :own-branch | :existing-mr | :no-repo
+     :strategy        :shared-branch | :own-branch | :review-only | :existing-mr | :no-repo
      :parallel        1..20
      :agent-limits    optional map of pool member names to positive worker limits
      :worktrees       boolean
@@ -34,6 +34,8 @@
                                        :order [item-id ...] :head sha :initial-head sha :upstream sha-or-nil}}
      :items           {item-id item-facts}}
 
+  :review-only pins local HEAD in :base. Both local and existing MR reviews record
+  :reviewed-sha in :execution :ready separately from any new :commit-shas.
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
   and :publish-review? separately from worker grants. Conflict resolution saves an
   :execution :merge before :publication :push-intent. Only a verified review becomes
@@ -322,6 +324,14 @@
           :done
           :blocked)))))
 
+(defn check-review-receipt!
+  "Require a verified comment on the reviewed revision before completing a public review."
+  [{:keys [publish-review? publication execution]}]
+  (when publish-review?
+    (check! (and (= :verified (:stage publication)) (:review-id publication)
+                 (= (get-in execution [:ready :sha]) (get-in publication [:mr :sha])))
+            "review publication unverified")))
+
 (defn done-result-text
   "Build the one-line Result text for a verified item closing as :done."
   [item-facts]
@@ -330,6 +340,8 @@
         mr-ref (get-in item-facts [:publication :mr :ref])]
     (cond
       (= :no-repo mode) summary
+      (#{:review-only :existing-mr} mode) (str "Reviewed " sha (when mr-ref (str " " mr-ref))
+                                               (if (:publish-review? item-facts) " (posted) " " (local) ") summary)
       mr-ref (str sha " " mr-ref " " summary)
       :else (str sha " " summary))))
 
@@ -343,8 +355,10 @@
         sha (get-in item-facts [:execution :ready :sha])
         mr-ref (get-in item-facts [:publication :mr :ref])
         achieved (achieved-level item-facts)]
-    (if (= :no-repo mode)
-      "completed; confirm Done when and close manually"
+    (cond
+      (= :review-only mode) (str "Reviewed " sha " locally, confirm Done when and close manually")
+      (= :no-repo mode) "completed; confirm Done when and close manually"
+      :else
       (case policy
         :push
         (str sha " on " branch "; push manually")
@@ -414,7 +428,11 @@
                       all-push? "pushing"
                       none-push? "committing"
                       :else "committing/pushing")]
-    (when (pos? n-blocked)
+    (cond
+      (zero? n-blocked) nil
+      (every? #(= :review-only (:mode %)) blocked-items)
+      (str "warning: done-at is " (name policy) ". " (plural n-blocked "item") " will be blocked after local review." dep-sentence)
+      :else
       (case policy
         :commit nil
 
@@ -1079,13 +1097,13 @@
                      (not= :completing comp-stage))
             (derive-liveness-failure dctx))
           (cond
-            (and (:existing-mr item-facts) (not skip?)
+            (and (#{:review-only :existing-mr} (:mode item-facts)) (not skip?)
                  (not (or (run-finished-stages comp-stage) (= :completing comp-stage)))
                  (or (#{:done :dropped} live-state)
                      (and (or (:merge execution) (ready-verified? item-facts))
                           (not= live-digest (or (:work-digest ready) (get-in execution [:merge :work-digest]))))))
             (fail-result :manual-reconciliation u/exit-manual
-                         {:type :manual-reconciliation :message (str id " changed during MR review. Inspect before skipping.")})
+                         {:type :manual-reconciliation :message (str id " changed during review. Inspect before skipping.")})
 
             (and (:shared-mr item-facts)
                  (not (or (shared-branch-finished-stages comp-stage) (= :completing comp-stage)))

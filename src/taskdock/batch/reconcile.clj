@@ -532,12 +532,13 @@
   (let [run @run-atom
         item-facts (get-in run [:items id])
         {:keys [mode repo worktree branch execution completion]} item-facts
-        target-state (or (:target-state completion) :done)
+        saved-state (or (:target-state completion) :done)
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         {:keys [by ready]} execution
         {:keys [sha]} ready
         pre-live (files/find-item ws id)
         pre-digest (when (:doc pre-live) (policy/work-digest pre-live))]
+    (policy/check-review-receipt! item-facts)
     ;; Record a recovery attempt so report and runs reflect completion cleanly after an interrupt.
     (when (not= :running (:outcome (peek (:history item-facts))))
       (bstore/swap-save! run-atom save-lock
@@ -555,6 +556,12 @@
             (policy/check! (= (get-in item-facts [:publication :mr :sha]) (bgit/head target)) "shared MR HEAD changed")
             (do (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing")
                 (bgit/check-shared-amends! item-facts (:head cursor) sha))))
+
+        :review-only
+        (policy/check! (= sha (:base item-facts)
+                          (bgit/git repo "rev-parse" "HEAD")
+                          (bgit/head {:repo worktree :branch "" :workspace (:workspace run)}))
+                       "review HEAD changed while completing")
 
         :existing-mr
         (do
@@ -574,7 +581,15 @@
             (policy/check! (= sha (bgit/local-branch-sha repo branch)) "local HEAD changed while completing")))
 
         nil))
-    (let [final-stage
+    ;; Until the atomic move, a review must still follow the live completion policy.
+    ;; After the move the checkpoint determines which metadata rewrite to finish.
+    (let [target-state (if (and (#{:review-only :existing-mr} mode)
+                                (= :state-1-ready (policy/classify-completing item-facts pre-live pre-digest)))
+                         (policy/target-completion-state (policy/live-done-at (config/load-workspace (:root ws))) item-facts)
+                         saved-state)
+          _ (when (not= target-state saved-state)
+              (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion :target-state] target-state))
+          final-stage
           (files/with-item-write ws id nil
             (fn []
               (let [live (files/find-item ws id)

@@ -72,7 +72,7 @@
         (if (:worktrees planned)
           (into {}
                 (map (fn [[item-id it]]
-                       [item-id (if (#{:existing-mr :own-branch} (:mode it))
+                       [item-id (if (#{:review-only :existing-mr :own-branch} (:mode it))
                                   (assoc it :worktree (bgit/planned-worktree-path (:worktree-dir planned) id item-id))
                                   it)]))
                 (:items planned))

@@ -776,17 +776,17 @@
 (defn- review-owner [it]
   (fn [ws facts]
     (let [live (check-owner! ws facts)]
-      (policy/check! (= (policy/work-digest it) (policy/work-digest live)) "item changed during MR review")
+      (policy/check! (= (policy/work-digest it) (policy/work-digest live)) "item changed during review")
       live)))
 
 (defn- work!
-  "Dispatch worker execution according to the item's mode (:no-repo, :own-branch, :shared-branch)."
+  "Dispatch worker execution according to the item's repository or review mode."
   [ctx run-atom save-lock id it recover? retry-ctx]
   (case (get-in @run-atom [:items id :mode])
     :no-repo (work-no-repo! ctx run-atom save-lock id it retry-ctx)
-    :existing-mr
-    (let [{:keys [worktree base]} (get-in @run-atom [:items id])
-          target {:repo worktree :branch "" :mode :existing-mr :workspace (:workspace @run-atom)}
+    (:review-only :existing-mr)
+    (let [{:keys [worktree base mode]} (get-in @run-atom [:items id])
+          target {:repo worktree :branch "" :mode mode :workspace (:workspace @run-atom)}
           launch! (fn [phase head]
                     (launch-and-verify! ctx run-atom save-lock id it
                                         {:phase phase :work-dir worktree :target target
@@ -1379,8 +1379,9 @@
   ;; :publication :mr :ref are reflected in completion text and the write-lock digest check.
   (let [published-item (get-in @run-atom [:items id])
         published-ready (get-in published-item [:execution :ready])
-        done-at (policy/live-done-at (if (or (:existing-mr published-item) (:shared-mr published-item)) (config/load-workspace (:root ws)) ws))
+        done-at (policy/live-done-at (if (or (:review-only? published-item) (:existing-mr published-item) (:shared-mr published-item)) (config/load-workspace (:root ws)) ws))
         target-state (policy/target-completion-state done-at published-item)]
+    (policy/check-review-receipt! published-item)
     (when expected-head
       (policy/check! (= expected-head (bgit/head target)) "local HEAD changed while publishing"))
     (check-result! published-ready (check-owner! ws published-item))
@@ -1417,7 +1418,7 @@
         reuse? (and (policy/ready-verified? after-acq)
                     (or (= (get-in after-acq [:execution :ready :work-digest]) claimed-digest)
                         post-link-match?))
-        _ (when (and (:shared-mr run) (policy/ready-verified? after-acq))
+        _ (when (and (or (:shared-mr run) (#{:review-only :existing-mr} mode)) (policy/ready-verified? after-acq))
             (policy/check! reuse? (str id " changed since verification")))
         _ (if reuse?
             (let [rec-kind (policy/recovery-kind after-acq cursor)]
@@ -1432,7 +1433,7 @@
         verified-item (get-in @run-atom [:items id])
         ready (get-in verified-item [:execution :ready])
         {:keys [sha]} ready
-        target {:repo (bgit/item-work-dir verified-item) :branch (if (= mode :existing-mr) "" branch) :workspace (:workspace run) :push? (:push? cursor)}]
+        target {:repo (bgit/item-work-dir verified-item) :branch (if (#{:review-only :existing-mr} mode) "" branch) :workspace (:workspace run) :push? (:push? cursor)}]
     (if post-link-match?
       (check-owner! ws verified-item)
       (check-result! ready (check-owner! ws verified-item)))
@@ -1457,6 +1458,6 @@
             ;; A verified MR may already be merged with its source branch deleted.
             shared? (when-not (= :verified (get-in verified-item [:publication :stage]))
                       (publish-shared-mr! ctx run-atom save-lock id target))
-            (= mode :existing-mr) (review/publish! ws run-atom save-lock id (review-owner claimed))
+            (#{:review-only :existing-mr} mode) (review/publish! ws run-atom save-lock id (review-owner claimed))
             :else (publish! ctx run-atom save-lock id))
           (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

@@ -2905,6 +2905,59 @@
         [200 [(:review @state)]])
       :else [404 {}])))
 
+(deftest local-repository-review
+  (when (fs/which "git")
+    (doseq [change [:none :dirty :commit :manual :resume]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              repo (init-git-repo! (fs/path parent "backend"))
+              sha (git-in repo "rev-parse" "HEAD")
+              root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                         :gates {:grantable [:commit :mr-comment]}}})
+              draft #(command root "run" "draft" "codex" "--review-only" "--items" "T1" "--grant" %)]
+          (add! root "Inspect backend" "--checkout" "backend")
+          (doseq [bad ["commit" "mr-comment"]]
+            (is (not (zero? (:exit (draft bad))))))
+          (let [preview (draft "none")]
+            (is (zero? (:exit preview)) preview)
+            (is (every? #(str/includes? (:out preview) %) [sha "none" "done"])))
+          (with-redefs [worker/run
+                        (fn [{:keys [repo grants]} prompt]
+                          (is (empty? grants))
+                          (is (str/includes? prompt "Review only"))
+                          (is (= "" (git-in repo "branch" "--show-current")))
+                          (case change
+                            :dirty (spit (fs/file repo "new") "unexpected")
+                            :commit (do (spit (fs/file repo "new") "unexpected")
+                                        (git-in repo "add" "new")
+                                        (git-in repo "commit" "-qm" "Unexpected"))
+                            :manual (set-done-at! root :manual)
+                            nil)
+                          (str (ready-in repo) " Found a missing check"))]
+            (let [start #(command root "run" "codex" "--items" "T1" "--review-only" "--grant" "none")
+                  r (if (= :resume change)
+                      (with-redefs [cmd/done (fn [& _] (throw (ex-info "interrupted" {})))] (start))
+                      (start))
+                  id (:id (latest root))
+                  _ (when (= :resume change)
+                      (is (not (zero? (:exit r))))
+                      (set-done-at! root :manual)
+                      (command root "resume" id))
+                  data (report root id)
+                  summary (first (:item-summaries data))]
+              (is (= sha (git-in repo "rev-parse" "HEAD")))
+              (if (#{:none :manual :resume} change)
+                (do
+                  (is (= sha (:reviewed-sha summary)))
+                  (is (= "local" (:review-status summary)))
+                  (is (= ["not-applicable" "not-applicable"] (mapv (:outcomes summary) [:push :mr])))
+                  (is (= 0 (get-in summary [:commits :commit-count])))
+                  (is (= (if (= :none change) "done" "blocked") (get-in summary [:outcomes :completion])) r)
+                  (is (str/includes? (:out (command root "report" id "-q")) (str "reviewed  " sha))))
+                (do (is (not (zero? (:exit r))) r)
+                    (is (nil? (:reviewed-sha summary)))
+                    (is (not= "done" (get-in summary [:outcomes :completion]))))))))))))
+
 (deftest existing-mr-review
   (when (fs/which "git")
     (doseq [conflict? [false true]]
@@ -2923,7 +2976,7 @@
               _ (git-in repo "push" "-q" "origin" "feature")
               source (git-in repo "rev-parse" "HEAD")
               _ (spit (fs/file repo "README.md") "private")
-              state (atom {:posts 0 :lost? conflict?})
+              state (atom {:posts 0 :lost? true})
               calls (atom [])
               push! bgit/push-branch!]
           (tu/with-fake-server [srv (partial review-server remote state)]
@@ -2965,18 +3018,24 @@
                   (swap! state dissoc (first (keys bad))))
                 (is (nil? (latest root)))
                 (let [r (command root "run" "codex" "--existing-mr" "--items" "T1"
-                                 "--grant" (if conflict? "commit,push,mr-comment" "mr-comment"))
+                                 "--grant" "commit,push,mr-comment")
                       id (:id (latest root))]
-                  (if conflict?
-                    (do
-                      (is (not (zero? (:exit r))) r)
-                      (is (= [:resolve] @calls))
-                      (is (str/includes? (:out (command root "resume" "draft" id "--existing-mr")) "MR match"))
-                      (is (not (zero? (:exit (command root "resume" id "--existing-mr")))))
-                      (is (= 1 (:posts @state)))
-                      (let [res (command root "resume" id)]
-                        (is (zero? (:exit res)) res)))
-                    (is (zero? (:exit r)) r))
+                  (is (not (zero? (:exit r))) r)
+                  (when conflict?
+                    (is (= [:resolve] @calls))
+                    (is (str/includes? (:out (command root "resume" "draft" id "--existing-mr")) "MR match"))
+                    (is (not (zero? (:exit (command root "resume" id "--existing-mr"))))))
+                  (is (= 1 (:posts @state)))
+                  (let [pending (first (:item-summaries (report root id)))]
+                    (is (= "uncertain" (:review-status pending)))
+                    (is (not= "done" (get-in pending [:outcomes :completion]))))
+                  (let [res (command root "resume" id)
+                        summary (first (:item-summaries (report root id)))]
+                    (is (zero? (:exit res)) res)
+                    (is (= "posted" (:review-status summary)))
+                    (is (= (get-in @state [:review :commit_id]) (:reviewed-sha summary)))
+                    (is (= (if conflict? 1 0) (get-in summary [:commits :commit-count])))
+                    (is (= (if conflict? "verified" "not-applicable") (get-in summary [:outcomes :push]))))
                   (is (= (if conflict? [:resolve :review] [:review]) @calls))
                   (is (= 1 (:posts @state)))
                   (is (= (git-in remote "rev-parse" "feature") (get-in @state [:review :commit_id])))
@@ -2987,7 +3046,7 @@
 
 (deftest existing-mr-publication-guards
   (when (fs/which "git")
-    (doseq [change [:none :head :permission]]
+    (doseq [change [:none :head :permission :missing :findings]]
       (tu/with-isolated-config
         (let [parent (tu/temp-dir)
               remote (tu/temp-dir)
@@ -3015,7 +3074,8 @@
               (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
                             worker/run (fn [{:keys [scratch repo grants]} _]
                                          (is (empty? grants))
-                                         (spit (fs/file scratch "review.md") "No findings.")
+                                         (when-not (= change :missing)
+                                           (spit (fs/file scratch "review.md") (if (= :findings change) "Missing guard." "No findings.")))
                                          (case change
                                            :permission (spit file (pr-str (assoc-in (config/read-edn-file file) [:gates :grantable] [:commit])))
                                            :head (reset! sha (apply str (repeat 40 "a")))
@@ -3023,10 +3083,19 @@
                                          (ready-in repo))]
                 (doseq [[id gates] [["T1" "commit,push"] ["T2" "none"] ["T3" "none"]]]
                   (is (not (zero? (:exit (command root "run" "draft" "codex" "--existing-mr" "--items" id "--grant" gates))))))
-                (let [r (command root "run" "codex" "--existing-mr" "--items" "T1" "--grant" "mr-comment")]
-                  (is (= (= change :none) (zero? (:exit r))) r)
-                  (is (= (= change :none) (some? @note)))
-                  (when @note (is (str/includes? (:body @note) @sha))))))))))))
+                (let [draft (command root "run" "draft" "codex" "--review-only" "--existing-mr" "--items" "T1" "--grant" "mr-comment")]
+                  (is (zero? (:exit draft)) draft)
+                  (is (every? #(str/includes? (:out draft) %) [@sha "mr-comment" "done"])))
+                (let [ok? (boolean (#{:none :findings} change))
+                      r (command root "run" "codex" "--review-only" "--existing-mr" "--items" "T1" "--grant" "mr-comment")
+                      summary (first (:item-summaries (report root (:id (latest root)))))]
+                  (is (= ok? (zero? (:exit r))) r)
+                  (is (= ok? (= "done" (get-in summary [:outcomes :completion]))))
+                  (is (= ok? (some? @note)))
+                  (when @note
+                    (is (= "posted" (:review-status summary)))
+                    (is (str/includes? (:body @note) (if (= :findings change) "Missing guard." "No findings.")))
+                    (is (str/includes? (:body @note) @sha))))))))))))
 
 (deftest existing-mr-parallel-local-reviews
   (when (fs/which "git")

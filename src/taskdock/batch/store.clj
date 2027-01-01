@@ -472,14 +472,14 @@
                     :else :pending))
         error (if (= :unknown outcome) :uncertain :failed)]
     {:push (cond
-             (= :no-repo mode) :not-applicable
+             (#{:no-repo :review-only} mode) :not-applicable
              (= :existing-mr mode) (cond pushed :verified (:push-intent publication) :uncertain :else :not-applicable)
              (policy/pushed-or-beyond-stages stage)
              (if (and sha pushed (not= sha pushed)) :unknown :verified)
              (#{:check-push :push :verify-push} operation) error
              :else (planned (contains? grants :push)))
      :mr (cond
-           (#{:no-repo :shared-branch} mode) :not-applicable
+           (#{:no-repo :review-only :shared-branch} mode) :not-applicable
            (policy/mr-verified-or-beyond-stages stage) :verified
            (#{:opened :linked} stage) stage
            (#{:opening :review-posting} stage) :uncertain
@@ -487,7 +487,7 @@
            (#{:plan-mr :create-mr :reconcile-mr} operation) error
            :else (planned (contains? grants :open-mr)))
      :ticket-note (cond
-                    (#{:no-repo :shared-branch} mode) :not-applicable
+                    (#{:no-repo :review-only :shared-branch} mode) :not-applicable
                     (= :note-verified stage) :verified
                     (= :note-posted stage) :posted
                     (= :note-posting stage) :uncertain
@@ -528,6 +528,7 @@
                         next-shared (if shared?
                                       (assoc shared-state repo (:sha commits))
                                       shared-state)
+                        reviewed (get-in it [:execution :ready :reviewed-sha])
                         summary {:item id
                                  :mode (:mode it)
                                  :checkout (:checkout it)
@@ -549,7 +550,15 @@
                                  :timing timing
                                  :retries retries
                                  :commits commits}]
-                    {:summaries (conj summaries summary)
+                    {:summaries (conj summaries
+                                      (cond-> summary
+                                        reviewed
+                                        (assoc :reviewed-sha reviewed
+                                               :review-status (cond
+                                                                (not (:publish-review? it)) :local
+                                                                (get-in it [:publication :review-id]) :posted
+                                                                (= :review-posting (get-in it [:publication :stage])) :uncertain
+                                                                :else :pending))))
                      :rows (into rows item-rows)
                      :shared-state next-shared}))
                 {:summaries [] :rows [] :shared-state {}}
@@ -984,6 +993,8 @@
                              :when publication-error]
                          (str item (when (some? retry) (str " retry=" retry)) "  "
                               (pubdiag/describe publication-error)))
+                       (for [{:keys [item reviewed-sha review-status]} item-summaries :when reviewed-sha]
+                         (str item "  reviewed  " reviewed-sha "  " (name review-status)))
                        (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
                          (str item "  baseline-failures  " (str/join ", " baseline-tests)))
                        (for [{:keys [item branch blocked-sha]} item-summaries :when blocked-sha]
@@ -1056,6 +1067,7 @@
     (cond
       (and has-no-repo? has-repo?) "mixed"
       (and has-no-repo? (not has-repo?)) "no-repo"
+      (= :review-only strategy) "review-only"
       (= :existing-mr strategy) "existing-mr"
       (= :own-branch strategy) (if (seq branch-prefix) (str branch-prefix "*") "own-branch")
       (= :shared-branch strategy)
