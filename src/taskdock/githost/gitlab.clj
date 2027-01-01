@@ -1075,7 +1075,12 @@
      :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}) @c)))
      :mr-diff (fn [ref opts] (read-ref ref #(mr-diff @c % opts)))
      :line-plan (fn [ref sha comments] (read-ref ref #(line-plan @c % sha comments)))
-     :stage-inline-review! (fn [plan] (stage-inline-review! @c cfg plan))
+     ;; Even a preview can encounter the user's existing private notes.
+     :check-inline-review! (fn [plan]
+                             (binding [http/*recorder* nil]
+                               (check-private-drafts! @c (mr-path (parse-ref cfg (:ref plan))) plan [] [])))
+     :stage-inline-review! (fn [plan]
+                             (binding [http/*recorder* nil] (stage-inline-review! @c cfg plan)))
      :verify-inline (fn [{:keys [ref] :as plan} receipt]
                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
      :verify-thread (fn [{:keys [ref text]} receipt]

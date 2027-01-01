@@ -862,19 +862,41 @@ On GitLab, clear any existing draft notes on that MR first.
 Older GitLab versions publish all drafts for the account on that MR, so avoid adding drafts in
 another session while submitting the review.
 
-Both adapters also support private inline drafts internally. There is no CLI command for
-private staging. `mr draft review` previews locally and `mr review` submits the review.
+#### Staging a private review
 
-On GitHub, for example, the adapter can put both comments from `comments.json` above in
-one pending review at the reviewed commit. It leaves any existing pending review for the
-authenticated account untouched and stops. After creation it checks the reviewer, pending
-state, commit and each comment's text and position, then returns the review and comment IDs.
-It never submits, dismisses or deletes the review or posts a public comment.
+Use the same `comments.json` to leave private inline comments for a person to finish in
+the host UI. Both `mr draft stage-review` and `mr draft review` are read-only previews.
+Only `mr stage-review` creates private drafts. `mr review` submits a public review.
 
-On GitLab the adapter checks that the assigned reviewer has no existing drafts and
-verifies each new draft against the reviewed diff. On either host, if the result is
-uncertain, inspect the pending review before retrying. The adapter leaves drafts in place
-and reports the reviewed SHA and any known IDs for recovery.
+```sh
+taskdock mr draft stage-review REF --comments-file comments.json
+taskdock mr stage-review REF --comments-file comments.json --sha REVIEWED_SHA --draft-hash HASH --approved "Stage these comments privately"
+```
+
+Check the account, lines, code and text in the preview. Use its head SHA and draft hash
+after approval. To grant staging for an item, include `:mr-review-draft` in the workspace's
+`:gates :grantable` and grant it on a claimed item naming the MR. Then use `--item ID`
+in place of `--approved`. The hash is optional with a grant and checked whenever supplied.
+The `mr-comment` grant cannot stage private drafts. The `mr-review-draft` grant cannot
+publish comments, request changes, approve a review or act on threads.
+
+Staging accepts only a nonempty array of new inline comments. Keep overall summaries,
+advisory verdicts, replies and thread actions out of the file. Taskdock checks the pins
+against the live diff and stops if the account already has drafts on this MR. On GitLab
+the account must be an assigned reviewer. Taskdock verifies the private comments against
+the account, revision, text and positions. If verification fails or only some drafts were
+created, check the host before retrying. Taskdock leaves the drafts in place and records
+the reviewed SHA and known IDs in `writes.log`.
+
+Sign in as the **same host account** shown in the preview. The local `--by` ID does
+not determine who can see the drafts.
+
+- On GitHub, open **Files changed** on the pull request. Use each pending comment's
+  menu to edit or delete it. Open **Review changes**, choose **Comment** and select
+  **Submit review** when ready to publish.
+- On GitLab, open **Changes** on the merge request. Edit or delete each draft comment
+  from its menu. Open **Your review**, check the remaining comments and submit the
+  review when ready to publish.
 
 ### Blocks
 
@@ -1525,6 +1547,20 @@ taskdock mr draft resolve REF THREAD... [--unresolve] [--item ID]
 | `--item` | item whose grants the draft checks |
 | `--unresolve` | reopen all selected threads |
 
+#### `mr draft stage-review`
+
+Show a draft to stage private inline comments for the authenticated account without submitting a review (mr-review-draft).
+
+```text
+taskdock mr draft stage-review REF --comments-file F [--sha SHA] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
+| `--item` | item whose grants the draft checks |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to stage private comments |
+
 #### `mr draft review`
 
 Show a draft to submit a merge request review; GitHub requires overall text, GitLab allows line comments or --request-changes alone.
@@ -1705,6 +1741,22 @@ taskdock mr resolve REF THREAD... [--unresolve] [--item ID] [--draft-hash HASH] 
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--unresolve` | reopen all selected threads |
+
+#### `mr stage-review`
+
+Stage private inline comments for the authenticated account without submitting a review (mr-review-draft); checks the gates first.
+
+```text
+taskdock mr stage-review REF --comments-file F --sha SHA [--item ID] [--draft-hash HASH] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--approved` | the user's approval in their words |
+| `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
+| `--item` | item for grants and audit |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to stage private comments |
 
 #### `mr review`
 
@@ -3173,8 +3225,9 @@ taskdock mr draft note 'group/project!12' --text-file comment.md --item T12
 taskdock mr note 'group/project!12' --text-file comment.md --item T12
 ```
 
-Each `mr draft VERB` reads live state and shows the proposed change and its gate. `mr VERB`
-makes the change and needs the `mr-comment` gate. Pass the user's approval with
+Each `mr draft VERB` reads live state and shows the proposed change and its gate. Public
+comments, replies and thread resolution need `mr-comment`. [Staging a private review](#staging-a-private-review)
+needs `mr-review-draft`. Pass the user's approval with
 `--approved WORDS`, together with `--draft-hash HASH` from the draft they approved. Every
 merge request write except `mr approve` checks the hash the way ticket writes do (see
 [Write to a ticket](#write-to-a-ticket)); a new head changes the hash of a merge or of line
@@ -3819,7 +3872,7 @@ T2 to publish in a branch-per-item run.
 Only worker grants appear in the item's `Granted:` field. The runner strips inherited
 `TASKDOCK_BY`, `TASKDOCK_ROOT` and `TASKDOCK_WORKSPACE` from each worker and sets
 `TASKDOCK_BY` only when the item grants a worker-owned Taskdock-mediated remote write
-(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update`, `mr-close` or `mr-comment`). The
+(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update`, `mr-close`, `mr-review-draft` or `mr-comment`). The
 runner handles pushes, MR creation, and post-MR ticket notes itself. It pushes verified
 commits to origin's single push URL without force, checks the remote head, links and verifies
 any requested MR, and posts and verifies any requested post-MR ticket note. Workers follow

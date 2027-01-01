@@ -188,6 +188,9 @@
 (defn- mr-sha-spec [action]
   (s (str "reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to " action)))
 
+(def ^:private mr-comments-file
+  (s "JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin"))
+
 (def ^:private mr-verbs
   [{:verb "open" :max-args 0 :args (str "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]" mr-people-args)
     :what "open a merge request"
@@ -220,13 +223,17 @@
    {:verb "resolve" :max-args :many :args "REF THREAD... [--unresolve]"
     :what "resolve or reopen one or more merge request threads"
     :spec {:unresolve (b "reopen all selected threads")}}
+   {:verb "stage-review" :max-args 1 :args "REF --comments-file F [--sha SHA]"
+    :write-args "REF --comments-file F --sha SHA"
+    :what "stage private inline comments for the authenticated account without submitting a review (mr-review-draft)"
+    :spec {:comments-file mr-comments-file :sha (mr-sha-spec "stage private comments")}}
    {:verb "review" :max-args 1 :args "REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]]"
     :write-args "REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA]"
     :what "submit a merge request review; GitHub requires overall text, GitLab allows line comments or --request-changes alone"
     :spec (merge ticket-text-spec {:comment (b "submit a comment (default with --comments-file, otherwise choose --comment or --request-changes)")
                                    :request-changes (b "request changes (on GitLab the token owner must be a reviewer)")
                                    :thread (b "post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved")
-                                   :comments-file (s "JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin")
+                                   :comments-file mr-comments-file
                                    :sha (mr-sha-spec "post a review with line comments")})}
    {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--no-checks] [--squash] [--delete-source-branch]"
     :write-args "REF --sha SHA [--no-checks] [--squash] [--delete-source-branch]"
@@ -245,7 +252,7 @@
 (def ^:private mr-write-commands
   (concat
    (for [{:keys [verb args what spec max-args]} mr-verbs]
-     {:cmd ["mr" "draft" verb] :max-args max-args :group "Merge request drafts"
+     {:cmd ["mr" "draft" verb] :max-args max-args :group "Merge request drafts" :read-only-fs true
       :usage (str "mr draft " verb " " args " [--item ID]")
       :desc (str "show a draft to " what)
       :run (partial mr-write/run-write (keyword verb) :draft)

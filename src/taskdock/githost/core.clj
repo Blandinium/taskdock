@@ -34,7 +34,9 @@
   `:lookup-user` takes a username and returns `{:username :id}` or nil if unknown.
   On GitLab, `(:viewer a)` returns the token owner's :id and :username for comparison
   with the :reviewers in the metadata of :mr-info.
-  The internal `(:stage-inline-review! a)` takes an authorized :line-plan result
+  `(:check-inline-review! a)` checks the account, revision and absence of private
+  drafts for a preview. The write repeats these checks immediately before sending.
+  `(:stage-inline-review! a)` takes an authorized :line-plan result
   with :ref and :reviewer-id added. It leaves the notes private and returns canonical :ref,
   :sha and :reviewer-id. GitHub adds :review-id and :comment-ids, GitLab adds :diff-refs
   and :draft-ids. Both return IDs in comment order on success. After a partial or uncertain

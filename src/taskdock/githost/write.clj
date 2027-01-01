@@ -334,7 +334,10 @@
   [{:keys [opts] :as ctx}]
   (when (contains? opts :comments-file)
     (let [raw (writes/text-input! (assoc ctx :opts {:text-file (cmd/opt! ctx :comments-file)}))
-          comments (try (json/parse-string-strict raw true)
+          ;; Reject trailing values too. A valid array followed by another action
+          ;; is not a single list of new comments.
+          comments (try (let [values (json/parsed-seq (java.io.StringReader. raw) true)]
+                          (when-not (next values) (first values)))
                         (catch Exception _ (u/fail! u/exit-error "--comments-file is not valid JSON")))]
       (when-not (and (vector? comments) (seq comments))
         (u/fail! u/exit-error "--comments-file must contain a nonempty JSON array"))
@@ -346,7 +349,7 @@
   (let [position (select-keys opts [:file :line :old-line])
         comments (case op
                    :note (when (seq position) [(inline-input! (assoc position :text text))])
-                   :review (review-comments! ctx)
+                   (:review :stage-review) (review-comments! ctx)
                    nil)
         expected (:sha opts)
         sha (:sha (meta plan))]
@@ -367,6 +370,21 @@
         (require-reviewed-head! expected sha "commenting")
         (merge (cond-> (assoc plan :sha sha) (= :note op) (dissoc :text))
                (live! adapter :line-plan ref sha comments)))
+      plan)))
+
+(defn- stage-review-plan!
+  "Resolve only new line comments. The token owner determines whose private
+  drafts will be visible in the host UI."
+  [adapter apply? ctx]
+  (cmd/opt! ctx :comments-file)
+  (let [plan (inline-plan! adapter :stage-review apply? ctx (comment-plan! adapter :stage-review ctx))
+        {:keys [id username]} ((:viewer adapter))]
+    (when-not (pos-int? id)
+      (u/fail! u/exit-error "the git host did not identify the authenticated reviewer"))
+    (let [plan (assoc plan :reviewer-id id :reviewer username)]
+      ;; The adapter checks on every HTTP write attempt. Check explicitly
+      ;; for a preview so existing drafts surface without entering the write path.
+      (when-not apply? ((:check-inline-review! adapter) plan))
       plan)))
 
 (defn- approval-plan!
@@ -505,7 +523,7 @@
   [env {:keys [op ref fields people current comments] :as plan}]
   (cond-> (select-keys plan [:op :ref :repo :source :target :fields :thread :before :after :text
                              :resolutions :event :note-only :as-thread :sha :method :squash
-                             :delete-source-branch :no-checks
+                             :delete-source-branch :no-checks :reviewer-id
                              ;; The base of a GitLab line comment moves without a new head.
                              :diff-refs])
     ;; widget!12 means another MR once its project alias in the config changes.
@@ -560,6 +578,9 @@
                                 "\nDelete source branch: " (if (:delete-source-branch plan) "yes" "no")
                                 "\nHead: " (:sha plan)
                                 (merge-checks-draft plan))
+                    :stage-review (str "\nPrivate inline drafts for "
+                                       (when-let [user (:reviewer plan)] (str user " "))
+                                       "(account " (:reviewer-id plan) "). No review will be submitted.")
                     :review (str "\nReview: " event
                                  (when note-only
                                    (str " (request changes unavailable; "
@@ -583,7 +604,8 @@
                                            "\n  | " (:code comment) "\n" (:text comment))))))
                   "\nGates:" (apply str gate-lines)
                   (when draft-hash (str "\nDraft hash: " draft-hash))
-                  (when (seq comments) (str "\nTo post, use --sha " sha))))
+                  (when (seq comments)
+                    (str (if (= op :stage-review) "\nTo stage privately, use --sha " "\nTo post, use --sha ") sha))))
      :data (cond-> {:draft (not noop?) :no-op (boolean noop?)
                     :changes [(dissoc plan :url :noop? :current :people :source-repo :source-branch :diff-refs
                                       :host-deletes-branch?)] :gates checks}
@@ -880,6 +902,35 @@
     {:text (str ref " " url (when linked (str "\n" (:path linked))))
      :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
              linked (assoc :path (:path linked)))}))
+
+(defn- apply-stage-review!
+  "Keep staging separate from public review events. Each adapter verifies the
+  private state and pins before returning, including the last GitLab draft."
+  [{:keys [ws host check-gates] :as env} by it approved checks plan]
+  (let [partial-receipt (volatile! nil)
+        stage! (fn []
+                 (try
+                   ((:stage-inline-review! host) (select-keys plan [:ref :sha :diff-refs :reviewer-id :comments]))
+                   (catch clojure.lang.ExceptionInfo e
+                     ;; A lost response or failed read-back can leave private work
+                     ;; behind. Keep known IDs for the unconfirmed audit entry.
+                     (vreset! partial-receipt (:receipt (ex-data e)))
+                     (throw e))))
+        record! (fn [receipt unconfirmed?]
+                  (let [ref (or (:ref receipt) (:ref plan))
+                        evidence (merge (select-keys plan [:reviewer-id :diff-refs])
+                                        (select-keys receipt [:review-id :comment-ids :draft-ids]))]
+                    (lookups/forget-mr! env ref)
+                    (writes/append-audit! ws (audit-entry by it approved checks plan ref nil
+                                                          (cond-> evidence unconfirmed? (assoc :unconfirmed true))))))
+        receipt (writes/apply-checked! ws it checks check-gates stage! #(record! @partial-receipt true))]
+    (try (record! receipt false)
+         (catch Exception e
+           (u/fail! u/exit-manual (str "Private comments staged, but writes.log could not be updated: "
+                                       (ex-message e)))))
+    {:text (str (:ref receipt) " staged " (count (:comments plan))
+                " private inline comments for account " (:reviewer-id receipt) ". Review not submitted.")
+     :data (assoc receipt :op :stage-review)}))
 
 (defn- apply-plan!
   "Apply, invalidate the old cache and audit the accepted write before verification. A write
@@ -1201,6 +1252,7 @@
                state? (state-plan! adapter op ctx)
                fields? (field-plan! adapter op ctx)
                (= :merge op) (merge-plan! adapter apply? ctx)
+               (= :stage-review op) (stage-review-plan! adapter apply? ctx)
                (= :review op) (review-plan! adapter ctx)
                :else (comment-plan! adapter op ctx))
         plan (if (#{:note :review} op)
@@ -1220,6 +1272,7 @@
                    (cond state? (cond-> [:mr-close] (:text plan) (conj :mr-comment))
                          fields? [:open-mr]
                          (= :merge op) [:merge]
+                         (= :stage-review op) [:mr-review-draft]
                          :else [:mr-comment]))
         ;; Search once, before the rechecks that run ahead of every HTTP write. They still read
         ;; the item again, so the short ref must still be there. An approval needs no search.
@@ -1249,6 +1302,7 @@
       (let [env (assoc env :check-gates check-gates)
             result (cond
                      state? (apply-transition! env by it approved checks plan draft-hash)
+                     (= :stage-review op) (apply-stage-review! env by it approved checks plan)
                      (= :resolve op) (apply-resolutions! env by it approved checks plan)
                      :else (apply-plan! env by it approved checks plan))]
         (if-let [sha (:sha plan)]

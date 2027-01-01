@@ -68,9 +68,10 @@
   - Runner-owned gates (:push, :open-mr, plus :ticket-note when combined with :open-mr):
     exercised exclusively by the runner; never written to Granted: on the item.
   - Local-only worker gate (:commit): observable in Git; auto-retriable when working tree is clean.
-  - Audited remote-write gates (gates/taskdock-write-gates: :mr-comment, :ticket-create,
-    :ticket-note, :ticket-update): exercised by workers via Taskdock CLI commands that append to
-    writes.log; interrupted attempts require explicit --retry-item ID after inspecting writes.log.
+  - Workers exercise audited remote-write gates (gates/taskdock-write-gates) via Taskdock
+    commands that append to writes.log. These include :mr-close, :mr-review-draft, :mr-comment,
+    :ticket-create, :ticket-note and :ticket-update. Interrupted attempts require explicit
+    --retry-item ID after inspecting writes.log.
   - Unobservable external gates (everything else, including custom workspace gates): interrupted
     attempts require explicit --retry-item ID after verifying external state."
   (:require [clojure.set :as set]

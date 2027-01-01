@@ -1109,6 +1109,9 @@
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
      :mr-diff (fn [ref opts] (fetch ref #(mr-diff @c % opts)))
      :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
+     :check-inline-review! (fn [plan]
+                             (binding [http/*recorder* nil]
+                               (check-private-review! @c (parse-ref (:ref plan)) plan)))
      :stage-inline-review! (fn [plan]
                              ;; Pending review responses contain private comment text.
                              (binding [http/*recorder* nil] (stage-inline-review! @c plan)))

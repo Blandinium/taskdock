@@ -265,6 +265,7 @@ taskdock mr draft reopen REF [--text-file F] --item ITEM             # same gate
 taskdock mr draft note REF --text-file F --item ITEM                  # mr-comment
 taskdock mr draft reply REF THREAD --text-file F --item ITEM          # mr-comment
 taskdock mr draft resolve REF THREAD... [--unresolve] --item ITEM     # mr-comment
+taskdock mr draft stage-review REF --comments-file F --item ITEM      # mr-review-draft
 taskdock mr draft review REF (--comment | --request-changes) --text-file F --item ITEM  # mr-comment
 taskdock mr draft merge REF [--no-checks] [--squash] [--delete-source-branch] --item ITEM  # merge
 taskdock mr merge REF --sha REVIEWED_SHA [--no-checks] [--squash] [--delete-source-branch] --item ITEM
@@ -275,10 +276,22 @@ Posting line comments requires `--sha REVIEWED_SHA` for both `mr note REF --file
 (also `--old-line N`) and `mr review REF --comments-file F`. Copy the flag and full head SHA
 from the last line of the draft.
 
-On GitLab, `--comments-file F` can replace `--text` or `--text-file` when the file contains at
-least one line comment. With `--request-changes` alone, GitLab sets the token owner's review
-state without posting a comment. The token owner must be a reviewer. GitHub requires overall
-review text.
+For private staging, preview with `mr draft stage-review`. Only after the
+`mr-review-draft` gate passes, use `mr stage-review REF --comments-file F --sha REVIEWED_SHA`
+with the grant or approval above. Supply a JSON array of new inline comments, each with
+`file`, `line` or `old-line`, and `text`. Leave out verdicts and thread actions.
+`mr-comment` cannot authorize staging. Staging never authorizes publication, approval
+or requesting changes. Both review previews are read-only.
+
+Leave the drafts for the user to edit, delete or submit as the same host account
+shown in the preview. Use Files changed on GitHub or Changes on GitLab. The GitLab
+account must be an assigned reviewer. If drafts already exist or staging is uncertain,
+inspect the pending review before retrying.
+
+For public `mr review` on GitLab, `--comments-file F` can replace `--text` or `--text-file`
+when the file contains at least one line comment. With `--request-changes` alone, GitLab sets
+the token owner's review state without posting a comment. The token owner must be a reviewer.
+GitHub requires overall text for public reviews.
 
 Push the branch before `mr open`. `mr merge` requires host readiness, all required approvals,
 and passing checks. In a repository without CI, use `--no-checks` on the draft and the approved
@@ -414,6 +427,7 @@ taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
 taskdock mr draft close REF [--text-file F]    taskdock mr draft reopen REF [--text-file F]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
 taskdock mr draft resolve REF THREAD... [--unresolve]    taskdock mr draft merge REF [--squash]
+taskdock mr draft stage-review REF --comments-file F [--sha SHA]
 taskdock mr draft review REF (--comment | --request-changes) [--text-file F] [--comments-file F]
 taskdock mr VERB ... [--sha REVIEWED_SHA] [--draft-hash HASH] [--approved W]   # --sha for line comments and merge (never mr approve)
 taskdock refs ID    taskdock tickets [--all-workspaces]    taskdock mrs [--reviewing] [--all-workspaces]

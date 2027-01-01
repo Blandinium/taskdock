@@ -1067,7 +1067,7 @@
         (is (not (contains? env "TASKDOCK_WORKSPACE")))
         (is (not (contains? env "TASKDOCK_BY"))))
       ;; Registered workspace + audited write grant -> TASKDOCK_WORKSPACE only + TASKDOCK_BY.
-      (doseq [g [:mr-comment :ticket-create :ticket-note :ticket-update]]
+      (doseq [g [:mr-review-draft :mr-comment :ticket-create :ticket-note :ticket-update]]
         (let [env (worker/build-env parent {:workspace "/real/ws" :workspace-name "myws"
                                             :by "codex-1" :grants #{:commit g}})]
           (is (= "myws" (get env "TASKDOCK_WORKSPACE")) g)
