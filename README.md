@@ -2301,7 +2301,7 @@ taskdock agent runs [--json]
 
 #### `agent report`
 
-Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
+Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -3919,9 +3919,17 @@ tracking show `unknown` with null silence and inactivity values.
 
 `agent report` counts **worker success** when the runner verified the work, including
 repo-free results and unchanged HEADs. **Completed** counts only items marked `done`.
-Each item counts once per step, even after retries. The header's finished count still
+Each item counts once toward these totals, even after retries. The header's finished count still
 includes skipped items. For example, if the fifth MR request times out after all five
 workers pass verification, the run stays `failed` with `Worker success: 5/5  Completed: 4/5`.
+
+With `--shared-mr`, the final item publishes the whole branch. The report counts
+one verified push and one verified MR for the run, even after a resume. If the MR
+request times out after a verified push, the totals stay at `push=1  MR=0` and the
+shared MR shows `uncertain` until the runner resolves the request. The **Shared
+publication** line shows the full MR reference as soon as the runner saves it.
+All rows show the same shared outcomes while each item tracks its own completion.
+Without `--shared-mr`, the report counts verified steps per item.
 
 The header's `saved-agent` (top-level `agent` in JSON) is the original agent or pool.
 For example, after a failed Antigravity launch, Codex can retry under the same
@@ -4013,6 +4021,10 @@ and `completion`. Attempt rows and the five slowest workers retain the attempt's
 `outcome` alongside `worker-outcome`. Recovery attempts launch no worker and have a
 null `worker-outcome`. The runner publishes for the item. Read the MR reference
 from `item-summaries[].mr` instead of the former `attempts[].mr`.
+
+For `--shared-mr`, `summary.shared-publication` gives the saved `push` and `mr`
+outcomes and the MR `ref` (null until known). Each item summary has `shared-mr`
+set to true and shows the shared reference even while its local link is pending.
 
 Each item summary also includes `tests`, `failure` and `external-grants`.
 The saved `worktree` path stays separate from `live-worktree`

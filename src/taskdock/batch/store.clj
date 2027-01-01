@@ -456,7 +456,7 @@
       :else :unknown)))
 
 (defn- publication-outcomes
-  [{:keys [mode grants execution publication completion]} {:keys [operation outcome]}]
+  [{:keys [mode grants execution publication completion]} {:keys [operation outcome]} shared-mr?]
   ;; Stage advances only after each preceding step has been verified. A retry
   ;; can retain a pushed SHA or MR ref while resetting the stage to pending.
   (let [stage (:stage publication)
@@ -479,7 +479,8 @@
              (#{:check-push :push :verify-push} operation) error
              :else (planned (contains? grants :push)))
      :mr (cond
-           (#{:no-repo :review-only :shared-branch} mode) :not-applicable
+           (or (#{:no-repo :review-only} mode)
+               (and (= :shared-branch mode) (not shared-mr?))) :not-applicable
            (policy/mr-verified-or-beyond-stages stage) :verified
            (#{:opened :linked} stage) stage
            (#{:opening :review-posting} stage) :uncertain
@@ -495,20 +496,34 @@
                     (#{:plan-ticket-note :post-ticket-note :reconcile-ticket-note} operation) error
                     :else (planned (policy/post-mr-ticket-note? grants)))}))
 
-(defn- outcome-totals [summaries]
-  ;; Count items once, regardless of worker retries or reused verifications.
-  (let [total (fn [step result] (count (filter #(= result (get-in % [:outcomes step])) summaries)))]
-    {:worker-success (total :worker :verified)
-     :push-verified (total :push :verified)
-     :mr-verified (total :mr :verified)
-     :ticket-note-verified (total :ticket-note :verified)
-     :completed (total :completion :done)}))
+(defn- shared-publication [{:keys [shared-mr items order]}]
+  ;; Only the final item publishes the combined HEAD. Earlier items can have
+  ;; different worker SHAs and receive copies of the receipt later for linking.
+  (when shared-mr
+    (let [publisher (items (last order))
+          error (current-publication-error publisher (vec (:history publisher)))
+          {:keys [push mr]} (publication-outcomes publisher error true)]
+      {:push push :mr mr
+       :ref (when (#{:opened :linked :verified} mr)
+              (get-in publisher [:publication :mr :ref]))})))
+
+(defn- outcome-totals [summaries shared]
+  (let [items (map :outcomes summaries)
+        publications (if shared [shared] items)
+        total (fn [rows step result] (count (filter #(= result (step %)) rows)))]
+    {:worker-success (total items :worker :verified)
+     :push-verified (total publications :push :verified)
+     :mr-verified (total publications :mr :verified)
+     :ticket-note-verified (total items :ticket-note :verified)
+     :completed (total items :completion :done)}))
 
 (defn- build-item-summaries
   "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
   verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
   [run status]
   (let [shared-branches (:shared-branches run)
+        shared (shared-publication run)
+        shared-outcomes (when shared {:push (:push shared) :mr (:mr shared) :ticket-note :not-applicable})
         {:keys [summaries rows]}
         (reduce (fn [{:keys [summaries rows shared-state]} id]
                   (let [it (get-in run [:items id])
@@ -534,11 +549,11 @@
                                  :checkout (:checkout it)
                                  :branch (:branch it)
                                  :worktree (:worktree it)
-                                 :mr (get-in it [:publication :mr :ref])
+                                 :mr (if shared (:ref shared) (get-in it [:publication :mr :ref]))
                                  :outcome outcome
                                  :executor (:executor worker)
                                  :claim-owner (or (:by worker) (get-in it [:execution :by]))
-                                 :outcomes (assoc (publication-outcomes it error)
+                                 :outcomes (assoc (or shared-outcomes (publication-outcomes it error false))
                                                   :worker (item-worker-outcome it worker tests)
                                                   :completion (or (get-in it [:completion :stage]) :unknown))
                                  :tests tests
@@ -552,6 +567,7 @@
                                  :commits commits}]
                     {:summaries (conj summaries
                                       (cond-> summary
+                                        shared (assoc :shared-mr true)
                                         reviewed
                                         (assoc :reviewed-sha reviewed
                                                :review-status (cond
@@ -563,7 +579,9 @@
                      :shared-state next-shared}))
                 {:summaries [] :rows [] :shared-state {}}
                 (:order run))]
-    {:item-summaries summaries :rows rows}))
+    {:item-summaries summaries :rows rows
+     :outcomes (outcome-totals summaries shared)
+     :shared-publication shared}))
 
 (def ^:private slowest-worker-limit 5)
 
@@ -822,7 +840,7 @@
   (let [status (visible-status run)
         run (if (= :interrupted status) (interrupt-running-attempts run) run)
         counts (item-counts (assoc run :status status))
-        {:keys [item-summaries rows]} (build-item-summaries run status)
+        {:keys [item-summaries rows outcomes shared-publication]} (build-item-summaries run status)
         timing (summarize-timing rows (:started run) (:updated run)
                                  (and (= :done status) (every? #(get-in % [:timing :complete?]) item-summaries)))
         retries (summarize-run-retries item-summaries)
@@ -839,18 +857,20 @@
             :order (:order run)
             :shared-branches (:shared-branches run)
             :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
-            :summary {:counts counts
-                      :agents (agent-summaries rows)
-                      :outcomes (outcome-totals item-summaries)
-                      :timing timing
-                      :retries retries
-                      :commits commits
-                      :slowest-workers slowest}
+            :summary (cond-> {:counts counts
+                              :agents (agent-summaries rows)
+                              :outcomes outcomes
+                              :timing timing
+                              :retries retries
+                              :commits commits
+                              :slowest-workers slowest}
+                       shared-publication (assoc :shared-publication shared-publication))
             :item-summaries item-summaries
             :attempts rows})))
 
-(defn- outcome-table [summaries]
-  (let [header ["ITEM" "EXECUTOR" "WORKER" "PUSH" "MR" "TICKET-NOTE" "COMPLETION" "CLAIM-OWNER"]
+(defn- outcome-table [summaries shared?]
+  (let [header ["ITEM" "EXECUTOR" "WORKER" (if shared? "SHARED PUSH" "PUSH") (if shared? "SHARED MR" "MR")
+                "TICKET-NOTE" "COMPLETION" "CLAIM-OWNER"]
         label #(if (= :not-applicable %) "n/a" (name %))]
     (report/table
      (cons header
@@ -990,15 +1010,17 @@
                        (when-let [hint (reconcile-hint data)] [hint])
                        (when-let [pause (:quota-pause data)] [(describe-quota-pause (:id data) pause)])
                        [(str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
-                        (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)
-                        (format-timing-line timing)
+                        (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)]
+                       (when-let [{:keys [push mr ref]} (:shared-publication summary)]
+                         [(str "Shared publication: push=" (name push) "  MR=" (name mr) (when ref (str "  " ref)))])
+                       [(format-timing-line timing)
                         (format-retries-line retries)
                         (format-commits-line item-summaries commits)
                         (format-slowest-line slowest-workers full?)]
                        (agent-lines (:agents summary))
                        [""
                         "Outcomes:"]
-                       (outcome-table item-summaries)
+                       (outcome-table item-summaries (:shared-publication summary))
                        ["" "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
                        [""]
@@ -1148,8 +1170,8 @@
       (format-run-summary summary)
       ;; Use the report's per-item results and distinct verified commit ranges.
       ;; Worker retries and attempts to finish publication can repeat the same SHA.
-      (let [{:keys [item-summaries]} (build-item-summaries run status)
-            {:keys [worker-success completed]} (outcome-totals item-summaries)
+      (let [{:keys [item-summaries outcomes]} (build-item-summaries run status)
+            {:keys [worker-success completed]} outcomes
             {:keys [verified-items verified-commits]} (summarize-run-commits status item-summaries)
             {:keys [total failed]} counts]
         (str id "  " (name status) "  " target

@@ -215,6 +215,7 @@
       (is (= 1 (get-in data [:summary :counts :failed])))
       (is (= {:worker-success 5 :push-verified 5 :mr-verified 4 :ticket-note-verified 4 :completed 4}
              (get-in data [:summary :outcomes])))
+      (is (not (contains? (:summary data) :shared-publication)))
       (is (= {:worker "verified" :push "verified" :mr "uncertain" :ticket-note "pending" :completion "pending"}
              (:outcomes fifth)))
       (is (= "claude" (:executor fifth)))
@@ -222,14 +223,16 @@
              (:worker-outcome (last (get-in data [:summary :slowest-workers])))))
       (doseq [text [(:out (command root "report" id)) (:out (command root "report" id "--full"))]]
         (is (str/includes? text "Worker success: 5/5  Completed: 4/5"))
+        (is (str/includes? text "Verified: push=5  MR=4  ticket-note=4"))
         (is (re-find #"T5 +claude +verified +verified +uncertain +pending +pending" text))
         (is (not (str/includes? text "private"))))
       (is (= saved (slurp path))))))
 
-(deftest shared-mr-progress-across-resume
+(defn- shared-mr-checkpoints []
   (let [order (mapv #(str "T" %) (range 1 24))
         verified (fn [id]
                    {:id id :mode :shared-branch :repo "repo" :shared-mr true
+                    :grants #{:commit :push :open-mr}
                     :execution {:stage :verified :base-sha "base"
                                 :ready {:sha id :commit-shas [id] :work-digest "digest" :summary "verified"}}
                     :publication {:stage :pending}
@@ -247,15 +250,31 @@
         resumed (assoc run :status :running
                        :items (update-in (zipmap order (map verified order))
                                          ["T19" :history] #(into [failed failed] %)))
-        published (-> resumed
-                      (assoc-in [:items "T23" :publication :stage] :verified)
-                      (update-in [:items "T23" :history] conj {:kind :publication :outcome :running}))
+        push-lost (-> resumed
+                      (assoc :status :failed)
+                      (update-in [:items "T23" :history] conj
+                                 {:kind :publication :outcome :failed
+                                  :publication-error {:operation :push :category :transport
+                                                      :outcome :unknown :next-action :check-remote}}))
+        opening (-> push-lost
+                    (assoc-in [:items "T23" :publication]
+                              {:stage :opening :pushed-sha "T23" :mr {:sha "T23" :fields {:title "private"}}})
+                    (update-in [:items "T23" :history] conj {:kind :publication :outcome :failed}))
+        receipt {:stage :verified :pushed-sha "T23" :mr {:sha "T23" :ref "alice/example-widgets/pull/42"}}
+        published (-> opening
+                      (assoc :status :running)
+                      (assoc-in [:items "T23" :publication] receipt)
+                      (update-in [:items "T23" :history] conj {:kind :publication :outcome :verified}))
         closed (-> published
                    (assoc :status :done)
                    (update :items update-vals #(-> %
-                                                   (assoc-in [:publication :stage] :verified)
+                                                   (assoc :publication receipt)
                                                    (assoc-in [:completion :stage] :done)
                                                    (update :history conj {:kind :completion :outcome :done}))))]
+    {:run run :resumed resumed :push-lost push-lost :opening opening :published published :closed closed}))
+
+(deftest shared-mr-progress-across-resume
+  (let [{:keys [run resumed published closed]} (shared-mr-checkpoints)]
     (with-redefs [bstore/visible-status :status]
       (is (= "demo  failed  feature  verified-workers=18/23  commits=18  publication=pending  completed=0/23  failed=1"
              (bstore/describe-run run)))
@@ -265,6 +284,43 @@
       (let [path [:items "T19" :execution :ready :commit-shas]]
         (is (str/includes? (bstore/describe-run (assoc-in resumed path ["T18" "extra" "T19"])) "commits=24 "))
         (is (str/includes? (bstore/describe-run (assoc-in resumed path nil)) "commits=unknown "))))))
+
+(deftest shared-mr-report-across-resume
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          {:keys [resumed push-lost opening published closed]} (shared-mr-checkpoints)
+          mr-ref "alice/example-widgets/pull/42"]
+      ;; The publisher can be interrupted before its receipt reaches the other items.
+      (doseq [[run push mr ref pushes mrs completed]
+              [[resumed "pending" "pending" nil 0 0 0]
+               [push-lost "uncertain" "pending" nil 0 0 0]
+               [opening "verified" "uncertain" nil 1 0 0]
+               [(assoc-in published [:items "T23" :publication :stage] :linked) "verified" "linked" mr-ref 1 0 0]
+               [published "verified" "verified" mr-ref 1 1 0]
+               [closed "verified" "verified" mr-ref 1 1 23]]]
+        (testing (str "push=" push " MR=" mr " with " completed " completed")
+          (let [id (write-checkpoint! (assoc run :workspace root :id (str (random-uuid))))
+                path (str (bstore/path id ".edn"))
+                saved (slurp path)
+                data (report root id)
+                rows (:item-summaries data)]
+            (is (= {:worker-success 23 :push-verified pushes :mr-verified mrs
+                    :ticket-note-verified 0 :completed completed}
+                   (get-in data [:summary :outcomes])))
+            (is (= {:push push :mr mr :ref ref} (get-in data [:summary :shared-publication])))
+            (is (= (:order run) (mapv :item rows)))
+            (is (every? #(and (:shared-mr %) (= ref (:mr %))
+                              (= [push mr "not-applicable"] ((juxt :push :mr :ticket-note) (:outcomes %)))) rows))
+            (is (not (str/includes? (str data) "private")))
+            (doseq [args [[] ["--full"]]]
+              (let [{:keys [exit out]} (apply command root "report" id args)]
+                (is (zero? exit))
+                (is (str/includes? out (str "Verified: push=" pushes "  MR=" mrs)))
+                (is (str/includes? out (str "Shared publication: push=" push "  MR=" mr (when ref (str "  " ref)))))
+                (is (re-find #"SHARED PUSH +SHARED MR" out))
+                (is (re-find (re-pattern (str "T1 +- +verified +" push " +" mr " +n/a")) out))
+                (is (not (str/includes? out "private")))))
+            (is (= saved (slurp path)))))))))
 
 (deftest publication-progress-requires-verification
   (let [outcomes (fn [stage completion]
