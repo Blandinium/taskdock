@@ -423,6 +423,7 @@
            :same-project? (and (= "opened" (:state mr)) (some? (:source_project_id mr))
                                (= (:source_project_id mr) (:target_project_id mr)))
            :sha (or (:sha mr) (get-in mr [:diff_refs :head_sha]))
+           :target-sha (get-in mr [:diff_refs :start_sha])
            :text (:description mr)
            :source (:source_branch mr)
            :target (:target_branch mr)

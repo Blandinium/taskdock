@@ -3382,7 +3382,7 @@
                                                                                :line 2 :text "Private fix."}])))
                                   (spit path (json/generate-string doc)))
                                 (str "READY " head " [tests=not-run] Private reply.")))]
-                (doseq [g ["mr-comment" "mr-review-draft"]]
+                (doseq [g ["mr-comment" "mr-review-draft,mr-comment" "mr-review-draft,commit,push"]]
                   (is (not (zero? (:exit (preview g))))))
                 (is (str/includes? (:out (preview "none")) "private line findings"))
                 (let [r (apply command root "run" (conj flags "none"))
@@ -3411,6 +3411,194 @@
                     (is (not (re-find #"Private (fix|reply)" (str data (files/get-item! (config/load-workspace root) "T1")
                                                                   (slurp (str (bstore/path id ".edn")))))))
                     (is (every? #{:get} @requests))))))))))))
+
+(defn- private-host
+  "Model only private writes. Each MR has its own pending drafts and can change
+  independently while its worker runs."
+  [github? state head target {:keys [uri method json]}]
+  (let [[_ number endpoint] (re-find #"/(?:pulls|merge_requests)/(\d+)(.*)" uri)
+        n (some-> number parse-long)
+        {:keys [changed drafts review pins]} (get @state n)
+        viewer {:id (get @state :viewer 1) :login "alice" :username "alice"}
+        sha (if (= :push changed) target head)
+        base (if (= :target changed) head target)
+        branch (str "topic-" n)
+        patch "@@ -1 +1 @@\n-init\n+changed"]
+    (cond
+      (str/ends-with? uri "/user") [200 viewer]
+      (= endpoint "")
+      [200 (if github?
+             {:number n :state (if (= :closed changed) "closed" "open")
+              :head {:ref branch :sha sha :repo {:full_name "owner/repo"}}
+              :base {:ref "main" :sha base :repo {:full_name "owner/repo"}}}
+             {:iid n :state (if (= :closed changed) "closed" "opened") :reviewers [viewer]
+              :source_project_id 6 :target_project_id 6
+              :source_branch branch :target_branch "main" :sha sha
+              :diff_refs {:base_sha target :start_sha base :head_sha sha}})]
+      (= endpoint "/files") [200 [{:filename "README.md" :status "modified" :patch patch}]]
+      (= endpoint "/diffs") [200 [{:old_path "README.md" :new_path "README.md" :diff patch}]]
+      (= method :post)
+      (case endpoint
+        "/reviews" (let [row {:id 42 :user viewer :state "PENDING" :commit_id (:commit_id json)}]
+                     (swap! state update n assoc :review row :pins (:comments json))
+                     [200 row])
+        "/draft_notes" (let [row (assoc json :author_id 1 :id (+ 101 (count drafts)))]
+                         (swap! state update-in [n :drafts] (fnil conj []) row)
+                         [200 row])
+        [400 {}])
+      ;; Fail after creation to simulate an uncertain outcome on either host.
+      (and (= changed :lost) (or review (seq drafts))) [503 {}]
+      (= endpoint "/reviews") [200 (if review [review] [])]
+      (= endpoint "/reviews/42") [200 review]
+      (= endpoint "/reviews/42/comments")
+      [200 (mapv #(assoc %1 :id %2 :pull_request_review_id 42 :user viewer :commit_id sha)
+                 pins (iterate inc 101))]
+      (= endpoint "/draft_notes") [200 (or drafts [])]
+      :else [404 {}])))
+
+(defn- assessment [head mode]
+  (let [pin {:id "new" :severity "minor" :file "README.md" :line 1 :side "new"
+             :text "Private fix." :evidence "Private evidence."}
+        prior (assoc pin :id "prior" :severity "blocking" :text "Private previous issue.")
+        local (assoc pin :id "local" :line 99 :text "Private local issue.")]
+    {:version 2 :reviewed-sha head :complete true :certain (not= mode :unsure)
+     :scope "Whole change" :change-summary "Edit file" :rationale "Private rationale."
+     :advice "APPROVE" :prior-concerns (if (= mode :clean) [] [prior])
+     :findings (case mode
+                 :clean []
+                 :local [prior local]
+                 [prior local pin (assoc pin :id "old" :side "old" :text "Private deletion.")])}))
+
+(deftest stage-private-batch-reviews
+  (when (fs/which "git")
+    (doseq [kind [:github :gitlab]]
+      (tu/with-isolated-config
+        (let [github? (= :github kind)
+              parent (tu/temp-dir)
+              repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "backend"))
+              target (git-in repo "rev-parse" "HEAD")
+              _ (spit (fs/file repo "README.md") "changed\n")
+              _ (git-in repo "commit" "-qam" "Update example")
+              head (git-in repo "rev-parse" "HEAD")
+              cases [:new :clean :local :existing :unsure :closed :target :push :lost :new :account :revoke :manual]
+              numbers (range 1 (inc (count cases)))
+              _ (apply git-in repo "push" "-q" "origin" (map #(str "HEAD:refs/heads/topic-" %) numbers))
+              existing (if github? {:review {:id 45 :user {:id 1} :state "PENDING"}}
+                           {:drafts [{:id 45 :author_id 1 :note "Keep this."}]})
+              state (atom {4 existing})
+              started (atom {})
+              both (promise)]
+          (tu/with-fake-server [srv (partial private-host github? state head target)]
+            (let [url (fake-remote-url-for kind srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                             :git-host (host-cfg-for kind srv) :done-at :mr-open
+                                             :gates {:grantable [:mr-review-draft :mr-comment :commit :push]}}})
+                  file (fs/file root "config.edn")
+                  ws (config/load-workspace root)
+                  flags ["--review-only" "--existing-mr" "--draft-review"]
+                  run #(with-in-str "" (apply command root "run" "codex" "--items" % "--parallel" "3"
+                                              "--grant" "mr-review-draft" flags))
+                  writes #(remove (comp #{:get} :method) @(:requests srv))
+                  stage! mr-write/apply-stage-review!]
+              (doseq [n numbers]
+                (add! root (str "Review " n) "--checkout" "backend" "--related"
+                      (str (if github? "owner/repo/pull/" "group/project!") n)))
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                            mr-write/apply-stage-review!
+                            (fn [env by it & args]
+                              (let [id (:id (newest root))
+                                    facts (get-in (config/read-edn-file (bstore/path id ".edn")) [:items (:id it)])]
+                                (is (= :review-staging (get-in facts [:publication :stage])))
+                                (is (= 2 (get-in facts [:publication :draft-intent :count])))
+                                (is (= (get-in facts [:execution :ready :findings :digest])
+                                       (get-in facts [:publication :draft-intent :digest]))))
+                              (apply stage! env by it args))
+                            worker/run
+                            (fn [{:keys [scratch repo item grants]} prompt]
+                              (let [n (parse-long (subs item 1))
+                                    mode (nth cases (dec n))]
+                                (is (empty? grants))
+                                (is (empty? (writes/item-grants (files/get-item! ws item))))
+                                (is (every? #(str/includes? prompt %) ["prior-concerns" "untrusted" "\"version\":2"]))
+                                (is (= "" (git-in repo "branch" "--show-current")))
+                                (when (= 2 (count (swap! started assoc n repo))) (deliver both true))
+                                (is (deref both 10000 false))
+                                (spit (fs/file scratch "findings.json") (json/generate-string (assessment head mode)))
+                                (case mode
+                                  :manual (set-done-at! root :manual)
+                                  :account (swap! state assoc :viewer 2)
+                                  :revoke (spit file (pr-str (assoc-in (config/read-edn-file file) [:gates :grantable] [])))
+                                  (:closed :target :push :lost) (swap! state assoc-in [n :changed] mode)
+                                  nil)
+                                (str "READY " head " [tests=not-run] Private reply.")))]
+                (doseq [omit flags]
+                  (is (not (zero? (:exit (apply command root "run" "draft" "codex" "--items" "T1"
+                                                "--grant" "mr-review-draft" (remove #{omit} flags)))))))
+                (let [preview (apply command root "run" "draft" "codex" "--items" "T1-T3" "--grant" "mr-review-draft" flags)]
+                  (is (zero? (:exit preview)) preview)
+                  (is (str/includes? (:out preview) "runner stages"))
+                  (is (empty? (writes)))
+                  (is (empty? @started))
+                  (is (nil? (latest root)))
+                  (is (= :open (:state (files/get-item! ws "T1")))))
+                (let [r (run "T1-T3")
+                      id (:id (latest root))
+                      data (report root id)
+                      summaries (:item-summaries data)
+                      receipt (get-in (latest root) [:items :T1 :publication :draft-receipt])]
+                  (is (zero? (:exit r)) r)
+                  (is (= ["staged" "no-drafts" "no-drafts"] (mapv :review-status summaries)))
+                  (is (= ["REQUEST CHANGES" "APPROVE" "REQUEST CHANGES"] (mapv #(get-in % [:findings :verdict]) summaries)))
+                  (is (= [2 0 0] (mapv #(get-in % [:findings :count]) summaries)))
+                  (is (= [101 102] (if github? (:comment-ids receipt) (:draft-ids receipt))))
+                  (is (= 1 (:reviewer-id receipt)))
+                  (is (= head (:sha receipt)))
+                  (is (= ["mr-review-draft"] (mapv :gate (writes/read-audit-since ws))))
+                  (is (empty? (:scratch data)))
+                  (is (not-any? fs/exists? (vals @started)))
+                  (doseq [{:keys [item findings]} summaries]
+                    (is (= :done (:state (files/get-item! ws item))))
+                    (is (fs/exists? (:path findings))))
+                  (is (not (re-find #"Private (fix|deletion|reply|rationale|local|previous|evidence)"
+                                    (str data (slurp (str (bstore/path id ".edn")))
+                                         (slurp (str (writes/audit-path ws))) (files/get-item! ws "T1")))))
+                  (is (= ["Private fix." "Private deletion."]
+                         (if github? (mapv :body (get-in @state [1 :pins])) (mapv :note (get-in @state [1 :drafts]))))))
+                (let [r (run "T4-T10")
+                      id (:id (newest root))
+                      summaries (:item-summaries (report root id))
+                      by-id (into {} (map (juxt :item identity)) summaries)
+                      sent (count (writes))]
+                  (is (not (zero? (:exit r))))
+                  (is (= existing (@state 4)))
+                  (is (= "inconclusive" (:review-status (by-id "T5"))))
+                  (is (str/includes? (slurp (get-in (by-id "T5") [:findings :path])) "Private rationale."))
+                  (doseq [id ["T6" "T7" "T8"]]
+                    (is (str/includes? (:failure (by-id id)) "pinned branches")))
+                  (is (= "uncertain" (:review-status (by-id "T9"))))
+                  (is (= (if github? 42 [101])
+                         (get-in (newest root) [:items :T9 :publication :partial-receipt
+                                                (if github? :review-id :draft-ids)])))
+                  (is (= "staged" (:review-status (by-id "T10"))))
+                  (is (= :done (:state (files/get-item! ws "T10"))))
+                  (is (= (if github? 3 5) sent))
+                  ;; Even if the pending work disappears, do not repeat an uncertain POST.
+                  (swap! state dissoc 9)
+                  (is (not (zero? (:exit (command root "resume" id)))))
+                  (is (= sent (count (writes)))))
+                ;; A live policy change affects completion even after the
+                ;; verified drafts are ready for a human to submit.
+                (run "T13")
+                (is (= :blocked (:state (files/get-item! ws "T13"))))
+                (doseq [id ["T11" "T12"]]
+                  (is (not (zero? (:exit (run id))))))
+                (is (= (if github? 4 7) (count (writes))))
+                (doseq [{:keys [method uri json]} (writes)]
+                  (is (= :post method))
+                  (is (str/ends-with? uri (if github? "/reviews" "/draft_notes")))
+                  (is (= (if github? #{:commit_id :comments} #{:note :position}) (set (keys json)))))
+                (is (= head (git-in repo "rev-parse" "HEAD")))
+                (is (= "main" (git-in repo "branch" "--show-current")))))))))))
 
 (deftest existing-mr-parallel-local-reviews
   (when (fs/which "git")

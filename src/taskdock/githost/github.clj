@@ -1125,6 +1125,7 @@
                                        :same-project? (and (= "open" (:state pr)) (some? (get-in pr [:head :repo :full_name]))
                                                            (= (get-in pr [:head :repo :full_name]) (get-in pr [:base :repo :full_name])))
                                        :sha (get-in pr [:head :sha])
+                                       :target-sha (get-in pr [:base :sha])
                                        :source (get-in pr [:head :ref])
                                        :target (get-in pr [:base :ref])
                                        :assignees (mapv :login (:assignees pr))

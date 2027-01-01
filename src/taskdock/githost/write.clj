@@ -903,7 +903,7 @@
      :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
              linked (assoc :path (:path linked)))}))
 
-(defn- apply-stage-review!
+(defn apply-stage-review!
   "Keep staging separate from public review events. Each adapter verifies the
   private state and pins before returning, including the last GitLab draft."
   [{:keys [ws host check-gates] :as env} by it approved checks plan]

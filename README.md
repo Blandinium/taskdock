@@ -866,7 +866,8 @@ another session while submitting the review.
 
 Use the same `comments.json` to leave private inline comments for a person to finish in
 the host UI. Both `mr draft stage-review` and `mr draft review` are read-only previews.
-Only `mr stage-review` creates private drafts. `mr review` submits a public review.
+`mr stage-review` creates private drafts. `mr review` submits a public review.
+For unattended reviews, see [Private advisory reviews](#private-advisory-reviews-version-2).
 
 ```sh
 taskdock mr draft stage-review REF --comments-file comments.json
@@ -2301,7 +2302,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
-| `--draft-review` | save private line findings locally (requires --review-only --existing-mr --grant none). Never stage or publish comments |
+| `--draft-review` | with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review |
 | `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
@@ -2342,7 +2343,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
-| `--draft-review` | save private line findings locally (requires --review-only --existing-mr --grant none). Never stage or publish comments |
+| `--draft-review` | with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review |
 | `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
@@ -3849,7 +3850,7 @@ uncertain comment again automatically.
 
 #### Private line findings
 
-For a machine-readable local review of a linked MR, add `--draft-review`. The first
+For a machine-readable local review of a linked MR, add `--draft-review --grant none`. The first
 command previews the run. The second runs the worker with no write grants. Neither
 command stages drafts on the host or publishes comments.
 
@@ -3889,9 +3890,25 @@ checkpoint and report. Without `--draft-review`, local summaries and public
 
 #### Private advisory reviews (version 2)
 
-The local `taskdock.batch.findings/validate-review` function accepts a full head
-SHA, the pinned diff and a version 2 JSON string. The runner still requests
-version 1. This example reviews a change that adds line 12 of `src/input.clj`.
+To stage private remarks for your account, include `:mr-review-draft` in the
+workspace's `:gates :grantable` list. Use this grant alone with all three review
+flags. The first command checks the planned reviews online without writing anything.
+The second runs two detached reviews in parallel. Only the runner can stage drafts.
+
+```sh
+taskdock agent run draft codex --items T1-T2 --parallel 2 --review-only --existing-mr --draft-review --grant mr-review-draft
+taskdock agent run codex --items T1-T2 --parallel 2 --review-only --existing-mr --draft-review --grant mr-review-draft
+taskdock agent report RUN -q
+```
+
+The runner pins the authenticated account and both branch revisions. Before
+staging it checks the live grant, claim, open MR, revisions, reviewer and private
+drafts again. On GitLab the account must be an assigned reviewer. Existing drafts
+stay untouched. A failed item leaves independent reviews free to finish.
+
+The runner requests a version 2 assessment and keeps the validated JSON in
+private run storage. This example reviews a change that adds line 12 of
+`src/input.clj`.
 
 ```json
 {
@@ -3944,8 +3961,20 @@ blockers and their evidence. The first matching rule wins.
 Set `complete` to false for missing evidence and `certain` to false for an
 uncertain assessment. Optional worker `advice` may name any verdict in the
 table and cannot override these rules. The example yields REQUEST CHANGES
-because `empty-input` remains open. The validator never stages comments or
-submits a verdict.
+because `empty-input` remains open. Only the new suggestion is eligible for staging.
+
+`agent report` shows the advisory verdict, new inline count and local file path.
+An inconclusive assessment stops the item and keeps the reasons locally. A
+complete, certain assessment with zero eligible remarks records `no-drafts` and
+creates nothing on the host. **Zero drafts does not imply approval.** Earlier
+or unpinned concerns can still require changes.
+
+For eligible remarks, the runner saves its intent before writing, verifies the
+private comments and records the host IDs. If staging is uncertain, inspect
+the host and `writes.log` before skipping the item. Resume never repeats an
+uncertain write. A verified review follows the workspace's live `:done-at`
+policy without waiting for submission. [Review and submit drafts yourself](#staging-a-private-review)
+in the host UI. The runner never submits a verdict.
 
 #### Grants and completion
 
@@ -3974,8 +4003,8 @@ T2 to publish in a branch-per-item run.
 Only worker grants appear in the item's `Granted:` field. The runner strips inherited
 `TASKDOCK_BY`, `TASKDOCK_ROOT` and `TASKDOCK_WORKSPACE` from each worker and sets
 `TASKDOCK_BY` only when the item grants a worker-owned Taskdock-mediated remote write
-(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update`, `mr-close`, `mr-review-draft` or `mr-comment`). The
-runner handles pushes, MR creation, and post-MR ticket notes itself. It pushes verified
+(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update`, `mr-close` or `mr-comment`). The
+runner handles pushes, MR creation, private review staging and post-MR ticket notes itself. It pushes verified
 commits to origin's single push URL without force, checks the remote head, links and verifies
 any requested MR, and posts and verifies any requested post-MR ticket note. Workers follow
 their instructions on trust.

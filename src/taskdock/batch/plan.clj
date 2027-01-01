@@ -129,12 +129,14 @@
   "Verify an item's resolved grant set against live workspace gates and execution mode
   compatibility (no silent gate dropping)."
   [ws {:keys [id mode grants shared-mr publish-review? draft-review? review-only?]} no-mr?]
-  (when draft-review?
-    (policy/check! (and (= :existing-mr mode) review-only? (empty? grants) (not publish-review?))
-                   (str id ": --draft-review requires --review-only --existing-mr --grant none")))
   (when publish-review? (check-gates! ws #{:mr-comment}))
   (check-gates! ws grants)
   (cond
+    (or draft-review? (contains? grants :mr-review-draft))
+    (policy/check! (and draft-review? (= :existing-mr mode) review-only? (not publish-review?)
+                        (or (empty? grants) (= #{:mr-review-draft} grants)))
+                   (str id ": private reviews require --draft-review --review-only --existing-mr and --grant none or mr-review-draft alone"))
+
     (= :review-only mode)
     (policy/check! (empty? grants) (str id ": local --review-only requires --grant none"))
 
@@ -464,7 +466,7 @@
 (defn existing-mr!
   "Resolve exactly one linked MR and require a same-project origin and matching Git heads.
   Keep only public identity and immutable revision facts in the checkpoint."
-  [ws {:keys [id repo]} live]
+  [ws {:keys [id repo grants]} live]
   (let [host (host-adapter! ws)
         info (parse-git-host-config! (get-in ws [:config :git-host]))
         refs (distinct (mapcat (:refs host) (item/related-entries (:related live))))
@@ -498,7 +500,15 @@
     (policy/check! (and (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
                         (= sha (tip source)))
                    (str id ": MR and Git heads disagree or branch missing"))
-    {:host info :ref key :repo project :source source :sha sha :target target :target-sha target-sha}))
+    (let [pins {:host info :ref key :repo project :source source :sha sha :target target :target-sha target-sha}]
+      (if (contains? grants :mr-review-draft)
+        ;; A changed token can select a different user's empty draft list. Pin
+        ;; the account before launching and compare it on every live check.
+        (let [reviewer-id (:id ((:viewer host)))]
+          (policy/check! (pos-int? reviewer-id) "cannot identify the authenticated reviewer")
+          (policy/check! (= target-sha (:target-sha mr)) "MR diff does not match the pinned target")
+          (assoc pins :reviewer-id reviewer-id))
+        pins))))
 
 (defn- plan-review [facts ws live]
   (let [mr (existing-mr! ws facts live)]
@@ -1133,7 +1143,7 @@
         ;; or MR flags so mode/grant errors report directly even without :git-host configured.
         _ (doseq [id order]
             (when review?
-              (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment})
+              (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment :mr-review-draft})
                              (str id ": --review-only forbids implementation grants")))
             (check-item-grants! ws {:id id :mode (final-mode-for id) :shared-mr shared? :grants (get resolved-grants id)
                                     :review-only? review? :draft-review? (:draft-review opts)} no-mr?))
@@ -1420,6 +1430,7 @@
                     "  " (case strategy
                            :review-only "review checkout HEAD"
                            :existing-mr (cond
+                                          (some policy/stage-review? (vals items)) "private line findings, runner stages drafts where granted, no submission"
                                           (:draft-review? (items (first order))) "private line findings, local only"
                                           (:review-only? (items (first order))) "review only, no conflict resolution"
                                           :else "review existing MRs")

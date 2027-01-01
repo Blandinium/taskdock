@@ -518,7 +518,7 @@
                (and (= :shared-branch mode) (not shared-mr?))) :not-applicable
            (policy/mr-verified-or-beyond-stages stage) :verified
            (#{:opened :linked} stage) stage
-           (#{:opening :review-posting} stage) :uncertain
+           (#{:opening :review-posting :review-staging} stage) :uncertain
            (= :open-failed stage) :failed
            (#{:plan-mr :create-mr :reconcile-mr} operation) error
            :else (planned (contains? grants :open-mr)))
@@ -588,8 +588,10 @@
                         next-shared (if shared?
                                       (assoc shared-state repo (:sha commits))
                                       shared-state)
-                        reviewed (get-in it [:execution :ready :reviewed-sha])
-                        findings (get-in it [:execution :ready :findings])
+                        assessment (:assessment (peek (:history it)))
+                        reviewed (or (get-in it [:execution :ready :reviewed-sha])
+                                     (when assessment (:base it)))
+                        findings (or assessment (get-in it [:execution :ready :findings]))
                         summary {:item id
                                  :mode (:mode it)
                                  :checkout (:checkout it)
@@ -620,10 +622,16 @@
                                              (str/starts-with? (or (:failure worker) "") decision-prefix))
                                         (assoc :decision (short-failure (:failure worker)))
                                         shared (assoc :shared-mr true)
-                                        findings (assoc :findings (select-keys findings [:path :count]))
+                                        findings (assoc :findings (dissoc findings :digest))
                                         reviewed
                                         (assoc :reviewed-sha reviewed
                                                :review-status (cond
+                                                                assessment :inconclusive
+                                                                (policy/stage-review? it)
+                                                                (case (get-in it [:publication :stage])
+                                                                  :review-staging :uncertain
+                                                                  :verified (if (get-in it [:publication :draft-receipt]) :staged :no-drafts)
+                                                                  :pending)
                                                                 (not (:publish-review? it)) :local
                                                                 (get-in it [:publication :review-id]) :posted
                                                                 (= :review-posting (get-in it [:publication :stage])) :uncertain
@@ -1082,6 +1090,7 @@
                               (pubdiag/describe publication-error)))
                        (for [{:keys [item reviewed-sha review-status findings]} item-summaries :when reviewed-sha]
                          (str item "  reviewed  " reviewed-sha "  " (name review-status)
+                              (when-let [verdict (:verdict findings)] (str "  advisory=" verdict))
                               (when findings (str "  findings=" (:count findings) "  " (:path findings)))))
                        (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
                          (str item "  baseline-failures  " (str/join ", " baseline-tests)))

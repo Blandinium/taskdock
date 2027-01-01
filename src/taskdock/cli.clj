@@ -64,7 +64,7 @@
    :mr-text (s "description for --shared-mr (default lists all commit subjects)")
    :mr-text-file (s "UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume")
    :review-only (b "review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts")
-   :draft-review (b "save private line findings locally (requires --review-only --existing-mr --grant none). Never stage or publish comments")
+   :draft-review (b "with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review")
    :existing-mr (b "review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings")
    :branch-per-item (b "create and work on a dedicated Git branch per repo item")
    :branch-prefix (s "prefix for generated branch names (requires --branch-per-item)")
