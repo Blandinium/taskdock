@@ -3468,8 +3468,13 @@ Choose how to run the items.
   Once all workers succeed, `publication` advances from `push-pending` to `pushed`
   and then `verified` when the runner confirms the shared MR. If the host might have
   created the MR but the request failed, the failure summary shows `open-uncertain`.
-  Only items marked `done` count toward `completed`, so it can still read `0/23`
-  when the MR is first verified.
+  At verification, or when resuming after verification, the runner prints
+  `finalizing shared MR owner/repo/pull/12` once. It links the MR and applies
+  `:done-at` under each item's locks, printing the new paths without repeating
+  worker or lock release messages. No workers restart during finalization.
+  The final summary includes the MR reference and counts, for example
+  `completed=23/23  failed=0  shared-mr=owner/repo/pull/12`. Only items marked
+  `done` count toward `completed`, so it can still read `0/23` at verification.
 - **Review only** (`--review-only`) pins the checkout's committed HEAD in a private
   detached worktree. Add `--existing-mr` to review the linked MR head instead.
   The worker gets no write grants, even when the runner will post a comment.

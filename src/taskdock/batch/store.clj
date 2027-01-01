@@ -1207,7 +1207,7 @@
       (format-run-summary summary)
       ;; Use the report's per-item results and distinct verified commit ranges.
       ;; Worker retries and attempts to finish publication can repeat the same SHA.
-      (let [{:keys [item-summaries outcomes]} (build-item-summaries run status)
+      (let [{:keys [item-summaries outcomes shared-publication]} (build-item-summaries run status)
             {:keys [worker-success completed]} outcomes
             {:keys [verified-items verified-commits]} (summarize-run-commits status item-summaries)
             {:keys [total failed]} counts]
@@ -1216,6 +1216,11 @@
              "  commits=" (if (zero? verified-items) 0 (or verified-commits "unknown"))
              "  publication=" (name (shared-publication-phase run status))
              "  completed=" completed "/" total "  failed=" failed
+             (when-let [mr-ref (:ref shared-publication)]
+               (str (if (and (= :running status) (= :verified (:mr shared-publication)))
+                      "  finalizing shared MR "
+                      "  shared-mr=")
+                    mr-ref))
              (when quota-pause (str "  " (describe-quota-pause id quota-pause))))))))
 
 (def ^:private inactivity-ms (* 10 60 1000))

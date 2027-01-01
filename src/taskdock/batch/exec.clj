@@ -1379,8 +1379,7 @@
         sha (get-in it [:execution :ready :sha])]
     ;; No new claim announces these transitions. Show the final worker's
     ;; verification before the push and the MR receipt before closing items.
-    (when (= :pending stage)
-      (u/warn! (bstore/describe-run @run-atom)))
+    (u/warn! (bstore/describe-run @run-atom))
     (check-shared-publication! ws @run-atom)
     (when (policy/pushed-or-beyond-stages stage)
       (policy/check! (= sha (bgit/remote target)) "remote HEAD changed after push"))
@@ -1391,6 +1390,11 @@
       (check-shared-publication! live @run-atom)
       (publish-mr! (assoc ctx :ws live) run-atom save-lock id)
       (u/warn! (bstore/describe-run @run-atom)))))
+
+(defn report-completion!
+  "Keep each new path during shared MR finalization without repeating routine lock releases."
+  [item-facts {:keys [text data]}]
+  (u/warn! (if (:shared-mr item-facts) (:path data) text)))
 
 (defn- complete-published-item!
   "Apply the live completion policy after publication and record the transition before moving."
@@ -1419,13 +1423,13 @@
         ;; Recheck under the item write lock in case an edit raced the push.
         (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
                           (partial check-result! published-ready))]
-          (u/warn! (:text r))))
+          (report-completion! published-item r)))
       (let [reason-text (policy/blocked-reason-text done-at published-item)]
         (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
                            (assoc completion :reason reason-text))
         (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
                            (partial check-result! published-ready))]
-          (u/warn! (:text r)))))
+          (report-completion! published-item r))))
     (finish-completion-cleanup! ctx run-atom save-lock id target-state)))
 
 (defn run-acquired-item!

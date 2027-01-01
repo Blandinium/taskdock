@@ -9,7 +9,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report resume-draft set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
+            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report resume-draft set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone! path-in-dir?]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.write :as mr-write]
@@ -2781,6 +2781,48 @@
           (is (= 0 (:failed counts)))
           (is (= 1 (:waiting counts))))))))
 
+(deftest shared-mr-finalization-output
+  (when (fs/which "git")
+    (doseq [done-at [:mr-open :manual]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (fs/path parent "backend")
+              _ (init-bare-and-clone! remote repo)
+              _ (git-in repo "checkout" "-qb" "feature")
+              state (atom {:mrs [] :head-sha #(git-in remote "rev-parse" (str "refs/heads/" %))})
+              calls (atom [])]
+          (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+            (let [root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :github srv)
+                                             :done-at done-at}})
+                  ws (config/load-workspace root {} nil)
+                  manual? (= :manual done-at)]
+              (doseq [title ["First" "Second" "Third"]]
+                (add! root title "--checkout" "backend"))
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url (fake-remote-url-for :github srv)})
+                            worker/run (fn [{:keys [item repo]} _]
+                                         (swap! calls conj item)
+                                         (spit (str (fs/path repo item)) "ok")
+                                         (git-in repo "add" item)
+                                         (git-in repo "commit" "-qm" (str "Change " item))
+                                         (ready-in repo))]
+                (let [{:keys [exit err out]} (command root "run" "codex" "--branch" "feature" "--shared-mr"
+                                                      "--target" "main" "--items" "T1-T3" "--grant" "commit,push,open-mr")
+                      lines (str/split-lines err)
+                      paths (mapv #(str (:path (files/get-item! ws %))) ["T3" "T1" "T2"])
+                      finalizing #(str/includes? % "finalizing shared MR owner/repo/pull/12")]
+                  (is (= (if manual? u/exit-unavailable 0) exit) err)
+                  (is (= ["T1" "T2" "T3"] @calls (mapv second (re-seq #" (T\d+) codex-" err))))
+                  (is (= 1 (count (filter finalizing lines))) err)
+                  (is (= paths (take 3 (rest (drop-while (complement finalizing) lines)))) err)
+                  (is (not (str/includes? err "released:")))
+                  (is (empty? (lock/list-locks (:locks-dir ws))))
+                  (is (str/includes? out (str "publication=verified  completed=" (if manual? 0 3)
+                                              "/3  failed=0  shared-mr=owner/repo/pull/12")) out)
+                  (when manual? (is (str/includes? err "T1 is blocked"))))))))))))
+
 (deftest shared-mr-publication
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -2897,11 +2939,35 @@
                                                   (let [res (apply link ws it xs)]
                                                     (when (= "T1" (:id it)) (throw (ex-info "interrupted" {})))
                                                     res))]
-                  (is (pos? (:exit (resume)))))
+                  (let [{:keys [exit err]} (resume)]
+                    (is (pos? exit))
+                    (is (str/includes? err "finalizing shared MR owner/repo/pull/12"))
+                    (is (str/includes? err (str (:path (files/get-item! ws "T2")))))
+                    (is (not (re-find #"released:| T\d+ codex-" err)))
+                    (is (str/includes? err "completed=1/2  failed=1  shared-mr=owner/repo/pull/12"))
+                    (is (str/includes? err "T1: MR linking failed"))
+                    (is (str/includes? err "agent resume"))))
                 (is (= "link-mr" (get-in (resume-draft root id) [:items 0 :action])))
+                ;; The move can succeed before done returns its path. Resume
+                ;; must finish the rewrite under the same lock and show the path.
+                (let [rewrite @#'files/rewrite-path!]
+                  (with-redefs [files/rewrite-path! (fn [path f]
+                                                      (if (path-in-dir? path "done")
+                                                        (u/fail! 1 "interrupted after move")
+                                                        (rewrite path f)))]
+                    (let [{:keys [exit err]} (resume)]
+                      (is (pos? exit))
+                      (is (str/includes? err "T1: interrupted after move"))
+                      (is (not (re-find #"released:| T\d+ codex-" err)))
+                      (is (= ["T1"] (mapv :item (lock/list-locks (:locks-dir ws))))))))
                 (let [r (resume)]
                   (is (str/includes? (:err r) "publication=verified  completed=1/2"))
+                  (let [[header & paths] (str/split-lines (:err r))]
+                    (is (str/includes? header "finalizing shared MR owner/repo/pull/12"))
+                    (is (= [(str (:path (files/get-item! ws "T1")))] paths)))
                   (is (str/includes? (:out r) "verified-workers=2/2  commits=2  publication=verified  completed=2/2"))
+                  (is (str/includes? (:out r) "failed=0  shared-mr=owner/repo/pull/12"))
+                  (is (empty? (lock/list-locks (:locks-dir ws))))
                   (is (zero? (:exit r)) r))
                 (is (= 1 @pushes))
                 (is (= ["T1" "T2" "T2"] @calls))

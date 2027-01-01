@@ -639,7 +639,7 @@
                                                (policy/blocked-reason-text done-at item-facts))]
                                 (cmd/block (assoc ctx :by by :args [id] :opts {:reason reason})
                                            (partial bexec/check-result! ready))))]
-                      (u/warn! (:text r)))
+                      (bexec/report-completion! item-facts r))
                     target-state)
 
                   :state-2-rewrite
@@ -657,6 +657,7 @@
                                                :verb "block"
                                                :check (partial bexec/check-result! ready)
                                                :update (cmd/block-update reason)})))
+                    (when (:shared-mr run) (u/warn! (:path live)))
                     target-state)
 
                   :state-3-cleanup

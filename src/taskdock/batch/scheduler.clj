@@ -212,7 +212,10 @@
                                                    bad-marker?
                                                    (-> (assoc-in [:items id :execution :stage] :worker-started)
                                                        (update-in [:items id :execution :ready] dissoc :work-digest)))))
-                _ (u/warn! (bstore/describe-run current-run) id owner)
+                ;; Shared publication and closure reuse verified work under the
+                ;; original owner's locks. Only announce actual worker attempts.
+                _ (when (or (:worker-dispatch? ctx) (not (:shared-mr run)))
+                    (u/warn! (bstore/describe-run current-run) id owner))
                 c (assoc ctx :by owner :args [id] :opts {})
                 _ (if (= :open (:state cur))
                     (let [res (cmd/claim c)]
@@ -1154,6 +1157,11 @@
       (.addShutdownHook (Runtime/getRuntime) hook)
       (try
         (bgit/warn-resume-targets! refreshed resume-opts)
+        ;; A resume after verification bypasses publish-shared-mr!, including
+        ;; when the first action is recovery of an interrupted item move.
+        (when (and (:shared-mr loaded)
+                   (= :verified (get-in loaded [:items (last (:order loaded)) :publication :stage])))
+          (u/warn! (bstore/describe-run @run-atom)))
         (loop [validate-resume? (not= :new (:status loaded))
                ro resume-opts
                active {}
