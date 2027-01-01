@@ -937,6 +937,15 @@
                      [id (:state (first entries))])))
         (group-by :file-id (files/item-entries ws))))
 
+(defn partial-shared-closure?
+  "Until the verified MR receipt reaches every item, publication needs all staged claims.
+  A fully archived selection can still be reconciled without publishing."
+  [{:keys [order items]} closed]
+  (and (get-in items [(first order) :shared-mr])
+       (some #(contains? closed %) order)
+       (not-every? #(contains? closed %) order)
+       (not-every? #(get-in items [% :publication :mr :ref]) order)))
+
 (defn reconciliation-items
   "External closures in run order. Resume owns interrupted moves to done,
   since the archived file may still need its result and phase rewritten."
@@ -954,7 +963,7 @@
   (every? #(policy/run-finished-stages (get-in items [% :completion :stage])) order))
 
 (defn- with-reconciliation [closed {:keys [status] :as data}]
-  (if (#{:running :unknown :done} status)
+  (if (or (#{:running :unknown :done} status) (partial-shared-closure? data @closed))
     data
     (let [ids (reconciliation-items data @closed)]
       (cond-> data

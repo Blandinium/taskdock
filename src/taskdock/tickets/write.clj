@@ -324,7 +324,11 @@
       (try
         (attach-files (:ref receipt) files)
         receipt
-        (catch Exception e (assoc receipt :attachment-error (or (ex-message e) "Upload failed"))))
+        (catch Exception e
+          ;; The ticket has a receipt even if the upload response was lost.
+          ;; Keep the audit uncertain for batch verification unless Jira refused it.
+          (cond-> (assoc receipt :attachment-error (or (ex-message e) "Upload failed"))
+            (not (writes/write-refused? e)) (assoc :unconfirmed true))))
       receipt)))
 
 (defn- apply-plan! [{:keys [ws adapter item check-gates] :as env} checks plan]

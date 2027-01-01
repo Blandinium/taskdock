@@ -310,6 +310,8 @@
             save-lock (Object.)
             closed (bstore/closed-items ws)
             ids (bstore/reconciliation-items run closed)]
+        (when (and (seq ids) (bstore/partial-shared-closure? run closed))
+          (u/fail! u/exit-manual "Cannot reconcile part of an unpublished shared MR run. Restore the closed items or finish all items manually."))
         (doseq [item-id (:order run)
                 :when (and (= :done (closed item-id))
                            (= :completing (get-in run [:items item-id :completion :stage]))
@@ -609,14 +611,18 @@
             (policy/check! (= sha (bgit/local-branch-sha repo branch)) "local HEAD changed while completing")))
 
         nil))
-    ;; Until the atomic move, a review must still follow the live completion policy.
+    ;; Until the atomic move, reviews and shared MRs follow the live completion policy.
     ;; After the move the checkpoint determines which metadata rewrite to finish.
-    (let [target-state (if (and (#{:review-only :existing-mr} mode)
-                                (= :state-1-ready (policy/classify-completing item-facts pre-live pre-digest)))
-                         (policy/target-completion-state (policy/live-done-at (config/load-workspace (:root ws))) item-facts)
-                         saved-state)
-          _ (when (not= target-state saved-state)
-              (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion :target-state] target-state))
+    (let [refresh? (and (or (:shared-mr run) (#{:review-only :existing-mr} mode))
+                        (= :state-1-ready (policy/classify-completing item-facts pre-live pre-digest)))
+          done-at (policy/live-done-at (if refresh? (config/load-workspace (:root ws)) ws))
+          target-state (if refresh? (policy/target-completion-state done-at item-facts) saved-state)
+          next-completion (cond-> (assoc completion :target-state target-state)
+                            (and refresh? (= :blocked target-state))
+                            (assoc :reason (policy/blocked-reason-text done-at item-facts))
+                            (and refresh? (= :done target-state)) (dissoc :reason))
+          _ (when (and refresh? (not= completion next-completion))
+              (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion] next-completion))
           final-stage
           (files/with-item-write ws id nil
             (fn []
@@ -629,8 +635,8 @@
                     (let [r (if (= :done target-state)
                               (cmd/done (assoc ctx :by by :args [id] :opts {:result (policy/done-result-text item-facts)})
                                         (partial bexec/check-result! ready))
-                              (let [reason (or (:reason completion)
-                                               (policy/blocked-reason-text (policy/live-done-at ws) item-facts))]
+                              (let [reason (or (:reason next-completion)
+                                               (policy/blocked-reason-text done-at item-facts))]
                                 (cmd/block (assoc ctx :by by :args [id] :opts {:reason reason})
                                            (partial bexec/check-result! ready))))]
                       (u/warn! (:text r)))

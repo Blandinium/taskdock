@@ -180,13 +180,20 @@
 
 (deftest done-checks-merge-policy
   (tu/with-isolated-config
-    (tu/with-fake-server [srv handler]
+    (tu/with-fake-server [srv (fn [req]
+                                (let [[status body] (handler req)]
+                                  [status (assoc body :web_url "https://git.example.com/grp/server/-/merge_requests/12")]))]
       (let [root (tu/make-ws {:config {:done-at :mr-merged
                                        :git-host {:adapter :gitlab :base-url (:url srv) :token-env "PATH"}}})
-            id (add! root "Wait for merge")
+            foreign "https://other.example.com/grp/server/-/merge_requests/12"
+            id (add! root "Wait for merge" "--mr" foreign)
             close #(run-cli "done" "--root" root id "--result" "Ready" "--produced-mr" %)]
+        (is (= 1 (:exit (close foreign))))
         (is (= 3 (:exit (close "grp/server!13"))))
-        (is (zero? (:exit (close "grp/server!12"))))))))
+        (is (zero? (:exit (close "grp/server!12"))))
+        (let [it (json/parse-string (:out (run-cli "show" "--root" root id "--json")) true)]
+          (is (= ["grp/server!12"] (:produced-mrs it)))
+          (is (= [foreign "grp/server!12"] (:related it))))))))
 
 (deftest mrs-use-produced-refs-for-completion
   (tu/with-isolated-config

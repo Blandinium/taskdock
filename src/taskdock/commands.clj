@@ -1181,11 +1181,17 @@
                (get (lookups/mrs! env [ref]) key))]
       (when (:missing mr) (u/fail! u/exit-error (str ref ": no such merge request")))
       (when (:error mr) (u/fail! u/exit-error (str "could not check " ref ": " (:error mr))))
+      ;; Canonical lookup keys omit the host. Check URLs before accepting either
+      ;; the supplied ref or an existing spelling from the item.
+      (when (and mr (not (githost/same-host? ref (:url mr))))
+        (u/fail! u/exit-error "the MR URL does not match the configured git host"))
       (when (or (and (= :mr-merged policy) (not= :merged (:state mr)))
                 (and (= :mr-open policy) (not (#{:opened :merged} (:state mr)))))
         (u/fail! u/exit-conflict (str ref ": cannot verify completion under :done-at " policy)))
       ;; Keep the spelling already used in each field, including configured aliases.
-      {:ref ref :matches? #(and (githost/valid-ref? cfg %) (= key (lookups/mr-key env %)))})))
+      {:ref ref :matches? #(and (githost/valid-ref? cfg %)
+                                (or (nil? mr) (githost/same-host? % (:url mr)))
+                                (= key (lookups/mr-key env %)))})))
 
 (defn- with-completion-links [doc {:keys [matches? ref]}]
   (let [related (first (filter matches? (item/related-entries (item/field doc "Related"))))

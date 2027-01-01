@@ -583,11 +583,20 @@
                 (is (str/includes? body "name=\"file\"; filename=\"a,b.log\""))
                 (is (str/includes? body "\r\n\r\nabc\r\n"))
                 (is (str/includes? body "\r\n\r\nxy\r\n"))))
+            (with-redefs [http/multipart! (fn [& _] (throw (ex-info "timeout" {:http/outcome-unknown? true})))]
+              (doseq [cmd [note create]]
+                (let [r (apply ticket root (into cmd [:write "--approved" "Post"]))
+                      entry (last (audit root))]
+                  (is (= 4 (:exit r)) r)
+                  (is (some? (:ref entry)))
+                  (is (true? (get-in entry [:change :partial])))
+                  (is (true? (get-in entry [:change :unconfirmed]))))))
             (swap! state assoc :reject true)
             (let [r (apply ticket root (into create [:write "--approved" "Post"]))]
               (is (= 4 (:exit r)))
               (is (str/includes? (:err r) "PROJ-99 was created"))
               (is (not (str/includes? (:err r) "echoed")))
+              (is (nil? (get-in (last (audit root)) [:change :unconfirmed])))
               (is (true? (get-in (last (audit root)) [:change :partial]))))))))))
 
 (deftest github-refuses-attachments

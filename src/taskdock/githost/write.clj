@@ -9,8 +9,7 @@
             [taskdock.item :as item]
             [taskdock.lookups :as lookups]
             [taskdock.util :as u]
-            [taskdock.writes :as writes])
-  (:import [java.net URI]))
+            [taskdock.writes :as writes]))
 
 ;; ------------------------------------------------------------- host & field helpers
 
@@ -27,24 +26,6 @@
   "Find the thread within the MR, comparing IDs as displayed by the CLI."
   [threads thread]
   (some #(when (= thread (str (:id %))) %) threads))
-
-(defn- url-host-port
-  "The [host port] of a web ref, ignoring case. The port is nil when it is the scheme's default."
-  [ref]
-  (when-let [[_ scheme] (re-find #"^(https?)://" (str ref))]
-    (when-let [authority (try (some-> (URI. ref) .getAuthority str/lower-case)
-                              (catch java.net.URISyntaxException _ nil))]
-      (let [[_ host port] (re-matches #"(.*?)(?::(\d*))?" authority)]
-        [host (when-not (contains? #{nil "" ({"http" "80" "https" "443"} scheme)} port) port)]))))
-
-(defn- same-host?
-  "Shorthand uses the configured host; full URLs must name the live MR's host. The live URL
-  has the configured port, which can be for the API only, so a browser URL may omit it."
-  [ref live-url]
-  (or (not (re-find #"^https?://" ref))
-      (when-let [[live-host live-port] (url-host-port live-url)]
-        (let [[host port] (url-host-port ref)]
-          (and (= live-host host) (or (nil? port) (= live-port port)))))))
 
 (defn- username-set
   "Lower-cased set of usernames for order- and case-insensitive comparison."
@@ -205,7 +186,7 @@
             ref (target-ref! adapter ctx)
             current (live! adapter :mr-fields ref)
             fields (into {} (remove (fn [[k v]] (same-field? adapter k v (get current k)))) fields)]
-        (when-not (same-host? ref (:url current))
+        (when-not (host/same-host? ref (:url current))
           (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         {:op op :ref ref :url (:url current) :title (:title current)
          :current current :fields fields :people (select-keys people (keys fields))
@@ -218,7 +199,7 @@
         {:keys [state title url]} (live! adapter :mr-info ref)
         after (if (= op :close) :closed :opened)
         text (when (or (:text opts) (:text-file opts)) (writes/text-input! ctx))]
-    (when-not (same-host? ref url)
+    (when-not (host/same-host? ref url)
       (u/fail! u/exit-error "the MR URL does not match the configured git host"))
     (when-not (#{:opened :closed} state)
       (u/fail! u/exit-error (str "cannot " (name op) " " ref " in state " (name state))))
@@ -254,7 +235,7 @@
         thread (when (= :reply op) (cmd/arg! ctx 1 "THREAD"))
         text (when (#{:note :reply} op) (writes/text-input! ctx))
         {:keys [url title] :as mr} (live! adapter :mr-info ref)
-        _ (when-not (same-host? ref url)
+        _ (when-not (host/same-host? ref url)
             (u/fail! u/exit-error "the MR URL does not match the configured git host"))
         ;; A GitHub mutation takes a global thread ID, so verify membership on the selected PR.
         target (when thread (find-thread (live! adapter :mr-threads ref) thread))]
@@ -278,7 +259,7 @@
   [env it {:keys [ref url]} short]
   (let [key (lookups/mr-key env ref)]
     (when it
-      (some #(and (same-host? % url) (or (= short %) (= key (lookups/mr-key env %))))
+      (some #(and (host/same-host? % url) (or (= short %) (= key (lookups/mr-key env %))))
             (lookups/mr-refs env (lookups/item-text it))))))
 
 (defn- resolve-short-ref!
@@ -458,7 +439,7 @@
         (live! adapter :mr-detail ref :merge)
         {:keys [sha approved? approval-basis ready? readiness-status no-checks?]} (:merge (meta detail))]
     (cond
-      (not (same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
+      (not (host/same-host? ref url)) (u/fail! u/exit-error "the MR URL does not match the configured git host")
       (or draft (= :draft state)) (u/fail! u/exit-error "cannot merge a draft merge request")
       (not= :opened state) (u/fail! u/exit-error "the merge request must be open")
       (= "conflicts" mergeability) (u/fail! u/exit-error "the merge request has conflicts")
@@ -1172,7 +1153,7 @@
     (try
       (let [ref (host/pin-ref! host input false)
             {:keys [url title] :as mr} (live! host :mr-info ref)
-            _ (when-not (same-host? ref url)
+            _ (when-not (host/same-host? ref url)
                 (u/fail! u/exit-error "the MR URL does not match the configured git host"))
             sha (:sha (meta mr))
             _ (when-not (:unapprove opts)

@@ -3834,6 +3834,9 @@ the same exclusive lock as resume. It records done items as completed and droppe
 as skipped, ends their worker sessions and removes their private scratch directories.
 Save any logs you need first. The run becomes done once every item is completed or skipped.
 You can repeat the command after an interruption or after closing more items.
+For a `--shared-mr` run, reconciliation requires all items to be closed or dropped
+until the runner has recorded the verified MR on every item. Publishing the combined
+MR still requires the earlier items' claims.
 If the runner was moving an item to done when it stopped, use `agent resume RUN`
 to finish writing the result and clearing the phase. Reconciliation leaves that
 item and its session intact.

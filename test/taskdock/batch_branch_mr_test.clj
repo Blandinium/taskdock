@@ -2842,6 +2842,14 @@
                   (is (zero? @pushes))
                   (spit path (pr-str saved)))
                 (is (= :in-progress (:state (files/get-item! ws "T1"))))
+                (let [checkpoint (bstore/path id ".edn")
+                      before (slurp (str checkpoint))]
+                  (with-redefs [bstore/closed-items (constantly {"T1" :done})]
+                    (is (nil? (:reconcile-items (newest root))))
+                    (let [r (command root "reconcile" id)]
+                      (is (= u/exit-manual (:exit r)) r)
+                      (is (str/includes? (:err r) "unpublished shared MR"))))
+                  (is (= before (slurp (str checkpoint)))))
                 (let [original (:doc (files/get-item! ws "T1"))]
                   (doseq [field ["Claimed" "Needs"]]
                     (files/rewrite! ws "T1" {:update #(item/set-field % field "changed")})
@@ -2868,6 +2876,18 @@
                 (swap! state update-in [:mrs 0] assoc :state "closed" :merged true)
                 (git-in remote "update-ref" "-d" "refs/heads/feature")
                 (is (= "complete" (get-in (resume-draft root id) [:items 1 :action])))
+                ;; Crash before the move, tighten the policy, then interrupt the
+                ;; block too. Both the new target and its reason must survive.
+                (with-redefs [cmd/done (fn [& _] (throw (ex-info "before done" {})))]
+                  (is (pos? (:exit (resume)))))
+                (set-done-at! root :manual)
+                (with-redefs [cmd/block (fn [& _] (throw (ex-info "before block" {})))]
+                  (is (pos? (:exit (resume)))))
+                (let [completion (get-in (config/read-edn-file (bstore/path id ".edn")) [:items "T2" :completion])]
+                  (is (= :blocked (:target-state completion)))
+                  (is (str/includes? (str (:reason completion)) "close manually")))
+                (is (= :in-progress (:state (files/get-item! ws "T2"))))
+                (set-done-at! root :mr-open)
                 (with-redefs [mr-write/link-mr! (fn [ws it & xs]
                                                   (let [res (apply link ws it xs)]
                                                     (when (= "T1" (:id it)) (throw (ex-info "interrupted" {})))

@@ -31,7 +31,7 @@
                             ["https://git.example.com.other.example/a" "https://git.example.com/a" false]
                             ["https://git.example.com@other.example/a" "https://git.example.com/a" false]
                             ["group/app!1" "https://git.example.com/a" true]]]
-    (is (= same? (boolean (#'mr-write/same-host? ref live))) (str ref " " live))))
+    (is (= same? (boolean (githost/same-host? ref live))) (str ref " " live))))
 
 (deftest gitlab-checks
   (tu/with-isolated-config
