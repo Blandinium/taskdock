@@ -720,10 +720,12 @@
     :else "?"))
 
 (defn describe-quota-pause
-  "Describe the effective agent whose quota stopped dispatch, including any known reset."
-  [{:keys [agent item reset-at]}]
-  (str "Dispatch paused for " agent " after " item " exhausted quota"
-       (when reset-at (str " (reset " reset-at ")")) "."))
+  "Explain a quota admission pause or worker exhaustion, including any known reset."
+  [{:keys [agent item reset-at reason]}]
+  (if reason
+    (str "Dispatch paused before " item ": " reason ".")
+    (str "Dispatch paused for " agent " after " item " exhausted quota"
+         (when reset-at (str " (reset " reset-at ")")) ".")))
 
 (defn report-data
   "Build the structured offline report map for a normalized run checkpoint."
@@ -737,7 +739,7 @@
         retries (summarize-run-retries item-summaries)
         commits (summarize-run-commits status item-summaries)
         slowest (slowest-workers rows)]
-    (merge (select-keys run [:id :agent :agent-strategy :strategy])
+    (merge (select-keys run [:id :agent :agent-strategy :quota-reserve :strategy])
            {:parallel (or (:parallel run) 1)
             :worktrees (boolean (:worktrees run))
             :worktree-dir (:worktree-dir run)
@@ -1069,7 +1071,7 @@
   "Build the sanitized JSON data summary for one run."
   [run]
   (let [summary (summary-fields run)]
-    (-> (select-keys run [:workspace :agent :agent-strategy :reasoning :strategy :worktree-dir
+    (-> (select-keys run [:workspace :agent :agent-strategy :quota-reserve :reasoning :strategy :worktree-dir
                           :order :started :updated :shared-branches])
         (merge summary)
         (assoc :parallel (or (:parallel run) 1)

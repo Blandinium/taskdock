@@ -7,6 +7,7 @@
     {:id              uuid-string
      :workspace       canonical-workspace-path
      :agent           agent name or comma-separated pool in preference order
+     :quota-reserve   optional minimum remaining percentage for worker admission
      :agent-strategy  optional selection policy, independent of Git :strategy
      :agent-turn      round-robin dispatch count
      :reasoning       level-or-nil
@@ -23,7 +24,7 @@
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
      :lock-waits      {item-id wait-start-epoch-ms} (optional, for display only)
-     :quota-pause     {:item item-id :agent effective-agent :reset-at optional-utc} (cleared on resume)
+     :quota-pause     item and admission reason or exhausted agent and optional reset (cleared on resume)
      :started         epoch-ms
      :updated         epoch-ms
      :failure         checkpoint-safe-string (only when :failed)

@@ -738,6 +738,9 @@
   waiting. A quota policy can use the same inputs and a read-only quota snapshot."
   :agent-strategy)
 
+(defmethod select-agent "most-quota" [{:keys [pool scores]}]
+  (first (sort-by scores pool)))
+
 (defmethod select-agent "ordered" [{:keys [pool]}]
   (first pool))
 
@@ -751,23 +754,25 @@
 (defn agent-settings!
   "Parse both the positional pool and legacy single-agent checkpoints. Validate
   every member before checking executables so bad options fail consistently."
-  [agent strategy reasoning]
+  [agent strategy reasoning reserve]
   (let [pool (mapv str/trim (str/split agent #"," -1))
-        strategy (or strategy "round-robin")]
+        strategy (or strategy (if (next pool) "most-quota" "round-robin"))]
+    (policy/check! (or (nil? reserve) (and (integer? reserve) (<= 0 reserve 100)))
+                   "--quota-reserve must be an integer from 0 to 100")
     (policy/check! (get-method select-agent strategy)
-                   "--agent-strategy must be ordered, round-robin or least-busy")
+                   "--agent-strategy must be most-quota, ordered, round-robin or least-busy")
     (policy/check! (every? seq pool) "empty agent name")
     (policy/check! (apply distinct? pool) "duplicate agent name")
     (doseq [member pool]
       (worker/validate! {:agent member :reasoning reasoning}))
-    {:pool pool :agent-strategy strategy :reasoning reasoning}))
+    {:pool pool :agent-strategy strategy :reasoning reasoning :quota-reserve (or reserve 0)}))
 
 (defn- parse-plan-opts!
   "Validate CLI flags and cross-flag combinations for `agent run` / `agent run draft`."
   [ws {:keys [opts] :as ctx}]
   (let [agent (cmd/arg! ctx 0 "AGENT")
         effort (:reasoning opts)
-        settings (agent-settings! agent (:agent-strategy opts) effort)
+        settings (agent-settings! agent (:agent-strategy opts) effort (:quota-reserve opts))
         no-mr? (boolean (:no-mr opts))
         no-repo? (boolean (:no-repo opts))
         parallel (if (contains? opts :parallel) (:parallel opts) 1)
@@ -1073,6 +1078,7 @@
              :shared-branches shared-branches
              :warnings warnings}
       (or (next pool) (:agent-strategy opts)) (assoc :agent-strategy agent-strategy)
+      (:quota-reserve opts) (assoc :quota-reserve (:quota-reserve opts))
       shared? (assoc :shared-mr true)
       instructions (assoc :instructions instructions)
       branch-prefix (assoc :branch-prefix branch-prefix)
@@ -1129,6 +1135,7 @@
         header (str agent (when-let [s (:agent-strategy planned)] (str "  " s)) "  " (name strategy)
                     (when (:shared-mr planned) "  push once, open one MR after all succeed")
                     (when worktrees (str "  worktrees=" worktree-dir))
+                    (when-let [r (:quota-reserve planned)] (str "  reserve=" r "%"))
                     "  parallel=" parallel
                     (when (:instructions planned) "  shared-instructions=yes")
                     "  " (draft-mr-header planned) "  " (or reasoning "default") "  " (count order) " items")

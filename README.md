@@ -2133,12 +2133,12 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by round-robin (default), ordered (first eligible) or least-busy (ties in pool order) |
+| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by most-quota (pool default, unknown last), round-robin, ordered or least-busy. Ties follow pool order |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
@@ -2152,6 +2152,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] (--items IDS | --where
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
+| `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
@@ -2166,12 +2167,12 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] (--items IDS | --where
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
-| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by round-robin (default), ordered (first eligible) or least-busy (ties in pool order) |
+| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by most-quota (pool default, unknown last), round-robin, ordered or least-busy. Ties follow pool order |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
@@ -2185,6 +2186,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] (--items IDS | --where N=V) 
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
+| `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
@@ -3339,11 +3341,36 @@ on PATH. Every member must support the requested `--reasoning` level.
 taskdock agent run codex,claude,antigravity --items T1-T6 --no-repo --grant none --parallel 2 --agent-strategy least-busy
 ```
 
-- `round-robin` (default) rotates through the pool in dispatch order, even in serial runs.
+- `most-quota` (default for pools) prefers the highest remaining percentage after
+  accounting for active workers. Taskdock takes the lowest percentage across all
+  reported windows and allowances because the worker CLI can choose its model.
+  It subtracts the reserve and divides by one plus the number of active workers in
+  this run sharing an allowance with that agent. Each worker counts once. Ties
+  favor fewer active workers, then pool order.
+- `round-robin` rotates through the pool in dispatch order, even in serial runs.
   An item waiting for locks takes no turn. A retry takes a new turn.
 - `ordered` always selects the first eligible member, even if it is already busy.
 - `least-busy` picks the agent with the fewest active assignments in this run.
   Ties go to the first such agent in the pool.
+
+Use `--quota-reserve 20` to start workers only when **more than 20%** remains
+in every allowance. The reserve accepts whole percentages from 0 to 100 and
+persists on resume, including with `--agent`. This is a dispatch check. An
+individual task or another session can still spend more than expected.
+
+With `most-quota`, exhausted agents are skipped. Missing, stale or incomplete
+data puts an agent behind every known eligible agent. If only unknown agents
+remain, the least busy wins, then pool order. A **positive reserve** excludes
+unknown agents under every strategy. If no agent qualifies, dispatch pauses
+before claiming the item. Check the reason in `agent report` and resume when
+quota is available.
+
+Dispatch uses the live [quota sources](#check-agent-quota) and keeps results in
+memory for up to 60 seconds or until a reported reset, whichever comes first.
+Resume probes anew. A reset triggers a fresh check and never implies a refill.
+Claude, Copilot and OpenCode have no live probe here and count as unknown.
+Drafts, single-agent defaults and other strategies without a positive reserve
+skip quota reads.
 
 `--parallel` limits the whole run. Multiple workers can use the same agent.
 Plain resume restores the pool, policy and next turn. A single-agent `--agent`

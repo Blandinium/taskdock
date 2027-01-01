@@ -5,12 +5,15 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.plan :as plan]
+            [taskdock.batch.quota :as bquota]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.batch-test-util :refer [setup! command latest newest report finished-count item-by init-git-repo! git-in ready-in]]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.lock :as lock]
+            [taskdock.quota :as quota]
+            [taskdock.quota.probe :as probe]
             [taskdock.queue :as queue]
             [taskdock.session :as session]
             [taskdock.store.files :as files]
@@ -32,6 +35,9 @@
       (with-redefs [worker/check-available! #(swap! checked conj %)]
         (doseq [[pool & args] [["codex,codex"] ["codex,"] ["codex,,claude"] ["codex,unknown"]
                                ["codex,claude" "--agent-strategy" "random"]
+                               ["codex" "--quota-reserve" "-1"]
+                               ["codex" "--quota-reserve" "101"]
+                               ["codex" "--quota-reserve" "5.5"]
                                ["claude,codex" "--reasoning" "max"]
                                ["codex,copilot" "--reasoning" "high"]]]
           (let [r (apply command root "run" pool "--items" "T1" "--grant" "none" args)]
@@ -50,6 +56,96 @@
     (doseq [strategy ["ordered" "least-busy"]]
       (is (= "claude" (plan/select-agent (assoc settings :agent-strategy strategy)))))))
 
+(defn- balance [pool pct]
+  {:provider "example" :pool pool :status "fresh" :remaining-percent pct})
+
+(deftest quota-preference
+  (let [pool ["claude" "codex" "copilot"]
+        pick (fn [reports busy]
+               (let [eligible (bquota/candidates {:agent-strategy "most-quota" :pool pool :busy busy} reports)]
+                 (when (seq (:pool eligible)) (plan/select-agent eligible))))
+        reports {"claude" [(balance "shared" 80)]
+                 "codex" [(balance "shared" 80)]
+                 "copilot" [(balance "other" 60)]}]
+    (is (= "claude" (pick reports {})))
+    (is (= "copilot" (pick reports {"claude" 1})))
+    (is (= "copilot" (pick {"codex" [(balance "a" 90) (balance "b" 10)]
+                            "copilot" [(balance "other" 60)]} {})))
+    (is (= "codex" (pick {"claude" [{:status "unknown"}] "codex" [(balance "a" 1)]} {})))
+    (is (= "codex" (pick {} {"claude" 1})))
+    (is (nil? (pick (zipmap pool (repeat [{:status "exhausted"}])) {})))))
+
+(deftest quota-admission-defaults
+  (let [reads (atom 0)
+        eligible (fn [pool strategy reserve]
+                   (:pool (bquota/eligible! (atom nil)
+                                            (plan/agent-settings! pool strategy nil reserve))))]
+    (with-redefs [quota/report (fn [_ _] (swap! reads inc) [{:status "unknown"}])]
+      (is (= ["codex"] (eligible "codex" nil nil)))
+      (is (= ["codex" "claude"] (eligible "codex,claude" "ordered" nil)))
+      (is (zero? @reads))
+      (is (empty? (eligible "codex" nil 1)))
+      (is (empty? (eligible "codex,claude" "ordered" 1)))
+      (is (= 3 @reads)))
+    (with-redefs [quota/report (fn [_ _] [(balance "a" 100)])]
+      (is (empty? (eligible "codex" nil 100)))
+      (is (= ["codex"] (eligible "codex" nil 99))))))
+
+(deftest quota-refresh
+  (let [start (java.time.Instant/parse "2030-01-01T00:00:00Z")
+        clock (atom start)
+        reads (atom [])
+        cache (atom nil)
+        settings {:pool ["codex" "antigravity"] :agent-strategy "most-quota" :busy {}}
+        pick #(plan/select-agent (bquota/eligible! cache settings))]
+    (with-redefs [u/utc-str #(str @clock)
+                  probe/live
+                  (fn [a]
+                    (swap! reads conj a)
+                    {:at @clock
+                     :value (if (= a "codex")
+                              {:ordinaryUsageAllowed true
+                               :rateLimits {:primary {:usedPercent 5}
+                                            :secondary (if (= start @clock)
+                                                         {:usedPercent 91 :resetsAt (str (.plusSeconds start 10))}
+                                                         {:usedPercent 20})}}
+                              {:command {:data {:groups [{:buckets [{:remaining_fraction 0.6}]}]}}})})]
+      (is (= "antigravity" (pick)))
+      (reset! clock (.plusSeconds start 9))
+      (is (= "antigravity" (pick)))
+      (is (= 2 (count @reads)))
+      (reset! clock (.plusSeconds start 10))
+      (is (= "codex" (pick)))
+      (is (= 4 (count @reads)))
+      (reset! clock (.plusSeconds start 70))
+      (is (= "codex" (pick)))
+      (is (= 6 (count @reads))))))
+
+(deftest quota-reserve-pause-and-resume
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          ws (config/load-workspace root {} nil)
+          pct (atom 20)
+          calls (atom [])]
+      (add! root "audit" "--checkout" "none")
+      (with-redefs [worker/check-available! (constantly true)
+                    quota/report (fn [a _] (if (= a "codex") [(balance "a" @pct)] [{:status "unknown"}]))
+                    worker/run (fn [{:keys [agent]} _] (swap! calls conj agent) "READY done")]
+        (let [r (command root "run" "claude,codex" "--items" "T1" "--grant" "none" "--quota-reserve" "20")
+              {:keys [id status]} (latest root)]
+          (is (= "paused" status) r)
+          (is (str/includes? (:out r) "verified quota above 20%"))
+          (is (= "most-quota" (:agent-strategy (report root id))))
+          (is (= :open (:state (files/get-item! ws "T1"))))
+          (reset! pct 19)
+          (is (zero? (:exit (command root "resume" id))))
+          (is (= "paused" (:status (latest root))))
+          (is (empty? @calls))
+          (reset! pct 21)
+          (is (zero? (:exit (command root "resume" id))))
+          (is (= ["codex"] @calls))
+          (is (= "done" (:status (latest root)))))))))
+
 (deftest serial-pool-resumes-at-next-turn
   (tu/with-isolated-config
     (let [root (tu/make-ws)
@@ -62,7 +158,7 @@
                                    (provider-failure! {:code "quota_exhausted"}))
                                  "READY done")]
         (let [r (command root "run" "codex,claude,antigravity" "--items" "T1,T2"
-                         "--grant" "none" "--reasoning" "high")
+                         "--grant" "none" "--reasoning" "high" "--agent-strategy" "round-robin")
               {:keys [id agent agent-strategy]} (latest root)]
           (is (= 1 (:exit r)) r)
           (is (= "codex,claude,antigravity" agent))
@@ -76,7 +172,7 @@
             (is (every? #(= "high" (:reasoning %)) rows))))))))
 
 (deftest parallel-pool-locks-and-grants
-  (doseq [strategy ["round-robin" "least-busy"]]
+  (doseq [strategy ["round-robin" "least-busy" "most-quota"]]
     (tu/with-isolated-config
       (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
             ws (config/load-workspace root {} nil)
@@ -85,6 +181,7 @@
         (add! root "free" "--checkout" "none")
         (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
         (with-redefs [worker/check-available! (constantly true)
+                      quota/report (fn [a _] [(balance a (if (= a "codex") 80 60))])
                       worker/run
                       (fn [{:keys [agent item by scratch grants]} prompt]
                         (is (= agent (:agent (session/read-session by))))

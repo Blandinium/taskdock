@@ -20,6 +20,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.quota :as bquota]
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -721,7 +722,7 @@
         effort (or reasoning (when (or (nil? agent) (= agent (:agent loaded)))
                                (:reasoning loaded)))
         _ (when agent (worker/validate! {:agent agent :reasoning effort}))
-        settings (bplan/agent-settings! (or agent (:agent loaded)) (:agent-strategy loaded) effort)
+        settings (bplan/agent-settings! (or agent (:agent loaded)) (:agent-strategy loaded) effort (:quota-reserve loaded))
         _ (when agent (worker/check-available! agent))
         resume-opts (reconcile/parse-resume-opts! ws loaded (:opts ctx))
         _ (when (:shared-mr loaded)
@@ -790,13 +791,28 @@
 
 (defn- dispatch-context [ctx run it active worker?]
   (let [{:keys [pool reasoning agent-strategy] :as settings} (:agent-settings ctx)
-        agent (bplan/select-agent (assoc settings :turn (get run :agent-turn 0)
-                                         :busy (frequencies (keep :agent (vals active)))))]
-    (policy/check! (some #{agent} pool) "no eligible agent in pool")
-    ;; Publication-only recovery needs no worker scratch access.
-    (when worker? (bplan/validate-scratch! agent [it]))
-    (assoc ctx :worker-settings {:agent agent :reasoning reasoning}
-           :advance-turn? (and worker? (next pool) (= "round-robin" agent-strategy)))))
+        eligible (when worker?
+                   (bquota/eligible! (:quota-cache ctx)
+                                     (assoc settings :turn (get run :agent-turn 0)
+                                            :busy (frequencies (keep :agent (vals active))))))]
+    ;; Publication-only recovery needs neither quota nor worker scratch access.
+    (when (or (not worker?) (seq (:pool eligible)))
+      (let [agent (if worker? (bplan/select-agent eligible) (first pool))]
+        (when worker? (bplan/validate-scratch! agent [it]))
+        (assoc ctx :worker-settings {:agent agent :reasoning reasoning}
+               :advance-turn? (and worker? (next pool) (= "round-robin" agent-strategy)))))))
+
+(defn- pause-for-quota! [run-atom save-lock item-id]
+  ;; A worker may have reported exhaustion while the probes were running.
+  (bstore/swap-save! run-atom save-lock
+                     (fn [{:keys [quota-pause quota-reserve] :as run}]
+                       (if quota-pause run
+                           (assoc run :quota-pause
+                                  {:item item-id
+                                   :reason (if (pos? (or quota-reserve 0))
+                                             (str "no agent with verified quota above " quota-reserve "% reserve")
+                                             "all agents exhausted their quota")}))))
+  {:status :stopped})
 
 (defn- scan-and-dispatch-pass!
   "Scan :order to run reconciliation actions and launch up to parallel workers without
@@ -875,9 +891,10 @@
               (let [accept-sha (get-in ro [:accept-commit item-id])
                     worker? (not (or accept-sha (policy/ready-verified? it)))
                     res (try
-                          (let [dispatch (dispatch-context ctx @run-atom it act worker?)]
+                          (if-let [dispatch (dispatch-context ctx @run-atom it act worker?)]
                             (assoc (try-acquire-and-claim! dispatch run-atom save-lock item-id waiters-atom since-counter)
-                                   :dispatch dispatch))
+                                   :dispatch dispatch)
+                            (pause-for-quota! run-atom save-lock item-id))
                           (catch Throwable e
                             {:status :failed
                              :err (record-item-failure! ctx run-atom save-lock item-id e)}))]
@@ -1022,7 +1039,7 @@
           ws (:ws ctx)
           loaded (bstore/load-run ctx)
           {:keys [parallel resume-opts refreshed agent-settings]} (validate-run-for-execute! ctx ws loaded)
-          ctx (assoc ctx :agent-settings agent-settings)
+          ctx (assoc ctx :agent-settings agent-settings :quota-cache (atom nil))
           stop-file (bstore/path id ".stop")
           _ (fsx/delete! stop-file)
           locks-dir (:locks-dir ws)
