@@ -411,17 +411,20 @@
 
 ;; ------------------------------------------------------------- one filesystem
 
-(defn check-filesystem!
-  "Root and locks folder on one local filesystem: exit 4 when they differ; warn on network ones.
-  A claim moves a file from the root and takes a lock in the locks folder; atomic renames and
-  create-exclusive are only reliable on one local file system."
-  [ws]
-  (let [{:keys [root locks-dir]} ws]
-    (fsx/ensure-dir! locks-dir)
-    (when-not (fsx/same-file-store? root locks-dir)
+(defn check-filesystem-read-only!
+  "Check the volume of the locks folder or its nearest existing parent without creating it."
+  [{:keys [root locks-dir]}]
+  (let [dir (first (filter fs/exists? (take-while some? (iterate fs/parent locks-dir))))]
+    (when-not (and dir (fsx/same-file-store? root dir))
       (u/fail! u/exit-manual
                (str "workspace " root " and locks folder " locks-dir
                     " are on different file systems. Put them on one local file system (:locks-dir in config.edn).")))
-    (when (fsx/network-fs? locks-dir)
+    (when (fsx/network-fs? dir)
       (u/warn! (str "warning: " locks-dir " is on a network file system ("
-                    (fsx/fs-type locks-dir) "): locks are not reliable there.")))))
+                    (fsx/fs-type dir) "): locks are not reliable there.")))))
+
+(defn check-filesystem!
+  "Ensure the locks folder exists on the workspace volume for atomic moves and exclusive creation."
+  [ws]
+  (fsx/ensure-dir! (:locks-dir ws))
+  (check-filesystem-read-only! ws))

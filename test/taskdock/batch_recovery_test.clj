@@ -7,7 +7,8 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.reconcile :as reconcile]
-            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone! init-git-repo!]]
+            [taskdock.batch.store :as bstore]
+            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report resume-draft ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone! init-git-repo!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -184,6 +185,30 @@
         (is (str/includes? message "taskdock answer T1 --text"))
         (is (str/includes? message (str "set the field to \"None known\" in " (:path it))))
         (is (not (str/includes? message (:needs it))))))))
+
+(deftest resume-draft-leaves-stop-and-missing-locks-alone
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            id (interrupt! root "commit" (fn []))
+            file (fs/path root "config.edn")
+            missing (fs/path root "new-locks")]
+        (with-open [_ (bstore/acquire-run-lock! id)]
+          (is (zero? (:exit (command root "stop" id))))
+          (let [preview (resume-draft root id)]
+            (is (= "running" (:status preview)))
+            (is (nil? (:command preview)))))
+        (spit (str file) (pr-str (assoc (config/read-edn-file file) :locks-dir "new-locks" :done-at :manual)))
+        (doseq [args [["runs" "--json"] ["report" id "--json"]]]
+          (is (zero? (:exit (apply command root args))))
+          (is (not (fs/exists? missing))))
+        (let [preview (resume-draft root id "-q")]
+          (is (= "blocked" (get-in preview [:items 0 :target-state])))
+          (is (not (fs/exists? missing))))
+        (spit (str file) (pr-str (assoc-in (config/read-edn-file file) [:gates :grantable] [])))
+        (let [preview (resume-draft root id)]
+          (is (= ["configuration"] (get-in preview [:items 0 :blockers])))
+          (is (nil? (:command preview))))))))
 
 (deftest externally-blocked-then-unblocked-preserves-obligations
   (when (fs/which "git")
@@ -837,10 +862,18 @@
                   (is (= (@shas "T3") (git "--git-dir" remote "rev-parse" "refs/heads/feature")) (pr-str [policy grants])))
                 ;; Report shows :blocked outcomes for T1 and T3, :pending for T2.
                 (let [rep (report root id)]
+                  (is (= ["verified" "verified" "pending"] (mapv #(get-in % [:outcomes :worker]) (:item-summaries rep))))
+                  (is (= ["blocked" "blocked" "pending"] (mapv #(get-in % [:outcomes :completion]) (:item-summaries rep))))
+                  (is (= 2 (get-in rep [:summary :outcomes :worker-success])))
+                  (is (zero? (get-in rep [:summary :outcomes :completed])))
                   (is (= ["blocked" "blocked" "pending"] (mapv :outcome (:attempts rep))) (pr-str [policy grants])))
                 ;; Manually close T1 and T3, switch :done-at to :commit -> live config takes effect on resume!
                 (is (zero? (:exit (run-cli "done" "--root" root "T1" "--result" "manually closed"))))
                 (is (zero? (:exit (run-cli "done" "--root" root "T3" "--result" "manually closed"))))
+                (when push?
+                  (let [rows (:items (resume-draft root id "-q"))]
+                    (is (= [nil nil] (mapv :remote (take 2 rows)))
+                        "cleanup does not depend on the pushed branch still existing")))
                 (set-done-at! root :commit)
                 (let [r2 (command root "resume" id)
                       final-run (latest root)
@@ -1149,6 +1182,24 @@
               (is (= "done" (:status (latest root))))
               (is (= (git "rev-parse" "HEAD") (git "--git-dir" remote "rev-parse" "refs/heads/feature"))))))))))
 
+(deftest closed-shared-item-requires-verified-head
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)]
+        (failing-origin!)
+        (with-redefs [worker/run (fn [_ _]
+                                   (git "commit" "--allow-empty" "-qm" "verified")
+                                   (ready))]
+          (is (= 1 (:exit (start root "codex" "--grant" "commit,push")))))
+        (let [run (latest root)]
+          (is (zero? (:exit (run-cli "done" "--root" root "--by" (item-by run "T1")
+                                     "T1" "--result" "closed manually"))))
+          (git "commit" "--allow-empty" "-qm" "later change")
+          (let [preview (resume-draft root (:id run) "-q")]
+            (is (= (git "rev-parse" "HEAD") (get-in preview [:items 0 :head])))
+            (is (= ["git-state"] (get-in preview [:items 0 :blockers])))
+            (is (nil? (:command preview)))))))))
+
 (deftest retry-push
   (when (fs/which "git")
     (doseq [agent ["codex" "claude" "copilot" "opencode" "antigravity"]]
@@ -1253,6 +1304,24 @@
         (is (= 1 (:exit run)) run)
         (is (str/ends-with? failure expected))
         (is (not (str/includes? failure "draft.txt")))
+        (let [preview (resume-draft root id)
+              rows (:items preview)]
+          (is (= expected (:command preview)))
+          (is (= order (str/join "," (map :item rows))))
+          (is (= "rerun-worker" (:action (first rows))))
+          (is (= ["--retry-item" "--recover-worktree"] (:recovery-flags (nth rows 2))))
+          (is (= "dirty" (get-in rows [2 :worktree :state])))
+          (is (not (str/includes? (pr-str preview) "draft.txt"))))
+        (let [summaries (:item-summaries (report root id))
+              both ["--retry-item" "--recover-worktree"]
+              out (:out (command root "report" id))]
+          (is (= [[] ["--recover-worktree"] both ["--retry-item"] both ["--recover-worktree"]]
+                 (mapv :recovery-flags summaries)))
+          (is (str/includes? out "--retry-item T4 --recover-worktree T4"))
+          (is (not (str/includes? out "draft.txt")))
+          (doseq [{:keys [item live-worktree]} summaries :when (dirty item)]
+            (is (= {:path (wt item) :state "dirty" :changed-files 1 :untracked 1} live-worktree))
+            (is (str/includes? out (wt item)))))
         (with-redefs [worker/run (fn [& _] (is false "no workers during resume validation"))]
           (doseq [r [run (command root "resume" id)
                      (command root "resume" id "--recover-worktree" "T3,T6,T1" "--retry-item" "T2,T6")
@@ -1268,6 +1337,11 @@
           ;; recommend either consent for an item whose audit log cannot be read.
           (fs/delete (fs/path (wt "T1") "draft.txt"))
           (with-redefs [writes/read-audit-since (fn [& _] (throw (ex-info "unreadable" {})))]
+            (let [by-id (into {} (map (juxt :item identity)) (:item-summaries (report root id)))]
+              (is (= "clean" (get-in by-id ["T1" :live-worktree :state])))
+              (is (= [] (get-in by-id ["T1" :recovery-flags])))
+              (is (= "audit-log-error" (get-in by-id ["T6" :recovery-blocker])))
+              (is (= [] (get-in by-id ["T6" :recovery-flags]))))
             (let [r (command root "resume" id "--skip-item" "T3")]
               (is (= u/exit-manual (:exit r)) r)
               (is (str/includes? (:err r) "cannot inspect writes.log for T6"))
@@ -1483,6 +1557,12 @@
                                                    :host (u/hostname) :pid-ns (u/pid-namespace)}))))
               (with-redefs [worker/check-available! (constantly true)
                             worker/run (fn [& _] (is false "must not start worker while old worker is alive"))]
+                (let [preview (resume-draft root id)
+                      row (first (:items preview))]
+                  (is (= ["live-worker"] (:blockers row)))
+                  (is (= "blocked" (:action row)))
+                  (is (empty? (:recovery-flags row)))
+                  (is (nil? (:command preview))))
                 (doseq [args [["resume" id "--agent" "claude"] ["resume" id]
                               ["resume" id "--retry-item" "T1"]
                               ["resume" id "--recover-worktree" "T1"]

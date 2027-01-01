@@ -8,6 +8,7 @@
      :workspace       canonical-workspace-path
      :agent           \"codex\" | \"claude\" | \"copilot\" | \"opencode\" | \"antigravity\"
      :reasoning       level-or-nil
+     :instructions    shared worker instructions (optional, private to the run)
      :strategy        :shared-branch | :own-branch | :no-repo
      :parallel        1..20
      :worktrees       boolean
@@ -19,6 +20,8 @@
      :order           [item-id ...]
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
+     :lock-waits      {item-id wait-start-epoch-ms} (optional, for display only)
+     :quota-pause     {:item item-id :agent effective-agent :reset-at optional-utc} (cleared on resume)
      :started         epoch-ms
      :updated         epoch-ms
      :failure         checkpoint-safe-string (only when :failed)
@@ -36,12 +39,15 @@
     :publication {:stage :pending -> :pushed -> :opening -> (:open-failed | :opened) -> :linked -> :verified
                          [-> (:note-missing | :note-posting) -> (:note-failed | :note-posted) -> :note-verified]
                   :pushed-sha sha :post-link-digest b64
-                  :mr {:repo :source :target :sha :fields :ref :url :people-error}
+                  :mr {:repo :source :target :sha :fields :ref :url}
                   :ticket-note {:ref :comment-id :url :journal-ids :note-digest}}
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
-                   :provider-error {:category :http-status :reset-at} (optional on worker failure)} ...]
+                   :last-event-ms epoch-ms-or-nil (absent before activity tracking)
+                   :last-event fixed-keyword (optional)
+                   :provider-error {:category :http-status :reset-at} (optional on worker failure)
+                   :publication-error {:operation :category :http-status :outcome :next-action} (optional)} ...]
 
   Gate and side-effect categories for unattended workers:
   - Runner-owned gates (:push, :open-mr, plus :ticket-note when combined with :open-mr):
@@ -78,22 +84,19 @@
   "Completion stages that count as finished for the run as a whole."
   #{:done :skipped})
 
+(def mr-verified-or-beyond-stages
+  "Publication stages after successful MR read-back, including ticket note work."
+  #{:verified :note-missing :note-posting :note-failed :note-posted :note-verified})
+
 (def mr-opened-or-beyond-stages
   "Publication stages at or beyond MR creation."
-  #{:opened :linked :verified :note-missing :note-posting :note-failed :note-posted :note-verified})
+  (into #{:opened :linked} mr-verified-or-beyond-stages))
 
 (def pushed-or-beyond-stages
   "Publication stages at which :pushed-sha has already been pushed and verified on origin."
   (into #{:pushed :opening :open-failed} mr-opened-or-beyond-stages))
 
 ;; ------------------------------------------------------------- digest, text & readiness
-
-(defn text-digest
-  "Base64 SHA-256 digest of arbitrary text (never exposes prose)."
-  [text]
-  (.encodeToString (java.util.Base64/getEncoder)
-                   (.digest (java.security.MessageDigest/getInstance "SHA-256")
-                            (.getBytes (str text) "UTF-8"))))
 
 (defn work-digest
   "Hash the rendered item bytes with Phase and Result removed so work, claim or grant changes
@@ -102,7 +105,7 @@
   ;; Hash exactly the worker's snapshot, including the claim UUID and grants.
   ;; A retry refreshes Phase and a manual close adds Result. Neither changes the work.
   (let [text (-> doc (item/remove-field "Phase") (item/remove-field "Result") item/render)]
-    (text-digest text)))
+    (u/text-digest text)))
 
 (def mr-url-placeholder
   "Placeholder replaced with the verified MR URL in a worker-drafted post-MR ticket note."
@@ -511,9 +514,8 @@
     (and (contains? g :open-mr)
          (contains? g :ticket-note))))
 
-(defn recovery-kind
-  "Classify a non-worker resume attempt on an already-verified item as :publication
-  (pending Git push, MR open/link/verify, or post-MR ticket note) or :completion."
+(defn publication-step
+  "First outstanding publication step for a verified result, or nil when ready to complete."
   [item-facts cursor]
   (let [{:keys [mode grants execution publication]} item-facts
         sha (get-in execution [:ready :sha])
@@ -523,14 +525,25 @@
                           (not (and (pushed-or-beyond-stages pub-stage)
                                     (= sha (:pushed-sha publication)))))
         mr-needed? (and (contains? grants :open-mr)
-                        (not (contains? #{:verified :note-missing :note-posting
-                                          :note-failed :note-posted :note-verified}
-                                        pub-stage)))
+                        (not (mr-verified-or-beyond-stages pub-stage)))
         note-needed? (and (post-mr-ticket-note? grants)
                           (not= :note-verified pub-stage))]
-    (if (or push-needed? mr-needed? note-needed?)
-      :publication
-      :completion)))
+    (cond
+      push-needed? :push
+      mr-needed? (case pub-stage
+                   :opening :reconcile-mr
+                   :opened :link-mr
+                   :linked :verify-mr
+                   :open-mr)
+      note-needed? (case pub-stage
+                     :note-posting :retry-ticket-note
+                     :note-posted :verify-ticket-note
+                     :post-ticket-note))))
+
+(defn recovery-kind
+  "Classify a non-worker resume attempt on an already-verified item."
+  [item-facts cursor]
+  (if (publication-step item-facts cursor) :publication :completion))
 
 (defn worker-grants
   "The subset of an item's resolved grants that the worker itself may exercise.
@@ -1097,7 +1110,8 @@
         result (if recover? (derive (assoc opts :recover-worktree #{id})) retried)]
     (if (= :failed (:status result))
       {:manual? true :obligations (:obligations result)}
-      {:retry? retry?
+      {:decision (select-keys result [:status :action])
+       :retry? retry?
        :recover? recover?
        :obligations
        (cond-> (:obligations plain)
@@ -1108,6 +1122,13 @@
                                                       (external-worker-grants grants)
                                                       (:entries audit-state))})
          (and retry? recover?) (into (:obligations retried)))})))
+
+(defn recovery-flags
+  "List only consents that the recovery checks found applicable."
+  [{:keys [retry? recover?]}]
+  (cond-> []
+    retry? (conj "--retry-item")
+    recover? (conj "--recover-worktree")))
 
 (defn derive-terminal-status
   "Derive the terminal run status and exit code once no active workers and no runnable items
@@ -1209,4 +1230,10 @@
   [batch]
   (if (vector? (:items batch))
     (normalize-legacy-run batch)
-    batch))
+    ;; Older runners saved provider prose after partial reviewer assignments.
+    ;; Never carry it forward when resuming. Verification uses the requested fields.
+    (update batch :items update-vals
+            (fn [it]
+              (if (get-in it [:publication :mr :people-error])
+                (update-in it [:publication :mr] dissoc :people-error)
+                it)))))

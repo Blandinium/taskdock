@@ -6,11 +6,16 @@
   rename (`fsx/atomic-write!`) under an in-process `save-lock` monitor."
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
+            [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
-            [taskdock.util :as u]))
+            [taskdock.report :as report]
+            [taskdock.util :as u])
+  (:import [java.nio.channels FileChannel]
+           [java.nio.file LinkOption OpenOption StandardOpenOption]))
 
 ;; ------------------------------------------------------------- paths & scratch dirs
 
@@ -34,17 +39,6 @@
   [run-id item-id]
   (fs/path (scratch-dir run-id item-id) "ticket-note.md"))
 
-(defn reset-scratch-dir!
-  "Clean and recreate an item's private scratch directory fresh before a worker starts."
-  [run-id item-id]
-  (let [d (scratch-dir run-id item-id)]
-    (when (fs/exists? d {:nofollow-links true})
-      (if (fs/sym-link? d)
-        (fs/delete-if-exists d)
-        (fs/delete-tree d)))
-    (fsx/ensure-dir! d)
-    (str d)))
-
 (defn cleanup-scratch-dir!
   "Idempotently remove an item's private scratch directory on completion or skip."
   [run-id item-id]
@@ -54,9 +48,20 @@
         (fs/delete-if-exists d)
         (fs/delete-tree d)))))
 
+(defn reset-scratch-dir!
+  "Give a new worker an empty, private directory, including on retry."
+  [run-id item-id]
+  (let [d (scratch-dir run-id item-id)]
+    (cleanup-scratch-dir! run-id item-id)
+    (fsx/ensure-dir! (fs/parent d))
+    ;; Logs and drafts may be private even with a permissive umask. Windows
+    ;; inherits the state folder's ACL. Never reuse a directory created meanwhile.
+    (fs/create-dir d (if (u/windows?) {} {:posix-file-permissions "rwx------"}))
+    (str d)))
+
 (defn cleanup-ticket-note-draft!
-  "Idempotently delete the post-MR ticket note draft file and remove the item's scratch folder
-  if it is now empty. Never follows a symlinked scratch folder or draft path."
+  "Remove the verified draft without following links. Leave the scratch folder for
+  completion or skip, since the item may still block after publication."
   [run-id item-id]
   (when (and run-id item-id)
     (let [d (scratch-dir run-id item-id)
@@ -66,13 +71,10 @@
         (fs/delete-if-exists d)
 
         (fs/directory? d {:nofollow-links true})
-        (do
-          (when (fs/exists? f {:nofollow-links true})
-            (if (fs/sym-link? f)
-              (fs/delete-if-exists f)
-              (fs/delete-tree f)))
-          (when (empty? (fs/list-dir d))
-            (try (fs/delete-if-exists d) (catch Exception _ nil))))))))
+        (when (fs/exists? f {:nofollow-links true})
+          (if (fs/sym-link? f)
+            (fs/delete-if-exists f)
+            (fs/delete-tree f)))))))
 
 (defn remove-empty-run-scratch-dir!
   "Remove empty <runs>/<run-id>/work and <runs>/<run-id> folders once no workers are active."
@@ -103,22 +105,75 @@
       (reset! run-atom saved)
       saved)))
 
+(defn- valid-run-id? [id]
+  (and (string? id) (re-matches #"[a-f0-9-]{36}" id)))
+
 (defn load-run
   "Load and normalize the run checkpoint named by argument 0, verifying it belongs to this workspace."
   [ctx]
   (let [id (cmd/arg! ctx 0 "RUN")]
-    (policy/check! (re-matches #"[a-f0-9-]{36}" id) "invalid run id")
+    (policy/check! (valid-run-id? id) "invalid run id")
     (let [raw (config/read-edn-file (path id ".edn"))]
       (policy/check! (and (= id (:id raw)) (= (str (:root (cmd/ws! ctx))) (:workspace raw)))
                      (str "unknown run in this workspace: " id))
       (policy/normalize-run raw))))
 
+;; On POSIX, closing any descriptor for the file can release this process's lock.
+;; Serialize opening and closing channels and never open a second one for a local
+;; runner, even for progress output or a concurrent in-process resume.
+(def ^:private local-runners (atom #{}))
+
+(defn- try-lock [^FileChannel channel shared?]
+  (try
+    (.tryLock channel 0 Long/MAX_VALUE shared?)
+    (catch IllegalStateException e
+      ;; Babashka does not expose OverlappingFileLockException by name.
+      (if (= "java.nio.channels.OverlappingFileLockException" (.getName (class e)))
+        nil
+        (throw e)))))
+
+(defn acquire-run-lock!
+  "Take the exclusive OS lock for a runner. Keep it open through worker shutdown."
+  [id]
+  (let [file (path id ".lock")]
+    (locking local-runners
+      (policy/check! (not (@local-runners file)) "run already active")
+      (let [channel (FileChannel/open file (into-array OpenOption [StandardOpenOption/CREATE
+                                                                   StandardOpenOption/WRITE]))]
+        (try
+          (policy/check! (try-lock channel false) "run already active")
+          (swap! local-runners conj file)
+          (reify java.io.Closeable
+            (close [_]
+              (locking local-runners
+                (swap! local-runners disj file)
+                (.close channel))))
+          (catch Throwable e
+            (.close channel)
+            (throw e)))))))
+
+(defn- probe-run-lock [file]
+  ;; A shared probe allows simultaneous readers. Never create a missing lock
+  ;; file or wait for the runner. Closing the channel frees the probe.
+  (try
+    (if (fs/regular-file? file {:nofollow-links true})
+      (with-open [channel (FileChannel/open file (into-array OpenOption [StandardOpenOption/READ
+                                                                         LinkOption/NOFOLLOW_LINKS]))]
+        (if (try-lock channel true) :interrupted :running))
+      :unknown)
+    (catch Exception _ :unknown)))
+
 (defn visible-status
-  "Display status for a run checkpoint, treating :running with a dead runner PID as :interrupted."
-  [run]
-  (if (and (= :running (:status run)) (not (u/pid-alive? (:pid run))))
-    :interrupted
-    (:status run)))
+  "Check a running checkpoint against the runner's exclusive lock. A sandbox can
+  hide a live PID and an unrelated process can reuse a dead one."
+  [{:keys [status id]}]
+  (cond
+    (not= :running status) status
+    (not (valid-run-id? id)) :unknown
+    :else
+    (let [file (path id ".lock")]
+      (locking local-runners
+        (if (@local-runners file) :running (probe-run-lock file))))))
 
 ;; ------------------------------------------------------------- history, reporting & stop
 
@@ -208,6 +263,15 @@
       :else
       :check)))
 
+(defn- worker-attempt-outcome [{:keys [verification outcome publication-error]}]
+  ;; A worker attempt stays open through publication and completion. Only
+  ;; the runner's verification belongs to that launch, even on a later failure.
+  (cond
+    (re-find #"^(clean HEAD|verified)(;|$)" (or verification "")) :verified
+    publication-error :unknown
+    (#{:failed :running :interrupted} outcome) outcome
+    :else :unknown))
+
 (defn- attempt-rows [run item-facts]
   (let [{:keys [id checkout branch worktree publication history]} item-facts
         mr-ref (get-in publication [:mr :ref])
@@ -224,6 +288,7 @@
           :mr mr-ref
           :retry (when known? n)
           :kind kind
+          :worker-outcome (when (= :worker kind) (worker-attempt-outcome attempt))
           :worker-ms (when (= :worker kind)
                        ;; Only legacy attempts without either timestamp use the full duration.
                        (if (or (:worker-started attempt) (:worker-ended attempt))
@@ -241,6 +306,7 @@
           :sha sha
           :verification verification
           :failure failure
+          :publication-error (:publication-error attempt)
           :provider-error (:provider-error attempt)}))
      (or attempts [{:outcome (if (or (= :verified (get-in item-facts [:execution :stage]))
                                      (#{:done :blocked} (get-in item-facts [:completion :stage])))
@@ -355,6 +421,83 @@
      :commit-count (when ids (count ids))
      :exact? (some? ids)}))
 
+(defn- item-tests [it worker]
+  ;; Publication and completion may reuse a previous worker's verification. Never
+  ;; infer a pass from prose or carry an earlier worker's result across a retry.
+  (let [ready (get-in it [:execution :ready])
+        verification (or (:verification ready) (:verification worker) "")]
+    (cond
+      (str/starts-with? (or (:failure worker) "") "BLOCKED: tests failed") :failed
+      (str/ends-with? verification "; worker: tests passed") :passed
+      (str/ends-with? verification "; worker: tests not run") :not-run
+      (:summary ready) (policy/test-outcome (:summary ready)))))
+
+(defn- current-publication-error [item-facts attempts]
+  ;; A failed preflight did not retry the write. Keep its diagnostic visible
+  ;; until work resumes, without attributing the old error to the check itself.
+  (->> (rseq attempts)
+       (drop-while #(and (= :check (classify-attempt item-facts %)) (nil? (:publication-error %))))
+       first :publication-error))
+
+(defn- item-worker-outcome [{:keys [execution completion]} worker tests]
+  (let [stage (:stage execution)]
+    (cond
+      (:verify-failed execution) :failed
+      (= :verified stage) (if (#{:failed :malformed} tests) :failed :verified)
+      ;; A retry can reset execution while retaining a previous SHA and history.
+      (and (#{:pending :acquired} stage) (= :pending (:stage completion))) :pending
+      worker (:worker-outcome worker)
+      (= :skipped (:stage completion)) :skipped
+      :else :unknown)))
+
+(defn- publication-outcomes
+  [{:keys [mode grants execution publication completion]} {:keys [operation outcome]}]
+  ;; Stage advances only after each preceding step has been verified. A retry
+  ;; can retain a pushed SHA or MR ref while resetting the stage to pending.
+  (let [stage (:stage publication)
+        sha (get-in execution [:ready :sha])
+        pushed (:pushed-sha publication)
+        planned (fn [requested?]
+                  (cond
+                    (nil? grants) :unknown
+                    (not requested?) :not-applicable
+                    (= :skipped (:stage completion)) :skipped
+                    ;; Legacy completed items can have synthetic pending stages.
+                    (or (nil? stage) (#{:done :blocked} (:stage completion))) :unknown
+                    :else :pending))
+        error (if (= :unknown outcome) :uncertain :failed)]
+    {:push (cond
+             (= :no-repo mode) :not-applicable
+             (policy/pushed-or-beyond-stages stage)
+             (if (and sha pushed (not= sha pushed)) :unknown :verified)
+             (#{:check-push :push :verify-push} operation) error
+             :else (planned (contains? grants :push)))
+     :mr (cond
+           (#{:no-repo :shared-branch} mode) :not-applicable
+           (policy/mr-verified-or-beyond-stages stage) :verified
+           (#{:opened :linked} stage) stage
+           (= :opening stage) :uncertain
+           (= :open-failed stage) :failed
+           (#{:plan-mr :create-mr :reconcile-mr} operation) error
+           :else (planned (contains? grants :open-mr)))
+     :ticket-note (cond
+                    (#{:no-repo :shared-branch} mode) :not-applicable
+                    (= :note-verified stage) :verified
+                    (= :note-posted stage) :posted
+                    (= :note-posting stage) :uncertain
+                    (#{:note-missing :note-failed} stage) :failed
+                    (#{:plan-ticket-note :post-ticket-note :reconcile-ticket-note} operation) error
+                    :else (planned (policy/post-mr-ticket-note? grants)))}))
+
+(defn- outcome-totals [summaries]
+  ;; Count items once, regardless of worker retries or reused verifications.
+  (let [total (fn [step result] (count (filter #(= result (get-in % [:outcomes step])) summaries)))]
+    {:worker-success (total :worker :verified)
+     :push-verified (total :push :verified)
+     :mr-verified (total :mr :verified)
+     :ticket-note-verified (total :ticket-note :verified)
+     :completed (total :completion :done)}))
+
 (defn- build-item-summaries
   "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
   verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
@@ -364,6 +507,9 @@
         (reduce (fn [{:keys [summaries rows shared-state]} id]
                   (let [it (get-in run [:items id])
                         item-rows (vec (attempt-rows run it))
+                        worker (last (filter #(= :worker (:kind %)) item-rows))
+                        tests (item-tests it worker)
+                        error (current-publication-error it item-rows)
                         outcome (item-outcome it status)
                         timing (summarize-timing item-rows (:started (first item-rows)) (:ended (peek item-rows))
                                                  (policy/run-finished-stages outcome))
@@ -383,6 +529,14 @@
                                  :worktree (:worktree it)
                                  :mr (get-in it [:publication :mr :ref])
                                  :outcome outcome
+                                 :executor (:agent worker)
+                                 :outcomes (assoc (publication-outcomes it error)
+                                                  :worker (item-worker-outcome it worker tests)
+                                                  :completion (or (get-in it [:completion :stage]) :unknown))
+                                 :tests tests
+                                 :failure (:failure (peek item-rows))
+                                 :publication-error error
+                                 :external-grants (vec (sort (policy/external-worker-grants (:grants it))))
                                  :timing timing
                                  :retries retries
                                  :commits commits}]
@@ -452,7 +606,8 @@
        (filter :worker-ms)
        (sort-by :worker-ms >)
        (take slowest-worker-limit)
-       (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome])
+       (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome
+                                     :agent :worker-outcome])
                      :duration-ms (:worker-ms %)))))
 
 (defn sanitize-item-for-report
@@ -460,20 +615,23 @@
   :publication :mr :fields, and internal ticket-note recovery fields so private prose never
   leaks into report or runs JSON."
   [item-facts]
-  (cond-> (dissoc item-facts :history)
+  (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
+    (cond-> (dissoc item-facts :history)
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.
-    (:provider-error (peek (:history item-facts)))
-    (assoc :provider-error (:provider-error (peek (:history item-facts))))
+      (:provider-error (peek (:history item-facts)))
+      (assoc :provider-error (:provider-error (peek (:history item-facts))))
 
-    (some? (get-in item-facts [:execution :ready]))
-    (update-in [:execution :ready] dissoc :summary :commit-shas)
+      publication-error (assoc :publication-error publication-error)
 
-    (some? (get-in item-facts [:publication :mr]))
-    (update-in [:publication :mr] dissoc :fields)
+      (some? (get-in item-facts [:execution :ready]))
+      (update-in [:execution :ready] dissoc :summary :commit-shas)
 
-    (some? (get-in item-facts [:publication :ticket-note]))
-    (update-in [:publication :ticket-note] dissoc :journal-ids :note-digest)))
+      (some? (get-in item-facts [:publication :mr]))
+      (update-in [:publication :mr] dissoc :fields :people-error)
+
+      (some? (get-in item-facts [:publication :ticket-note]))
+      (update-in [:publication :ticket-note] dissoc :journal-ids :note-digest))))
 
 (declare item-counts)
 
@@ -536,15 +694,16 @@
                 (if (= 1 (count verified-shas)) "HEAD" "HEADs")))
          "; incomplete checkpoint)")))
 
-(defn- format-slowest-line [workers]
+(defn- format-slowest-line [workers full?]
   (if (seq workers)
     (str "Slowest workers: "
          (str/join ", "
-                   (map (fn [{:keys [item retry session outcome duration-ms]}]
-                          (let [parts (cond-> [(some-> outcome name)]
+                   (map (fn [{:keys [item retry session worker-outcome duration-ms]}]
+                          (let [parts (cond-> [(name worker-outcome)]
                                         (and (some? retry) (pos? retry)) (conj (str "retry=" retry))
                                         (some? session) (conj (str "session=" session)))]
-                            (str item " " (fmt-dur duration-ms) " (" (str/join ", " parts) ")")))
+                            (str item " " (fmt-dur duration-ms)
+                                 (when full? (str " (" (str/join ", " parts) ")")))))
                         workers)))
     "Slowest workers: -"))
 
@@ -556,12 +715,18 @@
     (true? head-changed) "1+"
     :else "?"))
 
+(defn describe-quota-pause
+  "Describe the effective agent whose quota stopped dispatch, including any known reset."
+  [{:keys [agent item reset-at]}]
+  (str "Dispatch paused for " agent " after " item " exhausted quota"
+       (when reset-at (str " (reset " reset-at ")")) "."))
+
 (defn report-data
   "Build the structured offline report map for a normalized run checkpoint."
   [run]
   (let [status (visible-status run)
         run (if (= :interrupted status) (interrupt-running-attempts run) run)
-        counts (item-counts run)
+        counts (item-counts (assoc run :status status))
         {:keys [item-summaries rows]} (build-item-summaries run status)
         timing (summarize-timing rows (:started run) (:updated run)
                                  (and (= :done status) (every? #(get-in % [:timing :complete?]) item-summaries)))
@@ -575,12 +740,14 @@
      :worktrees (boolean (:worktrees run))
      :worktree-dir (:worktree-dir run)
      :status status
+     :quota-pause (:quota-pause run)
      :started (:started run)
      :updated (:updated run)
      :order (:order run)
      :shared-branches (:shared-branches run)
      :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
      :summary {:counts counts
+               :outcomes (outcome-totals item-summaries)
                :timing timing
                :retries retries
                :commits commits
@@ -588,16 +755,18 @@
      :item-summaries item-summaries
      :attempts rows}))
 
-(defn format-report
-  "Render a structured report map produced by `report-data` into stable text output."
-  [{:keys [id agent strategy parallel status items summary item-summaries attempts scratch order]}]
-  (let [{:keys [counts timing retries commits slowest-workers]} summary
-        {:keys [finished total]} counts
-        has-worktrees? (boolean (some :worktree (vals items)))
-        title-line (str id "  " agent "  " (name status)
-                        (when strategy (str "  " (name strategy)))
-                        "  parallel=" parallel
-                        "  " finished "/" total)
+(defn- outcome-table [summaries]
+  (let [header ["ITEM" "EXECUTOR" "WORKER" "PUSH" "MR" "TICKET-NOTE" "COMPLETION"]
+        label #(if (= :not-applicable %) "n/a" (name %))]
+    (report/table
+     (cons header
+           (for [{:keys [item executor outcomes]} summaries]
+             (into [item (or executor "-")]
+                   (map (comp label outcomes) [:worker :push :mr :ticket-note :completion]))))
+     "")))
+
+(defn- full-tables [{:keys [items item-summaries attempts]}]
+  (let [has-worktrees? (boolean (some :worktree (vals items)))
         item-header "ITEM  MODE  OUTCOME  ELAPSED  ACTIVE  WORKER  WORKER-RETRIES  PUB-RECOVERIES  COMP-RECOVERIES  COMMITS  SHA  MR  TIMING"
         item-lines (for [{:keys [item mode outcome timing retries commits mr]} item-summaries]
                      (str/join "  "
@@ -614,47 +783,137 @@
                                 (or (:sha commits) "-")
                                 (or mr "-")
                                 (if (:partial? timing) "partial" "complete")]))
-        attempt-header (if has-worktrees?
-                         "ITEM  CHECKOUT  BRANCH  WORKTREE  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND"
-                         "ITEM  CHECKOUT  BRANCH  MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND")
+        attempt-header (str "ITEM  CHECKOUT  BRANCH  " (when has-worktrees? "WORKTREE  ")
+                            "MR  RETRY  OUTCOME  AGENT  BY  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
         attempt-lines (for [{:keys [item checkout branch worktree mr retry kind agent by session
-                                    started ended duration-ms outcome sha verification failure]} attempts]
-                        (let [cols (if has-worktrees?
-                                     [item checkout branch worktree mr retry (some-> outcome name) agent by session
-                                      (timestamp started) (timestamp ended) sha verification failure
-                                      (fmt-dur duration-ms) (name kind)]
-                                     [item checkout branch mr retry (some-> outcome name) agent by session
-                                      (timestamp started) (timestamp ended) sha verification failure
-                                      (fmt-dur duration-ms) (name kind)])]
+                                    started ended duration-ms outcome sha verification failure worker-outcome]} attempts]
+                        (let [cols (concat [item checkout branch] (when has-worktrees? [worktree])
+                                           [mr retry (some-> outcome name) agent by session
+                                            (timestamp started) (timestamp ended) sha verification failure
+                                            (fmt-dur duration-ms) (name kind) (some-> worker-outcome name)])]
                           (str/join "  " (map #(or % "-") cols))))]
-    (str/join "\n"
-              (concat [title-line
-                       (format-timing-line timing)
-                       (format-retries-line retries)
-                       (format-commits-line item-summaries commits)
-                       (format-slowest-line slowest-workers)
-                       ""
-                       "Items:"
-                       item-header]
-                      item-lines
-                      [""
-                       "Attempts:"
-                       attempt-header]
-                      attempt-lines
-                      (for [item order :when (get scratch item)]
-                        (str item "  scratch  " (get scratch item)))))))
+    (concat [item-header] item-lines ["" "Attempts:" attempt-header] attempt-lines)))
+
+(defn- short-failure [failure]
+  ;; Put the cause first so a long prefix or transcript hint doesn't crowd it out.
+  (when failure
+    (-> failure
+        (str/replace-first #"^(verification failed|worker process failed): " "")
+        (str/split #"\. (?:See the |Check |Inspect )" 2)
+        first)))
+
+(defn- short-table [item-summaries]
+  ;; Keep the number at the end of long MR refs. Limit the last column after
+  ;; padding so short refs leave more room for the reason.
+  (let [header ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"]
+        rows (for [{:keys [item outcome timing mr tests failure]} item-summaries]
+               [item (name outcome) (fmt-dur (:elapsed-ms timing))
+                (if (> (count mr) 24) (str "…" (subs mr (- (count mr) 23))) (or mr "-"))
+                (if tests (name tests) "-") (or (short-failure failure) "-")])]
+    (map #(u/truncate % 80) (report/table (cons header rows) ""))))
+
+(defn- live-lines [summaries]
+  ;; A shared checkout can be dirty for just one worker. Show its state once
+  ;; without attributing the edits to every item that uses the same directory.
+  (let [tree-for (fn [{:keys [live-worktree]}]
+                   ;; A completed batch can have many removed private worktrees.
+                   (if (= :missing (:state live-worktree))
+                     {:state :missing}
+                     live-worktree))
+        groups (group-by tree-for summaries)]
+    (concat
+     (for [{:keys [state path changed-files untracked] :as tree}
+           (distinct (keep tree-for summaries))]
+       (str (str/join "," (map :item (groups tree))) "  live worktree  " (name state)
+            (when changed-files (str "  " changed-files " changed (" untracked " untracked)"))
+            (when path (str "  " path))))
+     (for [{:keys [item recovery-flags recovery-blocker]} summaries
+           :when (or recovery-blocker (seq recovery-flags))]
+       (str item "  "
+            (cond
+              (= :unknown recovery-blocker) "recovery unchecked"
+              recovery-blocker (str "resolve before resume  " (name recovery-blocker))
+              :else (str "inspect before resume  " (str/join " " (map #(str % " " item) recovery-flags)))))))))
+
+(defn format-report
+  "Render the offline outcomes and item tables, optionally including attempt history."
+  ([data] (format-report data false))
+  ([{:keys [id agent strategy parallel status summary item-summaries scratch order] :as data} full?]
+   (let [{:keys [counts timing retries commits slowest-workers outcomes]} summary
+         {:keys [finished total]} counts
+         {:keys [worker-success push-verified mr-verified ticket-note-verified completed]} outcomes
+         title-line (str id "  " agent "  " (name status)
+                         (when strategy (str "  " (name strategy)))
+                         "  parallel=" parallel
+                         "  " finished "/" total)]
+     (str/join "\n"
+               (concat [title-line]
+                       (when-let [pause (:quota-pause data)] [(describe-quota-pause pause)])
+                       [(str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
+                        (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)
+                        (format-timing-line timing)
+                        (format-retries-line retries)
+                        (format-commits-line item-summaries commits)
+                        (format-slowest-line slowest-workers full?)
+                        ""
+                        "Outcomes:"]
+                       (outcome-table item-summaries)
+                       ["" "Items:"]
+                       (if full? (full-tables data) (short-table item-summaries))
+                       [""]
+                       (for [{:keys [item retry publication-error]} (if full? (:attempts data) item-summaries)
+                             :when publication-error]
+                         (str item (when (some? retry) (str " retry=" retry)) "  "
+                              (pubdiag/describe publication-error)))
+                       (live-lines item-summaries)
+                       (for [{:keys [item outcome]} item-summaries :when (= :done outcome)]
+                         (str "Worker reply in Result: taskdock show " item))
+                       (for [{:keys [item external-grants]} item-summaries :when (seq external-grants)]
+                         (str item "  External gates granted (use unknown): "
+                              (str/join ", " (map name external-grants))))
+                       (for [item order :when (get scratch item)]
+                         (str item "  scratch  " (get scratch item)))
+                       (when-not full? ["Use --full for attempt history and complete failure messages."]))))))
+
+(defn- recovery-fields [check? input tree]
+  ;; Only return structured decisions. Obligations can contain paths, audit
+  ;; details and private error messages. Old checkpoints can lack probe inputs.
+  (let [recovery (when (and input (not (#{:unknown :inaccessible} (:state tree))))
+                   (try (policy/recovery-requirements input) (catch Exception _ nil)))]
+    {:recovery-flags (when recovery (policy/recovery-flags recovery))
+     :recovery-blocker (cond
+                         (:manual? recovery) (get-in recovery [:obligations 0 :type])
+                         (and check? (nil? recovery)) :unknown)}))
+
+(defn- live-summaries [run {:keys [status item-summaries]} derive]
+  (bgit/with-local-reads
+    (fn []
+      (let [observe (memoize (partial bgit/worktree-state (:workspace run)))
+            ;; Resume refuses an active or completed run. A missing lock leaves
+            ;; activity uncertain. Never offer consent flags in those cases.
+            check? (#{:failed :interrupted :paused :waiting} status)
+            derived (when check?
+                      (try (derive run) (catch Exception _ nil)))]
+        (mapv (fn [{:keys [item mode] :as summary}]
+                (let [dir (when-not (= :no-repo mode) (bgit/item-work-dir (get-in run [:items item])))
+                      tree (if (= :no-repo mode) {:state :no-repo} (observe dir))
+                      input (get-in derived [item :input])]
+                  (merge summary {:live-worktree (assoc tree :path dir)}
+                         (recovery-fields check? input tree))))
+              item-summaries)))))
 
 (defn report
-  "Read one workspace checkpoint without consulting Git, items or worker logs."
-  [ctx]
+  "Read the saved checkpoint and add local observations without changing run state."
+  [ctx derive]
   (let [run (load-run ctx)
         scratch (into {} (for [id (:order run)
                                :let [dir (scratch-dir (:id run) id)]
                                :when (fs/directory? dir {:nofollow-links true})]
                            [id (str dir)]))
-        data (assoc (report-data run) :scratch scratch)]
+        saved (report-data run)
+        data (assoc saved :scratch scratch :item-summaries (live-summaries run saved derive))]
     {:data data
-     :text (format-report data)}))
+     :text (format-report data (get-in ctx [:opts :full]))}))
 
 (defn- target-summary [{:keys [strategy shared-branches items legacy-branch branch-prefix]}]
   (let [modes (set (map :mode (vals items)))
@@ -673,20 +932,20 @@
       :else (or legacy-branch "-"))))
 
 (defn item-counts
-  "Compute {:finished :total :active :waiting :failed} offline from checkpoint facts."
-  [{:keys [order items] :as run}]
-  (let [vis (visible-status run)
-        total (count order)
+  "Count items using the already resolved run status. When the lock cannot be
+  checked, preserve the last recorded activity."
+  [{:keys [order items status]}]
+  (let [total (count order)
         bucket (fn [id]
                  (let [it (get items id)
                        comp-stage (get-in it [:completion :stage])
                        last-outcome (:outcome (peek (:history it)))]
                    (cond
-                     (and (= :running vis) (= :running last-outcome)) :active
-                     (and (not (#{:waiting :paused} vis))
+                     (and (#{:running :unknown} status) (= :running last-outcome)) :active
+                     (and (not (#{:waiting :paused} status))
                           (not (policy/run-finished-stages comp-stage))
                           (or (#{:failed :interrupted} last-outcome)
-                              (and (= :interrupted vis) (= :running last-outcome)))) :failed
+                              (and (= :interrupted status) (= :running last-outcome)))) :failed
                      (policy/run-finished-stages comp-stage) :finished
                      :else :waiting)))
         freqs (frequencies (map bucket order))]
@@ -696,28 +955,77 @@
      :waiting (get freqs :waiting 0)
      :failed (get freqs :failed 0)}))
 
-(defn describe-run
-  "Format a one-line summary of a run for `agent runs` and progress output."
-  [run]
-  (let [status (visible-status run)
-        {:keys [finished total active waiting failed]} (item-counts run)
-        target (target-summary run)]
-    (str (:id run) "  " (name status) "  " finished "/" total "  " target "  "
+(defn- summary-fields [run]
+  (let [status (visible-status run)]
+    (assoc (select-keys run [:id :failure :quota-pause])
+           :status status
+           :counts (item-counts (assoc run :status status))
+           :target (target-summary run))))
+
+(defn- format-run-summary [{:keys [id status target counts failure quota-pause]}]
+  (let [{:keys [finished total active waiting failed]} counts]
+    (str id "  " (name status) "  " finished "/" total "  " target "  "
          active "/" waiting "/" failed
-         (when (:failure run) (str "  " (:failure run))))))
+         (when quota-pause (str "  " (describe-quota-pause quota-pause)))
+         (when failure (str "  " failure)))))
+
+(defn describe-run
+  "Format a one-line summary of a run for progress output."
+  [run]
+  (format-run-summary (summary-fields run)))
+
+(def ^:private inactivity-ms (* 10 60 1000))
+
+(defn- elapsed [now start]
+  (when (integer? start) (max 0 (- now start))))
+
+(defn- attempt-phase [run {:keys [execution completion repo] :as it} {:keys [kind worker-ended]}]
+  (cond
+    (= :setup kind) :setup
+    (= :completing (:stage completion)) :completion
+    (= :verified (:stage execution)) (policy/recovery-kind it (get-in run [:shared-branches repo]))
+    (or worker-ended (:worker-exited? execution)) :verification
+    (or (= :worker kind) (= :worker-started (:stage execution))) :worker
+    :else (or kind :unknown)))
+
+(defn- item-activity [run now id]
+  (let [it (get-in run [:items id])
+        {:keys [outcome started worker-started last-event last-event-ms] :as attempt} (peek (:history it))
+        waiting (get-in run [:lock-waits id])]
+    (cond
+      (= :running outcome)
+      (let [phase (attempt-phase run it attempt)
+            worker? (= :worker phase)
+            tracked? (contains? attempt :last-event-ms)
+            silent (when tracked? (elapsed now (or last-event-ms worker-started)))]
+        (cond-> {:item id :phase phase :elapsed-ms (elapsed now (if worker? worker-started started))}
+          worker? (assoc :last-event last-event :last-event-ms last-event-ms
+                         :silent-ms silent :inactive (when silent (>= silent inactivity-ms)))))
+
+      waiting {:item id :phase :lock-wait :elapsed-ms (elapsed now waiting)})))
+
+(defn- format-activity [{:keys [item phase elapsed-ms last-event last-event-ms silent-ms inactive]}]
+  (str "  " item "  " (name phase) "  elapsed=" (fmt-dur elapsed-ms)
+       (when (= :worker phase)
+         (str "  last-event=" (cond
+                                last-event-ms (str (name (or last-event :unknown)) "@" (timestamp last-event-ms))
+                                silent-ms "none"
+                                :else "unknown")
+              "  silent=" (fmt-dur silent-ms)
+              (when inactive "  INACTIVE")))))
 
 (defn run-summary
   "Build the sanitized JSON data summary for one run."
   [run]
-  (let [status (visible-status run)
-        counts (item-counts run)]
-    (-> (select-keys run [:id :workspace :agent :reasoning :strategy :parallel :worktrees :worktree-dir
-                          :order :started :updated :failure :shared-branches])
+  (let [summary (summary-fields run)]
+    (-> (select-keys run [:workspace :agent :reasoning :strategy :worktree-dir
+                          :order :started :updated :shared-branches])
+        (merge summary)
         (assoc :parallel (or (:parallel run) 1)
                :worktrees (boolean (:worktrees run))
-               :status status
-               :target (target-summary run)
-               :counts counts
+               :activity (if (= :running (:status summary))
+                           (into [] (keep (partial item-activity run (u/epoch-ms))) (:order run))
+                           [])
                :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))))))
 
 (defn runs
@@ -729,9 +1037,9 @@
                     (filter #(= root (:workspace %)))
                     (map policy/normalize-run)
                     (sort-by #(or (:started %) (:updated %) 0))
-                    vec)]
-    {:text (str/join "\n" (map describe-run loaded))
-     :data (mapv run-summary loaded)}))
+                    (mapv run-summary))]
+    {:text (str/join "\n" (mapcat #(cons (format-run-summary %) (map format-activity (:activity %))) loaded))
+     :data loaded}))
 
 (defn stop
   "Request a pause via a separate .stop file so it never races checkpoint writes."

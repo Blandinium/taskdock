@@ -219,20 +219,6 @@
     (catch Exception e
       {:error (str "created " ref ", but linking it to " (:id item) " failed: " (ex-message e))})))
 
-(defn- write-refused?
-  "True when a failed ticket write certainly changed nothing on the server: taskdock refused it
-  before sending (:http/refused? or a local exit-code failure with no HTTP status) or the
-  server answered with a 3xx/4xx status. Timeouts, dropped connections, 5xx responses and
-  unreadable answers leave the remote outcome unknown."
-  [e]
-  (let [data (ex-data e)
-        status (:http/status data)]
-    (and (not (:http/outcome-unknown? data))
-         (or (true? (:http/refused? data))
-             (boolean (and (u/exit-code e)
-                           (or (nil? status)
-                               (and (number? status) (< status 500)))))))))
-
 (defn plan-note
   "Validate and plan a ticket `:note` write for `ref` and `text` using `adapter`."
   [adapter tcfg ref text]
@@ -262,7 +248,7 @@
                    ((:apply-write adapter) plan)
                    (catch clojure.lang.ExceptionInfo e
                      (if (or (:http/outcome-unknown? (ex-data e))
-                             (write-refused? e))
+                             (writes/write-refused? e))
                        (throw e)
                        (throw (ex-info (ex-message e)
                                        (assoc (ex-data e) :http/outcome-unknown? true)
@@ -285,7 +271,7 @@
         (u/fail! u/exit-manual
                  (str "ticket write was made, but writes.log could not be updated: "
                       (ex-message e))
-                 {:http/outcome-unknown? true :ref ref})))
+                 {:http/outcome-unknown? true :writes/audit-failed? true :ref ref})))
     {:ref ref :receipt receipt}))
 
 (defn verify-note!

@@ -7,6 +7,7 @@
             [clojure.string :as str]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
@@ -19,7 +20,8 @@
             [taskdock.tickets.core :as tickets]
             [taskdock.util :as u]
             [taskdock.worker :as worker])
-  (:import [java.net URI]))
+  (:import [java.net URI]
+           [java.nio.file Files]))
 
 ;; ------------------------------------------------------------- item selection & grants
 
@@ -885,6 +887,31 @@
     (vec (concat (keep #(:warning (get resolved %)) order)
                  worktree-warnings))))
 
+(defn validate-scratch!
+  "Check scratch placement and CLI access before planning or retrying repository workers."
+  [agent items]
+  ;; A custom state path (or a symlink to it) can put even ignored drafts in a checkout.
+  (let [runs (fs/canonicalize (bstore/folder))]
+    (doseq [{:keys [repo worktree]} items
+            checkout [repo worktree]
+            :when checkout]
+      (policy/check! (not (fs/starts-with? runs checkout))
+                     (str "scratch directories must be outside the checkout " checkout
+                          ". Set TASKDOCK_STATE_DIR outside the checkout"))))
+  (worker/validate-scratch! agent items))
+
+(defn- read-instructions! [file]
+  ;; Read once before any claims. The checkpoint must stand on its own even if
+  ;; the file changes between workers or disappears before a resume.
+  (let [text (try
+               (let [path (fsx/resolve-path (or config/*cwd* (fs/cwd)) file)]
+                 (when (fs/regular-file? path)
+                   (Files/readString path)))
+               (catch java.io.IOException _ nil))]
+    (policy/check! text (str "cannot read --instructions-file as a UTF-8 file: " file))
+    (policy/check! (not (str/blank? text)) "--instructions-file is blank")
+    text))
+
 (defn plan
   "Build and validate the complete offline execution plan for `agent run` and `agent run draft`."
   [{:keys [opts] :as ctx}]
@@ -892,6 +919,8 @@
         {:keys [agent reasoning no-mr? no-repo? parallel branch branch-per-item? worktrees?
                 worktree-dir branch-prefix base-opt target-opt mr-draft? has-any-mr-opt?
                 has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
+        instructions (when (contains? opts :instructions-file)
+                       (read-instructions! (cmd/opt! ctx :instructions-file)))
         order (select-items ctx)
         checkout-overrides (resolve-checkout-overrides! ws order (:checkout opts))
         _ (when (and no-repo? (some #(not= "none" %) (vals checkout-overrides)))
@@ -986,7 +1015,7 @@
         items (reduce-kv (fn [acc id b] (assoc-in acc [id :branch] b)) pre-items own-branches)
         shared-branches (build-shared-branch-cursors! order items branch)
         warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
-    (worker/validate-scratch! agent (vals items))
+    (validate-scratch! agent (vals items))
     (cond-> {:workspace (str (:root ws))
              :agent agent
              :reasoning reasoning
@@ -1000,6 +1029,7 @@
              :items items
              :shared-branches shared-branches
              :warnings warnings}
+      instructions (assoc :instructions instructions)
       branch-prefix (assoc :branch-prefix branch-prefix)
       any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
                                         target-opt (assoc :target target-opt)
@@ -1054,6 +1084,7 @@
         header (str agent "  " (name strategy)
                     (when worktrees (str "  worktrees=" worktree-dir))
                     "  parallel=" parallel
+                    (when (:instructions planned) "  shared-instructions=yes")
                     "  " (draft-mr-header planned) "  " (or reasoning "default") "  " (count order) " items")
         cols (if has-ticket-note?
                "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  TICKET-NOTE  END-STATE  TITLE"
@@ -1082,7 +1113,8 @@
                                  (name end-state)
                                  title])))]
     {:data (-> planned
-               (dissoc :warnings)
+               (dissoc :warnings :instructions)
+               (cond-> (:instructions planned) (assoc :shared-instructions true))
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
                                                              (select-keys [:id :mode :checkout :repo :worktree
