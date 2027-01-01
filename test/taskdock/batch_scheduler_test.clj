@@ -6,7 +6,7 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [setup! command latest newest finished-count item-by init-git-repo! git-in ready-in]]
+            [taskdock.batch-test-util :refer [setup! command latest newest report finished-count item-by init-git-repo! git-in ready-in]]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.lock :as lock]
@@ -16,7 +16,175 @@
             [taskdock.test-util :as tu :refer [run-cli add!]]
             [taskdock.util :as u]
             [taskdock.watch :as watch]
-            [taskdock.worker :as worker]))
+            [taskdock.worker :as worker]
+            [taskdock.worker.failure :as failure]))
+
+(defn- provider-failure! [event]
+  (u/fail! 1 "private diagnostic" {::worker/failure "worker exited"
+                                   ::worker/provider-error (failure/facts event)}))
+
+(deftest serial-quota-pause-and-agent-override
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          ws (config/load-workspace root {} nil)
+          calls (atom [])
+          reset-at "2030-01-02T03:04:05Z"]
+      (dotimes [i 6] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    worker/run (fn [{:keys [agent item]} _]
+                                 (swap! calls conj [agent item])
+                                 (case [agent item]
+                                   ["codex" "T1"] (provider-failure! {:code "insufficient_quota"})
+                                   ["claude" "T2"] (provider-failure! {:status 429 :reason "individual_quota_exhausted"
+                                                                       :reset_at reset-at})
+                                   "READY done"))]
+        (let [r (command root "run" "codex" "--items" "T1-T6" "--grant" "none")
+              {:keys [id counts quota-pause]} (latest root)]
+          (is (= 1 (:exit r)) r)
+          (is (= [["codex" "T1"]] @calls))
+          (is (= {:agent "codex" :item "T1"} quota-pause))
+          (is (= {:total 6 :finished 0 :active 0 :waiting 5 :failed 1} counts))
+          (is (str/includes? (:err r) "--agent"))
+          (is (not (str/includes? (:err r) "private diagnostic")))
+          (doseq [item ["T2" "T3" "T4" "T5" "T6"]]
+            (is (= :open (:state (files/get-item! ws item)))))
+          (let [r (command root "resume" id "--agent" "claude")
+                run (latest root)]
+            (is (= 1 (:exit r)) r)
+            (is (= [["codex" "T1"] ["claude" "T1"] ["claude" "T2"]] @calls))
+            (is (= {:agent "claude" :item "T2" :reset-at reset-at}
+                   (:quota-pause run) (:quota-pause (report root id))))
+            (doseq [text [(:err r) (:out (command root "runs")) (:out (command root "report" id))]]
+              (is (str/includes? text "Dispatch paused for claude"))
+              (is (str/includes? text reset-at))))
+          ;; A plain resume returns to the saved agent. Old quota failures in
+          ;; either agent's history cannot pause this invocation.
+          (is (zero? (:exit (command root "resume" id))))
+          (is (= (mapv #(vector "codex" %) ["T2" "T3" "T4" "T5" "T6"]) (drop 3 @calls)))
+          (is (= "done" (:status (latest root))))
+          (is (nil? (:quota-pause (latest root)))))))))
+
+(deftest ordinary-failures-do-not-stop-dispatch
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)]
+      (dotimes [i 3] (add! root (str "work " i) "--checkout" "none"))
+      (with-redefs [worker/run (fn [{:keys [item]} _]
+                                 (case item
+                                   "T1" (provider-failure! {:status 429 :reset_at "2030-01-02T03:04:05Z"})
+                                   "T2" "BLOCKED service unavailable. Quota exhausted."
+                                   "T3" "READY done"))]
+        (is (= 1 (:exit (command root "run" "codex" "--items" "T1-T3" "--grant" "none"))))
+        (let [run (latest root)]
+          (is (nil? (:quota-pause run)))
+          (is (= "throttled" (get-in run [:items :T1 :provider-error :category])))
+          (is (= ["failed" "failed" "done"] (mapv :outcome (:attempts (report root (:id run)))))))))))
+
+(deftest parallel-quota-pause-dequeues-before-draining
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1" "staging-2"]}}})
+          ws (config/load-workspace root {} nil)
+          locks (:locks-dir ws)
+          _ (add! root "waiting" "--checkout" "none" "--resources" "staging-1")
+          _ (add! root "exhausted" "--checkout" "none" "--resources" "staging-2")
+          _ (add! root "active" "--checkout" "none")
+          _ (add! root "dependent" "--checkout" "none" "--waits-on" "T3")
+          fail (promise)
+          finish (promise)
+          started (promise)]
+      (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+      (with-redefs [worker/run (fn [{:keys [item]} _]
+                                 (case item
+                                   "T2" (do (deref fail 15000 nil)
+                                            (provider-failure! {:code "quota_exhausted"}))
+                                   "T3" (do (deliver started true) (deref finish 20000 nil))
+                                   (is false (str "unexpected dispatch " item)))
+                                 "READY done")]
+        (let [runner (future (command root "run" "codex" "--items" "T1-T4" "--grant" "none" "--parallel" "3"))]
+          (try
+            (is (deref started 5000 false))
+            (is (tu/wait-until 5000 #(some (fn [a] (= "lock-wait" (:phase a))) (:activity (latest root)))))
+            (is (= ["T1"] (mapv :item (queue/entries locks))))
+            (deliver fail true)
+            (is (tu/wait-until 5000 #(empty? (tu/queue-files locks))))
+            (is (not (realized? runner)))
+            (is (tu/wait-until 5000 #(= ["staging-1"] (mapv :name (lock/list-locks locks)))))
+            (finally
+              (deliver fail true)
+              (deliver finish true)
+              (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" "ext-1"))))))
+          (is (= 1 (:exit (deref runner 15000 nil))))
+          (let [run (latest root)
+                saved (config/read-edn-file (bstore/path (:id run) ".edn"))]
+            (is (= :done (:state (files/get-item! ws "T3"))))
+            (is (empty? (:lock-waits saved)))
+            (doseq [id ["T1" "T4"]]
+              (let [it (get-in saved [:items id])]
+                (is (= :open (:state (files/get-item! ws id))))
+                (is (= :pending (get-in it [:execution :stage])))
+                (is (nil? (get-in it [:execution :by])))
+                (is (empty? (:history it)))))))))))
+
+(deftest quota-during-acquisition-releases-new-locks
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+          ws (config/load-workspace root {} nil)
+          _ (add! root "first" "--checkout" "none")
+          _ (add! root "second" "--checkout" "none" "--resources" "staging-1")
+          take-locks lock/take!
+          taken (promise)]
+      (with-redefs [worker/run (fn [{:keys [item]} _]
+                                 (is (= "T1" item))
+                                 (is (deref taken 5000 false))
+                                 (provider-failure! {:code "usage_limit_reached"}))
+                    lock/take! (fn [dir names body opts]
+                                 (let [res (take-locks dir names body opts)]
+                                   ;; Let the first worker fail after T2 takes its lock but before
+                                   ;; the scheduler can claim it or move on to another pass.
+                                   (when (and (= "T2" (:item body)) (:ok res))
+                                     (deliver taken true)
+                                     (is (tu/wait-until 5000 #(:quota-pause (latest root)))))
+                                   res))]
+        (is (= 1 (:exit (command root "run" "codex" "--items" "T1,T2" "--grant" "none" "--parallel" "2"))))
+        (is (= :open (:state (files/get-item! ws "T2"))))
+        (is (empty? (lock/list-locks (:locks-dir ws))))
+        (is (= 1 (count (session/all-sessions))))))))
+
+(deftest quota-during-worker-setup
+  (doseq [retry? [false true]]
+    (tu/with-isolated-config
+      (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            ws (config/load-workspace root {} nil)
+            _ (add! root "first" "--checkout" "none")
+            _ (add! root "second" "--checkout" "none" "--resources" "staging-1")
+            start #(command root "run" "codex" "--items" "T1,T2" "--grant" "none" "--parallel" "2")
+            previous (when retry?
+                       (with-redefs [worker/run (fn [& _] "BLOCKED cannot verify")]
+                         (is (= 1 (:exit (start))))
+                         (latest root)))
+            reset-scratch bstore/reset-scratch-dir!
+            preparing (promise)]
+        ;; T2 has its claim and locks, but no worker launch checkpoint yet.
+        (with-redefs [bstore/reset-scratch-dir!
+                      (fn [id item]
+                        (when (= "T2" item)
+                          (deliver preparing true)
+                          (is (tu/wait-until 5000 #(:quota-pause (latest root)))))
+                        (reset-scratch id item))
+                      worker/run (fn [{:keys [item]} _]
+                                   (is (= "T1" item))
+                                   (is (deref preparing 5000 false))
+                                   (provider-failure! {:code "quota_exhausted"}))]
+          (is (= 1 (:exit (if retry? (command root "resume" (:id previous)) (start))))))
+        (let [run (latest root)
+              it (get-in (config/read-edn-file (bstore/path (:id run) ".edn")) [:items "T2"])]
+          (is (empty? (lock/list-locks (:locks-dir ws))))
+          (is (= (item-by previous "T2") (item-by run "T2")))
+          (is (= (if retry? :in-progress :open) (:state (files/get-item! ws "T2"))))
+          (is (= (if retry? :worker-started :pending) (get-in it [:execution :stage])))
+          (is (= (if retry? [:failed] []) (mapv :outcome (:history it))))
+          (with-redefs [worker/run (fn [& _] "READY done")]
+            (is (zero? (:exit (command root "resume" (:id run)))))
+            (is (= 2 (finished-count (latest root))))))))))
 
 (deftest resume-live-pending-locks-and-decoupled-acquire
   (when (fs/which "git")

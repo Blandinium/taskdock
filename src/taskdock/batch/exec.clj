@@ -354,14 +354,21 @@
         (.offer changed true)
         @writer))))
 
-(defn- record-worker-exit [run id provider-error]
-  ;; Save the facts with the exit timestamp before any post-worker checks.
+(defn- record-worker-exit [run id agent provider-error]
+  ;; Publish the pause with the exit facts, before failure cleanup can free a
+  ;; lock for the scheduler. A sibling may supply a missing reset time later.
   (let [fields (cond-> {:worker-ended (u/epoch-ms)}
-                 provider-error (assoc :provider-error provider-error))]
+                 provider-error (assoc :provider-error provider-error))
+        pause (:quota-pause run)
+        record-pause? (and (= :quota-exhausted (:category provider-error))
+                           (or (nil? pause)
+                               (and (:reset-at provider-error) (nil? (:reset-at pause)))))]
     (-> run
         (assoc-in [:items id :execution :worker-proc] nil)
         (bstore/update-item-attempt id fields)
-        (assoc-in [:items id :execution :worker-exited?] true))))
+        (assoc-in [:items id :execution :worker-exited?] true)
+        (cond-> record-pause?
+          (assoc :quota-pause (merge {:agent agent :item id} (select-keys provider-error [:reset-at])))))))
 
 (defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt]
   ;; Only the adapter's allowlisted facts and runner-generated failure may reach history.
@@ -372,9 +379,12 @@
           (catch Exception e
             {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
              :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
-        saved (bstore/swap-save! run-atom save-lock record-worker-exit item provider-error)
+        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error)
         attempt (peek (get-in saved [:items item :history]))]
     (when failure
+      (when (= item (get-in saved [:quota-pause :item]))
+        (u/warn! (bstore/describe-quota-pause (:quota-pause saved))
+                 "Wait for quota or resume with --agent AGENT."))
       (let [{:keys [category http-status reset-at]} provider-error
             session (:session attempt)]
         (stop-worker! (str "worker process failed: " failure " (" (name category)
@@ -509,6 +519,11 @@
         updated (bstore/swap-save!
                  run-atom save-lock
                  (fn [r]
+                   ;; Git setup can outlast a sibling's quota failure. Serialize
+                   ;; admission with record-worker-exit so only workers already
+                   ;; marked started can continue after the pause.
+                   (when (:quota-pause r)
+                     (throw (ex-info "dispatch paused" {::dispatch-paused true})))
                    (let [r' (-> r
                                 ;; An explicit nil distinguishes a silent worker from a legacy attempt.
                                 (bstore/update-item-attempt id (assoc settings :kind :worker

@@ -2126,7 +2126,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -3570,6 +3570,18 @@ object in `attempts`. `agent runs --json` shows it on the item if its latest att
 The runner keeps the failure string for older checkpoints. It records no raw provider
 messages, request or response bodies, or worker stderr in failure reports.
 
+When a worker reports `quota-exhausted`, the runner **pauses dispatch** for the agent
+used by this invocation. It leaves unstarted items open, gives up their places in the
+lock queue and lets active workers finish. The run ends as `failed` because the worker
+failed. The failed item keeps its claim and follows the usual lock and recovery rules.
+Throttling and other item failures still allow independent work to continue.
+
+`agent runs` and `agent report` show the affected agent, item and reset time when known
+(`quota-pause` in JSON). After reviewing the failure, use `taskdock agent resume RUN`
+when quota returns, or `taskdock agent resume RUN --agent claude` to switch agents for
+this invocation. Include any required recovery flags. Resume clears the dispatch pause
+and keeps earlier errors in the attempt history.
+
 When the runner fails to push, open or link an MR, post a ticket note, verify a write
 or reconcile an uncertain MR, `agent report` shows the failed step and a safe next action.
 For example, after a timeout during MR creation you might see
@@ -3632,7 +3644,7 @@ its existing claim owner. The report header shows the run default. Older attempt
 a recorded agent show that default only when a CLI session was recorded. Recovery flags
 are still required where applicable, and verified publication steps are reused.
 
-- **Failure isolation (`--parallel N`):** A failed `--branch` item pauses only that checkout's
+- **Failure isolation (`--parallel N`):** Except on quota exhaustion, a failed `--branch` item pauses only that checkout's
   shared branch while independent checkouts keep running. In `--branch-per-item` or `--no-repo`
   mode, a clean failure (or any private worktree failure) releases locks so sibling items can
   continue; a dirty in-place failure retains its locks until recovered.

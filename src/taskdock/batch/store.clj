@@ -715,6 +715,12 @@
     (true? head-changed) "1+"
     :else "?"))
 
+(defn describe-quota-pause
+  "Describe the effective agent whose quota stopped dispatch, including any known reset."
+  [{:keys [agent item reset-at]}]
+  (str "Dispatch paused for " agent " after " item " exhausted quota"
+       (when reset-at (str " (reset " reset-at ")")) "."))
+
 (defn report-data
   "Build the structured offline report map for a normalized run checkpoint."
   [run]
@@ -734,6 +740,7 @@
      :worktrees (boolean (:worktrees run))
      :worktree-dir (:worktree-dir run)
      :status status
+     :quota-pause (:quota-pause run)
      :started (:started run)
      :updated (:updated run)
      :order (:order run)
@@ -840,8 +847,9 @@
                          "  parallel=" parallel
                          "  " finished "/" total)]
      (str/join "\n"
-               (concat [title-line
-                        (str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
+               (concat [title-line]
+                       (when-let [pause (:quota-pause data)] [(describe-quota-pause pause)])
+                       [(str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
                         (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)
                         (format-timing-line timing)
                         (format-retries-line retries)
@@ -949,15 +957,16 @@
 
 (defn- summary-fields [run]
   (let [status (visible-status run)]
-    (assoc (select-keys run [:id :failure])
+    (assoc (select-keys run [:id :failure :quota-pause])
            :status status
            :counts (item-counts (assoc run :status status))
            :target (target-summary run))))
 
-(defn- format-run-summary [{:keys [id status target counts failure]}]
+(defn- format-run-summary [{:keys [id status target counts failure quota-pause]}]
   (let [{:keys [finished total active waiting failed]} counts]
     (str id "  " (name status) "  " finished "/" total "  " target "  "
          active "/" waiting "/" failed
+         (when quota-pause (str "  " (describe-quota-pause quota-pause)))
          (when failure (str "  " failure)))))
 
 (defn describe-run

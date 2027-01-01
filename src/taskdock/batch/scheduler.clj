@@ -271,7 +271,7 @@
 
 (defn- try-acquire-and-claim!
   "Non-blocking, lock-decoupled acquisition and claim for one :run-item candidate:
-  acquires effective locks (or records waiter without holding slots), rechecks .stop,
+  acquires effective locks (or records waiter without holding slots), rechecks dispatch,
   and claims/prepares the item."
   [{:keys [ws] :as ctx} run-atom save-lock id waiters-atom since-counter]
   (let [run @run-atom
@@ -290,7 +290,7 @@
         (not ok)
         {:status :waiting}
 
-        (fs/exists? stop-file)
+        (or (:quota-pause @run-atom) (fs/exists? stop-file))
         (do
           (when (seq taken)
             (lock/release-taken! (:locks-dir ws) taken take-id))
@@ -531,15 +531,38 @@
       (recur (apply-completion state done))
       state)))
 
+(defn- undo-setup!
+  "A sibling exhausted quota during setup. Return a fresh claim to the queue,
+  retaining any prepared branch facts. A retry keeps its existing claim and
+  recovery obligations. Neither case counts as a worker attempt."
+  [ctx run-atom save-lock {:keys [id execution]} owner]
+  (let [run @run-atom
+        fresh? (and (= :pending (:stage execution)) (nil? (:by execution)))]
+    (if fresh?
+      (do
+        (cmd/release (assoc ctx :by owner :args [id] :opts {}))
+        (session/end! owner)
+        (bstore/cleanup-scratch-dir! (:id run) id))
+      (apply-failure-isolation! ctx run (get-in run [:items id])))
+    (bstore/swap-save! run-atom save-lock
+                       (fn [r]
+                         (cond-> (update-in r [:items id :history] pop)
+                           fresh? (update-in [:items id :execution] assoc :stage :pending :by nil))))))
+
 (defn- launch-worker!
   "Launch the worker/verify/publish/complete pipeline for an already-acquired item on a
   background thread. Always pushes its outcome onto completion-q and cancels @current-watch
   in finally so the scheduler wakes immediately without waiting for safety-wake-ms."
-  [ctx run-atom save-lock completion-q current-watch id owner claimed recover? retry-ctx]
+  [ctx run-atom save-lock completion-q current-watch {:keys [id] :as it} owner claimed recover? retry-ctx]
   (future
     (let [outcome (atom {:item-id id :err nil})]
       (try
-        (bexec/run-acquired-item! ctx run-atom save-lock id owner claimed recover? retry-ctx)
+        (try
+          (bexec/run-acquired-item! ctx run-atom save-lock id owner claimed recover? retry-ctx)
+          (catch clojure.lang.ExceptionInfo e
+            (if (::bexec/dispatch-paused (ex-data e))
+              (undo-setup! ctx run-atom save-lock it owner)
+              (throw e))))
         (catch Throwable e
           (reset! outcome {:item-id id
                            :err (record-item-failure! ctx run-atom save-lock id e)}))
@@ -750,9 +773,11 @@
          ad init-dirs
          prog? false]
     (reset! active-atom act)
-    (if-not item-id
+    ;; A worker can report exhaustion during this scan, before its completion
+    ;; reaches the queue. Consult the live checkpoint between dispatches.
+    (if (or (nil? item-id) (:quota-pause @run-atom))
       {:resume-opts ro :active act :failed-in-pass fip
-       :active-locks al :active-dirs ad :progressed? prog? :stopped? false}
+       :active-locks al :active-dirs ad :progressed? prog? :stopped? (boolean (:quota-pause @run-atom))}
       (let [d (get derived item-id)
             it (get-in run [:items item-id])
             cursor (when (= :shared-branch (:mode it))
@@ -840,7 +865,7 @@
                                 (update :recover-worktree disj item-id)
                                 (update :retry-item disj item-id))
                         fut (launch-worker! ctx run-atom save-lock completion-q current-watch
-                                            item-id (:owner res) (:claimed res) recover?
+                                            it (:owner res) (:claimed res) recover?
                                             {:side-effect-retry? side-effect-retry?
                                              :audit-entries audit-entries})
                         act' (assoc act item-id {:future fut
@@ -964,7 +989,9 @@
           save-lock (Object.)
           run-atom (atom (bstore/save! (-> refreshed
                                            bstore/interrupt-running-attempts
-                                           (dissoc :failure :lock-waits)
+                                           ;; Each invocation selects one agent for all workers.
+                                           ;; Only a new exhaustion on this invocation stops dispatch.
+                                           (dissoc :failure :lock-waits :quota-pause)
                                            (assoc :status :running :pid (u/pid)))))
           completion-q (LinkedBlockingQueue.)
           active-atom (atom {})
@@ -987,7 +1014,7 @@
           (reset! active-atom active)
           (let [[active failed-in-pass] (drain-completions! completion-q active failed-in-pass)
                 _ (reset! active-atom active)
-                stop-requested? (fs/exists? stop-file)
+                stop-requested? (or (:quota-pause @run-atom) (fs/exists? stop-file))
                 _ (when stop-requested?
                     (dequeue-all-waiters! waiters-atom)
                     (record-lock-waits! run-atom save-lock nil)

@@ -21,6 +21,7 @@
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
      :lock-waits      {item-id wait-start-epoch-ms} (optional, for display only)
+     :quota-pause     {:item item-id :agent effective-agent :reset-at optional-utc} (cleared on resume)
      :started         epoch-ms
      :updated         epoch-ms
      :failure         checkpoint-safe-string (only when :failed)
