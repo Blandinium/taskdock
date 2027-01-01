@@ -6,7 +6,8 @@
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.policy :as policy]
-            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone!]]
+            [taskdock.batch.reconcile :as reconcile]
+            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone! init-git-repo!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -1223,6 +1224,88 @@
           (is (= "done" (:status (latest root))))
           (is (= sha (pushed))))))))
 
+(deftest combined-worktree-recovery
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos (tu/temp-dir)
+            _ (init-git-repo! (fs/path repos "app") "main")
+            root (tu/make-ws {:name "example"
+                              :config {:resources {:git-repos-under [repos]}
+                                       :gates {:grantable [:commit :deploy :ticket-create]}}})
+            ids (mapv #(add! root (str "Change " %) "--checkout" "app") (range 6))
+            order "T5,T3,T4,T2,T6,T1"
+            dirty #{"T3" "T4" "T6" "T1"}
+            run (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                           (when (dirty item)
+                                             (spit (str (fs/path repo "draft.txt")) item))
+                                           "BLOCKED tests failed")]
+                  (command root "run" "codex" "--branch-per-item" "--base" "main" "--worktrees"
+                           "--parallel" "2" "--items" order "--grant" "commit"
+                           "--grant" "T2,T4=commit,deploy" "--grant" "T6=commit,ticket-create"))
+            {:keys [id items failure]} (latest root)
+            wt #(get-in items [(keyword %) :worktree])
+            prefix (str "taskdock --workspace example agent resume " id)
+            expected (str prefix " --retry-item T4,T2,T6 --recover-worktree T3,T4,T6,T1")
+            ;; T5 must not restart while its dependent still needs consent.
+            _ (is (zero? (:exit (run-cli "depend" "--root" root "T4" "--on" "T5"))))
+            snapshot #(mapv (fn [item] (slurp (str (fs/path root "in-progress" (str item ".md"))))) ids)
+            before (snapshot)]
+        (is (= 1 (:exit run)) run)
+        (is (str/ends-with? failure expected))
+        (is (not (str/includes? failure "draft.txt")))
+        (with-redefs [worker/run (fn [& _] (is false "no workers during resume validation"))]
+          (doseq [r [run (command root "resume" id)
+                     (command root "resume" id "--recover-worktree" "T3,T6,T1" "--retry-item" "T2,T6")
+                     (command root "resume" id "--recover-worktree" "T3,T4" "--retry-item" "T2,T4")]]
+            (is (str/ends-with? (:err r) expected) r)
+            (is (= 1 (count (re-seq #"agent resume " (:err r)))))
+            (is (str/includes? (:err r) "No item flags needed for T5"))
+            (is (str/includes? (:err r) "Verify external state"))
+            (doseq [item dirty]
+              (is (str/includes? (:err r) (wt item)))
+              (is (= item (slurp (str (fs/path (wt item) "draft.txt")))))))
+          ;; Read current Git and audit state. Do not execute a requested skip or
+          ;; recommend either consent for an item whose audit log cannot be read.
+          (fs/delete (fs/path (wt "T1") "draft.txt"))
+          (with-redefs [writes/read-audit-since (fn [& _] (throw (ex-info "unreadable" {})))]
+            (let [r (command root "resume" id "--skip-item" "T3")]
+              (is (= u/exit-manual (:exit r)) r)
+              (is (str/includes? (:err r) "cannot inspect writes.log for T6"))
+              (is (str/includes? (:err r) "Resolve blockers before resuming T6"))
+              (is (str/ends-with? (:err r) (str prefix " --retry-item T4,T2 --recover-worktree T4 --skip-item T3")))))
+          (is (= before (snapshot)))
+          (is (= "pending" (get-in (latest root) [:items :T3 :completion :stage]))))
+        (with-redefs [worker/run (fn [{:keys [repo item]} _]
+                                   (spit (str (fs/path repo "draft.txt")) item)
+                                   (git-in repo "add" "draft.txt")
+                                   (git-in repo "commit" "-qm" "Finish change")
+                                   (ready-in repo))]
+          (let [r (run-cli "--workspace" "example" "agent" "resume" id
+                           "--retry-item" "T4,T2,T6" "--recover-worktree" "T3,T4,T6")]
+            (is (zero? (:exit r)) (pr-str r))
+            (is (= 6 (finished-count (latest root))))))))))
+
+(deftest recovery-checks-beyond-the-first-obligation
+  (let [input {:item-facts {:id "T1" :mode :own-branch :grants #{:commit :deploy}
+                            :execution {:stage :worker-started :worker-exited? false}}
+               :live-item {:state :open}
+               :git-state {:dirty? true}}
+        r (policy/recovery-requirements input)]
+    (is (and (:retry? r) (:recover? r)))
+    (is (= [:uncertain-liveness :uncertain-side-effects :dirty-worktree]
+           (mapv :type (:obligations r))))
+    (doseq [[reason blocked]
+            [[:dirty-worktree (assoc-in input [:git-state :other-branch-dirty?] true)]
+             [:git-state (assoc-in input [:git-state :error] "missing branch")]
+             [:claimed-by-other (assoc input :live-item {:state :in-progress :claimed-by "alice"})]
+             [:live-worker (-> input
+                               (assoc :liveness-env {:host "example.com" :pid-ns nil :alive-fn (constantly true)})
+                               (assoc-in [:item-facts :execution :worker-proc] {:pid 123 :host "example.com"}))]]]
+      (let [result (policy/recovery-requirements blocked)]
+        (is (= reason (get-in result [:obligations 0 :type])))
+        (is (:manual? result))
+        (is (not (or (:retry? result) (:recover? result))))))))
+
 (deftest dirty-worker
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -1257,7 +1340,8 @@
             (let [r (command root "resume" id)]
               (is (= 1 (:exit r)))
               (is (str/includes? (:err r) "working tree has changes"))
-              (is (str/includes? (:err r) (str "agent resume " id " --recover-worktree T1")))))
+              (is (str/includes? (:err r) (str "taskdock --root " (u/shell-quote root)
+                                               " agent resume " id " --recover-worktree T1")))))
           (is (empty? @prompts))
           (is (= before (git "status" "--porcelain")))
           (let [r (command root "resume" id "--recover-worktree" "T1")]
@@ -1826,3 +1910,70 @@
                 (is (zero? (:exit r2)) r2)
                 (is (= "done" (:status run2)))
                 (is (= "skipped" (get-in run2 [:items :T1 :completion :stage])))))))))))
+
+(deftest preflight-checks-retry-before-saving
+  (let [input {:item-facts {:id "T1" :mode :own-branch
+                            :execution {:stage :verified :ready {:work-digest "old" :sha "abc" :summary "Ready"}}}
+               :live-item {:state :open} :live-work-digest "new"
+               :git-state {:error "missing branch"}
+               :resume-opts {:retry-item #{"T1"}}}
+        summary (policy/recovery-requirements input)]
+    (is (:manual? summary))
+    (is (not (:retry? summary)))
+    (is (= :git-state (:reason (policy/recovery-status input))))
+    (is (= :retry-item (:action (policy/recovery-status (dissoc input :git-state)))))))
+
+(deftest recovery-command-keeps-pending-consents
+  (let [waiting {:item-facts {:id "T3" :mode :own-branch :grants #{:deploy}
+                              :execution {:stage :worker-started :worker-exited? true}}
+                 :live-item {:state :open} :unmet-waits [{:id "T4"}]
+                 :git-state {:dirty? true}}
+        consent {:retry-item #{"T3"} :recover-worktree #{"T3"}}
+        input (assoc waiting :resume-opts consent)
+        derived {"T1" {:status :waiting :reason :waiting-branch
+                       :input {:item-facts {:id "T1"} :resume-opts {:skip-item #{"T1"}}}}
+                 "T2" {:status :runnable :action :reconcile-opening
+                       :input {:item-facts {:id "T2"} :resume-opts {:retry-item #{"T2"}}}}
+                 "T3" (assoc (policy/recovery-status input) :input input)}
+        summary (reconcile/recovery-summary {} {:id "run" :workspace "example" :order ["T1" "T2" "T3"]}
+                                            derived {})]
+    (is (= :uncertain-side-effects (:reason (policy/recovery-status waiting))))
+    (is (= :dirty-worktree (:reason (policy/recovery-status
+                                     (assoc waiting :resume-opts (dissoc consent :recover-worktree))))))
+    (is (= :waiting-on-dep (get-in derived ["T3" :reason])))
+    (is (str/ends-with? (:command summary) " --retry-item T2,T3 --recover-worktree T3 --skip-item T1"))))
+
+(deftest missing-branch-blocks-retry-before-dispatch
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [repos (tu/temp-dir)
+            repo (fs/path repos "app")
+            remote (tu/temp-dir)
+            root (tu/make-ws {:config {:resources {:git-repos-under [repos]}
+                                       :gates {:grantable [:commit :push]}}})]
+        (init-git-repo! repo "main")
+        (git-in repo "init" "--bare" "-q" remote)
+        (git-in repo "remote" "add" "origin" remote)
+        (git-in repo "config" "remote.origin.receivepack" "missing-receive-pack")
+        (add! root "first" "--checkout" "app")
+        (add! root "independent" "--checkout" "none")
+        (with-redefs [worker/run (fn [{:keys [item]} _]
+                                   (if (= item "T1")
+                                     (do (git-in repo "commit" "--allow-empty" "-qm" "change")
+                                         (ready-in repo))
+                                     "BLOCKED tests failed"))]
+          (let [r (command root "run" "codex" "--branch-per-item" "--base" "main"
+                           "--items" "T1,T2" "--grant" "T1=commit,push" "--grant" "T2=none")]
+            (is (str/includes? (:err r) "git push failed") r)))
+        (let [run (latest root)
+              branch (get-in run [:items :T1 :branch])
+              calls (atom [])]
+          (git-in repo "branch" "-m" branch "renamed")
+          (is (zero? (:exit (run-cli "answer" "--root" root "--by" (item-by run "T1") "T1" "--text" "Use v2"))))
+          (with-redefs [worker/run (fn [{:keys [item]} _] (swap! calls conj item) "BLOCKED unexpected")]
+            (doseq [args [[] ["--retry-item" "T1"]]]
+              (let [r (apply command root "resume" (:id run) args)]
+                (is (str/includes? (:err r) (str "expected local branch " branch)) r)
+                (is (not (str/includes? (:err r) "--retry-item T1")))
+                (is (= (:items run) (:items (latest root))))
+                (is (empty? @calls))))))))))

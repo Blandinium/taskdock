@@ -375,21 +375,22 @@
                                                         :state (or (:state w-live) :in-progress)}))))
                                                (:waits live-item))]
                                (into base-unmet extra)))
-                     git-state (when-not active? (git-for item-facts live-item))
+                     clear-base? (and (not active?) (#{:open :in-progress} (:state live-item))
+                                      (reconcile/clear-retry-base? item-facts))
+                     git-state (when-not active?
+                                 (git-for (if clear-base?
+                                            (policy/retry-facts item-facts live-item true)
+                                            item-facts) live-item))
                      audit-state (when-not active? (reconcile/probe-audit-state ws item-facts))
-                     d (policy/derive-item-status {:run-id (:id run)
-                                                   :item-facts item-facts
-                                                   :items (:items run)
-                                                   :shared-branches (:shared-branches run)
-                                                   :live-item live-item
-                                                   :live-items local
-                                                   :unmet-waits unmet
-                                                   :now now
-                                                   :git-state git-state
-                                                   :audit-state audit-state
-                                                   :resume-opts resume-opts
-                                                   :active? active?})]
-                 (assoc acc id (assoc d :live-item live-item))))
+                     ;; Keep the snapshot for diagnostics even when an execution error
+                     ;; overrides the scheduling decision. Never probe Git or the log twice.
+                     input {:item-facts item-facts :items (:items run)
+                            :shared-branches (:shared-branches run)
+                            :live-item live-item :live-items local :unmet-waits unmet :now now
+                            :clear-base? clear-base? :git-state git-state :audit-state audit-state
+                            :resume-opts resume-opts :active? active?}
+                     d (policy/derive-item-status input)]
+                 (assoc acc id (assoc d :live-item live-item :input input))))
              {} (:order run)))))
 
 (defn- try-lock!
@@ -475,13 +476,8 @@
   "Overlay per-item exceptions caught during this execute! pass onto derived statuses so
   failed items are never retried within the same pass and paused cursors are derived."
   [derived failed-in-pass]
-  (reduce-kv (fn [acc fid {:keys [exception reason exit]}]
-               (assoc acc fid {:status :failed
-                               :reason :execution-failed
-                               :exit exit
-                               :obligations [{:type :execution-failed
-                                              :message (ex-message exception)
-                                              :reason reason}]}))
+  (reduce-kv (fn [acc fid {:keys [exit]}]
+               (update acc fid assoc :status :failed :reason :execution-failed :exit exit))
              derived
              failed-in-pass))
 
@@ -577,15 +573,11 @@
 (defn- finalize-failed-run!
   "Record failed-run history and checkpoint status, warn about secondary failures and
   preserved worktrees, and fail with the primary error and exit code."
-  [run-atom save-lock id derived failed-in-pass exit]
+  [ctx run-atom save-lock derived failed-in-pass exit]
   (let [run @run-atom
         failed-ids (vec (filter #(= :failed (:status (get derived %))) (:order run)))
-        derived-only-ids (vec (remove #(contains? failed-in-pass %) failed-ids))]
-    ;; Print dirty paths and append history for derived-only failures.
-    (doseq [fid derived-only-ids
-            ob (:obligations (get derived fid))
-            :when (seq (:dirty-paths ob))]
-      (bgit/warn-paths! "uncommitted changes" (map second (:dirty-paths ob))))
+        derived-only-ids (vec (remove #(contains? failed-in-pass %) failed-ids))
+        {:keys [requirements instructions command]} (reconcile/recovery-summary ctx run derived failed-in-pass)]
     (when (seq derived-only-ids)
       (let [now (u/epoch-ms)]
         (bstore/swap-save! run-atom save-lock
@@ -600,46 +592,42 @@
                                                                       :kind :check
                                                                       :failure (reconcile/safe-obligation-reason ob)})))
                                      r derived-only-ids)))))
-    ;; Surface any secondary failures on stderr before failing with the primary one.
+    ;; Keep detailed diagnostics (including audit metadata and file names) on stderr.
+    ;; Only the primary, sanitized reason belongs in the checkpoint.
     (let [first-id (first failed-ids)
-          saved @run-atom]
-      (doseq [fid (rest failed-ids)
-              :let [msg (if-let [{:keys [exception]} (get failed-in-pass fid)]
-                          (or (::policy/failure (ex-data exception)) (ex-message exception))
-                          (:message (first (:obligations (get derived fid)))))
-                    wt (get-in saved [:items fid :worktree])
-                    wt-note (when (and wt (fs/exists? wt) (not (str/includes? (str msg) wt)))
-                              (str " (worktree: " wt ")"))]]
-        (u/warn! (str fid ": " msg wt-note)))
-      (if-let [{:keys [item-id exception]} (get failed-in-pass first-id)]
-        (if-let [worker-reason (::policy/failure (ex-data exception))]
-          (let [failure (str worker-reason ". " (reconcile/next-step saved item-id))
-                full-failure (str item-id ": " failure)]
-            (bstore/swap-save! run-atom save-lock
-                               #(-> % (assoc :status :failed :failure full-failure) (dissoc :pid)))
-            (u/fail! exit full-failure))
-          (let [safe (str item-id ": " (reconcile/safe-failure-reason exception (get-in saved [:items item-id])))]
-            (bstore/swap-save! run-atom save-lock
-                               #(-> % (assoc :status :failed :failure safe) (dissoc :pid)))
-            (warn-preserved-worktree! saved item-id (ex-message exception))
-            (u/warn! "Stopped. Inspect before agent resume" id)
-            (if (= exit (u/exit-code exception))
-              (throw exception)
-              (u/fail! exit (ex-message exception)))))
-        (let [first-ob (first (:obligations (get derived first-id)))
-              msg (str first-id ": " (:message first-ob))]
-          (bstore/swap-save! run-atom save-lock
-                             #(-> % (assoc :status :failed
-                                           :failure (str first-id ": " (reconcile/safe-obligation-reason first-ob)))
-                                  (dissoc :pid)))
-          (warn-preserved-worktree! saved first-id msg)
-          (u/warn! "Stopped. Inspect before agent resume" id)
-          (u/fail! exit msg))))))
+          failure-message (fn [fid]
+                            (if-let [e (:exception (failed-in-pass fid))]
+                              (or (::policy/failure (ex-data e)) (ex-message e))
+                              (get-in derived [fid :obligations 0 :message])))
+          {:keys [exception reason]} (failed-in-pass first-id)
+          worker-reason (::policy/failure (ex-data exception))
+          hint (str "After review, run " command)
+          safe (str first-id ": " (or reason (reconcile/safe-obligation-reason
+                                              (get-in derived [first-id :obligations 0])))
+                    (when worker-reason (str ". " hint)))]
+      (bstore/swap-save! run-atom save-lock
+                         #(-> % (assoc :status :failed :failure safe) (dissoc :pid)))
+      (doseq [fid (:order run)
+              :let [r (requirements fid)]
+              :when r]
+        (let [msg (when (= :failed (:status (derived fid))) (failure-message fid))
+              details (distinct (remove #{msg} (map :message (:obligations r))))]
+          (when (and msg (not= fid first-id))
+            (u/warn! (str fid ": " msg)))
+          (doseq [detail details]
+            (u/warn! (str fid ": " detail)))
+          (when-let [paths (seq (some :dirty-paths (:obligations r)))]
+            (bgit/warn-paths! (str fid " uncommitted changes") (map second paths)))
+          (warn-preserved-worktree! run fid (str/join " " (cons msg details)))))
+      (doseq [line instructions] (u/warn! line))
+      (u/fail! exit (if worker-reason
+                      safe
+                      (str first-id ": " (failure-message first-id) "\n" hint))))))
 
 (defn- finalize-run!
   "Record terminal run status (:done, :paused, :waiting or :failed) once no active workers
   and no runnable items remain."
-  [run-atom save-lock id derived failed-in-pass stop-requested?]
+  [ctx run-atom save-lock id derived failed-in-pass stop-requested?]
   (bgit/remove-empty-run-worktree-dir! (:worktree-dir @run-atom) id)
   (bstore/remove-empty-run-scratch-dir! id)
   (let [run @run-atom
@@ -660,7 +648,25 @@
         {:text (bstore/describe-run final) :data (bstore/run-summary final) :exit exit})
 
       :failed
-      (finalize-failed-run! run-atom save-lock id derived failed-in-pass exit))))
+      (finalize-failed-run! ctx run-atom save-lock derived failed-in-pass exit))))
+
+(defn- resume-blocked?
+  "Check the entire first pass before dispatching workers or applying reconciliation.
+  An in-place sibling waiting for the current branch's recovery must not block that recovery."
+  [derived]
+  (let [recovering (into #{} (keep #(when (:recover? %) (item-exec-dir (get-in % [:input :item-facts]))))
+                         (vals derived))]
+    (some (fn [{:keys [status reason input]}]
+            (when (= :failed status)
+              (let [{:keys [items item-facts shared-branches live-items git-state]} input
+                    cursor (get shared-branches (:repo item-facts))]
+                (cond
+                  ;; A trailing item's claim cannot stall a healthy shared branch head.
+                  cursor (policy/shared-branch-paused? items cursor derived live-items)
+                  (and (= :dirty-worktree reason) (:other-branch-dirty? git-state))
+                  (not (contains? recovering (item-exec-dir item-facts)))
+                  :else true))))
+          (vals derived))))
 
 ;; ------------------------------------------------------------- scheduler pass & main loop
 
@@ -979,7 +985,8 @@
       (.addShutdownHook (Runtime/getRuntime) hook)
       (try
         (bgit/warn-resume-targets! refreshed resume-opts)
-        (loop [ro resume-opts
+        (loop [validate-resume? (not= :new (:status loaded))
+               ro resume-opts
                active {}
                failed-in-pass {}
                warned-finished #{}]
@@ -992,7 +999,10 @@
                     (reset! waiters-atom {}))
                 run @run-atom
                 raw-derived (derive-all ctx ws run ro (set (keys active)) failed-in-pass)
-                derived (overlay-failed-in-pass raw-derived failed-in-pass)
+                derived (overlay-failed-in-pass (if validate-resume?
+                                                  (update-vals raw-derived #(policy/recovery-status (:input %) %))
+                                                  raw-derived)
+                                                failed-in-pass)
                 live-map (into {} (map (fn [[k v]] [k (:live-item v)])) raw-derived)
                 new-warned (reduce (fn [seen item-id]
                                      (if-let [w (and (not (contains? seen item-id))
@@ -1000,13 +1010,13 @@
                                        (do (u/warn! w) (conj seen item-id))
                                        seen))
                                    warned-finished (:order run))]
-            (if stop-requested?
+            (if (or stop-requested? (and validate-resume? (resume-blocked? derived)))
               (if (seq active)
                 (let [first-done (.take completion-q)
                       [active' failed'] (apply-completion [active failed-in-pass] first-done)
                       [active'' failed''] (drain-completions! completion-q active' failed')]
-                  (recur ro active'' failed'' new-warned))
-                (finalize-run! run-atom save-lock id derived failed-in-pass true))
+                  (recur false ro active'' failed'' new-warned))
+                (finalize-run! ctx run-atom save-lock id derived failed-in-pass stop-requested?))
               (let [init-locks (into (failed-retained-locks ws run derived) (mapcat :locks) (vals active))
                     init-dirs (into (failed-retained-dirs ws run derived live-map) (keep :exec-dir) (vals active))
                     _ (prune-waiters! ws run derived live-map waiters-atom active parallel init-locks init-dirs)
@@ -1015,21 +1025,21 @@
                     sleeping-waiters (dequeue-conflicting-waiters! run waiters-atom active parallel active-locks active-dirs stopped?)]
                 (cond
                   (or stopped? progressed? (not (.isEmpty completion-q)))
-                  (recur resume-opts active failed-in-pass new-warned)
+                  (recur false resume-opts active failed-in-pass new-warned)
 
                   (seq sleeping-waiters)
                   (do
                     (sleep-for-lock-change! locks-dir qdir fair? stop-file completion-q current-watch sleeping-waiters)
-                    (recur resume-opts active failed-in-pass new-warned))
+                    (recur false resume-opts active failed-in-pass new-warned))
 
                   (seq active)
                   (let [first-done (.take completion-q)
                         [active' failed'] (apply-completion [active failed-in-pass] first-done)
                         [active'' failed''] (drain-completions! completion-q active' failed')]
-                    (recur resume-opts active'' failed'' new-warned))
+                    (recur false resume-opts active'' failed'' new-warned))
 
                   :else
-                  (finalize-run! run-atom save-lock id derived failed-in-pass false))))))
+                  (finalize-run! ctx run-atom save-lock id derived failed-in-pass false))))))
         (catch Throwable e
           (drain-active-on-error! id run-atom save-lock completion-q active-atom waiters-atom e)
           (throw e))

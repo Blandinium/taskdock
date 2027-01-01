@@ -57,43 +57,64 @@
           (catch Exception e
             {:error (or (ex-message e) "could not read writes.log")}))))))
 
-(defn next-step
-  "Build the recovery instruction for a failed run. Plain resume refuses a dirty checkout or
-  interrupted remote-write/external grants, so tell the user which flags to pass."
-  [run id]
-  (let [item-facts (get-in run [:items id])
-        wt (:worktree item-facts)
-        wt-exists? (and wt (fs/exists? wt))
-        work-dir (bgit/item-work-dir item-facts)
-        resume-cmd (str "run taskdock agent resume " (:id run))
-        has-side-effects? (and (policy/interrupted? item-facts)
-                               (boolean (or (seq (policy/audited-worker-grants (:grants item-facts)))
-                                            (seq (policy/external-worker-grants (:grants item-facts))))))
-        ;; This runs while another failure is reported, so a Git error must not replace it.
-        dirty? (and (not= :no-repo (:mode item-facts))
-                    (policy/interrupted? item-facts)
-                    work-dir
-                    (fs/exists? work-dir)
-                    (boolean (try (seq (bgit/changes {:repo work-dir :workspace (:workspace run)}))
-                                  (catch Exception _ nil))))
-        where (if wt-exists? (str "worktree " wt) "checkout")]
+(defn- recovery-for
+  "Keep explicit skips separate from consent to retry. An MR lookup can also give us
+  information that local checkpoint and Git probes alone cannot supply."
+  [{:keys [status action input reason]} {:keys [exception]}]
+  (let [facts (:item-facts input)]
     (cond
-      (and dirty? has-side-effects?)
-      (str "The " where " has uncommitted changes and the worker ran with external grants. "
-           "Inspect changes and external state, then " resume-cmd
-           " --retry-item " id " --recover-worktree " id)
+      (or (= :skip-item action)
+          (and (= :waiting status)
+               (contains? (get-in input [:resume-opts :skip-item]) (:id facts))))
+      (if exception {:manual? true} {:skip? true})
+      (::retry-open (ex-data exception)) {:retry? true}
+      (::open-conflict (ex-data exception)) {:manual? true}
 
-      dirty?
-      (str "The " where " has uncommitted changes. Move out what does not belong to " id
-           ", then " resume-cmd " --recover-worktree " id)
+      (and (= :reconcile-opening action)
+           (contains? (get-in input [:resume-opts :retry-item]) (:id facts)))
+      {:retry? true}
 
-      has-side-effects?
-      (str (when wt-exists? (str "Worktree: " wt ". "))
-           "Inspect external state, then " resume-cmd " --retry-item " id)
+      ;; A partial resume may already have satisfied some checks. The user needs
+      ;; those flags again, since no worker or reconciliation has consumed them.
+      (= :failed status) (policy/recovery-requirements input)
+      (and (= :runnable status) (#{:retry-item :reconcile-note-posting} action))
+      (assoc (policy/recovery-requirements input) :retry? true)
 
-      :else
-      (str (when wt-exists? (str "Worktree: " wt ". "))
-           "Then " resume-cmd))))
+      (or (and (or (= :runnable status) (= :waiting-on-dep reason))
+               (policy/interrupted? facts))
+          (and (= :runnable status)
+               (#{:failed :interrupted} (:outcome (peek (:history facts))))))
+      (policy/recovery-requirements input))))
+
+(defn recovery-summary
+  "Collect the instructions in checkpoint order, including consents already supplied on
+  a refused resume. Only use a registry name that resolves to the saved workspace."
+  [{:keys [ws user-config]} {:keys [workspace id order]} derived failed-in-pass]
+  (let [requirements (into {} (for [item-id order
+                                    :let [r (recovery-for (derived item-id) (failed-in-pass item-id))]
+                                    :when r]
+                                [item-id r]))
+        group (fn [pred] (seq (filter #(when-let [r (requirements %)] (pred r)) order)))
+        retry (group :retry?)
+        recover (group :recover?)
+        manual (group :manual?)
+        skip (group :skip?)
+        plain (group #(not (or (:retry? %) (:recover? %) (:manual? %) (:skip? %))))
+        name (:name ws)
+        selector (if (= workspace (get (config/registry user-config) name))
+                   (str "--workspace " (u/shell-quote name))
+                   (str "--root " (u/shell-quote workspace)))]
+    {:requirements requirements
+     :instructions (remove nil?
+                           [(when manual (str "Resolve blockers before resuming " (str/join ", " manual)))
+                            (when plain (str "No item flags needed for " (str/join ", " plain)))
+                            (when retry (str "Check the reported risks before retrying " (str/join ", " retry)))
+                            (when recover (str "Inspect uncommitted changes. Move out what does not belong to "
+                                               (str/join ", " recover) " before allowing a replacement worker to finish them."))])
+     :command (str "taskdock " selector " agent resume " id
+                   (when retry (str " --retry-item " (str/join "," retry)))
+                   (when recover (str " --recover-worktree " (str/join "," recover)))
+                   (when skip (str " --skip-item " (str/join "," skip))))}))
 
 (defn safe-failure-reason
   "A checkpoint-safe failure reason that never contains file paths or private prose."
@@ -273,15 +294,14 @@
         (u/fail! u/exit-manual
                  (str id ": MR creation outcome was uncertain and no matching MR was found for "
                       (:source mr) " -> " (:target mr) " in " (:repo mr)
-                      ". Re-run agent resume if the host is still creating it, or confirm on the host and run taskdock agent resume "
-                      (:id run) " --retry-item " id)
-                 {::policy/safe-reason "MR reconciliation found no match"}))
+                      ". Resume without retry if the host is still creating it. Retry only after confirming it was not created.")
+                 {::policy/safe-reason "MR reconciliation found no match" ::retry-open true}))
 
       :conflict
       (u/fail! u/exit-manual
                (str id ": MR reconciliation conflict: " (:details rec)
                     ". Resolve manually before resuming or pass --skip-item " id)
-               {::policy/safe-reason "MR reconciliation conflict"}))))
+               {::policy/safe-reason "MR reconciliation conflict" ::open-conflict true}))))
 
 (defn execute-reconcile-note-posting!
   "After explicit --retry-item ID on an item stuck in :publication :stage :note-posting,
@@ -534,8 +554,7 @@
 
                   :state-1-stale
                   (u/fail! u/exit-manual
-                           (str id " changed since verification. Inspect the item and commits, then run taskdock agent resume "
-                                (:id run) " --retry-item " id " (or --skip-item " id ")"))
+                           (str id " changed since verification. Inspect the item and commits before retrying or pass --skip-item " id))
 
                   :manual-reconciliation
                   (u/fail! u/exit-manual
@@ -544,39 +563,17 @@
                                 " in an unexpected state. Inspect before resuming or pass --skip-item " id))))))]
       (bexec/finish-completion-cleanup! ctx run-atom save-lock id final-stage))))
 
+(defn clear-retry-base?
+  "A reopened item can start fresh if its old private branch was removed."
+  [{:keys [mode repo branch completion]}]
+  (and (policy/shared-branch-finished-stages (:stage completion))
+       (= :own-branch mode)
+       (not (bgit/local-branch-exists? repo branch))))
+
 (defn apply-retry-reset!
-  "Clear stale :ready or state-drift obligations on an item when --retry-item ID was given,
-  keeping its claim owner if still claimed by it and preserving :pushed-sha so work! can
-  recognize this run's own earlier push."
+  "Save the retry transition checked during resume preflight."
   [run-atom save-lock id live-item]
   (bstore/swap-save! run-atom save-lock
-                     (fn [r]
-                       (let [item-facts (get-in r [:items id])
-                             exec (:execution item-facts)
-                             comp-stage (get-in item-facts [:completion :stage])
-                             keep-claim? (and (= :in-progress (:state live-item))
-                                              (some? (:by exec))
-                                              (= (:by exec) (:claimed-by live-item)))
-                             drifted? (policy/shared-branch-finished-stages comp-stage)
-                             clear-base? (and drifted?
-                                              (= :own-branch (:mode item-facts))
-                                              (not (bgit/local-branch-exists? (:repo item-facts) (:branch item-facts))))
-                             prev-sha (get-in exec [:ready :sha])]
-                         (cond-> (-> r
-                                     (assoc-in [:items id :completion] {:stage :pending :target-state nil})
-                                     (assoc-in [:items id :execution :stage] (if keep-claim? :acquired :pending))
-                                     (assoc-in [:items id :execution :by] (when keep-claim? (:by exec)))
-                                     (update-in [:items id :execution] dissoc :verify-failed)
-                                     (assoc-in [:items id :execution :ready]
-                                               (when (and (not drifted?) prev-sha) {:sha prev-sha})))
-                           clear-base?
-                           (-> (assoc-in [:items id :execution :base-sha] nil)
-                               (assoc-in [:items id :execution :before-sha] nil)
-                               (assoc-in [:items id :publication] {:stage :pending :pushed-sha nil}))
-
-                           (not clear-base?)
-                           (-> (assoc-in [:items id :publication :stage] :pending)
-                               (update-in [:items id :publication] dissoc :post-link-digest :ticket-note))
-
-                           drifted?
-                           (update-in [:items id :execution] dissoc :first-writes-log-offset))))))
+                     #(update-in % [:items id]
+                                 (fn [facts]
+                                   (policy/retry-facts facts live-item (clear-retry-base? facts))))))

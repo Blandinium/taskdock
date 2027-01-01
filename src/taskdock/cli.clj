@@ -476,11 +476,11 @@
       :desc "summarize run timing, slowest workers, retries, verified commits, per-item attempts, agents and retained scratch directories" :run batch/report :spec {}}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
-      :desc "continue a stopped, waiting or failed batch from its saved progress. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
+      :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
       :spec {:agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent)")
              :reasoning (:reasoning batch-spec)
              :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
-             :retry-item (many "item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable")
+             :retry-item (many "item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable")
              :skip-item (many "item ids or ranges to drop from this run without changing workspace state; comma list; repeatable")}}
      {:cmd ["agent" "stop"] :max-args 1 :group "Workspace and agents" :usage "agent stop RUN"
       :desc "request a pause before the next item" :run batch/stop :spec {}}

@@ -2171,7 +2171,7 @@ taskdock agent report RUN [--json]
 
 #### `agent resume`
 
-Continue a stopped, waiting or failed batch from its saved progress. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
+Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
@@ -2182,7 +2182,7 @@ taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktre
 | `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
-| `--retry-item` | item ids or ranges to re-run after inspecting stale results, state drift, uncertain liveness, side effects or uncertain MR open; comma list; repeatable |
+| `--retry-item` | item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable |
 | `--skip-item` | item ids or ranges to drop from this run without changing workspace state; comma list; repeatable |
 
 #### `agent stop`
@@ -3458,6 +3458,23 @@ are still required where applicable, and verified publication steps are reused.
   to drop items from this run without changing workspace state.
 
 Progress goes to stderr, with the final result on stdout.
+
+When a batch fails, the runner groups recovery steps in saved order and prints one
+resume command for the workspace. On resume it checks all items again before starting
+workers or applying recovery actions. If a check fails, the command includes any
+still-needed flags you already passed. Resolve the listed blockers first.
+
+For example, suppose `T3` and `T1` have unfinished edits, `T1` and `T4` may have changed
+an external service, and `T2` failed with a clean checkout and only local grants.
+After reviewing the edits and checking the service, resume all four with
+
+```sh
+taskdock --workspace example agent resume RUN --retry-item T1,T4 --recover-worktree T3,T1
+```
+
+`T2` needs no flag. The two flags give separate permissions, so `T1` appears in both
+lists. Neither flag overrides a live worker, an unreadable audit log or edits on the
+wrong branch.
 
 #### Recover uncommitted work
 
