@@ -126,6 +126,7 @@
   (tu/with-isolated-config
     (let [process p/process
           session (str (random-uuid))
+          rejected {:type "rate_limit_event" :rate_limit_info {:status "rejected" :resetsAt 1893456000}}
           throttle {:category :throttled :http-status 429}
           quota {:category :quota-exhausted :http-status 429 :reset-at "2030-01-01T00:00:00Z"}]
       (doseq [[agent events expected]
@@ -134,8 +135,11 @@
                                                       :status 429 :resets_at 1893456000}}] quota]
                ["codex" [{:type "error" :message "unexpected status 401 Unauthorized: private"}]
                 {:category :authentication :http-status 401}]
-               ["claude" [claude-init
-                          {:type "rate_limit_event" :rate_limit_info {:status "rejected" :resetsAt 1893456000}}
+               ["claude" [claude-init rejected] {:category :throttled :reset-at (:reset-at quota)}]
+               ["claude" [claude-init rejected (result-event "READY" {})] {:category :unknown}]
+               ["claude" [claude-init rejected {:type "rate_limit_event" :rate_limit_info {:status "allowed"}}]
+                {:category :unknown}]
+               ["claude" [claude-init rejected
                           (result-event "private" {:is_error true :api_error_status 429})]
                 (assoc throttle :reset-at (:reset-at quota))]
                ["claude" [claude-init (result-event "private" {:is_error true :api_error_status 403})]
@@ -174,6 +178,8 @@
             (when (= "thread.started" (:type (first events))) (is (= session @saved)))))))))
 
 (deftest provider-facts-validate-optional-fields
+  (doseq [message ["HTTP 429.5" "error code: 401.5"]]
+    (is (= {:category :unknown} (failure/facts message))))
   (doseq [reset [nil "2030-02-29T12:00:00Z" "2030-01-01T12:00:00" "2030-01-01T12:00:00Zprivate"
                  -1 60 1.5 {} ["private"]]]
     (is (= {:category :quota-exhausted}

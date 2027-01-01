@@ -49,7 +49,7 @@
       :unknown))
 
 (defn- message-status [message]
-  (some-> (or (re-find #"(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|error(?: code)?)[: ]+([45]\d\d)\b" message)
+  (some-> (or (re-find #"(?i)\b(?:HTTP(?:/\d(?:\.\d)?)?|status(?: code)?|error(?: code)?)[: ]+([45]\d\d)\b(?!\.\d)" message)
               (re-find #"\"code\"\s*:\s*([45]\d\d)\s*[,}]" message)
               (re-find #"(?i)\b(429) Too Many Requests\b" message))
           second http-status))

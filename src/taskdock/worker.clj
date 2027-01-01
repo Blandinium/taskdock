@@ -363,8 +363,10 @@
     ;; Warnings about approaching a limit are routine even on successful turns.
     (and (= "rate_limit_event" type) (not (:failure state)))
     (if (= "rejected" (:status rate_limit_info))
-      (assoc state :limit {:errorType "rate_limit" :resetsAt (:resetsAt rate_limit_info)})
-      (dissoc state :limit))
+      ;; Claude can exit without a result. Save safe facts now in case it does.
+      (let [limit {:errorType "rate_limit" :resetsAt (:resetsAt rate_limit_info)}]
+        (assoc state :limit limit :provider-error (failure/facts limit)))
+      (dissoc state :limit :provider-error))
 
     ;; Claude can end a turn while a background command runs, then continue with a new
     ;; turn and another result. The last result is the answer, but a later success must not
@@ -379,7 +381,7 @@
         (assoc state :failure (if status (str "API status " status) "error result")
                :provider-error facts))
       (not (:auto? state)) (assoc state :failure "auto mode was not confirmed")
-      :else (assoc (dissoc state :limit) :answer (when (string? result) result)))
+      :else (assoc (dissoc state :limit :provider-error) :answer (when (string? result) result)))
 
     :else state))
 
