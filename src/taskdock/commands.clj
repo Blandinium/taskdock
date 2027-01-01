@@ -963,14 +963,7 @@
   [result]
   (comp #(item/remove-field % "Blocked by") (result-update result)))
 
-(defn done
-  "Move an item to done/ with `Result: date: text`. A batch can check the verified
-  item under the write lock immediately before the move."
-  ([ctx] (done ctx nil))
-  ([ctx check]
-   (let [text (one-line-source! ctx :result)]
-     (finish! ctx {:from #{:open :in-progress :blocked} :to :done :verb "close" :text text :check check
-                   :update done-update}))))
+(def ^:private close-action {:from #{:open :in-progress :blocked} :to :done :verb "close"})
 
 (defn drop-item
   "Move an item to dropped/ with `Result: date: text`. (`drop` is taken in clojure.core.)"
@@ -1173,6 +1166,92 @@
      {:doc doc'
       :skipped (vec (filter present entries))
       :unclassified unclassified})))
+
+(defn- completion-mr! [{:keys [ws opts] :as ctx}]
+  (let [raw (one-line-opt! ctx :produced-mr)
+        cfg (get-in ws [:config :git-host])
+        policy (get-in ws [:config :done-at])
+        offline? (:q opts)]
+    (when-not (and (githost/valid-ref? cfg raw) (not (str/includes? raw ",")))
+      (u/fail! u/exit-error (str "not a merge request ref: " raw)))
+    (let [env (if offline? {:host (githost/adapter cfg true)} (lookups/env ws false))
+          ref (githost/pin-ref! (:host env) raw offline?)
+          key (lookups/mr-key env ref)
+          mr (when (and (:host env) (not offline?))
+               (get (lookups/mrs! env [ref]) key))]
+      (when (:missing mr) (u/fail! u/exit-error (str ref ": no such merge request")))
+      (when (:error mr) (u/fail! u/exit-error (str "could not check " ref ": " (:error mr))))
+      (when (or (and (= :mr-merged policy) (not= :merged (:state mr)))
+                (and (= :mr-open policy) (not (#{:opened :merged} (:state mr)))))
+        (u/fail! u/exit-conflict (str ref ": cannot verify completion under :done-at " policy)))
+      ;; Keep the spelling already used in each field, including configured aliases.
+      {:ref ref :matches? #(and (githost/valid-ref? cfg %) (= key (lookups/mr-key env %)))})))
+
+(defn- with-completion-links [doc {:keys [matches? ref]}]
+  (let [related (first (filter matches? (item/related-entries (item/field doc "Related"))))
+        produced (first (filter matches? (item/produced-mrs doc)))
+        link (or related produced ref)]
+    (if (and related produced)
+      doc
+      (:doc (add-related doc [link] {:produced [link]})))))
+
+(defn- completion-items! [{:keys [opts args by] :as ctx}]
+  (when (and (:items opts) (seq args))
+    (u/fail! u/exit-error "give positional ids or --items, not both"))
+  (let [ws (ws! ctx)
+        ids (id-list ws (or (:items opts) args))]
+    (when (empty? ids) (u/fail! u/exit-error "missing item ids"))
+    (mapv (fn [id]
+            (when-not (= (config/prefix ws) (ids/id-prefix id))
+              (u/fail! u/exit-error (str id ": select items in one workspace")))
+            (let [it (files/get-item! ws id)]
+              (files/check-state! it (conj (:from close-action) :done) "close")
+              (files/check-holder! ws it by)
+              it))
+          ids)))
+
+(defn- check-completion! [it mr result]
+  ;; A retry may cross midnight. Compare the result without its original date.
+  (when (or (and (or (= :done (:state it)) (not (u/no-value? (:result it))))
+                 (not= result (str/replace-first (str (:result it)) #"^\d{4}-\d\d-\d\d: " "")))
+            (and (= :done (:state it))
+                 (not= (:doc it) (with-completion-links (:doc it) mr))))
+    (u/fail! u/exit-conflict (str (:id it) " has different completion links or result"))))
+
+(defn- finish-selection! [ctx items mr result]
+  ;; Keep successful paths for both text and JSON if a later transition fails.
+  (loop [[it & more] items, completed []]
+    (let [attempt (when it
+                    (try
+                      (finish! (assoc ctx :args [(:id it)])
+                               (assoc close-action
+                                      :check #(do (check-claim! it %)
+                                                  (check-completion! % mr result))
+                                      :update (comp (done-update result) #(with-completion-links % mr))))
+                      (catch Exception e
+                        (u/warn! (str "taskdock: " (:id it) ": " (ex-message e)))
+                        {:exit (or (u/exit-code e) u/exit-error)})))]
+      (if (:data attempt)
+        (recur more (conj completed attempt))
+        {:exit (:exit attempt)
+         :text (str/join "\n" (map :text completed))
+         :data (mapv :data completed)}))))
+
+(defn done
+  "Close one item or record a shared MR and result on a selection. The batch runner
+  supplies its own verification under the write lock for a single item."
+  ([{:keys [opts args] :as ctx}]
+   (if (and (nil? (:items opts)) (nil? (:produced-mr opts)) (<= (count args) 1))
+     (done ctx nil)
+     (let [text (one-line-source! ctx :result)
+           items (completion-items! ctx)
+           mr (completion-mr! ctx)
+           result (text)]
+       (doseq [it items] (check-completion! it mr result))
+       (finish-selection! ctx (remove #(= :done (:state %)) items) mr result))))
+  ([ctx check]
+   (finish! ctx (assoc close-action :text (one-line-source! ctx :result) :check check
+                       :update done-update))))
 
 (defn add-related!
   "Append already checked entries to an item's Related field in one atomic rewrite. The current

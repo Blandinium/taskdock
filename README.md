@@ -606,6 +606,23 @@ item, exactly one wins; the other gets exit 3.
 `taskdock done ID --result TEXT` records the result and removes the `Blocked by` field.
 You can close a blocked item directly without running `unblock` first.
 
+When several items produced one MR, close them with the same result after opening it.
+
+```sh
+taskdock done --items T1,T3-T5 --items T8 --produced-mr 'widget!12' --result "Fixed export and added tests"
+```
+
+You can also pass the selection as positional arguments such as `T1 T3-T5,T8`.
+Use one workspace and one `--produced-mr` for the selection. Taskdock checks the items
+and your claims first, then checks the MR on the configured host unless you pass `-q`.
+The `:mr-open` and `:mr-merged` completion policies require a verified MR state.
+The command never writes to the host.
+
+Each distinct item closes in input order with the MR in both `Related` and `Produced MRs`.
+Taskdock prints each changed path. If a later item fails, earlier changes stand.
+Retry the same command to skip matching completed items. A different result or missing
+link on a completed item stops the selection before any changes.
+
 `taskdock show ID` prints the state above the item text. It includes the phase and holder
 for an item in progress and the archive month for finished items, as in `State: done (2026-12)`.
 This line appears only in text output. `taskdock path ID` prints the path to the raw file.
@@ -985,14 +1002,16 @@ taskdock await-approval ID --note T
 
 #### `done`
 
-Finished: to done/YYYY-MM; release its locks.
+Move to done/YYYY-MM and release locks. For multiple items supply one shared produced MR.
 
 ```text
-taskdock done ID (--result T | --result-file F)
+taskdock done [ID]... [--items IDS]... [--produced-mr REF] (--result T | --result-file F)
 ```
 
 | Flag | What it does |
 |---|---|
+| `--items` | instead of positional ids, give ids or ranges in one workspace (T1,T3-T5), comma list, repeatable |
+| `--produced-mr` | existing MR to record in Related and Produced MRs on each item |
 | `--result` | what changed, links, what is left; one line |
 | `--result-file` | file with the result on one line (to avoid shell quoting), or - for stdin |
 

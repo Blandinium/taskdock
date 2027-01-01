@@ -281,9 +281,11 @@
       :run cmd/ask :id-arg true :spec {:note (s "what you ask")}}
      {:cmd ["await-approval"] :max-args 1 :group "Items: lifecycle" :usage "await-approval ID --note T"
       :desc "phase approval; notify the user" :run cmd/await-approval :id-arg true :spec {:note (s "what waits for a yes")}}
-     {:cmd ["done"] :max-args 1 :group "Items: lifecycle" :usage "done ID (--result T | --result-file F)"
-      :desc "finished: to done/YYYY-MM; release its locks" :run cmd/done :id-arg true
-      :spec {:result (s "what changed, links, what is left; one line")
+     {:cmd ["done"] :max-args :many :group "Items: lifecycle" :usage "done [ID]... [--items IDS]... [--produced-mr REF] (--result T | --result-file F)"
+      :desc "move to done/YYYY-MM and release locks. For multiple items supply one shared produced MR" :run cmd/done :id-arg true
+      :spec {:items (many "instead of positional ids, give ids or ranges in one workspace (T1,T3-T5), comma list, repeatable")
+             :produced-mr (s "existing MR to record in Related and Produced MRs on each item")
+             :result (s "what changed, links, what is left; one line")
              :result-file (s "file with the result on one line (to avoid shell quoting), or - for stdin")}}
      {:cmd ["block"] :max-args 1 :group "Items: lifecycle" :usage "block ID (--reason T | --reason-file F)"
       :desc "to blocked; release its locks" :run cmd/block :id-arg true

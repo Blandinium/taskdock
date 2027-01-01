@@ -379,7 +379,9 @@ taskdock claim [ID | --items IDS] [--start] [--skip IDS] [--skip-version V] [--w
 taskdock start ID [--wait] [--timeout 9m]
 taskdock ask ID --note T          taskdock await-approval ID --note T
 taskdock grant ID GATES|none --note T    taskdock answer ID --text-file F
-taskdock done ID (--result T | --result-file F)    taskdock drop ID (--result T | --result-file F)
+taskdock done ID (--result T | --result-file F)
+taskdock done --items IDS [--items IDS]... --produced-mr REF (--result T | --result-file F)
+taskdock drop ID (--result T | --result-file F)
 taskdock block ID (--reason T | --reason-file F)    taskdock unblock ID
 taskdock release ID [--note T | --note-file F]
 taskdock add --title T --prompt-file F [--ticket REF]... [--mr REF]... [--produced-mr REF]... [--related-item ID]... [--related TEXT]... [--resources R]... [--checkout R] [--branch B] [--base REF] [--waits-on IDS] [--needs T]... [--done T]... [--field N=V]
