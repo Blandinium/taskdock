@@ -16,6 +16,7 @@
             [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
             [taskdock.move :as move]
+            [taskdock.quota :as quota]
             [taskdock.tickets.read :as ticket-read]
             [taskdock.tickets.write :as ticket-write]
             [taskdock.util :as u]
@@ -457,6 +458,12 @@
       :run admin/import-root :spec {}}
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
+     {:cmd ["agent" "quota"] :max-args 1 :group "Workspace and agents"
+      :usage "agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] [--json]"
+      :desc "show remaining quota and resets for codex, claude, antigravity, copilot or opencode (default all). Use -q for local snapshots only"
+      :run quota/quota :no-ws true :no-user-config true
+      :spec {:claude-status (s "Claude Code status line JSON file with rate_limits")
+             :copilot-quota (s "GitHub Copilot SDK account.getQuota JSON file")}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
       :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
       :desc "preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order" :run batch/draft :spec batch-spec}
