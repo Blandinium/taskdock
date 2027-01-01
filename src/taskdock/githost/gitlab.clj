@@ -990,7 +990,10 @@
                      (select-keys after [:sha :target_branch :diff_refs]))
           (u/fail! u/exit-conflict "the merge request head changed while reading the diff; retry"))
         result)
-      (let [files (:files (stable-diff c path mr sha))]
+      (let [{:keys [files diff-refs]} (stable-diff c path mr sha)]
+        ;; start_sha is the target tip used for this diff, base_sha the merge base.
+        (when (and (:target-sha opts) (not= (:target-sha opts) (:start_sha diff-refs)))
+          (u/fail! u/exit-conflict "merge request diff does not match the pinned target"))
         (diff/result c sha nil files (or (:overflow mr) (diff/incomplete? (:changes_count mr) files)) opts)))))
 
 (defn- authored-mr

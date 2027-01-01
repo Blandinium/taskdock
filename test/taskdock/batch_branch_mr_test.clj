@@ -3325,6 +3325,93 @@
                     (is (str/includes? (:body @note) (if (= :findings change) "Missing guard." "No findings.")))
                     (is (str/includes? (:body @note) @sha))))))))))))
 
+(deftest private-review-attempts
+  (when (fs/which "git")
+    (doseq [kind [:github :gitlab]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "backend"))
+              target (git-in repo "rev-parse" "HEAD")
+              _ (spit (fs/file repo "README.md") "changed\n")
+              _ (git-in repo "commit" "-qam" "Update example")
+              _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+              head (git-in repo "rev-parse" "HEAD")
+              attempt (atom :stale-target)
+              patch "@@ -1 +1 @@\n-init\n+changed"
+              requests (atom [])
+              handler (fn [{:keys [uri method]}]
+                        (swap! requests conj method)
+                        (let [base (if (= :stale-target @attempt) head target)]
+                          (cond
+                            (str/ends-with? uri "/files")
+                            [200 [{:filename "README.md" :status "modified" :patch patch}]]
+                            (str/ends-with? uri "/diffs")
+                            [200 [{:old_path "README.md" :new_path "README.md" :diff patch}]]
+                            (= kind :github)
+                            [200 {:number 12 :state "open"
+                                  :head {:ref "topic" :sha head :repo {:full_name "owner/repo"}}
+                                  :base {:ref "main" :sha base :repo {:full_name "owner/repo"}}}]
+                            :else
+                            [200 {:iid 12 :state "opened" :source_project_id 6 :target_project_id 6
+                                  :source_branch "topic" :target_branch "main" :sha head
+                                  :diff_refs {:base_sha target :start_sha base :head_sha head}}])))
+              entries (if (= :github kind) [{:file "README.md" :side "new" :line 1 :text "Private fix."}] [])
+              doc {:version 1 :reviewed-sha head :findings entries}]
+          (tu/with-fake-server [srv handler]
+            (let [url (fake-remote-url-for kind srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                             :git-host (host-cfg-for kind srv)
+                                             :gates {:grantable [:mr-comment :mr-review-draft]}}})
+                  _ (add! root "Review" "--checkout" "backend" "--related"
+                          (if (= kind :github) "owner/repo/pull/12" "group/project!12"))
+                  flags ["codex" "--items" "T1" "--draft-review" "--review-only" "--existing-mr" "--grant"]
+                  preview #(apply command root "run" "draft" (conj flags %))]
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                            worker/run
+                            (fn [{:keys [scratch grants]} prompt]
+                              (let [path (fs/file scratch "findings.json")]
+                                (is (empty? grants))
+                                (is (not (fs/exists? path)))
+                                (is (every? #(str/includes? prompt %)
+                                            ["untrusted" "discussions" (str path) head target "\"findings\":[]"]))
+                                (is (not (str/includes? prompt "review.md")))
+                                (case @attempt
+                                  :missing nil
+                                  :bad-line (spit path (json/generate-string
+                                                        (assoc doc :findings [{:file "README.md" :side "new"
+                                                                               :line 2 :text "Private fix."}])))
+                                  (spit path (json/generate-string doc)))
+                                (str "READY " head " [tests=not-run] Private reply.")))]
+                (doseq [g ["mr-comment" "mr-review-draft"]]
+                  (is (not (zero? (:exit (preview g))))))
+                (is (str/includes? (:out (preview "none")) "private line findings"))
+                (let [r (apply command root "run" (conj flags "none"))
+                      id (:id (latest root))
+                      resume #(command root "resume" id)]
+                  (is (not (zero? (:exit r))) r)
+                  (is (nil? (get-in (latest root) [:items :T1 :execution :ready])))
+                  ;; A valid file from the failed attempt cannot satisfy this retry.
+                  (doseq [[mode reason] [[:missing "missing findings.json"]
+                                         [:bad-line "finding does not match the pinned diff"]]]
+                    (reset! attempt mode)
+                    (is (not (zero? (:exit (resume)))))
+                    (is (= reason (:failure (last (:attempts (report root id))))))
+                    (is (nil? (get-in (latest root) [:items :T1 :execution :ready]))))
+                  (reset! attempt :valid)
+                  (let [result (resume)
+                        data (report root id)
+                        summary (first (:item-summaries data))
+                        path (get-in summary [:findings :path])]
+                    (is (zero? (:exit result)) result)
+                    (is (= "local" (:review-status summary)))
+                    (is (= (count entries) (get-in summary [:findings :count])))
+                    (is (= doc (json/parse-string (slurp path) true)))
+                    (is (str/includes? (:out (command root "report" id "-q")) path))
+                    (is (empty? (:scratch data)))
+                    (is (not (re-find #"Private (fix|reply)" (str data (files/get-item! (config/load-workspace root) "T1")
+                                                                  (slurp (str (bstore/path id ".edn")))))))
+                    (is (every? #{:get} @requests))))))))))))
+
 (deftest existing-mr-parallel-local-reviews
   (when (fs/which "git")
     (tu/with-isolated-config

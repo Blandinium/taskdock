@@ -128,7 +128,10 @@
 (defn check-item-grants!
   "Verify an item's resolved grant set against live workspace gates and execution mode
   compatibility (no silent gate dropping)."
-  [ws {:keys [id mode grants shared-mr publish-review?]} no-mr?]
+  [ws {:keys [id mode grants shared-mr publish-review? draft-review? review-only?]} no-mr?]
+  (when draft-review?
+    (policy/check! (and (= :existing-mr mode) review-only? (empty? grants) (not publish-review?))
+                   (str id ": --draft-review requires --review-only --existing-mr --grant none")))
   (when publish-review? (check-gates! ws #{:mr-comment}))
   (check-gates! ws grants)
   (cond
@@ -1132,7 +1135,8 @@
             (when review?
               (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment})
                              (str id ": --review-only forbids implementation grants")))
-            (check-item-grants! ws {:id id :mode (final-mode-for id) :shared-mr shared? :grants (get resolved-grants id)} no-mr?))
+            (check-item-grants! ws {:id id :mode (final-mode-for id) :shared-mr shared? :grants (get resolved-grants id)
+                                    :review-only? review? :draft-review? (:draft-review opts)} no-mr?))
         any-open-mr? (boolean (some #(contains? % :open-mr) (vals resolved-grants)))
         any-ticket-note? (boolean (some policy/post-mr-ticket-note? (vals resolved-grants)))
         _ (when (and has-any-mr-opt? (not any-open-mr?))
@@ -1192,6 +1196,7 @@
                                                                         :worktrees? worktrees?})
                                        shared? (assoc :shared-mr true)
                                        review? (assoc :review-only? true)
+                                       (:draft-review opts) (assoc :draft-review? true)
                                        (= :review-only final-mode) (assoc :base (bgit/git repo "rev-parse" "--verify" "HEAD^{commit}"))
                                        existing? (plan-review ws it))])))
                         order)
@@ -1414,7 +1419,10 @@
                     (when (:instructions planned) "  shared-instructions=yes")
                     "  " (case strategy
                            :review-only "review checkout HEAD"
-                           :existing-mr (if (:review-only? (items (first order))) "review only, no conflict resolution" "review existing MRs")
+                           :existing-mr (cond
+                                          (:draft-review? (items (first order))) "private line findings, local only"
+                                          (:review-only? (items (first order))) "review only, no conflict resolution"
+                                          :else "review existing MRs")
                            (draft-mr-header planned)) "  " (or reasoning "default") "  " (count order) " items")
         cols (if has-ticket-note?
                "ITEM  MODE/CHECKOUT  LOCKS  GRANTS  BRANCH  BASE  MR  TICKET-NOTE  END-STATE  TITLE"
@@ -1457,7 +1465,7 @@
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
                                                              (select-keys [:id :mode :checkout :repo :worktree
-                                                                           :branch :base :grants :locks :title :existing-mr :review-only? :publish-review?])
+                                                                           :branch :base :grants :locks :title :existing-mr :review-only? :publish-review? :draft-review?])
                                                              (update :grants #(vec (sort (map name (cond-> % (:publish-review? it) (conj :mr-comment))))))
                                                              (assoc :mr (boolean (or (:mr-config it) (:existing-mr it)))
                                                                     :end-state (policy/target-completion-state done-at it)))

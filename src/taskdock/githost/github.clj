@@ -815,6 +815,8 @@
 
 (defn- mr-diff [c {:keys [repo num] :as parsed} opts]
   (when-let [pr (rest-pull c parsed)]
+    (when (and (:target-sha opts) (not= (:target-sha opts) (get-in pr [:base :sha])))
+      (u/fail! u/exit-conflict "pull request diff does not match the pinned target"))
     (let [sha (or (get-in pr [:head :sha]) (u/fail! u/exit-error "GitHub did not return the head SHA"))
           since (if (:since-review opts) (review-head c parsed) (:since opts))
           ;; GitHub compares from the merge base. Only an ancestor makes that

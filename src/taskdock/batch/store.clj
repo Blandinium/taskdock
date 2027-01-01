@@ -49,16 +49,29 @@
         (fs/delete-if-exists d)
         (fs/delete-tree d)))))
 
+(defn- create-private-dir! [d]
+  ;; Logs and drafts may be private even with a permissive umask. Windows
+  ;; inherits the state folder's ACL. Never reuse a directory created meanwhile.
+  (fs/create-dir d (if (u/windows?) {} {:posix-file-permissions "rwx------"})))
+
 (defn reset-scratch-dir!
   "Give a new worker an empty, private directory, including on retry."
   [run-id item-id]
   (let [d (scratch-dir run-id item-id)]
     (cleanup-scratch-dir! run-id item-id)
     (fsx/ensure-dir! (fs/parent d))
-    ;; Logs and drafts may be private even with a permissive umask. Windows
-    ;; inherits the state folder's ACL. Never reuse a directory created meanwhile.
-    (fs/create-dir d (if (u/windows?) {} {:posix-file-permissions "rwx------"}))
+    (create-private-dir! d)
     (str d)))
+
+(defn save-findings!
+  "Keep only the validated JSON after scratch cleanup. Give each attempt its
+  own private directory so an interrupted save cannot supply a retry's output."
+  [run-id item-id text]
+  (let [dir (fs/absolutize (fs/path (folder) run-id (str item-id "-" (random-uuid))))
+        path (fs/path dir "findings.json")]
+    (create-private-dir! dir)
+    (fsx/atomic-write! path text)
+    (str path)))
 
 (defn cleanup-ticket-note-draft!
   "Remove the verified draft without following links. Leave the scratch folder for
@@ -576,6 +589,7 @@
                                       (assoc shared-state repo (:sha commits))
                                       shared-state)
                         reviewed (get-in it [:execution :ready :reviewed-sha])
+                        findings (get-in it [:execution :ready :findings])
                         summary {:item id
                                  :mode (:mode it)
                                  :checkout (:checkout it)
@@ -606,6 +620,7 @@
                                              (str/starts-with? (or (:failure worker) "") decision-prefix))
                                         (assoc :decision (short-failure (:failure worker)))
                                         shared (assoc :shared-mr true)
+                                        findings (assoc :findings (select-keys findings [:path :count]))
                                         reviewed
                                         (assoc :reviewed-sha reviewed
                                                :review-status (cond
@@ -1065,8 +1080,9 @@
                              :when publication-error]
                          (str item (when (some? retry) (str " retry=" retry)) "  "
                               (pubdiag/describe publication-error)))
-                       (for [{:keys [item reviewed-sha review-status]} item-summaries :when reviewed-sha]
-                         (str item "  reviewed  " reviewed-sha "  " (name review-status)))
+                       (for [{:keys [item reviewed-sha review-status findings]} item-summaries :when reviewed-sha]
+                         (str item "  reviewed  " reviewed-sha "  " (name review-status)
+                              (when findings (str "  findings=" (:count findings) "  " (:path findings)))))
                        (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
                          (str item "  baseline-failures  " (str/join ", " baseline-tests)))
                        (for [{:keys [item branch blocked-sha]} item-summaries :when blocked-sha]

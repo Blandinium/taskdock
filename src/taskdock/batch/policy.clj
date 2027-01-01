@@ -39,7 +39,8 @@
   :review-only pins local HEAD in :base. Both local and existing MR reviews record
   :reviewed-sha in :execution :ready separately from any new :commit-shas.
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
-  and :publish-review? separately from worker grants. Conflict resolution saves an
+  and :publish-review? separately from worker grants. A local :draft-review? saves
+  only {:path :count :digest} in :execution :ready :findings. Conflict resolution saves an
   :execution :merge before :publication :push-intent. Only a verified review becomes
   :ready. Publication then goes from :pending through optional :review-posting to :verified.
 
