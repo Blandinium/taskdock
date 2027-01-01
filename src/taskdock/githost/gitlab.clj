@@ -901,11 +901,17 @@
                                   [] #(version-at c path sha %))
                 (:since opts))]
     (if since
-      (let [r (compare-files c path since sha)]
-        (when-not (= sha (:sha (http/json! c {:path path})))
+      (let [r (compare-files c path since sha)
+            result (diff/result c sha since (map diff-file (:diffs r))
+                                (or (:compare_timeout r) (:overflow r) (nil? (:diffs r))) opts)
+            commits (for [{:keys [id parent_ids title]} (:commits r)]
+                      {:sha id :parents parent_ids :title title})
+            result (diff/merge-warning result c commits #(map :id (tg/paged c (str path "/commits") {})))
+            after (http/json! c {:path path})]
+        (when-not (= (select-keys mr [:sha :target_branch :diff_refs])
+                     (select-keys after [:sha :target_branch :diff_refs]))
           (u/fail! u/exit-conflict "the merge request head changed while reading the diff; retry"))
-        (diff/result c sha since (map diff-file (:diffs r))
-                     (or (:compare_timeout r) (:overflow r) (nil? (:diffs r))) opts))
+        result)
       (let [files (:files (stable-diff c path mr sha))]
         (diff/result c sha nil files (or (:overflow mr) (diff/incomplete? (:changes_count mr) files)) opts)))))
 

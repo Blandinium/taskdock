@@ -74,11 +74,29 @@
                      (remove known (distinct file)))
      :files (if stat (mapv #(dissoc % :patch) rows) rows)}))
 
+(defn merge-warning
+  "Keep conflict resolutions visible in the full comparison. Like range-diff, skip
+  merges in the commit list, and exclude commits already on the target."
+  [result c commits source-ids]
+  (if (some #(> (count (:parents %)) 1) commits)
+    (let [source (set (source-ids))
+          rows (for [{:keys [sha parents title]} commits
+                     :when (and (source sha) (< (count parents) 2))]
+                 {:sha sha :title (display-path (http/scrub c title))})]
+      (-> result
+          (update :warnings conj "range contains a merge; the diff may include changes from the target branch")
+          (assoc :source-commits (vec rows))))
+    result))
+
 (defn render
   "Render file headers around host-provided hunks, or one count row per file."
-  [{:keys [sha files warnings]} stat]
+  [{:keys [sha files warnings source-commits]} stat]
   (str/join "\n"
             (concat [sha] (map #(str "WARNING: " %) warnings)
+                    (when source-commits
+                      (cons (str "Non-merge commits in this range outside the target branch ("
+                                 (count source-commits) ")")
+                            (map #(str (:sha %) "  " (:title %)) source-commits)))
                     (for [{:keys [old-path new-path old-mode new-mode status additions deletions patch warning]} files]
                       (str (if stat
                              (str "+" (or additions "?") "  -" (or deletions "?") "  "

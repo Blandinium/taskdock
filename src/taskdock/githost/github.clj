@@ -795,28 +795,37 @@
                  {:author id :date (:created_at n)}))]
     (review/last-head id [{:notes notes}] reviews nil)))
 
+(defn- compare-diff [c repo target since sha opts]
+  ;; Only the first page carries files. A merge can occur on any commit page.
+  (let [path #(str "/repos/" repo "/compare/" % "..." sha)
+        pages (diff/ancestor!
+               since
+               #(let [pages (tg/paged c (path since) {} vector)]
+                  (when (#{"ahead" "identical"} (:status (first pages))) pages)))
+        files (or (:files (first pages)) (u/fail! u/exit-error "GitHub omitted the comparison files"))
+        commits (for [{:keys [sha parents commit]} (mapcat :commits pages)]
+                  {:sha sha :parents parents :title (first (str/split-lines (or (:message commit) "")))})
+        result (diff/result c sha since (map diff-file files) (>= (count files) 300) opts)]
+    ;; Comparing pinned SHAs avoids the pull request commits endpoint's 250-commit cap.
+    (diff/merge-warning result c commits #(map :sha (tg/paged c (path target) {} :commits)))))
+
 (defn- mr-diff [c {:keys [repo num] :as parsed} opts]
   (when-let [pr (rest-pull c parsed)]
     (let [sha (or (get-in pr [:head :sha]) (u/fail! u/exit-error "GitHub did not return the head SHA"))
           since (if (:since-review opts) (review-head c parsed) (:since opts))
           ;; GitHub compares from the merge base. Only an ancestor makes that
           ;; the same comparison as a direct diff from the requested commit.
-          files (if since
-                  (diff/ancestor!
-                   since
-                   #(let [r (http/json! c {:path (str "/repos/" repo "/compare/" since "..." sha)
-                                           :query {:per_page 1}})]
-                      (when (#{"ahead" "identical"} (:status r))
-                        (or (:files r) (u/fail! u/exit-error "GitHub omitted the comparison files")))))
-                  (tg/paged c (str (pull-path repo num) "/files")))
+          result (if since
+                   (compare-diff c repo (get-in pr [:base :sha]) since sha opts)
+                   (let [files (tg/paged c (str (pull-path repo num) "/files"))]
+                     (diff/result c sha nil (map diff-file files)
+                                  (or (>= (count files) 3000) (diff/incomplete? (:changed_files pr) files))
+                                  opts)))
           after (rest-pull c parsed)]
       (when-not (= (mapv #(get-in pr [% :sha]) [:head :base])
                    (mapv #(get-in after [% :sha]) [:head :base]))
         (u/fail! u/exit-conflict "the pull request changed while reading the diff; retry"))
-      (diff/result c sha since (map diff-file files)
-                   (if since (>= (count files) 300)
-                       (or (>= (count files) 3000) (diff/incomplete? (:changed_files pr) files)))
-                   opts))))
+      result)))
 
 (defn- line-plan
   "Fetch changed files, using the previous name to resolve deletions in renames."

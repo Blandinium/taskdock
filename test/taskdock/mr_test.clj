@@ -586,6 +586,15 @@
       (let [state (atom {})
             lab? (= adapter :gitlab)
             before "abcdef1234567890abcdef1234567890abcdef12"
+            target (apply str (repeat 40 "a"))
+            merge-sha (apply str (repeat 40 "b"))
+            commit (fn [id parents title]
+                     (if lab?
+                       {:id id :parent_ids parents :title title}
+                       {:sha id :parents (mapv #(hash-map :sha %) parents) :commit {:message title}}))
+            upstream (commit target ["base"] "Update target")
+            merged (commit merge-sha [before target] "Merge main")
+            fix (commit merge-head [merge-sha] "Fix widget")
             patch "@@ -1 +1 @@\n-old\n+updated"
             compared (if lab? {:old_path "one" :new_path "one" :diff patch}
                          {:filename "one" :patch patch :additions 1 :deletions 1})
@@ -593,6 +602,12 @@
             (fn [{:keys [uri query] :as req}]
               (let [params (tu/query-params query)]
                 (cond
+                  (and (not lab?) (str/ends-with? uri "/pulls/12"))
+                  [200 {:head {:sha (get @state :head merge-head)} :base {:sha target}}]
+                  (str/ends-with? uri "/commits")
+                  [200 [fix merged (commit before ["base"] "Already reviewed")]]
+                  (str/ends-with? uri (str "/compare/" target "..." merge-head))
+                  [200 {:commits [(commit before ["base"] "Already reviewed") merged fix]}]
                   (str/ends-with? uri "/user") [200 gitlab-viewer]
                   (str/ends-with? uri "/discussions")
                   [200 [{:notes [{:author gitlab-viewer :created_at date :type "DiffNote"
@@ -607,15 +622,20 @@
                     [200 {:id (if (:rebased @state) "different" before)}] [400 {}])
                   (str/ends-with? uri "/compare")
                   (if (= {"from" before "to" merge-head "straight" "true"} params)
-                    [200 {:diffs [compared] :compare_timeout (:cut @state)}] [400 {}])
+                    [200 {:diffs [compared] :compare_timeout (:cut @state)
+                          :commits (when (:merged @state) [fix merged upstream])}] [400 {}])
                   (str/ends-with? uri "/reviews")
                   [200 [{:user gitlab-viewer :submitted_at date :commit_id before}]]
                   (str/ends-with? uri "/comments")
                   [200 (if (and (:plain @state) (str/includes? uri "/issues/"))
                          [{:user gitlab-viewer :created_at "2026-12-12T00:00:00Z"}] [])]
                   (str/ends-with? uri (str "/compare/" before "..." merge-head))
-                  [200 {:status (if (:rebased @state) "diverged" "ahead")
-                        :files [(cond-> compared (:cut @state) (assoc :deletions 20))]}]
+                  (if (= "2" (get params "page"))
+                    [200 {:commits [merged fix]}]
+                    (cond-> [200 {:status (if (:rebased @state) "diverged" "ahead")
+                                  :commits [upstream]
+                                  :files [(cond-> compared (:cut @state) (assoc :deletions 20))]}]
+                      (:merged @state) (conj {"Link" "<next>; rel=\"next\""})))
                   (or (str/ends-with? uri "/diffs") (str/ends-with? uri "/files"))
                   (if (= "1" (get params "page"))
                     (conj (handler state req) (if lab? {"X-Next-Page" "2"} {"Link" "<next>; rel=\"next\""}))
@@ -644,7 +664,16 @@
             (let [explicit (:out (cli "--since" before))]
               (is (= (str merge-head "\ndiff --git a/one b/one\n--- a/one\n+++ b/one\n" patch) explicit))
               (is (= explicit (:out (cli "--since-review")))))
-            (swap! state assoc :cut true :plain true)
+            (swap! state assoc :merged true)
+            (doseq [args [["--since-review"] ["--since" before "--stat"]]]
+              (let [out (:out (apply cli args))]
+                (is (str/includes? out "WARNING: range contains a merge"))
+                (is (str/includes? out (str merge-head "  Fix widget")))
+                (is (not (re-find #"Update target|Merge main|Already reviewed" out)))
+                (is (str/includes? out (if (= "--stat" (last args)) "+1  -1  one" patch)))))
+            (is (= [{:sha merge-head :title "Fix widget"}]
+                   (:source-commits (json/parse-string (:out (cli "--since-review" "--json")) true))))
+            (swap! state assoc :merged false :cut true :plain true)
             (is (str/includes? (:out (cli "--since" before)) "WARNING"))
             (is (str/includes? (:err (cli "--since-review")) "cannot determine"))
             (swap! state assoc :rebased true)
