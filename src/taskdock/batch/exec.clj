@@ -28,6 +28,11 @@
   ["tests failed" "build failed" "service unavailable" "missing dependency"
    "access denied" "needs a decision" "unrelated change" "cannot verify"])
 
+(def ^:private blocker-pattern
+  ;; Match only the listed prefix, never the explanation that follows it.
+  (re-pattern (str "(?U)^BLOCKED (" (str/join "|" (map #(java.util.regex.Pattern/quote %) blockers))
+                   ")(?=$|[\\s\\p{Punct}])")))
+
 (defn- recovery-prompt
   "Tell a replacement worker what was in the checkout before it started."
   [id found]
@@ -134,10 +139,7 @@
                 (worker-grants-prompt item-facts)
                 "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
                 "On success reply on one line READY [tests=passed] <summary and verification> "
-                "(or READY <summary>, or [tests=not-run] if you skipped tests). "
-                "If any test failed reply BLOCKED tests failed. "
-                "If blocked reply BLOCKED <reason>. Choose one exact reason: "
-                (str/join ", " blockers) ". Never include credentials.\n")
+                "(or READY <summary>, or [tests=not-run] if you skipped tests). ")
            (str "The user chose unattended execution on " branch ". No questions, branch changes, PRs or MRs. "
                 "Do not read the .git file or directory directly. Use git status for changes and "
                 "git rev-parse for repository metadata (e.g. git rev-parse HEAD). "
@@ -166,9 +168,10 @@
                 (str/join ", " (map pr-str (bgit/own-paths {:repo work-dir :workspace workspace}))) ". "
                 "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
                 "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
-                "Use [tests=not-run] instead if you skipped the tests. If any test failed reply BLOCKED tests failed. "
-                "If blocked reply BLOCKED <reason>. Choose one exact reason: "
-                (str/join ", " blockers) ". Never include credentials.\n"))
+                "Use [tests=not-run] instead if you skipped the tests. "))
+         "If any test failed reply BLOCKED tests failed. "
+         "If blocked reply BLOCKED <reason>. Put the reason first, before any explanation. "
+         "Choose one exact reason from this list (" (str/join ", " blockers) "). Never include credentials.\n"
          (when (and cursor-head (not= cursor-head current-head))
            (str "Review every commit and diff in " cursor-head ".." current-head " against this item. "
                 "Reply BLOCKED if any change is unrelated or you cannot verify it. "
@@ -326,16 +329,24 @@
           (catch Exception e
             {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
              :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
-        saved (bstore/swap-save! run-atom save-lock record-worker-exit item provider-error)]
+        saved (bstore/swap-save! run-atom save-lock record-worker-exit item provider-error)
+        attempt (peek (get-in saved [:items item :history]))]
     (when failure
       (let [{:keys [category http-status reset-at]} provider-error
-            session (:session (peek (get-in saved [:items item :history])))]
+            session (:session attempt)]
         (stop-worker! (str "worker process failed: " failure " (" (name category)
                            (when http-status (str ", HTTP " http-status))
                            (when reset-at (str ", reset " reset-at)) ")")
                       (str "Check " (if session "worker" "taskdock") " session " (or session by)
                            " and CLI access"))))
-    answer))
+    {:answer answer :attempt attempt}))
+
+(defn- blocker-hint [{:keys [agent session by]}]
+  (if session
+    (str "See the transcript of worker session " session " for the explanation"
+         (when-let [command (worker/resume-command agent session)]
+           (str " (" command ")")))
+    (str "See the worker transcript for the explanation (taskdock session " by ")")))
 
 (defn- check-recovered!
   "Every path that was dirty before the worker must be in its commits. A clean tree alone could
@@ -352,7 +363,7 @@
 (defn- worker-result
   "Parse READY/BLOCKED and [tests=...] markers and verify Git state
   (HEAD, ancestry, own-paths, and recovered paths) for repository items."
-  [answer target base-sha before found]
+  [{:keys [answer attempt]} target base-sha before found]
   (let [mode (:mode target)
         no-repo? (= :no-repo mode)
         own-branch? (= :own-branch mode)
@@ -361,11 +372,11 @@
                             [answer nil (str/trim s)])
                           (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer "")))
         tests (policy/test-outcome summary)]
-    (when-let [[_ reason] (re-matches #"BLOCKED (.+)" (or answer ""))]
-      (stop-worker! (str "BLOCKED: " (or (some #{reason} blockers) "other blocker"))
-                    "Review the item and resolve the blocker"))
-    (when (= :failed tests)
-      (stop-worker! "BLOCKED: tests failed" "Review the item and resolve the blocker"))
+    (when-let [reason (cond
+                        (= :failed tests) "tests failed"
+                        (re-find #"^BLOCKED ." (or answer ""))
+                        (or (second (re-find blocker-pattern answer)) "other blocker"))]
+      (stop-worker! (str "BLOCKED: " reason) (blocker-hint attempt)))
     (when (= :malformed tests)
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (if no-repo?
@@ -491,8 +502,8 @@
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
         p (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx)
-        answer (invoke-worker! run-atom save-lock worker-ctx p)
-        result (worker-result answer target base-sha before found)
+        reply (invoke-worker! run-atom save-lock worker-ctx p)
+        result (worker-result reply target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (when (= :shared-branch (:mode updated-item))
       (bgit/check-shared-amends! updated-item prompt-cursor-head (:sha result)))

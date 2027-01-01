@@ -725,7 +725,10 @@
   (when (fs/which "git")
     (doseq [[answer expected]
             [["BLOCKED tests failed" "BLOCKED: tests failed"]
-             ["BLOCKED tests failed token=private" "BLOCKED: other blocker"]
+             ["BLOCKED tests failed token=private" "BLOCKED: tests failed"]
+             ["BLOCKED cannot verify. private" "BLOCKED: cannot verify"]
+             ["BLOCKED private tests failed" "BLOCKED: other blocker"]
+             ["BLOCKED unrelated changes private" "BLOCKED: other blocker"]
              ["READY private" "malformed worker reply"]
              [(str "READY " (apply str (repeat 40 "0")) " private") "verification failed"]
              [nil "opencode run failed with exit 1: provider.auth"]]]
@@ -733,7 +736,8 @@
         (let [root (setup!)
               remote (tu/temp-dir)
               calls (atom 0)
-              reply (fn [_]
+              reply (fn [prompt]
+                      (is (str/includes? prompt "Put the reason first"))
                       (swap! calls inc)
                       [(str (step "first" "private transcript" "tool-calls") "\n"
                             (if answer (step "last" answer "stop")
@@ -753,12 +757,42 @@
               (is (str/includes? (:err r) failure))
               (is (str/includes? listing (str "0/2  feature  0/1/1  " failure)))
               (is (str/includes? failure expected))
+              (when (str/starts-with? expected "BLOCKED:")
+                (is (str/includes? failure (str "taskdock session " (item-by run "T1"))))
+                (is (str/includes? failure "transcript"))
+                (is (not (str/includes? failure "opencode --session"))))
               (is (str/includes? failure (str "agent resume " id)))
               (is (str/includes? (-> detail :attempts first :failure) expected))
               (is (not (str/includes? (str r state listing detail) "private")))
               (is (empty? (git "ls-remote" "origin")))
               (is (fs/exists? (fs/path root "in-progress" "T1.md")))
               (is (fs/exists? (fs/path root "open" "T2.md"))))))))))
+
+(deftest blocked-worker-session
+  (doseq [[agent prefix] [["codex" "codex resume "]
+                          ["claude" "claude --resume "]
+                          ["copilot" "copilot --resume="]
+                          ["opencode" "opencode --session "]
+                          ["antigravity" "agy --resume "]]]
+    (tu/with-isolated-config
+      (let [root (tu/make-ws)
+            session (if (= "opencode" agent) "ses_example01" (str (random-uuid)))]
+        (add! root "first")
+        (with-redefs [worker/run (fn [{:keys [on-session]} prompt]
+                                   (is (str/includes? prompt "Put the reason first"))
+                                   (on-session session)
+                                   "BLOCKED cannot verify: private\nmore private text")]
+          (let [r (command root "run" agent "--no-repo" "--items" "T1" "--grant" "none")
+                {:keys [id failure]} (latest root)
+                detail (report root id)
+                text (:out (command root "report" id))]
+            (is (= 1 (:exit r)))
+            (doseq [message [(:err r) failure (-> detail :attempts first :failure) text]]
+              (is (str/includes? message "BLOCKED: cannot verify"))
+              (is (str/includes? message (str "worker session " session)))
+              (is (str/includes? message "transcript"))
+              (is (str/includes? message (str prefix session))))
+            (is (not (str/includes? (str r failure detail text) "private")))))))))
 
 (deftest refuse-failed-or-invalid-test-markers
   (when (fs/which "git")

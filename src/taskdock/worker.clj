@@ -57,6 +57,18 @@
     (when-not (fs/which exe)
       (u/fail! u/exit-error (str exe " not found on PATH")))))
 
+(defn resume-command
+  "How to open a validated native session ID in the worker CLI, if known."
+  [agent session]
+  (when-let [prefix (case agent
+                      "codex" "codex resume "
+                      "claude" "claude --resume "
+                      "copilot" "copilot --resume="
+                      "opencode" "opencode --session "
+                      "antigravity" "agy --resume "
+                      nil)]
+    (str prefix session)))
+
 (defn- failure!
   "Fail with a runner-generated message safe to record in checkpoint history."
   ([message] (failure! message nil))

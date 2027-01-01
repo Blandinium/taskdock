@@ -2125,7 +2125,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. For BLOCKED replies, show the reason and point to the worker transcript.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2163,7 +2163,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Summarize run status, timing, slowest workers, retries, verified commits, per-item attempts, agents, provider failures, quota reset times and retained scratch directories. Status matches agent runs.
+Summarize run status, timing, slowest workers, retries, verified commits, per-item attempts, agents, BLOCKED reasons and sessions, provider failures, quota reset times and retained scratch directories. Status matches agent runs.
 
 ```text
 taskdock agent report RUN [--json]
@@ -3433,6 +3433,13 @@ order and the full attempt history. Use `--json` for `summary`, `item-summaries`
 
 Attempt rows include checkout, branch, worktree when used, MR, retry count, worker agent, owner, session, UTC timestamps,
 SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
+
+When a worker replies `BLOCKED`, it must put a listed reason first. For example,
+`BLOCKED cannot verify. The service timed out.` appears as `BLOCKED: cannot verify`.
+An unlisted reason appears as `other blocker`. Taskdock discards any explanation because
+it may contain credentials. The failure line points to the worker session's transcript
+and shows the command to reopen it when available. If the CLI supplied no session ID,
+the line gives the taskdock session ID instead.
 
 When a worker process fails, the failure line includes a category and a session to check.
 Use the worker's native session ID when available. Otherwise the line names the taskdock
