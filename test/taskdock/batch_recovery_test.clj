@@ -7,7 +7,8 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.reconcile :as reconcile]
-            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone! init-git-repo!]]
+            [taskdock.batch.store :as bstore]
+            [taskdock.batch-test-util :refer [check-git-guidance git git-init! setup! command start latest newest finished-count item-by report resume-draft ready failing-origin! write! content bare-origin! interrupt! tracked-files! partial-work! partial-paths path-in-dir? set-done-at! git-in ready-in init-bare-and-clone! init-git-repo!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -184,6 +185,27 @@
         (is (str/includes? message "taskdock answer T1 --text"))
         (is (str/includes? message (str "set the field to \"None known\" in " (:path it))))
         (is (not (str/includes? message (:needs it))))))))
+
+(deftest resume-draft-leaves-stop-and-missing-locks-alone
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            id (interrupt! root "commit" (fn []))
+            file (fs/path root "config.edn")
+            missing (fs/path root "new-locks")]
+        (with-open [_ (bstore/acquire-run-lock! id)]
+          (is (zero? (:exit (command root "stop" id))))
+          (let [preview (resume-draft root id)]
+            (is (= "running" (:status preview)))
+            (is (nil? (:command preview)))))
+        (spit (str file) (pr-str (assoc (config/read-edn-file file) :locks-dir "new-locks" :done-at :manual)))
+        (let [preview (resume-draft root id "-q")]
+          (is (= "blocked" (get-in preview [:items 0 :target-state])))
+          (is (not (fs/exists? missing))))
+        (spit (str file) (pr-str (assoc-in (config/read-edn-file file) [:gates :grantable] [])))
+        (let [preview (resume-draft root id)]
+          (is (= ["configuration"] (get-in preview [:items 0 :blockers])))
+          (is (nil? (:command preview))))))))
 
 (deftest externally-blocked-then-unblocked-preserves-obligations
   (when (fs/which "git")
@@ -1257,6 +1279,14 @@
         (is (= 1 (:exit run)) run)
         (is (str/ends-with? failure expected))
         (is (not (str/includes? failure "draft.txt")))
+        (let [preview (resume-draft root id)
+              rows (:items preview)]
+          (is (= expected (:command preview)))
+          (is (= order (str/join "," (map :item rows))))
+          (is (= "rerun-worker" (:action (first rows))))
+          (is (= ["--retry-item" "--recover-worktree"] (:recovery-flags (nth rows 2))))
+          (is (= "dirty" (get-in rows [2 :worktree :state])))
+          (is (not (str/includes? (pr-str preview) "draft.txt"))))
         (let [summaries (:item-summaries (report root id))
               both ["--retry-item" "--recover-worktree"]
               out (:out (command root "report" id))]
@@ -1502,6 +1532,12 @@
                                                    :host (u/hostname) :pid-ns (u/pid-namespace)}))))
               (with-redefs [worker/check-available! (constantly true)
                             worker/run (fn [& _] (is false "must not start worker while old worker is alive"))]
+                (let [preview (resume-draft root id)
+                      row (first (:items preview))]
+                  (is (= ["live-worker"] (:blockers row)))
+                  (is (= "blocked" (:action row)))
+                  (is (empty? (:recovery-flags row)))
+                  (is (nil? (:command preview))))
                 (doseq [args [["resume" id "--agent" "claude"] ["resume" id]
                               ["resume" id "--retry-item" "T1"]
                               ["resume" id "--recover-worktree" "T1"]

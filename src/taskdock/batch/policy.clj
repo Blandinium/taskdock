@@ -509,9 +509,8 @@
     (and (contains? g :open-mr)
          (contains? g :ticket-note))))
 
-(defn recovery-kind
-  "Classify a non-worker resume attempt on an already-verified item as :publication
-  (pending Git push, MR open/link/verify, or post-MR ticket note) or :completion."
+(defn publication-step
+  "First outstanding publication step for a verified result, or nil when ready to complete."
   [item-facts cursor]
   (let [{:keys [mode grants execution publication]} item-facts
         sha (get-in execution [:ready :sha])
@@ -524,9 +523,22 @@
                         (not (mr-verified-or-beyond-stages pub-stage)))
         note-needed? (and (post-mr-ticket-note? grants)
                           (not= :note-verified pub-stage))]
-    (if (or push-needed? mr-needed? note-needed?)
-      :publication
-      :completion)))
+    (cond
+      push-needed? :push
+      mr-needed? (case pub-stage
+                   :opening :reconcile-mr
+                   :opened :link-mr
+                   :linked :verify-mr
+                   :open-mr)
+      note-needed? (case pub-stage
+                     :note-posting :retry-ticket-note
+                     :note-posted :verify-ticket-note
+                     :post-ticket-note))))
+
+(defn recovery-kind
+  "Classify a non-worker resume attempt on an already-verified item."
+  [item-facts cursor]
+  (if (publication-step item-facts cursor) :publication :completion))
 
 (defn worker-grants
   "The subset of an item's resolved grants that the worker itself may exercise.
@@ -1093,7 +1105,8 @@
         result (if recover? (derive (assoc opts :recover-worktree #{id})) retried)]
     (if (= :failed (:status result))
       {:manual? true :obligations (:obligations result)}
-      {:retry? retry?
+      {:decision (select-keys result [:status :action])
+       :retry? retry?
        :recover? recover?
        :obligations
        (cond-> (:obligations plain)
@@ -1104,6 +1117,13 @@
                                                       (external-worker-grants grants)
                                                       (:entries audit-state))})
          (and retry? recover?) (into (:obligations retried)))})))
+
+(defn recovery-flags
+  "List only consents that the recovery checks found applicable."
+  [{:keys [retry? recover?]}]
+  (cond-> []
+    retry? (conj "--retry-item")
+    recover? (conj "--recover-worktree")))
 
 (defn derive-terminal-status
   "Derive the terminal run status and exit code once no active workers and no runnable items

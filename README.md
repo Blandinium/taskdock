@@ -2173,6 +2173,14 @@ taskdock agent report RUN [--full] [--json]
 |---|---|
 | `--full` | show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts |
 
+#### `agent resume draft`
+
+Preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again.
+
+```text
+taskdock agent resume draft RUN [-q] [--json]
+```
+
 #### `agent resume`
 
 Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
@@ -3423,6 +3431,7 @@ of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 taskdock agent runs
 taskdock agent report RUN [--full] [--json]
 taskdock agent stop RUN
+taskdock agent resume draft RUN [-q] [--json]
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
 
@@ -3554,6 +3563,32 @@ Older checkpoints still show their saved failure messages.
   it was never created before using `--retry-item ID`. Resolve conflicting matches manually.
   For an uncertain note, inspect the ticket and `writes.log` first. Use `--retry-item ID`
   only if the note is absent. All writes still require their gates.
+
+Use `taskdock agent resume draft RUN` before choosing recovery flags. It shows saved
+worker, push, MR, ticket note and completion outcomes alongside live item, worktree
+and remote branch checks. Each row says whether a worker would start, publication
+would continue from verified work, or the item would finish, wait or need attention.
+The draft never starts workers, changes local state or writes to a remote.
+
+After an uncertain MR open, the draft searches the host by source and target branch.
+
+| Observation | What to do |
+|---|---|
+| One matching open MR | Resume without a retry flag to adopt it and continue publication. |
+| No match | Check for delayed creation. Only after confirming absence, use `--retry-item ID` to retry the open with the verified commit. |
+| Conflicting or multiple MRs | Resolve the conflict before resuming. A retry flag cannot override it. |
+| Lookup failed or skipped with `-q` | The result remains unknown. Run the draft again online. |
+
+For an uncertain ticket note, inspect the ticket and `writes.log` yourself. Only if the
+note is absent, use `--retry-item ID` to repeat just that step. Neither publication
+retry starts another worker. A retry for stale work can start one.
+
+With `--json`, `items` lists the saved `outcomes`, live checks, proposed `kind` and
+`action`, `uncertainties`, `blockers` and `recovery-flags` in run order. Review the
+guidance before using the workspace-qualified `command`. When a blocker or unknown
+remote check prevents a recommendation, `command` is null and `draft-command` lets
+you check again. A draft grants no permission. Actual resume reads the checkpoint
+and checks live state again, including another host lookup for an uncertain open.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
 reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.

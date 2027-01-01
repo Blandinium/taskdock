@@ -7,7 +7,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [command latest newest report git-in init-bare-and-clone!]]
+            [taskdock.batch-test-util :refer [command latest newest report resume-draft git-in init-bare-and-clone!]]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.store.files :as files]
@@ -781,6 +781,16 @@
                       run-id (:id (newest root))]
                   (is (= 4 (:exit r)))
                   (is (= :note-posting (get-in (read-checkpoint run-id) [:items "T2" :publication :stage])))
+                  (let [before @state
+                        preview (resume-draft root run-id)
+                        row (first (:items preview))]
+                    (is (= before @state))
+                    (is (= ["publication" "retry-ticket-note" "verified"]
+                           [(:kind row) (:action row) (get-in row [:outcomes :mr])]))
+                    (is (= ["uncertain-ticket-note"] (:uncertainties row)))
+                    (is (str/ends-with? (:command preview) "--retry-item T2"))
+                    (is (str/includes? (first (:guidance row)) "only if it was never posted"))
+                    (is (not (str/includes? (pr-str preview) "Note R2"))))
                   (is (= {:worker "verified" :push "verified" :mr "verified" :ticket-note "uncertain" :completion "pending"}
                          (get-in (report root run-id) [:item-summaries 0 :outcomes])))
                   (is (= {:operation "post-ticket-note" :category "server-error" :http-status 503

@@ -1,0 +1,258 @@
+(ns taskdock.batch.preview
+  "Read-only agent resume draft. Combine scheduler snapshots with live publication
+  checks. Nothing here is saved or passed to the runner."
+  (:require [clojure.string :as str]
+            [taskdock.batch.exec :as bexec]
+            [taskdock.batch.git :as bgit]
+            [taskdock.batch.plan :as bplan]
+            [taskdock.batch.policy :as policy]
+            [taskdock.batch.reconcile :as reconcile]
+            [taskdock.batch.scheduler :as scheduler]
+            [taskdock.batch.store :as bstore]
+            [taskdock.githost.write :as mr-write]))
+
+;; Never print raw obligations, host responses or exceptions. They can contain
+;; private item text, audit details, changed names or MR descriptions.
+(def ^:private guidance
+  {:live-worker "Wait for the recorded worker to exit."
+   :uncertain-liveness "Confirm the previous worker stopped before allowing a replacement."
+   :uncertain-side-effects "Inspect writes.log and external services before allowing another worker."
+   :verify-failed "Inspect the item and commits before repeating failed verification with a new worker."
+   :stale-ready "Review item edits and commits before discarding the verified result and rerunning."
+   :state-drift "Check the reopened item before starting it again."
+   :dirty-worktree "Inspect uncommitted changes and move unrelated edits out before resuming."
+   :recover-worktree "This lets a replacement worker finish the retained edits."
+   :uncertain-ticket-note "Inspect the ticket and writes.log. Retry only the note and only if it was never posted."
+   :no-match "Check the host for delayed creation. Retry only the MR open and only if no MR was created."
+   :mr-conflict "Resolve conflicting MRs manually before resuming."
+   :remote-changed "Check the remote branch against the saved push and local HEAD."
+   :unknown-mr "Check the host online before deciding whether to retry."
+   :unknown-remote "Check the remote branch online before resuming."
+   :manual-reconciliation "Inspect the live item and saved publication state before resuming."
+   :closed-item "Resolve missing publication or links manually on the closed item."
+   :configuration "Check workspace gates, resources and publication settings."
+   :git-state "Inspect checkout, branch and commit history before resuming."
+   :audit-log-error "Restore access to writes.log before resuming."})
+
+(defn- remote-state
+  "Compare the push destination with the verified result or shared cursor. A
+  successful empty ls-remote means absent. A failed read never means absent."
+  [offline? {:keys [item-facts shared-branches git-state]}]
+  (let [{:keys [repo branch mode grants execution publication]} item-facts
+        cursor (get shared-branches repo)
+        sha (get-in execution [:ready :sha])
+        pushed (:pushed-sha publication)]
+    (when (or (:push? cursor) (contains? grants :push)
+              (and (= :own-branch mode) (:head git-state) (:base-sha execution)
+                   (some #{"origin"} (bgit/with-local-reads #(bgit/git-remotes repo)))))
+      (if offline?
+        {:status :unknown :reason :offline}
+        (try
+          (let [tip (bgit/remote {:repo repo :branch branch :push? true})
+                absent? (str/blank? tip)
+                expected? (cond
+                            (and sha (= sha tip)) true
+                            (policy/pushed-or-beyond-stages (:stage publication)) false
+                            cursor (= (:upstream cursor) tip)
+                            absent? true
+                            (= pushed tip) true
+                            (and (= :own-branch mode) (:head git-state)
+                                 (or (not sha) (not (contains? grants :push))))
+                            (bgit/with-local-reads #(bgit/descends? repo tip (:head git-state))))]
+            {:status (cond absent? :absent (= sha tip) :match expected? :unchanged :else :conflict)
+             :sha (not-empty tip) :conflict? (not expected?)})
+          (catch Exception _ {:status :unknown :reason :unreachable}))))))
+
+(defn- mr-state [offline? host {:keys [publication]} closed? live]
+  (let [{:keys [stage mr]} publication]
+    (when (or (= :opening stage) (#{:opened :linked} stage)
+              (and closed? (:ref mr)))
+      (if offline?
+        {:status :unknown :reason :offline}
+        (try
+          (let [result (if (= :opening stage)
+                         (mr-write/reconcile-open! @host mr)
+                         (do (mr-write/verify-mr! @host mr (select-keys mr [:ref :url]))
+                             {:status :match :ref (:ref mr) :url (:url mr)}))]
+            (cond-> (select-keys result [:status :reason :ref])
+              (:candidates result) (assoc :refs (mapv :ref (:candidates result)))
+              (and closed? (= :match (:status result)))
+              (assoc :linked? (bexec/mr-linked-on-item? @host (:ref result) (:url result) live))))
+          (catch Exception e
+            (if (:writes/mismatch? (ex-data e))
+              {:status :conflict :reason :verification}
+              {:status :unknown :reason :unreachable})))))))
+
+(defn- local-blocker [ws run {:keys [item-facts live-item git-state clear-base?]}]
+  (let [{:keys [mode execution repo branch]} item-facts
+        head (:head git-state)]
+    (or (try
+          (scheduler/check-resume-item! ws run item-facts)
+          (when (#{:open :in-progress} (:state live-item))
+            (bplan/derive-effective-locks! ws (assoc item-facts :worktrees? (:worktrees run))
+                                           (:resources live-item)))
+          nil
+          (catch Exception _ :configuration))
+        (try
+          (cond
+            (:error git-state) :git-state
+            (and head (policy/ready-verified? item-facts) (not (policy/item-drifted? item-facts live-item))
+                 (not= head (get-in execution [:ready :sha]))) :git-state
+            (and (= :own-branch mode) (not clear-base?) (nil? (:base-sha execution))
+                 (bgit/local-branch-exists? repo branch)) :git-state
+            (and (= :own-branch mode) head (not clear-base?))
+            (bgit/check-local-history! item-facts head))
+          (catch Exception _ :git-state)))))
+
+(defn- after-reconciliation
+  "Opening and note posting take precedence over worktree changes and readiness.
+  Check the scheduler's next pass too, without recording an adoption or retry."
+  [input action mr]
+  (when-let [stage (case action
+                     :reconcile-opening (case (:status mr) :match :opened :none :open-failed nil)
+                     :reconcile-note-posting :note-failed
+                     nil)]
+    (let [facts (assoc-in (:item-facts input) [:publication :stage] stage)
+          next-pass (policy/recovery-status (-> input
+                                                (assoc :item-facts facts)
+                                                (assoc-in [:items (:id facts)] facts)))]
+      (when (= :failed (:status next-pass))
+        (:reason next-pass)))))
+
+(defn- proposal [{:keys [item-facts shared-branches]} {:keys [status action]} mr remote]
+  (let [cursor (get shared-branches (:repo item-facts))
+        step (policy/publication-step item-facts cursor)]
+    (cond
+      (= :finished status) [:none :finished]
+      (= :waiting status) [:none :wait]
+      (#{:reconcile-external-finish :reconcile-blocked-finished :finish-completing} action)
+      [:completion action]
+      (or (= :retry-item action) (not (policy/ready-verified? item-facts)))
+      [:worker (if (policy/has-prior-attempt? item-facts) :rerun-worker :launch-worker)]
+      (= :reconcile-mr step)
+      [:publication (case (:status mr) :match :adopt-mr :none :retry-mr :reconcile-mr)]
+      (and (= :push step) (= :match (:status remote))) [:publication :verify-push]
+      step [:publication step]
+      :else [:completion (or (when (= :finish-verified-closed action) action) :complete)])))
+
+(defn- inspect-item [ws offline? host summary {:keys [input live-item status reason action] :as d}]
+  (let [{:keys [item-facts git-state]} input
+        {:keys [publication execution grants ticket-note-target]} item-facts
+        finished? (= :finished status)
+        closed? (= :finish-verified-closed action)
+        opening? (= :opening (:stage publication))
+        req (when-not finished? (policy/recovery-requirements input))
+        risks (mapv :type (:obligations req))
+        check? (and (not finished?) (not= :configuration (:local-blocker d)) (not= :live-worker reason))
+        remote (when (and check? (not= :waiting-branch reason)) (remote-state offline? input))
+        mr (when check? (mr-state offline? host item-facts closed? live-item))
+        decision (or (:decision req) d)
+        later-blocker (after-reconciliation input (:action decision) mr)
+        no-match? (and opening? (= :none (:status mr)))
+        unknowns (cond-> (filterv #{:uncertain-side-effects :uncertain-liveness} risks)
+                   (= :note-posting (:stage publication)) (conj :uncertain-ticket-note)
+                   (= :unknown (:status remote)) (conj :unknown-remote)
+                   (= :unknown (:status mr)) (conj :unknown-mr)
+                   no-match? (conj :no-match))
+        blockers (cond-> (if (:manual? req) risks [])
+                   (:local-blocker d) (conj (:local-blocker d))
+                   (and (not finished?) (= :inaccessible (get-in d [:tree :state]))) (conj :git-state)
+                   (:conflict? remote) (conj :remote-changed)
+                   (= :conflict (:status mr)) (conj :mr-conflict)
+                   later-blocker (conj later-blocker)
+                   (and closed? (contains? grants :open-mr)
+                        (or no-match? (false? (:linked? mr))
+                            (#{:pending :pushed :open-failed} (:stage publication))
+                            (and (policy/post-mr-ticket-note? grants)
+                                 (not (#{:note-posted :note-verified} (:stage publication))))))
+                   (conj :closed-item))
+        blockers (vec (distinct blockers))
+        blocked? (seq blockers)
+        consent (when-not blocked?
+                  (cond-> (select-keys req [:retry? :recover?])
+                    (and no-match? (= :reconcile-opening action)) (assoc :retry? true)))
+        [kind proposed] (proposal input decision mr remote)]
+    (merge (select-keys summary [:item :branch :outcomes :tests])
+           {:verified-sha (when (policy/ready-verified? item-facts) (get-in execution [:ready :sha]))
+            :live-state (:state live-item) :worktree (:tree d) :head (:head git-state)
+            :remote remote :mr mr :mr-ref (or (:ref mr) (:mr summary)) :ticket ticket-note-target
+            :mr-branches (some-> (:mr publication) (select-keys [:repo :source :target]))
+            :target-state (or (when (not= :retry-item (:action decision))
+                                (get-in item-facts [:completion :target-state]))
+                              (when-not finished? (policy/target-completion-state (policy/live-done-at ws) item-facts)))
+            :kind (if blocked? :none kind) :action (if blocked? :blocked proposed)
+            :reason reason :blockers blockers :uncertainties unknowns
+            :worker-pid (some :pid (:obligations req))
+            :consent consent :recovery-flags (policy/recovery-flags consent)
+            :guidance (vec (distinct (keep guidance (concat blockers unknowns risks
+                                                            (when (:recover? consent) [:recover-worktree])))))})))
+
+(defn- local-snapshot [ctx run]
+  (bgit/with-local-reads
+    (fn []
+      (let [ws (:ws ctx)
+            derived (scheduler/derive-all ctx ws run {})
+            tree (memoize (partial bgit/worktree-state (:workspace run)))]
+        (update-vals derived
+                     (fn [{:keys [input status] :as d}]
+                       (let [facts (:item-facts input)
+                             dir (bgit/item-work-dir facts)]
+                         (cond-> d
+                           dir (assoc :tree (assoc (tree dir) :path dir))
+                           (not= :finished status) (assoc :local-blocker (local-blocker ws run input))))))))))
+
+(defn- item-lines [{:keys [item action kind outcomes reason worktree verified-sha head branch worker-pid
+                           remote mr mr-ref mr-branches ticket blockers uncertainties guidance recovery-flags target-state]}]
+  (remove nil?
+          [(str item "  " (name kind) "  " (name action) (when reason (str "  " (name reason)))
+                (when worker-pid (str "  pid=" worker-pid))
+                (when target-state (str "  target=" (name target-state)))
+                (apply str (for [flag recovery-flags] (str "  " flag " " item))))
+           (str "  saved  " (str/join "  " (for [k [:worker :push :mr :ticket-note :completion]]
+                                             (str (name k) "=" (name (outcomes k)))))
+                (when verified-sha (str "  " verified-sha)))
+           (when worktree
+             (str "  " branch "  " (name (:state worktree))
+                  (when-let [n (:changed-files worktree)] (str "  " n " changed"))
+                  "  " (:path worktree)
+                  (when head (str "  HEAD=" head))
+                  (when remote (str "  remote=" (name (:status remote))
+                                    (when-let [sha (:sha remote)] (str " " sha))))))
+           (when (or mr mr-ref mr-branches ticket)
+             (str "  MR " (some-> mr :status name) " " (or mr-ref (str/join "," (:refs mr)))
+                  (when mr-branches (str "  " (:repo mr-branches) "  " (:source mr-branches)
+                                         " -> " (:target mr-branches)))
+                  (when (:reason mr) (str " " (name (:reason mr))))
+                  (when ticket (str "  ticket=" ticket))))
+           (when (seq blockers) (str "  blockers  " (str/join ", " (map name blockers))))
+           (when (seq uncertainties) (str "  uncertain  " (str/join ", " (map name uncertainties))))
+           (when (seq guidance) (str "  " (str/join " " guidance)))]))
+
+(defn draft
+  "Show proposed actions in checkpoint order. Only suggest a resume after its
+  required reads succeed. A subsequent resume always starts with its own probes."
+  [{:keys [ws opts] :as ctx} run]
+  (let [{:keys [id status item-summaries]} (bstore/report-data run)
+        offline? (boolean (:q opts))
+        unavailable? (#{:running :unknown :done} status)
+        host (delay (bplan/host-adapter! ws))
+        snapshot (when-not unavailable? (local-snapshot ctx run))
+        items (mapv (fn [summary]
+                      (if unavailable?
+                        (assoc (select-keys summary [:item :outcomes])
+                               :kind :none :action (if (= :done status) :finished :wait) :reason status
+                               :blockers [] :uncertainties [] :recovery-flags [])
+                        (inspect-item ws offline? host summary (snapshot (:item summary)))))
+                    item-summaries)
+        requirements (into {} (map (juxt :item :consent)) items)
+        {:keys [command draft-command]} (reconcile/recovery-plan ctx run requirements)
+        blocked? (or unavailable? (some #(or (seq (:blockers %))
+                                             (some #{:unknown-mr :unknown-remote} (:uncertainties %))) items))
+        data {:id id :status status :offline offline? :items (mapv #(dissoc % :consent) items)
+              :command (when-not blocked? command) :draft-command draft-command}]
+    {:data data
+     :text (str/join "\n" (concat [(str "Resume draft " id "  " (name status) (when offline? "  offline"))]
+                                  (mapcat item-lines items)
+                                  [(if blocked? (str "Recheck with " draft-command)
+                                       (str "After review, run " command))
+                                   "Resume checks live state again."]))}))

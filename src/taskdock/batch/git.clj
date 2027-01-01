@@ -468,10 +468,9 @@
                       :else (policy/check! false "worker amended a commit on a shared branch or rewrote its history"))))
                 cursor-head (rseq (subvec entries 0 offset)))))))
 
-(defn check-own-history!
-  "Require the attempt start and published history to survive in sha. Return the live
-  branch tip so publication can also check whether this run owns the remote branch."
-  [{:keys [repo branch execution publication grants]} sha]
+(defn check-local-history!
+  "Require the base, attempt start and previously pushed history to survive in sha."
+  [{:keys [repo branch execution publication]} sha]
   (let [{:keys [before-sha base-sha]} execution
         pushed (:pushed-sha publication)]
     (policy/check! (and base-sha (descends? repo base-sha sha))
@@ -480,15 +479,20 @@
                    "worker rewrote earlier commits")
     ;; A deleted remote ref must not erase evidence of an earlier push on retry.
     (when pushed
-      (policy/check! (descends? repo pushed sha) "HEAD lost a previously pushed commit"))
-    (when (or (contains? grants :push) (some #{"origin"} (git-remotes repo)))
-      (let [read-tip #(remote {:repo repo :branch branch :push? true})
-            current (if (and (contains? grants :push) (= :verified (:stage execution)))
-                      (pubdiag/attempt! :check-push read-tip)
-                      (read-tip))]
-        (policy/check! (or (str/blank? current) (descends? repo current sha))
-                       "HEAD lost commits on the remote branch")
-        current))))
+      (policy/check! (descends? repo pushed sha) "HEAD lost a previously pushed commit"))))
+
+(defn check-own-history!
+  "Check local history and return the live tip after checking remote ancestry."
+  [{:keys [repo branch execution grants] :as facts} sha]
+  (check-local-history! facts sha)
+  (when (or (contains? grants :push) (some #{"origin"} (git-remotes repo)))
+    (let [read-tip #(remote {:repo repo :branch branch :push? true})
+          current (if (and (contains? grants :push) (= :verified (:stage execution)))
+                    (pubdiag/attempt! :check-push read-tip)
+                    (read-tip))]
+      (policy/check! (or (str/blank? current) (descends? repo current sha))
+                     "HEAD lost commits on the remote branch")
+      current)))
 
 (defn remote-tracking-ref
   "If base names a remote-tracking ref (<remote>/<branch> or refs/remotes/<remote>/<branch>)

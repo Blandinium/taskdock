@@ -58,6 +58,22 @@
     (is (zero? (:exit r)) r)
     (json/parse-string (:out r) true)))
 
+(defn resume-draft
+  "Read a preview and check the isolated workspace and runner state for writes,
+  including hidden queue entries, locks, stop requests and ticket note drafts."
+  [root id & flags]
+  (let [snapshot #(into {} (for [dir [root (config/state-dir)]
+                                 path (fs/glob dir "**" {:hidden true})
+                                 :when (not= ".git" (str (fs/file-name path)))]
+                             [path [(fs/last-modified-time path)
+                                    (when (fs/regular-file? path) (slurp (str path)))]]))
+        before (snapshot)
+        r (with-redefs [worker/run (fn [& _] (is false "draft launched a worker"))]
+            (apply command root "resume" "draft" id "--json" flags))]
+    (is (zero? (:exit r)) r)
+    (is (= before (snapshot)) "draft must leave local state untouched")
+    (json/parse-string (:out r) true)))
+
 (defn ready []
   (str "READY " (git "rev-parse" "HEAD") " verified"))
 

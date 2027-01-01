@@ -872,10 +872,7 @@
   ;; details and private error messages. Old checkpoints can lack probe inputs.
   (let [recovery (when (and input (not (#{:unknown :inaccessible} (:state tree))))
                    (try (policy/recovery-requirements input) (catch Exception _ nil)))]
-    {:recovery-flags (when recovery
-                       (cond-> []
-                         (:retry? recovery) (conj "--retry-item")
-                         (:recover? recovery) (conj "--recover-worktree")))
+    {:recovery-flags (when recovery (policy/recovery-flags recovery))
      :recovery-blocker (cond
                          (:manual? recovery) (get-in recovery [:obligations 0 :type])
                          (and check? (nil? recovery)) :unknown)}))

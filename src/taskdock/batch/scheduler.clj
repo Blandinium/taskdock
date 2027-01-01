@@ -657,6 +657,17 @@
 
 ;; ------------------------------------------------------------- scheduler pass & main loop
 
+(defn check-resume-item!
+  "Check saved grants and publication targets against the live workspace before recovery."
+  [ws run {:keys [id grants ticket-note-target] :as it}]
+  (bplan/check-item-grants! ws it (:no-mr run))
+  (when (contains? grants :open-mr)
+    (bplan/parse-git-host-config! (get-in ws [:config :git-host])))
+  (when (policy/post-mr-ticket-note? grants)
+    (let [tcfg (get-in ws [:config :tickets])]
+      (bplan/check-ticket-tracker! (:ticket-tracker run) tcfg)
+      (bplan/check-planned-ticket-target! tcfg id ticket-note-target))))
+
 (defn- validate-run-for-execute!
   "Validate loaded checkpoint, worker settings, resume flags, live workspace gates,
   :git-host config (when any active item opens an MR), and shared-branch push policies.
@@ -684,15 +695,7 @@
                             (and (not skipping?) (or (not finished?) retrying?))))
         active-items (filter active-for-run? (:items loaded))]
     (doseq [[_ it] active-items]
-      (bplan/check-item-grants! ws it (:no-mr loaded)))
-    (when (some #(contains? (:grants (val %)) :open-mr) active-items)
-      (bplan/parse-git-host-config! (get-in ws [:config :git-host])))
-    (let [note-items (filter #(policy/post-mr-ticket-note? (:grants (val %))) active-items)]
-      (when (seq note-items)
-        (let [tcfg (get-in ws [:config :tickets])]
-          (bplan/check-ticket-tracker! (:ticket-tracker loaded) tcfg)
-          (doseq [[id it] note-items]
-            (bplan/check-planned-ticket-target! tcfg id (:ticket-note-target it))))))
+      (check-resume-item! ws loaded it))
     (bplan/check-shared-branch-push-policy! (:items loaded) (:shared-branches loaded))
     (bgit/check-shared-branch-push-collisions! (:shared-branches loaded))
     {:parallel parallel

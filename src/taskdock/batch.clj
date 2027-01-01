@@ -1,6 +1,6 @@
 (ns taskdock.batch
   "CLI entrypoints for unattended agent runs (`agent run draft`, `agent run`, `agent runs`,
-  `agent report`, `agent stop`, and `agent resume`).
+  `agent report`, `agent stop`, `agent resume draft`, and `agent resume`).
 
   Implementation is split into focused sub-namespaces:
   - `taskdock.batch.policy`    pure checkpoint schema, completion/gate rules, status derivation
@@ -9,10 +9,12 @@
   - `taskdock.batch.plan`      item selection, grants, checkouts, branch/MR planning, draft
   - `taskdock.batch.exec`      worker prompt/launch/verification, Git/MR publication, completion
   - `taskdock.batch.reconcile` resume options, writes.log probing, crash/manual reconciliation
+  - `taskdock.batch.preview`   read-only recovery plan and live publication observations
   - `taskdock.batch.scheduler` lock-decoupled `--parallel N` DAG scheduler and runner loop"
   (:require [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.preview :as preview]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -79,6 +81,11 @@
                              :items items-with-worktrees
                              :shared-branches checked-branches)))
     (scheduler/execute! ctx id)))
+
+(defn resume-draft
+  "Preview recovery from current observations without acquiring the run or starting work."
+  [ctx]
+  (preview/draft ctx (bstore/load-run ctx)))
 
 (defn resume
   "Continue a paused, waiting, failed or interrupted run from its saved checkpoint."

@@ -475,6 +475,10 @@
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--full] [--json]"
       :desc "show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details" :run batch/report
       :spec {:full (b "show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts")}}
+     {:cmd ["agent" "resume" "draft"] :max-args 1 :group "Workspace and agents"
+      :usage "agent resume draft RUN [-q] [--json]"
+      :desc "preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again"
+      :run batch/resume-draft :spec {} :read-only-fs true}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
@@ -930,7 +934,9 @@
                   ;; config and doctor must work on a broken workspace: they report the problem
                   ;; instead of stopping on it.
                   _ (when (and ws (not (#{["config"] ["doctor"]} (:cmd c))))
-                      (config/check-filesystem! ws))
+                      (if (:read-only-fs c)
+                        (config/check-filesystem-read-only! ws)
+                        (config/check-filesystem! ws)))
                   ctx {:opts opts :args (vec pargs) :ws ws
                        :by (or (:by opts) (not-empty (System/getenv "TASKDOCK_BY")))
                        :user-config ucfg}]

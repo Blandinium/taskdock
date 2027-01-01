@@ -9,7 +9,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
+            [taskdock.batch-test-util :refer [check-git-guidance command latest newest finished-count item-by report resume-draft set-done-at! init-git-repo! git-in ready-in clone-remote! init-bare-and-clone!]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.write :as mr-write]
@@ -2174,6 +2174,39 @@
                         ckpt1 (config/read-edn-file (fs/path (config/state-dir) "runs" (str run-id ".edn")))]
                     (is (= u/exit-manual (:exit r1)) r1)
                     (is (= :opening (get-in ckpt1 [:items "T1" :publication :stage])))
+                    (let [before (count @(:requests srv))
+                          repo (get-in ckpt1 [:items "T1" :repo])
+                          observe #(vector (git-in repo "status" "--porcelain")
+                                           (git-in repo "worktree" "list" "--porcelain")
+                                           (git-in remote "show-ref"))
+                          original (observe)
+                          preview (resume-draft root run-id)
+                          row (first (:items preview))
+                          text (:out (command root "resume" "draft" run-id))]
+                      (is (= ["publication" "retry-mr" "none" "match"]
+                             [(:kind row) (:action row) (get-in row [:mr :status]) (get-in row [:remote :status])]))
+                      (is (= (:verified-sha row) (:head row) (get-in row [:remote :sha])))
+                      (is (= (str "taskdock --root " (u/shell-quote root) " agent resume " run-id " --retry-item T1")
+                             (:command preview)))
+                      (is (str/includes? text (:command preview)))
+                      (is (str/includes? text "only if no MR was created"))
+                      (is (= original (observe)))
+                      (is (every? #(= :get (:method %)) (drop before @(:requests srv)))))
+                    (with-redefs [bgit/remote (constantly (apply str (repeat 40 "a")))]
+                      (let [preview (resume-draft root run-id)]
+                        (is (= ["remote-changed"] (get-in preview [:items 0 :blockers])))
+                        (is (empty? (get-in preview [:items 0 :recovery-flags])))
+                        (is (nil? (:command preview)))))
+                    (with-redefs [bgit/remote (fn [& _] (is false "offline remote check"))
+                                  bplan/host-adapter! (fn [& _] (is false "offline host lookup"))]
+                      (let [before (count @(:requests srv))
+                            preview (resume-draft root run-id "-q")
+                            row (first (:items preview))]
+                        (is (= before (count @(:requests srv))))
+                        (is (= "unknown" (get-in row [:remote :status]) (get-in row [:mr :status])))
+                        (is (= "reconcile-mr" (:action row)))
+                        (is (empty? (:recovery-flags row)))
+                        (is (nil? (:command preview)))))
                     (let [error {:operation "create-mr" :category "server-error" :http-status 503
                                  :outcome "unknown" :next-action "reconcile-mr"}
                           data (report root run-id)]
@@ -2187,6 +2220,10 @@
                     ;; A read failure, even with retry consent, cannot authorize a second POST.
                     (with-redefs [mr-write/reconcile-open!
                                   (fn [& _] (u/fail! 1 "private lookup error" {:http/status :unreachable}))]
+                      (let [preview (resume-draft root run-id)]
+                        (is (= {:status "unknown" :reason "unreachable"} (get-in preview [:items 0 :mr])))
+                        (is (nil? (:command preview)))
+                        (is (not (str/includes? (pr-str preview) "private lookup error"))))
                       (let [before (count @(:requests srv))
                             r (command root "resume" run-id "--retry-item" "T1")]
                         (is (= 1 (:exit r)))
@@ -2220,6 +2257,15 @@
                         run-id (:id (newest root))
                         posts-before (count (filter #(= :post (:method %)) @(:requests srv)))]
                     (is (= u/exit-manual (:exit r1)) r1)
+                    (let [preview (resume-draft root run-id)
+                          row (first (:items preview))]
+                      (is (= ["publication" "adopt-mr" "match" "owner/repo/pull/13"]
+                             [(:kind row) (:action row) (get-in row [:mr :status]) (:mr-ref row)]))
+                      (is (= [] (:recovery-flags row)))
+                      ;; Resume must query the host again even after a successful draft.
+                      (swap! state update :mrs #(conj (pop %) (assoc (peek %) :state "closed")))
+                      (is (= u/exit-manual (:exit (command root "resume" run-id))))
+                      (swap! state update :mrs #(conj (pop %) (assoc (peek %) :state "open"))))
                     (swap! state assoc :post-mode nil)
                     (let [r2 (command root "resume" run-id)
                           audit (writes/read-audit-since ws 0)]
@@ -2242,6 +2288,12 @@
                         t3-mr (last (:mrs @state))]
                     (is (= u/exit-manual (:exit r1)) r1)
                     ;; C1: Partial fields (missing reviewer "bob") -> conflict exit 4 even with --retry-item!
+                    (let [preview (resume-draft root run-id)
+                          row (first (:items preview))]
+                      (is (= "conflict" (get-in row [:mr :status])))
+                      (is (= ["mr-conflict"] (:blockers row)))
+                      (is (empty? (:recovery-flags row)))
+                      (is (nil? (:command preview))))
                     (let [rc (command root "resume" run-id "--retry-item" "T3")]
                       (is (= u/exit-manual (:exit rc)) rc)
                       (is (str/includes? (:err rc) "owner/repo/pull/14"))

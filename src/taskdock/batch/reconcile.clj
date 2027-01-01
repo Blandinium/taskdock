@@ -87,15 +87,10 @@
                (#{:failed :interrupted} (:outcome (peek (:history facts))))))
       (policy/recovery-requirements input))))
 
-(defn recovery-summary
-  "Collect the instructions in checkpoint order, including consents already supplied on
-  a refused resume. Only use a registry name that resolves to the saved workspace."
-  [{:keys [ws user-config]} {:keys [workspace id order]} derived failed-in-pass]
-  (let [requirements (into {} (for [item-id order
-                                    :let [r (recovery-for (derived item-id) (failed-in-pass item-id))]
-                                    :when r]
-                                [item-id r]))
-        group (fn [pred] (seq (filter #(when-let [r (requirements %)] (pred r)) order)))
+(defn recovery-plan
+  "Group consents in checkpoint order. Only use a registry name that resolves to the saved workspace."
+  [{:keys [ws user-config]} {:keys [workspace id order]} requirements]
+  (let [group (fn [pred] (seq (filter #(when-let [r (requirements %)] (pred r)) order)))
         retry (group :retry?)
         recover (group :recover?)
         manual (group :manual?)
@@ -106,6 +101,7 @@
                    (str "--workspace " (u/shell-quote name))
                    (str "--root " (u/shell-quote workspace)))]
     {:requirements requirements
+     :draft-command (str "taskdock " selector " agent resume draft " id)
      :instructions (remove nil?
                            [(when manual (str "Resolve blockers before resuming " (str/join ", " manual)))
                             (when plain (str "No item flags needed for " (str/join ", " plain)))
@@ -116,6 +112,14 @@
                    (when retry (str " --retry-item " (str/join "," retry)))
                    (when recover (str " --recover-worktree " (str/join "," recover)))
                    (when skip (str " --skip-item " (str/join "," skip))))}))
+
+(defn recovery-summary
+  "Include consents already supplied on a refused resume."
+  [ctx run derived failed-in-pass]
+  (recovery-plan ctx run (into {} (for [id (:order run)
+                                        :let [r (recovery-for (derived id) (failed-in-pass id))]
+                                        :when r]
+                                    [id r]))))
 
 (defn safe-failure-reason
   "A checkpoint-safe failure reason that never contains file paths or private prose."
