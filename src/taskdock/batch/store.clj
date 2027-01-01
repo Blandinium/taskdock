@@ -13,6 +13,7 @@
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.report :as report]
+            [taskdock.store.files :as files]
             [taskdock.util :as u])
   (:import [java.nio.channels FileChannel]
            [java.nio.file LinkOption OpenOption StandardOpenOption]))
@@ -835,6 +836,38 @@
               recovery-blocker (str "resolve before resume  " (name recovery-blocker))
               :else (str "inspect before resume  " (str/join " " (map #(str % " " item) recovery-flags)))))))))
 
+(defn closed-items
+  "Index unambiguous archived IDs once per workspace, without parsing item bodies."
+  [ws]
+  (into {} (keep (fn [[id entries]]
+                   (when (and (= 1 (count entries)) (files/archived (:state (first entries))))
+                     [id (:state (first entries))])))
+        (group-by :file-id (files/item-entries ws))))
+
+(defn reconciliation-items
+  "Unfinished checkpoint items now closed in the workspace, in run order."
+  [{:keys [order items]} closed]
+  (filterv #(and (contains? closed %)
+                 (not (policy/run-finished-stages (get-in items [% :completion :stage]))))
+           order))
+
+(defn all-finished?
+  "Whether every item has a terminal checkpoint stage, even after an interrupted final save."
+  [{:keys [order items]}]
+  (every? #(policy/run-finished-stages (get-in items [% :completion :stage])) order))
+
+(defn- with-reconciliation [closed {:keys [status] :as data}]
+  (if (#{:running :unknown :done} status)
+    data
+    (let [ids (reconciliation-items data @closed)]
+      (cond-> data
+        (or (seq ids) (all-finished? data))
+        (assoc :reconcile-items ids)))))
+
+(defn- reconcile-hint [{:keys [id reconcile-items]}]
+  (when reconcile-items
+    (str "agent reconcile " id (when (seq reconcile-items) (str "  (" (str/join "," reconcile-items) ")")))))
+
 (defn format-report
   "Render the offline outcomes and item tables, optionally including attempt history."
   ([data] (format-report data false))
@@ -848,6 +881,7 @@
                          "  " finished "/" total)]
      (str/join "\n"
                (concat [title-line]
+                       (when-let [hint (reconcile-hint data)] [hint])
                        (when-let [pause (:quota-pause data)] [(describe-quota-pause pause)])
                        [(str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
                         (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)
@@ -910,7 +944,7 @@
                                :let [dir (scratch-dir (:id run) id)]
                                :when (fs/directory? dir {:nofollow-links true})]
                            [id (str dir)]))
-        saved (report-data run)
+        saved (with-reconciliation (delay (closed-items (:ws ctx))) (report-data run))
         data (assoc saved :scratch scratch :item-summaries (live-summaries run saved derive))]
     {:data data
      :text (format-report data (get-in ctx [:opts :full]))}))
@@ -962,12 +996,13 @@
            :counts (item-counts (assoc run :status status))
            :target (target-summary run))))
 
-(defn- format-run-summary [{:keys [id status target counts failure quota-pause]}]
+(defn- format-run-summary [{:keys [id status target counts failure quota-pause] :as summary}]
   (let [{:keys [finished total active waiting failed]} counts]
     (str id "  " (name status) "  " finished "/" total "  " target "  "
          active "/" waiting "/" failed
          (when quota-pause (str "  " (describe-quota-pause quota-pause)))
-         (when failure (str "  " failure)))))
+         (when failure (str "  " failure))
+         (when-let [hint (reconcile-hint summary)] (str "  " hint)))))
 
 (defn describe-run
   "Format a one-line summary of a run for progress output."
@@ -1032,12 +1067,13 @@
   "Show local runs, restricted to this workspace."
   [ctx]
   (let [root (str (:root (cmd/ws! ctx)))
+        closed (delay (closed-items (:ws ctx)))
         loaded (->> (fsx/list-files (folder) ".edn")
                     (map config/read-edn-file)
                     (filter #(= root (:workspace %)))
                     (map policy/normalize-run)
                     (sort-by #(or (:started %) (:updated %) 0))
-                    (mapv run-summary))]
+                    (mapv (comp (partial with-reconciliation closed) run-summary)))]
     {:text (str/join "\n" (mapcat #(cons (format-run-summary %) (map format-activity (:activity %))) loaded))
      :data loaded}))
 

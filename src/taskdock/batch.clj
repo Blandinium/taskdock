@@ -1,6 +1,6 @@
 (ns taskdock.batch
   "CLI entrypoints for unattended agent runs (`agent run draft`, `agent run`, `agent runs`,
-  `agent report`, `agent stop`, `agent resume draft`, and `agent resume`).
+  `agent report`, `agent reconcile`, `agent stop`, `agent resume draft`, and `agent resume`).
 
   Implementation is split into focused sub-namespaces:
   - `taskdock.batch.policy`    pure checkpoint schema, completion/gate rules, status derivation
@@ -15,6 +15,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.preview :as preview]
+            [taskdock.batch.reconcile :as recovery]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -35,6 +36,11 @@
   "Combine the checkpoint with local worktree observations and resume checks."
   [ctx]
   (bstore/report ctx #(scheduler/derive-all ctx (:ws ctx) % {})))
+
+(defn reconcile
+  "Finalize externally closed items without dispatching any work."
+  [ctx]
+  (recovery/reconcile! ctx))
 
 (defn stop
   "Request a pause via a separate .stop file so it never races checkpoint writes."

@@ -242,9 +242,9 @@
                           (str id " is already " (name (:state live-item)) ", skipped")
                           false sha current)))
 
-(defn execute-reconcile-blocked-finished!
-  "An item previously moved to :blocked by the runner is now live :done or :dropped."
-  [ctx run-atom save-lock id live-item]
+(defn- finish-archived!
+  "Clean up before saving so an interruption leaves the item eligible for another pass."
+  [ctx run-atom save-lock id live-item cleanup-worktree?]
   (let [run @run-atom
         item-facts (get-in run [:items id])
         {:keys [execution]} item-facts
@@ -252,10 +252,47 @@
         stage (if (= :done (:state live-item)) :done :skipped)]
     (bexec/release-item-session! ctx by)
     (bstore/cleanup-scratch-dir! (:id run) id)
-    (bgit/cleanup-worktree! run item-facts)
+    (when cleanup-worktree? (bgit/cleanup-worktree! run item-facts))
     (bstore/swap-save! run-atom save-lock
                        (fn [r]
-                         (assoc-in r [:items id :completion] {:stage stage :target-state (when (= :done stage) :done)})))))
+                         (-> r
+                             (bstore/update-item-attempt id {:outcome :interrupted})
+                             (assoc-in [:items id :completion] {:stage stage :target-state (when (= :done stage) :done)}))))))
+
+(defn execute-reconcile-blocked-finished!
+  "An item previously moved to :blocked by the runner is now live :done or :dropped."
+  [ctx run-atom save-lock id live-item]
+  (finish-archived! ctx run-atom save-lock id live-item true))
+
+(defn reconcile!
+  "Accept external closures under the runner lock. Leave Git and publication facts alone."
+  [{:keys [ws] :as ctx}]
+  (let [id (:id (bstore/load-run ctx))]
+    (with-open [_ (bstore/acquire-run-lock! id)]
+      ;; Another runner may have advanced the checkpoint before we acquired the lock.
+      (let [run (bstore/load-run ctx)
+            run-atom (atom run)
+            save-lock (Object.)
+            ids (bstore/reconciliation-items run (bstore/closed-items ws))]
+        ;; A worker can outlive a crashed runner. Never release its session or scratch.
+        (doseq [item-id ids
+                :let [execution (get-in run [:items item-id :execution])]]
+          (policy/check! (not (#{:live :uncertain} (:state (policy/classify-worker-liveness execution))))
+                         (str item-id " may still have a running worker")))
+        (doseq [item-id ids]
+          (files/with-item-write ws item-id nil
+            (fn []
+              (let [live (files/find-item ws item-id)]
+                (when (files/archived (:state live))
+                  (finish-archived! ctx run-atom save-lock item-id live false))))))
+        (bstore/remove-empty-run-scratch-dir! id)
+        ;; The last item save and the terminal run save can be separated by a crash.
+        (when (and (not= :done (:status run)) (bstore/all-finished? @run-atom))
+          (bstore/swap-save! run-atom save-lock
+                             #(-> % (assoc :status :done) (dissoc :pid :failure :quota-pause :lock-waits))))
+        ;; Our own lock would make an interrupted run appear active in this response.
+        (let [result (cond-> @run-atom (= :running (:status @run-atom)) (assoc :status :interrupted))]
+          {:text (bstore/describe-run result) :data (bstore/run-summary result)})))))
 
 ;; ------------------------------------------------------------- MR opening & manual closure recovery
 

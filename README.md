@@ -2177,6 +2177,14 @@ taskdock agent report RUN [--full] [--json]
 |---|---|
 | `--full` | show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts |
 
+#### `agent reconcile`
+
+Record manually done or dropped items and release their sessions and scratch directories. Leave unfinished items alone. Runs offline without workers or publication.
+
+```text
+taskdock agent reconcile RUN [--json]
+```
+
 #### `agent resume draft`
 
 Preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again.
@@ -3458,6 +3466,7 @@ of Git, with `.gitignore` or `.git/info/exclude`, unless you want its history.
 taskdock agent runs [--json]
 taskdock agent report RUN [--full] [--json]
 taskdock agent stop RUN
+taskdock agent reconcile RUN [--json]
 taskdock agent resume draft RUN [-q] [--json]
 taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]...
 ```
@@ -3468,6 +3477,17 @@ A held lock means `running`, even if a sandbox hides the runner's PID. A free lo
 `interrupted`, even if another process has reused that PID. If the lock file is missing or
 cannot be checked, the status is `unknown` and the counts and attempts reflect the last
 checkpoint. `agent resume` must acquire the exclusive lock before it can continue a run.
+
+If you link a combined MR and close items by hand, the reports keep showing the saved
+counts and suggest `agent reconcile RUN` (`reconcile-items` in JSON). This command takes
+the same exclusive lock as resume. It records done items as completed and dropped items
+as skipped, ends their worker sessions and removes their private scratch directories.
+Save any logs you need first. The run becomes done once every item is completed or skipped.
+You can repeat the command after an interruption or after closing more items.
+
+Reconciliation leaves unresolved items, Git worktrees and publication history intact.
+It never starts workers, pushes commits, opens MRs or posts ticket notes. A manual link
+does not count as a runner-verified MR. Use `agent resume` to continue unfinished work.
 
 `agent runs` lists activity below each running batch in item order, including all
 parallel workers. `lock-wait` measures time waiting for external locks while a slot is

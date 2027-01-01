@@ -477,6 +477,10 @@
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--full] [--json]"
       :desc "show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details" :run batch/report :read-only-fs true
       :spec {:full (b "show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts")}}
+     {:cmd ["agent" "reconcile"] :max-args 1 :group "Workspace and agents"
+      :usage "agent reconcile RUN [--json]"
+      :desc "record manually done or dropped items and release their sessions and scratch directories. Leave unfinished items alone. Runs offline without workers or publication"
+      :run batch/reconcile :spec {}}
      {:cmd ["agent" "resume" "draft"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume draft RUN [-q] [--json]"
       :desc "preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again"
