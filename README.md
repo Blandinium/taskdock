@@ -2098,7 +2098,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2118,7 +2118,8 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
-| `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
+| `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
+| `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 | `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
@@ -2129,7 +2130,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2149,7 +2150,8 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
-| `--target` | MR target branch for --branch-per-item runs with open-mr (overrides derived remote base branch) |
+| `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
+| `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
 | `--worktree-dir` | base directory for private Git worktrees (requires --worktrees; default &lt;state-dir>/worktrees) |
@@ -3206,6 +3208,14 @@ Choose how to run the items.
 
 - **Shared branch** (`--branch NAME`): work through items in order on one existing branch
   already checked out in each participating repo.
+  For one combined MR, use `--shared-mr --target main` with a single checkout. Every
+  item must grant `commit,push,open-mr`. Workers commit separately. Verified items stay
+  claimed while later items run, and their commits satisfy dependencies inside the batch.
+  The runner pushes once after all items succeed, then opens one MR using the first commit
+  subject and a list of all commit messages. It links the MR to each item and applies the
+  live `:done-at` policy. A failed worker leaves the batch unpublished. Resume the run
+  to continue from verified commits. Shared MR runs do not support skipping items or
+  post-MR ticket notes.
 - **Branch per item** (`--branch-per-item`): create a dedicated branch per repo item from
   `--base REF`, the item's `Base:` field, or `origin/HEAD`, in that order. Set the new branch name
   with `taskdock set T1 branch feat/search` or let taskdock derive it from the title and,
@@ -3228,6 +3238,10 @@ grants and add MR creation, use this entry in `config.edn`:
 ```
 
 ```sh
+# Shared branch, one push and one MR for the whole batch
+taskdock agent run draft codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
+taskdock agent run codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
+
 # Shared branch, pushing each verified item
 taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
 taskdock agent run codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
@@ -3368,8 +3382,8 @@ T2 to publish in a branch-per-item run.
 
 - Repo items require `commit`. Items sharing a branch in the same checkout must agree on `push`.
 - Repo-free items reject `commit`, `push` and `open-mr`. Use `--grant none` for read-only work.
-- `open-mr` requires `--branch-per-item` and `push` and conflicts with `--no-mr`.
-  The runner asks for one commit and uses its subject and body as the MR title and description.
+- `open-mr` requires `push` and either `--branch-per-item` or `--shared-mr` and conflicts with `--no-mr`.
+  With `--branch-per-item`, the runner asks for one commit and uses its subject and body as the MR title and description.
   Keep taskdock IDs out of commit messages.
 - Combining `open-mr` and `ticket-note` on an item activates runner-owned post-MR ticket notes.
   Use `--ticket IDS=REF` to override the target ticket; otherwise the runner reads only the

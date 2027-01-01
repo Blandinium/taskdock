@@ -101,7 +101,9 @@
           (cond
             (:error git-state) :git-state
             (and head (policy/ready-verified? item-facts) (not (policy/item-drifted? item-facts live-item))
-                 (not= head (get-in execution [:ready :sha]))) :git-state
+                 ;; Earlier shared commits sit behind the combined MR tip.
+                 (not= head (or (when (:shared-mr item-facts) (get-in item-facts [:publication :mr :sha]))
+                                (get-in execution [:ready :sha])))) :git-state
             (and (= :own-branch mode) (not clear-base?) (nil? (:base-sha execution))
                  (bgit/local-branch-exists? repo branch)) :git-state
             (and (= :own-branch mode) head (not clear-base?))
@@ -163,10 +165,11 @@
         check? (and (not finished?) (not= :configuration (:local-blocker d)) (not= :live-worker reason)
                     (not (and (= :reconcile-external-finish action) (= :own-branch (:mode item-facts)))))
         ;; Cleanup after manual completion can outlive the remote branch.
-        remote (when (and check? (not= :waiting-branch reason)
+        local-only? (policy/verified-shared-mr? item-facts (get-in input [:shared-branches (:repo item-facts)]))
+        remote (when (and check? (not local-only?) (not= :waiting-branch reason)
                           (not= :reconcile-blocked-finished action))
                  (remote-state offline? input))
-        mr (when check? (mr-state offline? host item-facts closed? live-item))
+        mr (when (and check? (not local-only?)) (mr-state offline? host item-facts closed? live-item))
         decision (or (:decision req) d)
         [kind proposed] (proposal input decision mr remote)
         draft-error (when check? (note-blocker run-id item-facts proposed))

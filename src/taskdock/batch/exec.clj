@@ -149,8 +149,10 @@
                 "git rev-parse for repository metadata (e.g. git rev-parse HEAD). "
                 (worker-grants-prompt item-facts)
                 "Do not include taskdock item IDs in commit messages or MR text. "
-                (when (contains? grants :open-mr)
-                  "Make one clean commit whose subject and body will be used as the merge request title and description. ")
+                (if (:shared-mr item-facts)
+                  "Make a separate commit for this item. Its subject and body will appear in the combined MR. "
+                  (when (contains? grants :open-mr)
+                    "Make one clean commit whose subject and body will be used as the merge request title and description. "))
                 (when (policy/post-mr-ticket-note? grants)
                   (let [draft-path (str (bstore/ticket-note-draft-path run-id id))]
                     (str "Write the ticket note draft for " ticket-note-target " to " draft-path
@@ -561,6 +563,8 @@
         result (worker-result reply target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (when (= :shared-branch (:mode updated-item))
+      (when (:shared-mr updated-item)
+        (policy/check! (not= prompt-cursor-head (:sha result)) "no new commits for shared MR item"))
       (bgit/check-shared-amends! updated-item prompt-cursor-head (:sha result)))
     (check-owner! ws updated-item)
     (bstore/swap-save! run-atom save-lock
@@ -915,7 +919,10 @@
         live-it (check-owner! ws item-facts)
         _ (check-result! ready live-it)
         host (pubdiag/attempt! :plan-mr #(force host-delay))
-        {:keys [title text]} (extract-mr-text work-dir base-sha sha (:title item-facts))
+        mr-base (if (:shared-mr item-facts)
+                  (get-in @run-atom [:shared-branches (:repo item-facts) :initial-head])
+                  base-sha)
+        {:keys [title text]} (extract-mr-text work-dir mr-base sha (:title item-facts))
         request (cond-> {:repo (:repo mr-config)
                          :source branch
                          :target (:target mr-config)
@@ -1223,6 +1230,19 @@
 
 ;; ------------------------------------------------------------- completion & item runner
 
+(defn- share-publication
+  "Once the last item finishes, schedule earlier claims for linking under their own locks.
+  Copy the verified receipt atomically with completion so no other item can create an MR."
+  [run id]
+  (let [pub (get-in run [:items id :publication])]
+    (if (and (:shared-mr run) (= id (last (:order run))) (= :verified (:stage pub)))
+      (reduce (fn [r earlier]
+                (-> r
+                    (assoc-in [:items earlier :completion :stage] :pending)
+                    (assoc-in [:items earlier :publication] (assoc pub :stage :opened))))
+              run (butlast (:order run)))
+      run)))
+
 (defn advance-cursor-and-finish!
   "Mark item completion stage (:done | :blocked | :skipped), close its running attempt, and
   advance its shared-branch cursor when applicable."
@@ -1232,6 +1252,7 @@
                        (let [repo (get-in r [:items id :repo])
                              mode (get-in r [:items id :mode])]
                          (cond-> (-> r
+                                     (share-publication id)
                                      (bstore/update-item-attempt id {:outcome outcome :ended (u/epoch-ms)})
                                      (assoc-in [:items id :completion]
                                                (cond-> {:stage stage
@@ -1253,7 +1274,7 @@
         {:keys [mode repo execution]} item-facts
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         by (:by execution)
-        sha (get-in execution [:ready :sha])]
+        sha (if (:shared-mr run) (get-in item-facts [:publication :mr :sha]) (get-in execution [:ready :sha]))]
     (release-item-session! ctx by)
     (when (or (= :no-repo mode) (#{:done :skipped} final-stage))
       (bstore/cleanup-scratch-dir! (:id run) id))
@@ -1264,6 +1285,70 @@
                                  :sha sha
                                  :upstream (when (:push? cursor) sha)
                                  :outcome final-stage})))
+
+(defn- stage-shared-item!
+  "Keep the claim and result. Release locks first so a crash can only require reacquisition."
+  [ctx run-atom save-lock id owner cursor sha]
+  (cmd/lock-release (assoc ctx :by owner :args [] :opts {:all true}))
+  (advance-cursor-and-finish! run-atom save-lock id
+                              {:stage :awaiting-mr :outcome :verified
+                               :sha sha :upstream (:upstream cursor)}))
+
+(defn- check-shared-publication!
+  "Recheck the whole batch before the last item publishes. Earlier claims have no locks."
+  [ws run]
+  (doseq [id (:order run)
+          :let [it (get-in run [:items id])]]
+    (bplan/check-item-grants! ws it (:no-mr run))
+    (policy/check! (and (policy/ready-verified? it)
+                        (or (= id (last (:order run)))
+                            (= :awaiting-mr (get-in it [:completion :stage]))))
+                   (str id " has not verified its commits"))
+    (when-not (= id (last (:order run)))
+      (check-result! (get-in it [:execution :ready]) (check-owner! ws (assoc it :locks []))))))
+
+(defn- publish-shared-mr!
+  "Only the final item pushes or creates. Recheck permissions after a slow push."
+  [{:keys [ws] :as ctx} run-atom save-lock id target]
+  (let [it (get-in @run-atom [:items id])
+        sha (get-in it [:execution :ready :sha])]
+    (check-shared-publication! ws @run-atom)
+    (when (policy/pushed-or-beyond-stages (get-in it [:publication :stage]))
+      (policy/check! (= sha (bgit/remote target)) "remote HEAD changed after push"))
+    (publish-git! run-atom save-lock id)
+    (let [live (config/load-workspace (:root ws))]
+      (check-shared-publication! live @run-atom)
+      (publish-mr! (assoc ctx :ws live) run-atom save-lock id))))
+
+(defn- complete-published-item!
+  "Apply the live completion policy after publication and record the transition before moving."
+  [{:keys [ws] :as ctx} run-atom save-lock id owner target expected-head]
+  ;; Re-read item facts after publication so :work-digest (advanced on MR link) and
+  ;; :publication :mr :ref are reflected in completion text and the write-lock digest check.
+  (let [published-item (get-in @run-atom [:items id])
+        published-ready (get-in published-item [:execution :ready])
+        done-at (policy/live-done-at (if (:shared-mr published-item) (config/load-workspace (:root ws)) ws))
+        target-state (policy/target-completion-state done-at published-item)]
+    (when expected-head
+      (policy/check! (= expected-head (bgit/head target)) "local HEAD changed while publishing"))
+    (check-result! published-ready (check-owner! ws published-item))
+    ;; Checkpoint :completing before the item transition so any crash before move,
+    ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
+    (if (= :done target-state)
+      (let [result-text (policy/done-result-text published-item)]
+        (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
+                           {:stage :completing :target-state :done})
+        ;; Recheck under the item write lock in case an edit raced the push.
+        (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
+                          (partial check-result! published-ready))]
+          (u/warn! (:text r))))
+      (let [reason-text (policy/blocked-reason-text done-at published-item)]
+        (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
+                           {:stage :completing :target-state :blocked :reason reason-text})
+        (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
+                           (partial check-result! published-ready))]
+          (u/warn! (:text r)))))
+    (finish-completion-cleanup! ctx run-atom save-lock id target-state)))
 
 (defn run-acquired-item!
   "Execute the worker (or reuse verified result), publish, and complete an item whose locks
@@ -1280,6 +1365,8 @@
         reuse? (and (policy/ready-verified? after-acq)
                     (or (= (get-in after-acq [:execution :ready :work-digest]) claimed-digest)
                         post-link-match?))
+        _ (when (and (:shared-mr run) (policy/ready-verified? after-acq))
+            (policy/check! reuse? (str id " changed since verification")))
         _ (if reuse?
             (let [rec-kind (policy/recovery-kind after-acq cursor)]
               (bstore/swap-save! run-atom save-lock bstore/update-item-attempt id
@@ -1297,30 +1384,26 @@
     (if post-link-match?
       (check-owner! ws verified-item)
       (check-result! ready (check-owner! ws verified-item)))
-    (publish! ctx run-atom save-lock id)
-    ;; Re-read item facts after publication so :work-digest (advanced on MR link) and
-    ;; :publication :mr :ref are reflected in completion text and the write-lock digest check.
-    (let [published-item (get-in @run-atom [:items id])
-          published-ready (get-in published-item [:execution :ready])
-          done-at (policy/live-done-at ws)
-          target-state (policy/target-completion-state done-at published-item)]
-      (when (not= :no-repo mode)
-        (policy/check! (= sha (bgit/head target)) "local HEAD changed while publishing"))
-      (check-result! published-ready (check-owner! ws published-item))
-      ;; Checkpoint :completing before the item transition so any crash before move,
-      ;; between move and rewrite, or before lock/session cleanup recovers cleanly.
-      (if (= :done target-state)
-        (let [result-text (policy/done-result-text published-item)]
-          (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
-                             {:stage :completing :target-state :done})
-          ;; Recheck under the item write lock in case an edit raced the push.
-          (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
-                            (partial check-result! published-ready))]
-            (u/warn! (:text r))))
-        (let [reason-text (policy/blocked-reason-text done-at published-item)]
-          (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
-                             {:stage :completing :target-state :blocked :reason reason-text})
-          (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
-                             (partial check-result! published-ready))]
-            (u/warn! (:text r)))))
-      (finish-completion-cleanup! ctx run-atom save-lock id target-state))))
+    (let [shared? (:shared-mr run)
+          earlier? (and shared? (not= id (last (:order run))))
+          tip (when shared? (get-in verified-item [:publication :mr :sha]))
+          ws (if shared? (config/load-workspace (:root ws)) ws)
+          ctx (assoc ctx :ws ws)]
+      (if (and earlier? (nil? tip))
+        (do
+          (policy/check! (= sha (bgit/head target)) "local HEAD changed before staging")
+          (stage-shared-item! ctx run-atom save-lock id owner cursor sha))
+        (do
+          (cond
+            ;; The final item already verified this receipt. The MR may have merged
+            ;; since then, so only recover the local link, including old :linked checkpoints.
+            earlier? (do
+                       (when (= :opened (get-in verified-item [:publication :stage]))
+                         (link-mr-step! ws run-atom save-lock id verified-item))
+                       (when (= :linked (get-in @run-atom [:items id :publication :stage]))
+                         (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified)))
+            ;; A verified MR may already be merged with its source branch deleted.
+            shared? (when-not (= :verified (get-in verified-item [:publication :stage]))
+                      (publish-shared-mr! ctx run-atom save-lock id target))
+            :else (publish! ctx run-atom save-lock id))
+          (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

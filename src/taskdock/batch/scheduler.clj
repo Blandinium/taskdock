@@ -375,7 +375,13 @@
                                                        {:id wid
                                                         :state (or (:state w-live) :in-progress)}))))
                                                (:waits live-item))]
-                               (into base-unmet extra)))
+                               (cond->> (into base-unmet extra)
+                                 (:shared-mr run)
+                                 ;; Dependencies within a combined MR wait for verified commits.
+                                 (remove #(let [it (get-in run [:items (:id %)])]
+                                            (if (= :awaiting-mr (get-in it [:completion :stage]))
+                                              (policy/staged-work-valid? it (local (:id %)))
+                                              (some? (get-in it [:publication :mr :ref]))))))))
                      clear-base? (and (not active?) (#{:open :in-progress} (:state live-item))
                                       (reconcile/clear-retry-base? item-facts))
                      git-state (when-not active?
@@ -709,6 +715,11 @@
         _ (worker/validate! settings)
         _ (when agent (worker/check-available! agent))
         resume-opts (reconcile/parse-resume-opts! ws loaded (:opts ctx))
+        _ (when (:shared-mr loaded)
+            (policy/check! (empty? (:skip-item resume-opts)) "cannot skip items in a shared MR run")
+            (doseq [id (:retry-item resume-opts)]
+              (policy/check! (= :pending (get-in loaded [:items id :completion :stage]))
+                             (str id ": cannot retry completed shared MR work"))))
         live-before (cmd/lookup-fn (files/load-all ws))
         active-for-run? (fn [[item-id it]]
                           (let [finished? (and (policy/run-finished-stages (get-in it [:completion :stage]))
