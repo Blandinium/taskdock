@@ -152,6 +152,32 @@
        (:base-sha execution)
        (str/starts-with? (or (:failure (last (filter #(= :worker (:kind %)) history))) "") "BLOCKED:")))
 
+(def ^:private decision-choices
+  ["choose the approval gate" "clarify the scope" "choose the target branch"
+   "clarify acceptance criteria" "resolve conflicting instructions"])
+
+(def decision-prompt
+  "Shared reply format for decisions in ordinary and review workers."
+  (str "If a decision is needed, stop without asking or waiting. Reply on one line "
+       "BLOCKED needs a decision: <summary>. Use exactly one summary: "
+       (str/join ", " decision-choices) ", confirm the GATE gate, or choose between GATE and GATE. "
+       "Use only built-in approval gate names, e.g. BLOCKED needs a decision: choose between ticket-note and ticket-update\n"
+       "If none fits or details are sensitive, reply only BLOCKED needs a decision. "
+       "Never include private details, credentials or transcript text. "))
+
+(def ^:private approval-gates (set (map (comp name :id) gates/approval)))
+
+(defn decision-summary
+  "Accept only complete, bounded replies from the prompt vocabulary. A partial
+  match or an arbitrary workspace gate name could expose private text."
+  [answer]
+  (when-let [[_ summary] (re-matches #"BLOCKED needs a decision: (.{1,80})" answer)]
+    (or (some #(when (= summary %) %) decision-choices)
+        (when-let [[_ gate] (re-matches #"confirm the ([a-z-]+) gate" summary)]
+          (when (approval-gates gate) summary))
+        (when-let [[_ a b] (re-matches #"choose between ([a-z-]+) and ([a-z-]+)" summary)]
+          (when (and (not= a b) (approval-gates a) (approval-gates b)) summary)))))
+
 (defn test-outcome
   "Parse the optional [tests=passed|failed|not-run|baseline-failures] marker from a worker's READY summary.
   Returns :baseline-failures, :passed, :not-run, :failed, :malformed, or nil for a legacy summary with no marker."

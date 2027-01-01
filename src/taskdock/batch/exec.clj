@@ -183,7 +183,8 @@
                 "[tests=passed] is wrong in this case. For any new, different or unconfirmed failure reply BLOCKED tests failed. "))
          (when (= :no-repo mode) "If any test failed reply BLOCKED tests failed. ")
          "If blocked reply BLOCKED <reason>. Put the reason first, before any explanation. "
-         "Choose one exact reason from this list (" (str/join ", " blockers) "). Never include credentials.\n"
+         "Choose one exact reason from this list (" (str/join ", " blockers) "). "
+         policy/decision-prompt "\n"
          (when (and cursor-head (not= cursor-head current-head))
            (str "Review every commit and diff in " cursor-head ".." current-head " against this item. "
                 "Reply BLOCKED if any change is unrelated or you cannot verify it. "
@@ -454,7 +455,13 @@
                         (= :failed tests) "tests failed"
                         (re-find #"^BLOCKED ." (or answer ""))
                         (or (second (re-find blocker-pattern answer)) "other blocker"))]
-      (stop-worker! (str "BLOCKED: " reason) (transcript-hint attempt) reason))
+      (let [decision? (= reason "needs a decision")
+            summary (when decision? (policy/decision-summary answer))]
+        ;; Keep the category independent of any detail for attention notifications.
+        (stop-worker! (str "BLOCKED: " reason (when summary (str " (" summary ")")))
+                      (str (when decision? "Resolve the decision outside the batch before resuming. ")
+                           (transcript-hint attempt))
+                      reason)))
     (when (or (= :malformed tests) (and no-repo? (= :baseline-failures tests)))
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (if no-repo?

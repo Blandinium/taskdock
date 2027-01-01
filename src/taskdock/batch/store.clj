@@ -517,6 +517,16 @@
      :ticket-note-verified (total items :ticket-note :verified)
      :completed (total items :completion :done)}))
 
+(defn- short-failure [failure]
+  ;; Put the cause first so a long prefix or transcript hint doesn't crowd it out.
+  (when failure
+    (-> failure
+        (str/replace-first #"^(verification failed|worker process failed): " "")
+        (str/split #"\. (?:See the |Check |Inspect )" 2)
+        first)))
+
+(def ^:private decision-prefix "BLOCKED: needs a decision")
+
 (defn- build-item-summaries
   "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
   verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
@@ -567,6 +577,12 @@
                                  :commits commits}]
                     {:summaries (conj summaries
                                       (cond-> summary
+                                        ;; A refused resume adds a check, but the worker's
+                                        ;; decision still applies until a retry or completion.
+                                        (and (= :failed outcome)
+                                             (= :worker-started (get-in it [:execution :stage]))
+                                             (str/starts-with? (or (:failure worker) "") decision-prefix))
+                                        (assoc :decision (short-failure (:failure worker)))
                                         shared (assoc :shared-mr true)
                                         reviewed
                                         (assoc :reviewed-sha reviewed
@@ -908,14 +924,6 @@
                           (str/join "  " (map #(or % "-") cols))))]
     (concat [item-header] item-lines ["" "Attempts:" attempt-header] attempt-lines)))
 
-(defn- short-failure [failure]
-  ;; Put the cause first so a long prefix or transcript hint doesn't crowd it out.
-  (when failure
-    (-> failure
-        (str/replace-first #"^(verification failed|worker process failed): " "")
-        (str/split #"\. (?:See the |Check |Inspect )" 2)
-        first)))
-
 (defn- short-table [item-summaries]
   ;; Keep the number at the end of long MR refs. Limit the last column after
   ;; padding so short refs leave more room for the reason.
@@ -923,7 +931,10 @@
         rows (for [{:keys [item outcome timing mr tests failure]} item-summaries]
                [item (name outcome) (fmt-dur (:elapsed-ms timing))
                 (if (> (count mr) 24) (str "…" (subs mr (- (count mr) 23))) (or mr "-"))
-                (if tests (name tests) "-") (or (short-failure failure) "-")])]
+                (if tests (name tests) "-")
+                (if (str/starts-with? (or failure "") decision-prefix)
+                  decision-prefix
+                  (or (short-failure failure) "-"))])]
     (map #(u/truncate % 80) (report/table (cons header rows) ""))))
 
 (defn- live-lines [summaries]
@@ -1024,6 +1035,10 @@
                        ["" "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
                        [""]
+                       ;; The 80-column table can cut off the second gate in a choice.
+                       (when-not full?
+                         (for [{:keys [item decision]} item-summaries :when decision]
+                           (str item "  " decision)))
                        (for [{:keys [item retry publication-error]} (if full? (:attempts data) item-summaries)
                              :when publication-error]
                          (str item (when (some? retry) (str " retry=" retry)) "  "

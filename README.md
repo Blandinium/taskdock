@@ -2256,7 +2256,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If a worker needs a decision, save the safe summary and fail without prompting. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
 taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2301,7 +2301,7 @@ taskdock agent runs [--json]
 
 #### `agent report`
 
-Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
+Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures, decision summaries and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -2333,7 +2333,7 @@ taskdock agent resume draft RUN [--existing-mr] [-q] [--json]
 
 #### `agent resume`
 
-Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
+Continue a stopped, waiting or failed batch from its saved progress. Resolve decisions before resuming. Workers that need a decision fail without prompting. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
 taskdock agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
@@ -3823,6 +3823,31 @@ The runner performs all requested publication steps before applying the workspac
 
 Successful repo-free items close automatically except under `:manual`.
 
+#### When a worker needs a decision
+
+`agent run` and `agent resume` never ask for a decision on stdin or wait for an
+answer. The worker stops, the runner saves the failed attempt and the command
+exits nonzero after independent work finishes. For interactive work, use
+`agent spawn`.
+
+A worker choosing between two gates can give this one-line reply.
+
+```text
+BLOCKED needs a decision: choose between ticket-note and ticket-update
+```
+
+Stderr and `agent report RUN` show the item and the choice. The runner accepts
+only the short phrases in the worker prompt and built-in approval gate names.
+Missing, sensitive or unrecognized details leave just `needs a decision`. The
+runner never copies transcript text into the report. Use `--full` for earlier
+attempts and the worker session reference.
+
+Resolve the choice outside the batch. For example, clarify the instructions on
+the claimed item so the next worker can read them. This does not grant permission
+or change the saved grants. Review `agent resume draft RUN` and follow the
+recovery command on stderr. Resume keeps completed work and starts a fresh
+worker for the unfinished item.
+
 #### Notifications for worker decisions
 
 To get a local notification when a worker replies `BLOCKED needs a decision`, add
@@ -4061,10 +4086,11 @@ SHA, verification, failure, duration and kind. Missing values appear as `-` or J
 
 When a worker replies `BLOCKED`, it must put a listed reason first. For example,
 `BLOCKED cannot verify. The service timed out.` appears as `BLOCKED: cannot verify`.
-An unlisted reason appears as `other blocker`. Taskdock discards any explanation because
-it may contain credentials. The failure line points to the worker session's transcript
-and shows the command to reopen it when available. If the CLI supplied no session ID,
-the line gives the taskdock session ID instead.
+An unlisted reason appears as `other blocker`. Taskdock keeps only recognized
+[decision summaries](#when-a-worker-needs-a-decision) and discards free-form
+explanations because they may contain credentials. The failure line points to
+the worker session's transcript and shows the command to reopen it when available.
+If the CLI supplied no session ID, the line gives the taskdock session ID instead.
 
 When a worker process fails, the failure line includes a category and a session to check.
 Use the worker's native session ID when available. Otherwise the line names the taskdock

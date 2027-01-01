@@ -830,6 +830,11 @@
             [["BLOCKED tests failed" "BLOCKED: tests failed"]
              ["BLOCKED tests failed token=private" "BLOCKED: tests failed"]
              ["BLOCKED cannot verify. private" "BLOCKED: cannot verify"]
+             ["BLOCKED needs a decision: confirm the deploy gate" "BLOCKED: needs a decision (confirm the deploy gate)"]
+             ["BLOCKED needs a decision" "BLOCKED: needs a decision."]
+             ["BLOCKED needs a decision: choose between deploy and private" "BLOCKED: needs a decision."]
+             ["BLOCKED needs a decision: confirm the deploy gate token=private" "BLOCKED: needs a decision."]
+             ["BLOCKED needs a decision: clarify the scope\nprivate transcript" "BLOCKED: needs a decision."]
              ["BLOCKED private tests failed" "BLOCKED: other blocker"]
              ["BLOCKED unrelated changes private" "BLOCKED: other blocker"]
              ["READY private" "malformed worker reply"]
@@ -866,10 +871,59 @@
                 (is (not (str/includes? failure "opencode --session"))))
               (is (str/includes? failure (str "agent resume " id)))
               (is (str/includes? (-> detail :attempts first :failure) expected))
-              (is (not (str/includes? (str r state listing detail) "private")))
+              (is (not (str/includes? (str r state listing detail
+                                           (command root "report" id)
+                                           (command root "report" id "--full")) "private")))
               (is (empty? (git "ls-remote" "origin")))
               (is (fs/exists? (fs/path root "in-progress" "T1.md")))
               (is (fs/exists? (fs/path root "open" "T2.md"))))))))))
+
+(deftest unattended-decisions
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])
+          gate "choose between ticket-note and ticket-update"
+          scope "clarify the scope"
+          ;; Reading even once fails instead of silently getting EOF.
+          closed (doto (java.io.BufferedReader. (java.io.StringReader. "")) (.close))]
+      (add! root "first")
+      (add! root "second" "--waits-on" "T1")
+      (binding [*in* closed]
+        (with-redefs [worker/run (fn [{:keys [item]} prompt]
+                                   (is (str/includes? prompt "BLOCKED needs a decision: <summary>"))
+                                   (is (str/includes? prompt "without asking or waiting"))
+                                   (case (count (swap! calls conj item))
+                                     2 (str "BLOCKED needs a decision: " gate)
+                                     3 (str "BLOCKED needs a decision: " scope)
+                                     "READY finished"))]
+          (let [start (command root "run" "codex" "--no-repo" "--items" "T1-T2"
+                               "--grant" "T1=none" "--grant" "T2=deploy")
+                id (:id (latest root))
+                retry #(command root "resume" id "--retry-item" "T2")
+                check (fn [result summary]
+                        (is (= 1 (:exit result)))
+                        (is (= ["failed" 1] ((juxt :status finished-count) (latest root))))
+                        (is (str/includes? (:err result) (str "agent resume " id)))
+                        (doseq [message [(:err result) (:out (command root "report" id))
+                                         (:out (command root "report" id "--full"))
+                                         (:failure (last (:attempts (report root id))))]]
+                          (is (str/includes? message (str "BLOCKED: needs a decision (" summary ")")))
+                          (is (str/includes? message "before resuming"))))]
+            (check start gate)
+            (testing "a refused retry keeps both the decision and the consent requirement"
+              (is (= u/exit-manual (:exit (command root "resume" id))))
+              (is (= ["T1" "T2"] @calls))
+              (is (str/includes? (:out (command root "report" id)) gate))
+              (let [second-item (last (:item-summaries (report root id)))]
+                (is (str/includes? (:decision second-item) gate))
+                (is (= ["--retry-item"] (:recovery-flags second-item)))))
+            (check (retry) scope)
+            (is (not (str/includes? (:out (command root "report" id)) gate)))
+            (is (zero? (:exit (retry))))
+            (is (= ["T1" "T2" "T2" "T2"] @calls))
+            (is (= "done" (:status (latest root))))
+            (is (not (str/includes? (:out (command root "report" id)) "needs a decision")))
+            (is (str/includes? (:out (command root "report" id "--full")) gate))))))))
 
 (deftest blocked-worker-session
   (doseq [[agent prefix] [["codex" "codex resume "]

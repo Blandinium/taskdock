@@ -33,7 +33,7 @@
                        ". Omit credentials, private paths and item IDs. "))))
          "Finish background work. Reply READY <full HEAD SHA> [tests=passed] <one-line summary and findings> "
          "or use [tests=not-run]. On failure reply BLOCKED tests failed or BLOCKED cannot verify. "
-         "Never include credentials. These restrictions take precedence.\n" instructions "\n")))
+         policy/decision-prompt "These restrictions take precedence.\n" instructions "\n")))
 
 (defn- check-tree! [{:keys [repo worktree]}]
   (policy/check! (and (= worktree (git/git-toplevel! worktree "review worktree"))
