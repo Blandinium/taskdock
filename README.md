@@ -4070,10 +4070,17 @@ or `null` when unchecked, including for running, unconfirmed and completed runs.
 - **Worker** adds up worker durations, so it can exceed elapsed time. The ranking uses the
   same durations, excluding publication and completion. For older checkpoints that lack
   separate worker timestamps, the whole worker attempt serves as an estimate.
-- **Worker retries** count launches after the first for each item. Reusing verified work to
-  finish a push, MR or ticket note counts as publication recovery. Resuming the final
-  `done` or `block` step counts as completion recovery. Neither launches another worker.
-  The attempt table's `RETRY` remains the zero-based index across all kinds of attempts.
+- **Worker retries** count launches after the first for each item. The attempt table's
+  `RETRY` remains the zero-based index across all kinds of attempts.
+- **Finalization** applies to earlier items in a `--shared-mr` run. Once the last item
+  publishes the MR, the runner returns to each staged item to link the MR and finish
+  the item. This first pass appears as `finalization` in `--full` and `attempts[].kind`.
+  Its duration counts toward active time only once and adds no recovery time.
+- **Recovery** counts attempts to resume a failed or interrupted step using verified
+  work. Retrying a push, MR creation, link, verification or ticket note counts as
+  publication recovery. Resuming `done` or `block` counts as completion recovery.
+  If the checkpoint lacks enough history to distinguish these steps, the report shows
+  unknown retry totals. In JSON, `retries.complete?` is false and the counts are null.
 - **Verified commits** cover each shared branch item since its previous checkpointed HEAD,
   or each `--branch-per-item` branch since its base. The runner records the commit IDs at
   verification. The run total counts each ID once, even across overlapping branches.

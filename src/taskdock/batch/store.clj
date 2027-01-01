@@ -218,10 +218,15 @@
                          (rest sorted))]
       (reduce (fn [total [s e]] (+ total (- e s))) 0 merged))))
 
+(defn- publication-failure? [{:keys [publication-error failure]}]
+  (or publication-error
+      (and failure
+           (re-find #"(?i)git push failed|MR creation|MR linking|MR verification|MR reconciliation|MR not linked|ticket note"
+                    failure))))
+
 (defn- classify-attempt
-  "Classify one history entry as :worker, :accept, :publication, :completion, :check, :skip,
-  :pending, or :unknown. Uses explicit :kind when recorded; infers from structured fields
-  for older checkpoints."
+  "Read the recorded phase, inferring it for older checkpoints. A legacy :reuse
+  needs the preceding attempt to tell which step was outstanding."
   [item-facts attempt]
   (let [k (:kind attempt)
         outcome (:outcome attempt)
@@ -233,24 +238,15 @@
       (= :skipped outcome) :skip
       (= :unknown outcome) :unknown
       (= "resumed completion" ver) :completion
-      (= "reused verified result" ver)
-      (if (or (contains? (:grants item-facts) :push)
-              (contains? (:grants item-facts) :open-mr)
-              (policy/post-mr-ticket-note? (:grants item-facts))
-              (and fail (re-find #"(?i)push|MR|ticket note" fail)))
-        :publication
-        :completion)
-      (or (some? (:session attempt))
+      (= "reused verified result" ver) :reuse
+      (or (:worker-started attempt) (:worker-ended attempt) (some? (:session attempt))
           (and ver (or (str/starts-with? ver "clean HEAD")
                        (str/starts-with? ver "verified"))))
       :worker
       (and fail (re-find #"^(worker process failed:|BLOCKED:|malformed worker reply|verification failed:)" fail))
       :worker
       (= :interrupted outcome) :unknown
-      (and fail
-           (re-find #"(?i)git push failed|MR creation|MR linking|MR verification|MR reconciliation|MR not linked|ticket note"
-                    fail))
-      :publication
+      (publication-failure? attempt) :publication
       (= "completion failed" fail)
       :completion
       (and (#{:done :blocked} outcome) (some? (:started attempt)))
@@ -264,6 +260,31 @@
       :else
       :check)))
 
+(defn- reuse-kind [earlier-shared? previous attempt kind]
+  (cond
+    ;; Staging closes the earlier attempt with :verified. The first local
+    ;; link is scheduled even on a flawless run. If it fails, only the
+    ;; following attempt recovers that link or the completion step.
+    (and earlier-shared? (= :verified (:outcome previous))) :finalization
+    (not (#{:failed :interrupted} (:outcome previous))) :unknown
+    (not= :reuse kind) kind
+    ;; Grants alone cannot say whether publication had already succeeded.
+    (= "completion failed" (:failure previous)) :completion
+    (or (publication-failure? previous) (publication-failure? attempt)) :publication
+    :else :unknown))
+
+(defn- classified-history [run {:keys [id history] :as item-facts}]
+  (let [earlier-shared? (and (:shared-mr run) (not= id (last (:order run))))]
+    (reduce (fn [rows attempt]
+              (let [phase (classify-attempt item-facts attempt)
+                    kind (if (#{:publication :completion :reuse} phase)
+                           ;; A refused preflight never started the outstanding step.
+                           (let [previous (first (drop-while #(= :check (:kind %)) (rseq rows)))]
+                             (reuse-kind earlier-shared? previous attempt phase))
+                           phase)]
+                (conj rows (assoc attempt :kind kind))))
+            [] history)))
+
 (defn- worker-attempt-outcome [{:keys [verification outcome publication-error]}]
   ;; A worker attempt stays open through publication and completion. Only
   ;; the runner's verification belongs to that launch, even on a later failure.
@@ -274,12 +295,15 @@
     :else :unknown))
 
 (defn- attempt-rows [run item-facts]
-  (let [{:keys [id checkout branch worktree history]} item-facts
-        attempts (seq history)
-        known? (:started (first attempts))]
+  (let [{:keys [id checkout branch worktree]} item-facts
+        attempts (seq (classified-history run item-facts))
+        known? (:started (first attempts))
+        missing (if (or (#{:worker-started :verified} (get-in item-facts [:execution :stage]))
+                        (#{:done :blocked} (get-in item-facts [:completion :stage])))
+                  :unknown :pending)]
     (map-indexed
      (fn [n {:keys [agent reasoning by session started ended outcome sha verification failure] :as attempt}]
-       (let [kind (classify-attempt item-facts attempt)
+       (let [kind (:kind attempt)
              duration (attempt-duration-ms attempt)]
          {:item id
           :checkout checkout
@@ -312,9 +336,7 @@
           :failure failure
           :publication-error (:publication-error attempt)
           :provider-error (:provider-error attempt)}))
-     (or attempts [{:outcome (if (or (= :verified (get-in item-facts [:execution :stage]))
-                                     (#{:done :blocked} (get-in item-facts [:completion :stage])))
-                               :unknown :pending)}]))))
+     (or attempts [{:kind missing :outcome missing}]))))
 
 (defn- timestamp [ms]
   (when ms (str (java.time.Instant/ofEpochMilli ms))))

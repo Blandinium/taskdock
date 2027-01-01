@@ -322,6 +322,108 @@
                 (is (not (str/includes? out "private")))))
             (is (= saved (slurp path)))))))))
 
+(defn- shared-finalization-run []
+  ;; The publisher finishes in its worker attempt. Earlier workers stage their
+  ;; results, then the runner reacquires each claim to link the one shared MR.
+  (let [{:keys [closed]} (shared-mr-checkpoints)
+        history (fn [n id]
+                  (let [start (* n 100)
+                        link (+ 2300 (* n 10))
+                        publisher? (= id (last (:order closed)))]
+                    (cond-> []
+                      (= "T19" id)
+                      (conj {:kind :worker :agent "codex" :started (- start 40) :ended start
+                             :outcome :failed :failure "BLOCKED: tests failed"})
+                      true
+                      (conj {:kind :worker :agent "codex" :started start :ended (+ start 60)
+                             :outcome (if publisher? :done :verified) :sha id :verification "clean HEAD"})
+                      (not publisher?)
+                      (conj {:kind :publication :started link :ended (+ link 10)
+                             :outcome :done :sha id :verification "reused verified result"}))))]
+    (reduce-kv (fn [run n id] (assoc-in run [:items id :history] (history n id)))
+               (assoc closed :started 0 :updated 2520) (:order closed))))
+
+(deftest shared-finalization-is-not-a-retry
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (assoc (shared-finalization-run) :workspace root)]
+      (doseq [legacy? [false true]]
+        (let [checkpoint (if legacy?
+                           (update run :items update-vals
+                                   #(update % :history (fn [xs] (mapv (fn [x] (dissoc x :kind)) xs))))
+                           run)
+              id (write-checkpoint! (dissoc checkpoint :id))
+              data (report root id)
+              timing (get-in data [:summary :timing])
+              rows (:item-summaries data)
+              finals (filter #(= "finalization" (:kind %)) (:attempts data))]
+          (is (= {:worker-attempts 24 :worker-retries 1 :recovery-attempts 0
+                  :publication-recoveries 0 :completion-recoveries 0 :preflight-failures 0 :complete? true}
+                 (get-in data [:summary :retries])))
+          (is (= [24 1] ((juxt :attempts :retries) (first (get-in data [:summary :agents])))))
+          (is (= (butlast (:order run)) (map :item finals)))
+          (is (every? #(and (nil? (:worker-outcome %)) (nil? (:executor %))) finals))
+          (is (= ["T19"] (map :item (filter #(pos? (get-in % [:retries :worker-retries])) rows))))
+          (is (= #{0} (set (map #(get-in % [:retries :recovery-attempts]) rows))))
+          (is (= [1420 1640 nil] ((juxt :worker-ms :active-ms :recovery-ms) timing)))
+          (doseq [args [[] ["--full"]]]
+            (let [text (:out (apply command root "report" id args))]
+              (is (str/includes? text "Retries: worker=1  recovery=0 (publication=0, completion=0)"))
+              (when (seq args)
+                (is (= 22 (count (re-seq #"  finalization  -" text))))))))))))
+
+(deftest interrupted-shared-publication-and-completion
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (shared-finalization-run)
+          [worker link] (get-in run [:items "T1" :history])
+          publisher (first (get-in run [:items "T23" :history]))
+          interrupted #(-> % (assoc :outcome :interrupted) (dissoc :ended))
+          checkpoint (-> run
+                         (assoc :workspace root :id (str (random-uuid)))
+                         (assoc-in [:items "T23" :history]
+                                   [(interrupted publisher)
+                                    (assoc link :sha "T23" :started 2270 :ended 2290)])
+                         (assoc-in [:items "T1" :history]
+                                   [worker {:kind :check :outcome :failed :started 2290 :ended 2290}
+                                    (interrupted link)
+                                    (assoc link :outcome :failed :failure "completion failed")
+                                    {:kind :completion :verification "resumed completion"
+                                     :outcome :done :started 2520 :ended 2530}])
+                         (assoc :updated 2530))
+          id (write-checkpoint! checkpoint)
+          data (report root id)
+          text (:out (command root "report" id "--full"))
+          attempts (group-by :item (:attempts data))]
+      (is (= ["worker" "check" "finalization" "publication" "completion"]
+             (mapv :kind (attempts "T1"))))
+      (is (= ["worker" "publication"] (mapv :kind (attempts "T23"))))
+      (is (= [1 3 2 1] ((juxt :worker-retries :recovery-attempts :publication-recoveries
+                              :completion-recoveries) (get-in data [:summary :retries]))))
+      (is (= 40 (get-in data [:summary :timing :recovery-ms])))
+      (is (str/includes? text "Retries: worker=1  recovery=3 (publication=2, completion=1)  preflight-failures=1")))))
+
+(deftest incomplete-reuse-history
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (shared-finalization-run)
+          [_ link] (get-in run [:items "T1" :history])]
+      ;; A missing staged attempt or an interruption with no saved phase
+      ;; cannot establish what was being recovered from grants alone.
+      (doseq [[item history] [["T1" [link]]
+                              ["T23" [{:kind :worker :verification "clean HEAD" :outcome :interrupted}
+                                      {:verification "reused verified result" :outcome :done}]]]]
+        (let [id (write-checkpoint! (-> run
+                                        (assoc :workspace root :id (str (random-uuid)))
+                                        (assoc-in [:items item :history] history)))
+              data (report root id)
+              row (first (filter #(= item (:item %)) (:item-summaries data)))]
+          (is (= "unknown" (:kind (last (filter #(= item (:item %)) (:attempts data))))))
+          (doseq [retries [(:retries row) (get-in data [:summary :retries])]]
+            (is (false? (:complete? retries)))
+            (is (nil? (:recovery-attempts retries))))
+          (is (str/includes? (:out (command root "report" id)) "Retries: unknown (incomplete checkpoint)")))))))
+
 (deftest publication-progress-requires-verification
   (let [outcomes (fn [stage completion]
                    (let [item {:id "T1" :mode :own-branch :grants #{:commit :push :open-mr :ticket-note}
