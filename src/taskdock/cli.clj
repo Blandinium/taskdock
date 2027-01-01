@@ -16,6 +16,7 @@
             [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
             [taskdock.move :as move]
+            [taskdock.preflight :as preflight]
             [taskdock.quota :as quota]
             [taskdock.tickets.read :as ticket-read]
             [taskdock.tickets.write :as ticket-write]
@@ -462,6 +463,13 @@
       :run admin/import-root :spec {}}
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
+     {:cmd ["agent" "preflight"] :max-args 1 :group "Workspace and agents"
+      :usage "agent preflight AGENT [--reasoning LEVEL] [--live] [--json]"
+      :desc "check local CLI help for codex, claude, copilot, opencode or antigravity. Only --live starts a worker and may consume provider quota"
+      :run (fn [ctx] (preflight/preflight (cmd/arg! ctx 0 "AGENT") (:opts ctx)))
+      :no-ws true :no-user-config true
+      :spec {:live (b "test model response, file read and shell in a temporary directory (may consume quota)")
+             :reasoning (:reasoning batch-spec)}}
      {:cmd ["agent" "quota"] :max-args 1 :group "Workspace and agents"
       :usage "agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] [--json]"
       :desc "show remaining quota and resets for codex, claude, antigravity, copilot or opencode (default all). Use -q for local snapshots only"

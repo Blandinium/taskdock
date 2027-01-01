@@ -2102,6 +2102,19 @@ Lines for that agent's global instructions.
 taskdock agent docs AGENT
 ```
 
+#### `agent preflight`
+
+Check local CLI help for codex, claude, copilot, opencode or antigravity. Only --live starts a worker and may consume provider quota.
+
+```text
+taskdock agent preflight AGENT [--reasoning LEVEL] [--live] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--live` | test model response, file read and shell in a temporary directory (may consume quota) |
+| `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+
 #### `agent quota`
 
 Show remaining quota and resets for codex, claude, antigravity, copilot or opencode (default all). Use -q for local snapshots only.
@@ -3227,6 +3240,34 @@ If Codex omits `ordinaryUsageAllowed` or returns `null`, the default bucket show
 Check each row's status and reason. A missing value appears as `-` or JSON `null`.
 `-q` skips all live probes and exits 2 if there is no local observation. Otherwise
 a completed report exits 0 even if some providers have no data.
+
+### Check an unattended worker
+
+```sh
+taskdock agent preflight opencode
+taskdock agent preflight codex --reasoning high --live
+```
+
+Choose `codex`, `claude`, `copilot`, `opencode` or `antigravity` (`agy` on PATH).
+The default check looks for the executable, validates the requested reasoning level
+and checks local CLI help for the flags used by the runner. Listed flags alone
+cannot confirm accepted values, model access or unattended permissions. No model
+turn runs by default. Exit 1 means a requested check failed or could not be verified.
+
+**`--live` may consume provider quota** and can create a session in the worker's
+own history. It runs one repo-free worker in a fresh temporary directory with
+the CLI's configured model. The worker must return a random value from a file and
+the result of running `bb probe.clj`. The script creates a second random value
+in that directory. Taskdock checks both answers and removes the directory.
+The worker has two minutes to finish. Use `--json` for machine-readable results.
+`-q` and `--live` cannot be combined.
+
+A pass verifies this particular response, read and shell command. Workspace and
+checkout access, project-specific rules, other commands and Git permissions remain
+unknown. Preflight needs no workspace, claims no items and requests no checkout
+changes, commits or pushes. Taskdock omits raw CLI output from diagnostics.
+If the CLI reports no recognized error, check sign-in and model access in the
+CLI, then check whether unattended rules allow reading files and running `bb`.
 
 ### Run a batch
 
