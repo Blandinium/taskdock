@@ -2133,11 +2133,12 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch without claiming, locking, saving or launching workers. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent-limit` | cap active workers for a pool member with NAME=N (positive integer, repeatable, saved on resume) |
 | `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by most-quota (pool default, unknown last), round-robin, ordered or least-busy. Ties follow pool order |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
@@ -2167,11 +2168,12 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent-limit` | cap active workers for a pool member with NAME=N (positive integer, repeatable, saved on resume) |
 | `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by most-quota (pool default, unknown last), round-robin, ordered or least-busy. Ties follow pool order |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
@@ -3388,7 +3390,12 @@ Drafts, single-agent defaults and other strategies without a positive reserve
 skip quota reads during normal dispatch. After confirmed exhaustion, pools also
 check for shared allowances under the other strategies.
 
-`--parallel` limits the whole run. Multiple workers can use the same agent.
+`--parallel` limits the whole run. For example, with `codex,claude`,
+`--parallel 4 --agent-limit codex=1` lets Claude use all four slots when Codex
+is idle. Repeat `--agent-limit` once per capped pool member with a positive
+integer. Every strategy and quota retry skips agents at capacity. If all
+eligible agents are full, dispatch waits for a slot. Lock waits use no slots.
+Resume keeps each limit, including when `--agent` selects that member.
 Plain resume restores the pool, policy and next turn. A single-agent `--agent`
 override leaves the saved rotation in place. See `agent report RUN --full` for the
 actual agent on each attempt.

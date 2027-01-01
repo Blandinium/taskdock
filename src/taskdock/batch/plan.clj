@@ -780,12 +780,39 @@
       (worker/validate! {:agent member :reasoning reasoning}))
     {:pool pool :agent-strategy strategy :reasoning reasoning :quota-reserve (or reserve 0)}))
 
+(defn validate-limits!
+  "Validate saved limits against the original pool, even on a single-agent resume."
+  [pool limits]
+  (policy/check! (map? limits) "invalid agent limits")
+  (doseq [[agent n] limits]
+    (policy/check! (some #{agent} pool) (str "--agent-limit: not in agent pool: " agent))
+    (policy/check! (pos-int? n) "--agent-limit requires NAME=N with a positive integer"))
+  limits)
+
+(defn- parse-limits! [pool specs]
+  (validate-limits!
+   pool
+   (reduce (fn [limits spec]
+             (let [[agent value] (str/split spec #"=" 2)]
+               (policy/check! (not (contains? limits agent)) (str "duplicate --agent-limit for " agent))
+               (assoc limits agent (when value (parse-long value)))))
+           {} (mapcat #(map str/trim (str/split % #"," -1)) specs))))
+
+(defn with-capacity
+  "Keep eligible agents with room for another worker, in pool order."
+  [{:keys [busy agent-limits] :as admission}]
+  (update admission :pool
+          (fn [pool]
+            (filterv #(or (nil? (get agent-limits %))
+                          (< (get busy % 0) (get agent-limits %))) pool))))
+
 (defn- parse-plan-opts!
   "Validate CLI flags and cross-flag combinations for `agent run` / `agent run draft`."
   [ws {:keys [opts] :as ctx}]
   (let [agent (cmd/arg! ctx 0 "AGENT")
         effort (:reasoning opts)
-        settings (agent-settings! agent (:agent-strategy opts) effort (:quota-reserve opts))
+        base-settings (agent-settings! agent (:agent-strategy opts) effort (:quota-reserve opts))
+        settings (assoc base-settings :agent-limits (parse-limits! (:pool base-settings) (:agent-limit opts)))
         no-mr? (boolean (:no-mr opts))
         no-repo? (boolean (:no-repo opts))
         parallel (if (contains? opts :parallel) (:parallel opts) 1)
@@ -1092,6 +1119,7 @@
                        :warnings warnings}
                 (or (next pool) (:agent-strategy opts)) (assoc :agent-strategy agent-strategy)
                 (:quota-reserve opts) (assoc :quota-reserve (:quota-reserve opts))
+                (seq (:agent-limits settings)) (assoc :agent-limits (:agent-limits settings))
                 shared? (assoc :shared-mr true)
                 instructions (assoc :instructions instructions)
                 branch-prefix (assoc :branch-prefix branch-prefix)
@@ -1168,14 +1196,16 @@
     (let [tied (filterv #(= (rank agent) (rank %)) pool)]
       (when (next tied) tied))))
 
-(defn- estimates [{:keys [planned settings raw-items]} reports]
+(defn- estimates [{:keys [planned settings raw-items]} reports eligible]
   (loop [pending (:order planned) wave 1 state {:turn 0 :rows []}]
     (if (empty? pending)
       (:rows state)
-      (let [ids (next-wave planned raw-items pending)
+      (let [parallel (:parallel planned)
+            slots (reduce + (map #(min parallel (get (:agent-limits settings) % parallel)) eligible))
+            ids (next-wave (assoc planned :parallel (min parallel slots)) raw-items pending)
             assign (fn [{:keys [turn busy] :as acc} id]
                      (let [inputs (assoc settings :busy busy)
-                           admission (if reports (bquota/candidates inputs reports) inputs)
+                           admission (with-capacity (if reports (bquota/candidates inputs reports) inputs))
                            {:keys [agent turn-step]} (assignment (:pool settings) admission turn)
                            tied (tied-agents admission agent)]
                        (-> acc
@@ -1212,15 +1242,17 @@
                      (let [{:keys [exclusion known]} (get-in admission [:decisions a])
                            reason (or (missing a) exclusion)]
                        (cond-> {:agent a :eligible (nil? reason) :limits (get reports a [])}
+                         (get-in settings [:agent-limits a]) (assoc :worker-limit (get-in settings [:agent-limits a]))
                          reason (assoc :exclusion reason)
                          (false? known) (assoc :quota "unknown")))) pool)
-     :assignments (if (= status :estimated) (estimates plan reports) [])}))
+     :assignments (if (= status :estimated) (estimates plan reports (:pool admission)) [])}))
 
 (defn- schedule-lines [{:keys [status strategy reserve-percent policy note agents assignments]}]
   (concat [(str "Scheduling  " (name status) "  " strategy "  reserve=" reserve-percent "%")
            policy note]
-          (mapcat (fn [{:keys [agent exclusion limits quota]}]
+          (mapcat (fn [{:keys [agent exclusion limits quota worker-limit]}]
                     (cons (str agent "  " (if exclusion (str "excluded: " exclusion) "eligible")
+                               (when worker-limit (str "  worker-limit=" worker-limit))
                                (cond quota "  unknown quota"
                                      (and (empty? limits) (not exclusion)) "  quota not checked"))
                           (map quota/line limits))) agents)
@@ -1235,7 +1267,7 @@
         done-at (policy/live-done-at ws)
         {:keys [planned settings] :as built} (build-plan ctx)
         {:keys [agent strategy parallel worktrees worktree-dir reasoning order items shared-branches warnings]} planned
-        schedule (when (or (next (:pool settings)) (:agent-strategy planned) (:quota-reserve planned))
+        schedule (when (or (next (:pool settings)) (:agent-limits planned) (:agent-strategy planned) (:quota-reserve planned))
                    (scheduling built (:opts ctx)))
         _ (doseq [w warnings] (u/warn! w))
         _ (warn-done-at-policy! ws planned)

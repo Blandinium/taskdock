@@ -738,7 +738,9 @@
         effort (or reasoning (when (or (nil? agent) (= agent (:agent loaded)))
                                (:reasoning loaded)))
         _ (when agent (worker/validate! {:agent agent :reasoning effort}))
-        settings (bplan/agent-settings! (or agent (:agent loaded)) (:agent-strategy loaded) effort (:quota-reserve loaded))
+        limits (bplan/validate-limits! (map str/trim (str/split (:agent loaded) #",")) (:agent-limits loaded {}))
+        settings (assoc (bplan/agent-settings! (or agent (:agent loaded)) (:agent-strategy loaded) effort (:quota-reserve loaded))
+                        :agent-limits limits)
         _ (when agent (worker/check-available! agent))
         resume-opts (reconcile/parse-resume-opts! ws loaded (:opts ctx))
         _ (when (:shared-mr loaded)
@@ -824,7 +826,7 @@
   ;; Publication-only recovery needs neither quota nor worker scratch access.
   (let [{:keys [pool reasoning]} (:agent-settings ctx)
         {:keys [agent turn-step]} (if admission
-                                    (bplan/assignment pool (assoc admission :pool (alternatives run (:id it) admission)) turn)
+                                    (bplan/assignment pool admission turn)
                                     {:agent (first pool)})]
     (when admission (bplan/validate-scratch! agent [it]))
     (assoc ctx :worker-settings (cond-> {:agent agent :reasoning reasoning}
@@ -929,18 +931,25 @@
               (let [accept-sha (get-in ro [:accept-commit item-id])
                     worker? (not (or accept-sha (policy/ready-verified? it)))
                     res (try
-                          (let [admission (when worker? (availability! ctx run act))]
+                          (let [admission (when worker? (availability! ctx run act))
+                                eligible (when worker? (alternatives run item-id admission))
+                                available (when worker? (bplan/with-capacity (assoc admission :pool eligible)))]
                             (cond
                               (and worker? (empty? (:pool admission)))
                               (do (save-pause! run-atom save-lock run item-id admission)
                                   {:status :stopped})
 
                               ;; A probe may have changed since derivation.
-                              (and worker? (empty? (alternatives run item-id admission)))
+                              (and worker? (empty? eligible))
                               {:status :retry-acquire}
 
+                              ;; Saturation ends on completion. Keep scanning for items
+                              ;; with other failover options or publication-only work.
+                              (and worker? (empty? (:pool available)))
+                              {:status :at-capacity}
+
                               :else
-                              (let [dispatch (dispatch-context ctx run it admission (get @run-atom :agent-turn 0))]
+                              (let [dispatch (dispatch-context ctx run it available (get @run-atom :agent-turn 0))]
                                 (assoc (try-acquire-and-claim! dispatch run-atom save-lock item-id waiters-atom since-counter)
                                        :dispatch dispatch))))
                           (catch Throwable e
@@ -955,6 +964,13 @@
                   ;; Resources changed mid-acquire; loop immediately to re-derive full lock set.
                   {:resume-opts ro :active act :failed-in-pass fip
                    :active-locks al :active-dirs ad :progressed? true :stopped? false}
+
+                  :at-capacity
+                  (do
+                    (when (contains? @waiters-atom item-id)
+                      (dequeue-waiter! waiters-atom item-id)
+                      (swap! waiters-atom update item-id dissoc :last-res))
+                    (recur more ro act fip al ad prog?))
 
                   :waiting
                   ;; External lock contention: 0 locks, 0 slots consumed — keep scanning :order!

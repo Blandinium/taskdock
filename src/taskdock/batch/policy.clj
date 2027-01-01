@@ -14,6 +14,7 @@
      :instructions    shared worker instructions (optional, private to the run)
      :strategy        :shared-branch | :own-branch | :no-repo
      :parallel        1..20
+     :agent-limits    optional map of pool member names to positive worker limits
      :worktrees       boolean
      :worktree-dir    canonical-dir-or-nil
      :no-mr           boolean
