@@ -8,6 +8,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -267,15 +268,16 @@
         {:keys [execution publication]} item-facts
         {:keys [by ready]} execution
         mr (:mr publication)
-        host (bplan/host-adapter! ws)
-        rec (mr-write/reconcile-open! host mr)]
+        host (pubdiag/attempt! :reconcile-mr #(bplan/host-adapter! ws))
+        rec (pubdiag/attempt! :reconcile-mr #(mr-write/reconcile-open! host mr))]
     (case (:status rec)
       :match
       (let [{:keys [ref url]} rec
             check-gates (bexec/runner-mr-check-gates by)
             checks (check-gates ws live-item)
             approved "agent run --grant open-mr"]
-        (mr-write/audit-adopted-open! ws by live-item approved checks (assoc mr :op :open) ref)
+        (pubdiag/attempt! :reconcile-mr
+                          #(mr-write/audit-adopted-open! ws by live-item approved checks (assoc mr :op :open) ref))
         (bstore/swap-save! run-atom save-lock
                            (fn [r]
                              (-> r
@@ -295,13 +297,13 @@
                  (str id ": MR creation outcome was uncertain and no matching MR was found for "
                       (:source mr) " -> " (:target mr) " in " (:repo mr)
                       ". Resume without retry if the host is still creating it. Retry only after confirming it was not created.")
-                 {::policy/safe-reason "MR reconciliation found no match" ::retry-open true}))
+                 (assoc (pubdiag/data :no-match) ::retry-open true)))
 
       :conflict
       (u/fail! u/exit-manual
                (str id ": MR reconciliation conflict: " (:details rec)
                     ". Resolve manually before resuming or pass --skip-item " id)
-               {::policy/safe-reason "MR reconciliation conflict" ::open-conflict true}))))
+               (assoc (pubdiag/data :conflict) ::open-conflict true)))))
 
 (defn execute-reconcile-note-posting!
   "After explicit --retry-item ID on an item stuck in :publication :stage :note-posting,
@@ -325,18 +327,14 @@
         item-facts (get-in @run-atom [:items id])
         need-note? (policy/post-mr-ticket-note? (:grants item-facts))]
     (when (#{:opened :linked} stage)
-      (try
-        (mr-write/verify-mr! host (assoc mr :op :open) {:ref ref :url url})
-        (catch Exception e
-          (u/fail! u/exit-manual
-                   (str id " is done, but verification of " ref " failed: " (ex-message e))
-                   {::policy/safe-reason "MR verification failed"}))))
+      (pubdiag/attempt! :verify-mr u/exit-manual
+                        #(mr-write/verify-mr! host (assoc mr :op :open) {:ref ref :url url})))
     (when-not (bexec/mr-linked-on-item? host ref url live-item)
       (u/fail! u/exit-manual
                (str id " is done, but MR " ref " is not linked on the item. Run: taskdock link "
                     id " --mr " (u/shell-quote ref) " (then agent resume " (:id @run-atom)
                     "), or pass --skip-item " id)
-               {::policy/safe-reason "MR not linked on closed item"}))
+               (pubdiag/data :missing-link)))
     (when (#{:opened :linked} stage)
       (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified))
     (when need-note?
@@ -360,12 +358,12 @@
           (u/fail! u/exit-manual
                    (str id " is done and ticket note posting to " (or ticket-ref "(unknown)")
                         " had an uncertain outcome (MR " ref " is open). Inspect the tracker or pass --skip-item " id)
-                   {::policy/safe-reason "manual closure with uncertain ticket note"})
+                   (pubdiag/data :closed-during-note))
 
           (u/fail! u/exit-manual
                    (str id " is done, so the runner cannot post its ticket note to " (or ticket-ref "(unknown)")
                         " (MR " ref " is open). Post the note manually or pass --skip-item " id)
-                   {::policy/safe-reason "manual closure before ticket note"}))))
+                   (pubdiag/data :closed-before-note)))))
     (bexec/release-item-session! ctx by)
     (bstore/cleanup-scratch-dir! (:id @run-atom) id)
     (bgit/cleanup-worktree! @run-atom (get-in @run-atom [:items id]))
@@ -425,31 +423,32 @@
           (u/fail! u/exit-manual
                    (str id " is done, so the runner cannot open its MR. Pushed branch: "
                         branch " (" sha "). Open and link the MR manually, or pass --skip-item " id)
-                   {::policy/safe-reason "manual closure before MR open"})
+                   (pubdiag/data :closed-before-mr))
 
           (= :opening stage)
-          (let [host (bplan/host-adapter! ws)
+          (let [host (pubdiag/attempt! :reconcile-mr #(bplan/host-adapter! ws))
                 mr (:mr pub)
-                rec (mr-write/reconcile-open! host mr)]
+                rec (pubdiag/attempt! :reconcile-mr #(mr-write/reconcile-open! host mr))]
             (case (:status rec)
               :none
               (u/fail! u/exit-manual
                        (str id " is done and MR creation outcome was uncertain; no matching MR found on host for "
                             branch " (" sha "). Open and link the MR manually, or pass --skip-item " id)
-                       {::policy/safe-reason "manual closure with uncertain MR open"})
+                       (pubdiag/data :no-match))
 
               :conflict
               (u/fail! u/exit-manual
                        (str id " is done and MR reconciliation found a conflict: " (:details rec)
                             ". Resolve manually or pass --skip-item " id)
-                       {::policy/safe-reason "manual closure with MR conflict"})
+                       (pubdiag/data :conflict))
 
               :match
               (let [{:keys [ref url]} rec
                     adopted-mr (assoc mr :ref ref :url url)
                     audit-checks [{:gate :open-mr :basis :approval :granted true :forbidden false}]]
-                (mr-write/audit-adopted-open! ws by live-item "agent run --grant open-mr"
-                                              audit-checks (assoc mr :op :open) ref)
+                (pubdiag/attempt! :reconcile-mr
+                                  #(mr-write/audit-adopted-open! ws by live-item "agent run --grant open-mr"
+                                                                 audit-checks (assoc mr :op :open) ref))
                 (bstore/swap-save! run-atom save-lock
                                    (fn [r]
                                      (-> r
@@ -459,7 +458,7 @@
                 (verify-and-finish-closed-mr! ctx run-atom save-lock host id live-item by sha :opened adopted-mr))))
 
           (policy/mr-opened-or-beyond-stages stage)
-          (let [host (bplan/host-adapter! ws)]
+          (let [host (pubdiag/attempt! :reconcile-mr #(bplan/host-adapter! ws))]
             (verify-and-finish-closed-mr! ctx run-atom save-lock host id live-item by sha stage (:mr pub)))
 
           :else

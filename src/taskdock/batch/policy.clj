@@ -36,12 +36,13 @@
     :publication {:stage :pending -> :pushed -> :opening -> (:open-failed | :opened) -> :linked -> :verified
                          [-> (:note-missing | :note-posting) -> (:note-failed | :note-posted) -> :note-verified]
                   :pushed-sha sha :post-link-digest b64
-                  :mr {:repo :source :target :sha :fields :ref :url :people-error}
+                  :mr {:repo :source :target :sha :fields :ref :url}
                   :ticket-note {:ref :comment-id :url :journal-ids :note-digest}}
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
-                   :provider-error {:category :http-status :reset-at} (optional on worker failure)} ...]
+                   :provider-error {:category :http-status :reset-at} (optional on worker failure)
+                   :publication-error {:operation :category :http-status :outcome :next-action} (optional)} ...]
 
   Gate and side-effect categories for unattended workers:
   - Runner-owned gates (:push, :open-mr, plus :ticket-note when combined with :open-mr):
@@ -88,13 +89,6 @@
 
 ;; ------------------------------------------------------------- digest, text & readiness
 
-(defn text-digest
-  "Base64 SHA-256 digest of arbitrary text (never exposes prose)."
-  [text]
-  (.encodeToString (java.util.Base64/getEncoder)
-                   (.digest (java.security.MessageDigest/getInstance "SHA-256")
-                            (.getBytes (str text) "UTF-8"))))
-
 (defn work-digest
   "Hash the rendered item bytes with Phase and Result removed so work, claim or grant changes
   are detected without treating retries or manual closures as work changes."
@@ -102,7 +96,7 @@
   ;; Hash exactly the worker's snapshot, including the claim UUID and grants.
   ;; A retry refreshes Phase and a manual close adds Result. Neither changes the work.
   (let [text (-> doc (item/remove-field "Phase") (item/remove-field "Result") item/render)]
-    (text-digest text)))
+    (u/text-digest text)))
 
 (def mr-url-placeholder
   "Placeholder replaced with the verified MR URL in a worker-drafted post-MR ticket note."
@@ -1209,4 +1203,10 @@
   [batch]
   (if (vector? (:items batch))
     (normalize-legacy-run batch)
-    batch))
+    ;; Older runners saved provider prose after partial reviewer assignments.
+    ;; Never carry it forward when resuming. Verification uses the requested fields.
+    (update batch :items update-vals
+            (fn [it]
+              (if (get-in it [:publication :mr :people-error])
+                (update-in it [:publication :mr] dissoc :people-error)
+                it)))))

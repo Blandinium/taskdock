@@ -2125,7 +2125,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -2163,7 +2163,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Show saved run totals, item outcomes, durations, MRs, worker-reported tests, failures and external grants. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Use --json for all details.
+Show saved run totals, item outcomes, durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -2171,7 +2171,7 @@ taskdock agent report RUN [--full] [--json]
 
 | Flag | What it does |
 |---|---|
-| `--full` | show detailed item and attempt tables, including sessions, verification and complete failures |
+| `--full` | show detailed item and attempt tables, including sessions, verification and publication failures from earlier attempts |
 
 #### `agent resume`
 
@@ -3507,6 +3507,30 @@ object in `attempts`. `agent runs --json` shows it on the item if its latest att
 
 The runner keeps the failure string for older checkpoints. It records no raw provider
 messages, request or response bodies, or worker stderr in failure reports.
+
+When the runner fails to push, open or link an MR, post a ticket note, verify a write
+or reconcile an uncertain MR, `agent report` shows the failed step and a safe next action.
+For example, after a timeout during MR creation you might see
+
+```text
+T1  create-mr  timeout  write=unknown  Resume to reconcile against the host before retrying
+```
+
+In JSON, `attempts` retains each `publication-error`. The item summary and `agent runs --json`
+keep the current failure visible if a local check blocks resume before work starts.
+Use `--full` to see earlier failures after recovery.
+Older checkpoints still show their saved failure messages.
+
+- `operation` identifies the step. `category` distinguishes a timeout, transport failure,
+  HTTP server error, confirmed rejection, local refusal or read-back mismatch. It is
+  `unknown` when the runner has no reliable cause. `http-status` is optional.
+- `outcome` describes the remote write. A write can be `not-sent`, `rejected`, `confirmed`
+  or `unknown`. A confirmed MR or ticket note can still fail linking or verification.
+- `next-action` gives recovery guidance. Resume checks the remote branch before pushing
+  and looks up uncertain MRs before attempting another create. If no MR matches, confirm
+  it was never created before using `--retry-item ID`. Resolve conflicting matches manually.
+  For an uncertain note, inspect the ticket and `writes.log` first. Use `--retry-item ID`
+  only if the note is absent. All writes still require their gates.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
 reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.

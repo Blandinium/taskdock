@@ -754,6 +754,9 @@
                       run-id (:id (newest root))]
                   (is (= 1 (:exit r)))
                   (is (= :note-failed (get-in (read-checkpoint run-id) [:items "T1" :publication :stage])))
+                  (is (= {:operation "post-ticket-note" :category "rejected" :http-status 422
+                          :outcome "rejected" :next-action "review-and-resume"}
+                         (get-in (newest root) [:items :T1 :publication-error])))
                   (is (empty? (filter #(= "note" (get-in % [:change :op])) (audit-entries root))))
                   (swap! state assoc :note-post-mode nil)
                   (let [res (with-redefs [worker/check-available! (constantly true)] (command root "resume" run-id "--agent" "claude"))]
@@ -778,6 +781,9 @@
                       run-id (:id (newest root))]
                   (is (= 4 (:exit r)))
                   (is (= :note-posting (get-in (read-checkpoint run-id) [:items "T2" :publication :stage])))
+                  (is (= {:operation "post-ticket-note" :category "server-error" :http-status 503
+                          :outcome "unknown" :next-action "inspect-ticket"}
+                         (get-in (report root run-id) [:attempts 0 :publication-error])))
                   (is (some #(and (= "T2" (:item %))
                                   (= "note" (get-in % [:change :op]))
                                   (true? (get-in % [:change :unconfirmed])))
@@ -788,6 +794,7 @@
                     (is (= 4 (:exit plain)))
                     (is (= posts-before (:note-posts @state)))
                     (is (str/includes? (:err plain) "--retry-item T2"))
+                    (is (= "inspect-ticket" (get-in (newest root) [:items :T2 :publication-error :next-action])))
                     (is (= 0 (get-in (report root run-id) [:summary :retries :publication-recoveries])))
                     ;; Explicit --retry-item T2 retries only the note and completes.
                     (swap! state assoc :note-post-mode nil)
@@ -814,6 +821,8 @@
                       run-id (:id (newest root))]
                   (is (= 4 (:exit r)))
                   (is (= :note-posted (get-in (read-checkpoint run-id) [:items "T3" :publication :stage])))
+                  (is (= "verify-ticket-note" (get-in (newest root) [:items :T3 :publication-error :operation])))
+                  (is (= "confirmed" (get-in (newest root) [:items :T3 :publication-error :outcome])))
                   (is (= 1 (:note-posts @state)))
                   ;; Fix read-back and run plain resume: zero new POSTs!
                   (swap! state assoc :note-verify-fail? false)

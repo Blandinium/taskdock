@@ -51,14 +51,27 @@
   [names]
   (into #{} (map str/lower-case) names))
 
+(defn- normalized-text [adapter text]
+  ((or (:normalize-text adapter) #(str/replace % #"\r\n?" "\n")) (or text "")))
+
+(defn checkpoint-fields
+  "Keep MR comparison and audit keys without saving the commit prose sent to the host.
+  Normalize descriptions exactly as for read-back before computing their digests."
+  [adapter fields]
+  (cond-> fields
+    (contains? fields :title) (assoc :title {::digest (u/text-digest (:title fields))})
+    (contains? fields :text) (assoc :text {::digest (u/text-digest (normalized-text adapter (:text fields)))})))
+
 (defn- same-field?
   "Compare descriptions as hosts store them and compare usernames without regard to order or case."
   [adapter field a b]
-  (case field
-    :text (let [normalize (or (:normalize-text adapter) #(str/replace % #"\r\n?" "\n"))]
-            (= (normalize (or a "")) (normalize (or b ""))))
-    (:assignees :reviewers) (= (username-set a) (username-set b))
-    (= a b)))
+  ;; CLI plans and older checkpoints still hold the original strings.
+  (if (and (#{:title :text} field) (map? a) (::digest a))
+    (= a (get (checkpoint-fields adapter {field b}) field))
+    (case field
+      :text (= (normalized-text adapter a) (normalized-text adapter b))
+      (:assignees :reviewers) (= (username-set a) (username-set b))
+      (= a b))))
 
 ;; ------------------------------------------------------------- username & people resolution
 
@@ -586,7 +599,8 @@
     (when (seq missing)
       (u/fail! u/exit-manual
                (str ref ": read-back did not show " (str/join ", " missing)
-                    " in the GitLab reviewer list. " gitlab-reviewer-limit)))))
+                    " in the GitLab reviewer list. " gitlab-reviewer-limit)
+               {:writes/mismatch? true}))))
 
 (defn- verified?
   "Read back the requested fields, exact note, or resolution of the original thread."
@@ -644,20 +658,6 @@
      :gate gate :basis basis
      :approval (when (= basis :approval) approved)}))
 
-(defn- write-refused?
-  "True when a failed write certainly changed nothing on the host: taskdock refused it
-  before sending (:http/refused? or a local exit-code failure with no HTTP status) or the
-  host answered with a 3xx/4xx status. Timeouts, dropped connections, 5xx responses and
-  unreadable answers leave the remote outcome unknown."
-  [e]
-  (let [data (ex-data e)
-        status (:http/status data)]
-    (and (not (:http/outcome-unknown? data))
-         (or (true? (:http/refused? data))
-             (boolean (and (u/exit-code e)
-                           (or (nil? status)
-                               (and (number? status) (< status 500)))))))))
-
 (defn create-mr!
   "Execute an `:open` plan through `writes/apply-checked!`, invalidate lookup caches, and
   append the audit entry to `writes.log`, without linking the item or running read-back
@@ -677,7 +677,7 @@
                    ((:apply-write host) plan)
                    (catch clojure.lang.ExceptionInfo e
                      (if (or (:http/outcome-unknown? (ex-data e))
-                             (write-refused? e))
+                             (writes/write-refused? e))
                        (throw e)
                        (throw (ex-info (ex-message e)
                                        (assoc (ex-data e) :http/outcome-unknown? true)
@@ -708,7 +708,7 @@
         (u/fail! u/exit-manual
                  (str "MR write was made, but writes.log could not be updated: "
                       (ex-message e))
-                 {:http/outcome-unknown? true :ref ref})))
+                 {:http/outcome-unknown? true :writes/audit-failed? true :ref ref})))
     {:ref ref
      :url url
      :receipt receipt
@@ -771,7 +771,7 @@
   "Describe a single MR field mismatch between expected and live values."
   [field expected actual]
   (case field
-    :title (str "title differs (got " (pr-str actual) ", expected " (pr-str expected) ")")
+    :title "title differs"
     :text "description differs"
     :draft (str "draft is " (boolean actual) " (expected " (boolean expected) ")")
     :assignees (str "assignees are " (format-people actual) " (expected " (format-people expected) ")")

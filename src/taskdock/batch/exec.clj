@@ -8,6 +8,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -775,6 +776,10 @@
                    (= (str/lower-case ek) (str/lower-case ref-key)))))
            entries))))
 
+(defn- verify-push! [target sha]
+  (when-not (= sha (pubdiag/attempt! :verify-push #(bgit/remote target)))
+    (pubdiag/fail! :push-mismatch nil u/exit-error)))
+
 (defn publish-git!
   "Verify local HEAD and push to origin's push URL if requested and not yet pushed at sha.
   With {:allow-unlocked? true} (manual-closure recovery), verifies refs/heads/<branch>
@@ -796,11 +801,12 @@
          (when (and (:push? cursor)
                     (not (and (policy/pushed-or-beyond-stages (:stage publication))
                               (= sha (:pushed-sha publication)))))
-           (let [current (bgit/remote target)]
+           (let [current (pubdiag/attempt! :check-push #(bgit/remote target))]
              (when-not (= sha current)
-               (policy/check! (= current (:upstream cursor)) "remote branch changed before push")
-               (bgit/push-branch! repo sha branch))
-             (policy/check! (= sha (bgit/remote target)) "remote HEAD verification failed"))
+               (when-not (= current (:upstream cursor))
+                 (pubdiag/fail! :remote-changed nil u/exit-error))
+               (pubdiag/attempt! :push #(bgit/push-branch! repo sha branch)))
+             (verify-push! target sha))
            (bstore/swap-save! run-atom save-lock
                               (fn [r]
                                 (-> r
@@ -833,11 +839,11 @@
                       (not (and (policy/pushed-or-beyond-stages (:stage publication))
                                 (= sha prior-pushed))))
              (when-not (= sha current)
-               (policy/check! (or (str/blank? current)
-                                  (and (some? prior-pushed) (= current prior-pushed)))
-                              "remote branch changed before push")
-               (bgit/push-branch! work-dir sha branch))
-             (policy/check! (= sha (bgit/remote target)) "remote HEAD verification failed")
+               (when-not (or (str/blank? current)
+                             (and (some? prior-pushed) (= current prior-pushed)))
+                 (pubdiag/fail! :remote-changed nil u/exit-error))
+               (pubdiag/attempt! :push #(bgit/push-branch! work-dir sha branch)))
+             (verify-push! target sha)
              (bstore/swap-save! run-atom save-lock
                                 (fn [r]
                                   (let [has-mr? (some? (get-in r [:items id :publication :mr :ref]))]
@@ -858,24 +864,23 @@
         sha (:sha ready)
         live-it (check-owner! ws item-facts)
         _ (check-result! ready live-it)
-        host @host-delay
+        host (pubdiag/attempt! :plan-mr #(force host-delay))
         {:keys [title text]} (extract-mr-text work-dir base-sha sha (:title item-facts))
-        plan (mr-write/plan-open
-              host
-              (cond-> {:repo (:repo mr-config)
-                       :source branch
-                       :target (:target mr-config)
-                       :title title
-                       :draft (boolean (:draft? mr-config))
-                       :sha sha}
-                (some? text) (assoc :text text)
-                (seq (:assignees mr-config)) (assoc :assignees (:assignees mr-config))
-                (seq (:reviewers mr-config)) (assoc :reviewers (:reviewers mr-config))))
+        request (cond-> {:repo (:repo mr-config)
+                         :source branch
+                         :target (:target mr-config)
+                         :title title
+                         :draft (boolean (:draft? mr-config))
+                         :sha sha}
+                  (some? text) (assoc :text text)
+                  (seq (:assignees mr-config)) (assoc :assignees (:assignees mr-config))
+                  (seq (:reviewers mr-config)) (assoc :reviewers (:reviewers mr-config)))
+        plan (pubdiag/attempt! :plan-mr #(mr-write/plan-open host request))
         mr-record {:repo (:repo plan)
                    :source (:source plan)
                    :target (:target plan)
                    :sha sha
-                   :fields (:fields plan)}
+                   :fields (mr-write/checkpoint-fields host (:fields plan))}
         check-gates (runner-mr-check-gates by)
         checks (check-gates ws live-it)
         approved "agent run --grant open-mr"
@@ -893,28 +898,21 @@
           (try
             (mr-write/create-mr! env by live-it approved checks plan)
             (catch Exception e
-              (if (true? (:http/outcome-unknown? (ex-data e)))
-                ;; Leave :publication :stage as :opening so resume runs reconcile-open!.
-                (u/fail! u/exit-manual
-                         (str "MR creation outcome uncertain for " id ": " (ex-message e)
-                              ". Run agent resume to reconcile read-only against the host")
-                         {::policy/safe-reason "MR creation outcome uncertain"})
+              (if (writes/write-refused? e)
                 (do
-                  ;; Confirmed rejection (:http/refused? or 4xx): safe for plain resume to retry.
                   (bstore/swap-save! run-atom save-lock
                                      assoc-in [:items id :publication :stage] :open-failed)
-                  (u/fail! u/exit-error (ex-message e)
-                           {::policy/safe-reason "MR creation failed"})))))]
-      (when-let [pe (:people-error receipt)]
-        (u/warn! (str ref " opened, but " pe)))
+                  (pubdiag/fail! :mr-rejected e u/exit-error))
+                ;; Keep :opening until a read-only host lookup resolves the write.
+                (pubdiag/fail! :create-mr e u/exit-manual))))]
+      (when (:people-error receipt)
+        (u/warn! (str ref " opened, but setting assignees or reviewers failed")))
       (bstore/swap-save! run-atom save-lock
                          (fn [r]
-                           (cond-> (-> r
-                                       (assoc-in [:items id :publication :stage] :opened)
-                                       (assoc-in [:items id :publication :mr :ref] ref)
-                                       (assoc-in [:items id :publication :mr :url] url))
-                             (:people-error receipt)
-                             (assoc-in [:items id :publication :mr :people-error] (:people-error receipt))))))))
+                           (-> r
+                               (assoc-in [:items id :publication :stage] :opened)
+                               (assoc-in [:items id :publication :mr :ref] ref)
+                               (assoc-in [:items id :publication :mr :url] url)))))))
 
 (defn- link-mr-step!
   "Step 2 of runner-owned MR publication: :opened -> :linked (crash-safe via :post-link-digest)."
@@ -946,15 +944,10 @@
         ;; link-mr! is unambiguously distinguished from an unrelated concurrent edit.
         (bstore/swap-save! run-atom save-lock
                            assoc-in [:items id :publication :post-link-digest] post-link-digest)
-        (let [linked (try
-                       (mr-write/link-mr! ws current ref
-                                          {:known-issues known-issues
-                                           :check (partial check-result! cur-ready)})
-                       (catch Exception e
-                         (u/fail! (or (u/exit-code e) u/exit-error)
-                                  (str "opened " ref ", but linking it to " id
-                                       " failed: " (ex-message e))
-                                  {::policy/safe-reason "MR linking failed"})))]
+        (let [linked (pubdiag/attempt! :link-mr
+                                       #(mr-write/link-mr! ws current ref
+                                                           {:known-issues known-issues
+                                                            :check (partial check-result! cur-ready)}))]
           (when-let [earlier (:unclassified linked)]
             (u/warn! (str id " already mentions " (str/join ", " earlier) ", so " ref
                           " was added only to Related. Record the MRs this item produced: taskdock link "
@@ -970,7 +963,7 @@
       (u/fail! u/exit-manual
                (str id " changed unexpectedly while linking MR " ref
                     ". Inspect the item before resuming")
-               {::policy/safe-reason "item changed while linking MR"}))))
+               (pubdiag/data :link-changed)))))
 
 (defn- verify-mr-step!
   "Step 3 of runner-owned MR publication: :linked -> :verified (read-back against host)."
@@ -978,19 +971,10 @@
   (let [mr (get-in cur-facts [:publication :mr])
         ref (:ref mr)
         url (:url mr)
-        host @host-delay]
-    (try
-      (mr-write/verify-mr! host (assoc mr :op :open) {:ref ref :url url})
-      (catch Exception e
-        (u/fail! u/exit-manual
-                 (str ref " verification failed: " (ex-message e)
-                      (when-let [pe (:people-error mr)] (str " (" pe ")")))
-                 {::policy/safe-reason "MR verification failed"})))
-    (bstore/swap-save! run-atom save-lock
-                       (fn [r]
-                         (-> r
-                             (assoc-in [:items id :publication :stage] :verified)
-                             (update-in [:items id :publication :mr] dissoc :people-error))))))
+        receipt {:ref ref :url url}]
+    (pubdiag/attempt! :verify-mr u/exit-manual
+                      #(mr-write/verify-mr! @host-delay (assoc mr :op :open) receipt))
+    (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified)))
 
 (defn- publish-mr!
   "Advance runner-owned MR publication through the linear crash-safe state machine:
@@ -1013,7 +997,7 @@
   "Read the worker-written ticket note draft outside the checkout and render it with mr-url.
   Returns {:path string :text rendered-or-nil}. Rejects symbolic links (on either the scratch
   directory or draft file) and non-regular files, opening the draft without following links."
-  [run-id id mr-url]
+  [run-id id mr-url failure-step]
   (let [scratch (bstore/scratch-dir run-id id)
         draft-path (bstore/ticket-note-draft-path run-id id)
         path-str (str draft-path)]
@@ -1021,7 +1005,7 @@
                (not (fs/directory? scratch {:nofollow-links true})))
       (u/fail! u/exit-error
                (str id ": ticket note draft directory must be a regular directory: " scratch)
-               {::policy/safe-reason "unreadable ticket note draft"}))
+               (pubdiag/data failure-step)))
     (let [raw (try
                 (fsx/read-regular-text-nofollow draft-path)
                 (catch clojure.lang.ExceptionInfo e
@@ -1031,14 +1015,14 @@
                                (str id ": ticket note draft path "
                                     (if (:fsx/symlink? d) "must not be a symbolic link: " "is not a regular file: ")
                                     path-str)
-                               {::policy/safe-reason "unreadable ticket note draft"})
+                               (pubdiag/data failure-step))
                       (u/fail! u/exit-error
                                (str id ": could not read ticket note draft at " path-str)
-                               {::policy/safe-reason "unreadable ticket note draft"}))))
+                               (pubdiag/data failure-step)))))
                 (catch Exception _
                   (u/fail! u/exit-error
                            (str id ": could not read ticket note draft at " path-str)
-                           {::policy/safe-reason "unreadable ticket note draft"})))]
+                           (pubdiag/data failure-step))))]
       {:path path-str
        :text (policy/render-ticket-note raw mr-url)})))
 
@@ -1059,7 +1043,7 @@
                          (str id ": missing post-MR ticket note target"))
         _ (policy/check! (not (str/blank? mr-url))
                          (str id ": verified MR " (or mr-ref "") " has no URL for ticket note"))
-        {:keys [path text]} (read-rendered-ticket-note! run-id id mr-url)]
+        {:keys [path text]} (read-rendered-ticket-note! run-id id mr-url :draft-unreadable)]
     (when (nil? text)
       (bstore/swap-save! run-atom save-lock
                          assoc-in [:items id :publication :stage] :note-missing)
@@ -1067,18 +1051,15 @@
                (str id ": missing or blank ticket note draft at " path
                     "; MR " mr-ref " (" mr-url ") was kept and no note was posted to " ticket-note-target
                     ". Write the draft there before resuming, or post manually and pass --skip-item " id)
-               {::policy/safe-reason "missing ticket note draft"}))
-    (let [note-digest (policy/text-digest text)
-          adapter @adapter-delay
+               (pubdiag/data :draft-missing)))
+    (let [note-digest (u/text-digest text)
+          adapter (pubdiag/attempt! :plan-ticket-note #(force adapter-delay))
           plan (try
                  (ticket-write/plan-note adapter tcfg ticket-note-target text)
                  (catch Exception e
                    (bstore/swap-save! run-atom save-lock
                                       assoc-in [:items id :publication :stage] :note-failed)
-                   (u/fail! (or (u/exit-code e) u/exit-error)
-                            (str "MR " mr-ref " is open, but planning ticket note for " ticket-note-target
-                                 " failed: " (ex-message e))
-                            {::policy/safe-reason "ticket note planning failed"})))
+                   (pubdiag/fail! :plan-ticket-note e nil)))
           resolved-ref (or (:ref plan) ticket-note-target)
           fresh-ws (assoc-in ws [:config :gates]
                              (get-in (config/load-workspace (:root ws) {} nil) [:config :gates]))
@@ -1092,7 +1073,7 @@
                 (u/fail! (or (u/exit-code e) u/exit-error)
                          (str "MR " mr-ref " is open, but posting ticket note to " resolved-ref
                               " was refused: " (ex-message e))
-                         {::policy/safe-reason "ticket note gate refused"})))
+                         (pubdiag/data :note-gate))))
           approved "agent run --grant ticket-note"
           env {:ws ws :adapter adapter :check-gates check-gates}]
       ;; Checkpoint :note-posting immediately before sending the HTTP write so a crash or
@@ -1107,21 +1088,13 @@
             (try
               (ticket-write/post-note! env by live-it approved checks plan)
               (catch Exception e
-                (if (true? (:http/outcome-unknown? (ex-data e)))
-                  ;; Leave :publication :stage as :note-posting so resume never blindly retries.
-                  (u/fail! u/exit-manual
-                           (str "ticket note posting outcome uncertain for " id " on " resolved-ref
-                                " (MR " mr-ref " is open): " (ex-message e)
-                                ". Inspect " resolved-ref " and writes.log before resuming")
-                           {::policy/safe-reason "ticket note outcome uncertain"})
+                (if (writes/write-refused? e)
                   (do
-                    ;; Confirmed rejection (4xx or pre-send refusal): safe for plain resume to retry.
                     (bstore/swap-save! run-atom save-lock
                                        assoc-in [:items id :publication :stage] :note-failed)
-                    (u/fail! (or (u/exit-code e) u/exit-error)
-                             (str "MR " mr-ref " is open, but posting ticket note to " resolved-ref
-                                  " failed: " (ex-message e))
-                             {::policy/safe-reason "ticket note failed"})))))]
+                    (pubdiag/fail! :note-rejected e nil))
+                  ;; Keep :note-posting. Only explicit reconciliation can authorize a retry.
+                  (pubdiag/fail! :post-ticket-note e u/exit-manual))))]
         (bstore/swap-save! run-atom save-lock
                            (fn [r]
                              (-> r
@@ -1140,24 +1113,19 @@
         mr-url (get-in pub [:mr :url])
         note (:ticket-note pub)
         {:keys [ref comment-id journal-ids note-digest]} note
-        {:keys [text]} (read-rendered-ticket-note! run-id id mr-url)]
+        {:keys [text]} (read-rendered-ticket-note! run-id id mr-url :verify-draft)]
     (when (or (nil? text)
-              (and (some? note-digest) (not= note-digest (policy/text-digest text))))
+              (and (some? note-digest) (not= note-digest (u/text-digest text))))
       (u/fail! u/exit-manual
                (str id ": ticket note draft changed or vanished before read-back verification for "
                     (or ref "the ticket") ". Inspect the tracker before resuming or pass --skip-item " id)
-               {::policy/safe-reason "ticket note draft changed before verification"}))
-    (let [adapter @adapter-delay
-          plan {:op :note :ref ref :text text}
+               (pubdiag/data :draft-changed)))
+    (let [plan {:op :note :ref ref :text text}
           receipt (cond-> {:ref ref}
                     (some? comment-id) (assoc :comment-id comment-id)
                     (some? journal-ids) (assoc :journal-ids (set journal-ids)))
-          verified (try
-                     (ticket-write/verify-note! adapter plan receipt)
-                     (catch Exception e
-                       (u/fail! u/exit-manual
-                                (str "ticket note verification failed on " ref ": " (ex-message e))
-                                {::policy/safe-reason "ticket note verification failed"})))]
+          verified (pubdiag/attempt! :verify-ticket-note u/exit-manual
+                                     #(ticket-write/verify-note! @adapter-delay plan receipt))]
       (bstore/swap-save! run-atom save-lock
                          (fn [r]
                            (-> r

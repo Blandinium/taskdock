@@ -8,6 +8,7 @@
             [clojure.string :as str]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -295,6 +296,7 @@
           :sha sha
           :verification verification
           :failure failure
+          :publication-error (:publication-error attempt)
           :provider-error (:provider-error attempt)}))
      (or attempts [{:outcome (if (or (= :verified (get-in item-facts [:execution :stage]))
                                      (#{:done :blocked} (get-in item-facts [:completion :stage])))
@@ -421,6 +423,13 @@
       (str/ends-with? verification "; worker: tests not run") :not-run
       (:summary ready) (policy/test-outcome (:summary ready)))))
 
+(defn- current-publication-error [attempts]
+  ;; A failed preflight did not retry the write. Keep its diagnostic visible
+  ;; until work resumes, without attributing the old error to the check itself.
+  (->> (rseq attempts)
+       (drop-while #(and (= :check (:kind %)) (nil? (:publication-error %))))
+       first :publication-error))
+
 (defn- build-item-summaries
   "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
   verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
@@ -451,6 +460,7 @@
                                  :outcome outcome
                                  :tests (item-tests it item-rows)
                                  :failure (:failure (peek item-rows))
+                                 :publication-error (current-publication-error item-rows)
                                  :external-grants (vec (sort (policy/external-worker-grants (:grants it))))
                                  :timing timing
                                  :retries retries
@@ -529,20 +539,23 @@
   :publication :mr :fields, and internal ticket-note recovery fields so private prose never
   leaks into report or runs JSON."
   [item-facts]
-  (cond-> (dissoc item-facts :history)
+  (let [publication-error (current-publication-error (vec (:history item-facts)))]
+    (cond-> (dissoc item-facts :history)
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.
-    (:provider-error (peek (:history item-facts)))
-    (assoc :provider-error (:provider-error (peek (:history item-facts))))
+      (:provider-error (peek (:history item-facts)))
+      (assoc :provider-error (:provider-error (peek (:history item-facts))))
 
-    (some? (get-in item-facts [:execution :ready]))
-    (update-in [:execution :ready] dissoc :summary :commit-shas)
+      publication-error (assoc :publication-error publication-error)
 
-    (some? (get-in item-facts [:publication :mr]))
-    (update-in [:publication :mr] dissoc :fields)
+      (some? (get-in item-facts [:execution :ready]))
+      (update-in [:execution :ready] dissoc :summary :commit-shas)
 
-    (some? (get-in item-facts [:publication :ticket-note]))
-    (update-in [:publication :ticket-note] dissoc :journal-ids :note-digest)))
+      (some? (get-in item-facts [:publication :mr]))
+      (update-in [:publication :mr] dissoc :fields :people-error)
+
+      (some? (get-in item-facts [:publication :ticket-note]))
+      (update-in [:publication :ticket-note] dissoc :journal-ids :note-digest))))
 
 (declare item-counts)
 
@@ -752,6 +765,10 @@
                         "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
                        [""]
+                       (for [{:keys [item retry publication-error]} (if full? (:attempts data) item-summaries)
+                             :when publication-error]
+                         (str item (when (some? retry) (str " retry=" retry)) "  "
+                              (pubdiag/describe publication-error)))
                        (live-lines item-summaries)
                        (for [{:keys [item outcome]} item-summaries :when (= :done outcome)]
                          (str "Worker reply in Result: taskdock show " item))

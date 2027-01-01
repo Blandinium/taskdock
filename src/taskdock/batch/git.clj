@@ -6,6 +6,7 @@
             [babashka.process :as p]
             [clojure.string :as str]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.store.files :as files]
@@ -430,7 +431,7 @@
   (first (str/split entry #" " 2)))
 
 (defn- log-boundary [entries]
-  {:size (count entries) :digest (policy/text-digest (str/join "\n" entries))})
+  {:size (count entries) :digest (u/text-digest (str/join "\n" entries))})
 
 (defn shared-log-boundary
   "Pin the pre-worker log without saving commit subjects in the checkpoint."
@@ -481,7 +482,10 @@
     (when pushed
       (policy/check! (descends? repo pushed sha) "HEAD lost a previously pushed commit"))
     (when (or (contains? grants :push) (some #{"origin"} (git-remotes repo)))
-      (let [current (remote {:repo repo :branch branch :push? true})]
+      (let [read-tip #(remote {:repo repo :branch branch :push? true})
+            current (if (and (contains? grants :push) (= :verified (:stage execution)))
+                      (pubdiag/attempt! :check-push read-tip)
+                      (read-tip))]
         (policy/check! (or (str/blank? current) (descends? repo current sha))
                        "HEAD lost commits on the remote branch")
         current))))

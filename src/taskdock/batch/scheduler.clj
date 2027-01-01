@@ -19,6 +19,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -498,22 +499,20 @@
   ([ctx run-atom save-lock id ^Throwable e fallback-kind]
    (let [saved @run-atom
          item-facts (get-in saved [:items id])
-         reason (reconcile/safe-failure-reason e item-facts)]
+         reason (reconcile/safe-failure-reason e item-facts)
+         error (::pubdiag/error (ex-data e))
+         now (u/epoch-ms)
+         fields (cond-> {:outcome :failed :ended now :failure reason}
+                  error (assoc :publication-error error))]
      (apply-failure-isolation! ctx saved item-facts)
      (bstore/swap-save! run-atom save-lock
                         (fn [r]
                           (let [attempts (get-in r [:items id :history])]
                             (if (= :running (:outcome (peek attempts)))
-                              (bstore/update-item-attempt r id {:outcome :failed
-                                                                :ended (u/epoch-ms)
-                                                                :failure reason})
-                              (let [now (u/epoch-ms)]
-                                (bstore/append-item-attempt r id {:by (get-in item-facts [:execution :by])
-                                                                  :started now
-                                                                  :ended now
-                                                                  :outcome :failed
-                                                                  :kind fallback-kind
-                                                                  :failure reason}))))))
+                              (bstore/update-item-attempt r id fields)
+                              (bstore/append-item-attempt r id
+                                                          (assoc fields :by (get-in item-facts [:execution :by])
+                                                                 :started now :kind fallback-kind))))))
      {:item-id id
       :exception e
       :reason reason
@@ -572,15 +571,16 @@
                              (reduce (fn [acc fid]
                                        (let [ob (first (:obligations (get derived fid)))
                                              by (get-in acc [:items fid :execution :by])]
-                                         (bstore/append-item-attempt acc fid
-                                                                     {:by by :started now :ended now
-                                                                      :outcome :failed
-                                                                      ;; A blocked resume never attempted publication.
-                                                                      :kind :check
-                                                                      :failure (reconcile/safe-obligation-reason ob)})))
+                                         ;; A blocked resume is a check, never another post.
+                                         (bstore/append-item-attempt
+                                          acc fid
+                                          (cond-> {:by by :started now :ended now :outcome :failed
+                                                   :kind :check :failure (reconcile/safe-obligation-reason ob)}
+                                            (= :uncertain-ticket-note (:type ob))
+                                            (assoc :publication-error (::pubdiag/error (pubdiag/data :unconfirmed-note)))))))
                                      r derived-only-ids)))))
     ;; Keep detailed diagnostics (including audit metadata and file names) on stderr.
-    ;; Only the primary, sanitized reason belongs in the checkpoint.
+    ;; Each attempt keeps safe facts. The run summary names only the primary error.
     (let [first-id (first failed-ids)
           failure-message (fn [fid]
                             (if-let [e (:exception (failed-in-pass fid))]

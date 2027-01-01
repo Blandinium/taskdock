@@ -143,7 +143,7 @@
                {"T2" {:id "T2" :mode :own-branch
                       :grants #{:commit :push :open-mr :ticket-note :ticket-update :deploy :custom}
                       :execution {:stage :verified :ready {:summary "[tests=passed] private remarks"}}
-                      :publication {:mr {:ref mr}}
+                      :publication {:mr {:ref mr :people-error "private provider message"}}
                       :completion {:stage :done}
                       :history [{:kind :worker :started 0 :ended 60000 :outcome :done
                                  :verification "clean HEAD; worker: tests passed"}]}
@@ -352,6 +352,7 @@
               commits (get-in data [:summary :commits])
               slowest (get-in data [:summary :slowest-workers])
               item-sum (first (:item-summaries data))]
+          (is (nil? (get-in data [:attempts 2 :publication-error])) "legacy failure has no inferred cause")
           (is (= :passed (:tests item-sum)))
           (is (nil? (:failure item-sum)))
           (is (not (str/includes? text "BLOCKED: tests failed")))
@@ -579,6 +580,30 @@
       (is (str/includes? text "T1  shared-branch  done"))
       (is (str/includes? text "  1+  bbb  -")))))
 
+(deftest failed-push-read-back
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (bare-origin!)
+            pushed? (atom false)
+            push bgit/push-branch!
+            remote bgit/remote]
+        (with-redefs [worker/run (fn [_ _] (ready))
+                      bgit/push-branch! (fn [& args] (apply push args) (reset! pushed? true))
+                      bgit/remote (fn [target]
+                                    (if @pushed?
+                                      (throw (ex-info "private Git output" {}))
+                                      (remote target)))]
+          (is (= 1 (:exit (command root "run" "codex" "--branch" "feature"
+                                   "--items" "T1" "--grant" "commit,push")))))
+        (let [run (latest root)]
+          (is (= {:operation "verify-push" :category "unknown" :outcome "unknown" :next-action "check-remote"}
+                 (get-in run [:items :T1 :publication-error])))
+          (is (not (str/includes? (slurp (str (bstore/path (:id run) ".edn"))) "private Git output")))
+          (with-redefs [bgit/push-branch! (fn [& _] (is false "already pushed"))
+                        worker/run (fn [& _] (is false "already verified"))]
+            (is (zero? (:exit (command root "resume" (:id run)))))))))))
+
 (deftest report-end-to-end-unchanged-head-push-recovery-branch-per-item-and-no-repo
   (when (fs/which "git")
     (testing "shared-branch end-to-end: unchanged HEAD, multi-commit item, repeated SHA, and push recovery"
@@ -604,6 +629,8 @@
               (is (str/includes? (:err r) "git push failed")))
             (let [id (:id (latest root))
                   partial-rep (report root id)]
+              (is (= {:operation "push" :category "unknown" :outcome "unknown" :next-action "check-remote"}
+                     (get-in partial-rep [:attempts 0 :publication-error])))
               ;; T1 verified with 0 commits, push failed before T1 finished (or on T1).
               (is (false? (get-in partial-rep [:summary :commits :exact?])))
               (is (nil? (get-in partial-rep [:summary :commits :commit-count]))))
