@@ -16,6 +16,7 @@
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.githost.write :as mr-write]
+            [taskdock.ids :as ids]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.store.files :as files]
@@ -152,7 +153,7 @@
                 (worker-grants-prompt item-facts)
                 "Do not include taskdock item IDs in commit messages or MR text. "
                 (if (:shared-mr item-facts)
-                  "Make a separate commit for this item. Its subject and body will appear in the combined MR. "
+                  "Make a separate commit for this item. Write a public subject suitable for the combined MR summary. "
                   (when (contains? grants :open-mr)
                     "Make one clean commit whose subject and body will be used as the merge request title and description. "))
                 (when (policy/post-mr-ticket-note? grants)
@@ -841,6 +842,36 @@
         {:title (if (seq first-subj) first-subj fallback)
          :text (when (seq body-text) body-text)}))))
 
+(defn- shared-subject [id-pattern record]
+  (let [[sha subject] (str/split record #" " 2)
+        clean (-> (or subject "") (str/replace id-pattern "") (str/replace #"\s+" " ") str/trim)]
+    ;; Never fall back to private item titles. Use a public revision when
+    ;; the subject is empty or looks like a path, URL or credential.
+    (if (or (str/blank? clean)
+            (re-find #"(?i)://|(?:^|\s)(?:~?/|[a-z]:\\)|\S@\S" clean)
+            (re-find #"(?i)(?:token|secret|password|api[-_]?key)\s*[:=]|bearer\s+" clean))
+      (str "Commit " (subs sha 0 12))
+      clean)))
+
+(defn- shared-title [subjects]
+  (let [n (count subjects)]
+    (if (= n 1)
+      (u/truncate (first subjects) 100)
+      ;; Sample across the range even when the first subject is very long.
+      (let [sample (if (<= n 3) subjects [(first subjects) (subjects (quot n 2)) (last subjects)])]
+        (str n " changes — " (str/join " · " (map #(u/truncate % (quot 78 (count sample))) sample)))))))
+
+(defn- shared-mr-text [repo base-sha sha {:keys [order mr-options]}]
+  ;; Only read public commit subjects from this run's pinned range. Include
+  ;; the hash so even an empty subject has a record and a safe fallback.
+  (let [raw (bgit/run-git repo nil nil "log" "--reverse" "-z" "--format=%H %s" (str base-sha ".." sha))
+        id (str "\\b" (ids/id-prefix (first order)) "\\d+\\b")
+        id-pattern (re-pattern (str "(?i)(?:\\[" id "\\]|\\(" id "\\)|" id ")(?:\\s*[:–—-])?"))
+        subjects (mapv #(shared-subject id-pattern %) (bgit/nul-split raw))]
+    (policy/check! (seq subjects) "no commits found between base and HEAD for MR content")
+    {:title (or (:title mr-options) (shared-title subjects))
+     :text (or (:text mr-options) (str/join "\n" (map #(str "- " %) subjects)))}))
+
 (defn runner-mr-check-gates
   "Custom check-gates callback for runner-owned MR creation via :approval basis.
   Rechecks live workspace :gates (:open-mr must be in :grantable and :approval, and not
@@ -983,10 +1014,11 @@
         live-it (check-owner! ws item-facts)
         _ (check-result! ready live-it)
         host (pubdiag/attempt! :plan-mr #(force host-delay))
-        mr-base (if (:shared-mr item-facts)
-                  (get-in @run-atom [:shared-branches (:repo item-facts) :initial-head])
-                  base-sha)
-        {:keys [title text]} (extract-mr-text work-dir mr-base sha (:title item-facts))
+        {:keys [title text]} (if (:shared-mr item-facts)
+                               (let [run @run-atom
+                                     initial (get-in run [:shared-branches (:repo item-facts) :initial-head])]
+                                 (shared-mr-text work-dir initial sha run))
+                               (extract-mr-text work-dir base-sha sha (:title item-facts)))
         request (cond-> {:repo (:repo mr-config)
                          :source branch
                          :target (:target mr-config)

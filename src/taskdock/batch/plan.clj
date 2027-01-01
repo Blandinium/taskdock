@@ -891,6 +891,10 @@
         has-any-mr-opt? (or has-target-opt? mr-draft? has-reviewer-opt? has-assignee-opt?)]
     (policy/check! (and (integer? parallel) (<= 1 parallel 20))
                    "--parallel must be an integer from 1 to 20")
+    (doseq [flag [:mr-title :mr-text :mr-text-file] :when (contains? opts flag)]
+      (policy/check! (:shared-mr opts) (str "--" (name flag) " requires --shared-mr")))
+    (policy/check! (not (and (:mr-text opts) (:mr-text-file opts)))
+                   "cannot combine --mr-text and --mr-text-file")
     (when review?
       (policy/check! (not (or branch branch-per-item? (:shared-mr opts))) "--review-only cannot change branches"))
     (when existing?
@@ -1042,17 +1046,35 @@
                           ". Set TASKDOCK_STATE_DIR outside the checkout"))))
   (worker/validate-scratch! agent items))
 
-(defn- read-instructions! [file]
+(defn- read-run-file! [ctx flag]
   ;; Read once before any claims. The checkpoint must stand on its own even if
   ;; the file changes between workers or disappears before a resume.
-  (let [text (try
+  (let [file (cmd/opt! ctx flag)
+        text (try
                (let [path (fsx/resolve-path (or config/*cwd* (fs/cwd)) file)]
                  (when (fs/regular-file? path)
                    (Files/readString path)))
                (catch java.io.IOException _ nil))]
-    (policy/check! text (str "cannot read --instructions-file as a UTF-8 file: " file))
-    (policy/check! (not (str/blank? text)) "--instructions-file is blank")
+    (policy/check! text (str "cannot read --" (name flag) " as a UTF-8 file: " file))
+    (policy/check! (not (str/blank? text)) (str "--" (name flag) " is blank"))
     text))
+
+(defn- shared-mr-inputs! [ws {:keys [opts] :as ctx}]
+  (let [title (when (:mr-title opts) (cmd/opt! ctx :mr-title))
+        text (cond
+               (:mr-text opts) (cmd/opt! ctx :mr-text)
+               (:mr-text-file opts) (read-run-file! ctx :mr-text-file))
+        ;; Run the host's local checks (including GitLab quick actions) before
+        ;; any worker commits or the runner pushes the branch.
+        host (when (or title text) (host-adapter! ws))]
+    (when title
+      (policy/check! (not (re-find #"[\r\n]" title)) "--mr-title must be a single line")
+      (when-let [validate (:validate-title host)] (validate title)))
+    (when text
+      (when-let [validate (:validate-text host)] (validate text)))
+    (cond-> {}
+      title (assoc :title title)
+      text (assoc :text text))))
 
 (defn- build-plan
   "Build and validate the execution plan for `agent run` and `agent run draft`."
@@ -1063,7 +1085,7 @@
                 has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
         {:keys [pool agent-strategy reasoning]} settings
         instructions (when (contains? opts :instructions-file)
-                       (read-instructions! (cmd/opt! ctx :instructions-file)))
+                       (read-run-file! ctx :instructions-file))
         order (select-items ctx)
         checkout-overrides (resolve-checkout-overrides! ws order (:checkout opts))
         _ (when (and no-repo? (some #(not= "none" %) (vals checkout-overrides)))
@@ -1206,6 +1228,7 @@
                 instructions (assoc :instructions instructions)
                 branch-prefix (assoc :branch-prefix branch-prefix)
                 any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
+                                                  shared? (merge (shared-mr-inputs! ws ctx))
                                                   target-opt (assoc :target target-opt)
                                                   (seq reviewers) (assoc :reviewers reviewers)
                                                   (seq assignees) (assoc :assignees assignees)))
@@ -1379,6 +1402,10 @@
             (u/warn! (str "warning: " id " prompt requests a user decision. Review it before running unattended.")))
         _ (warn-done-at-policy! ws planned)
         has-ticket-note? (boolean (some :ticket-note-target (vals items)))
+        {:keys [title text]} (:mr-options planned)
+        shared-lines (when (:shared-mr planned)
+                       [(str "Shared MR title  " (or title "(from batch commit subjects)"))
+                        (str "Shared MR description  " (or text "(list of all commit subjects)"))])
         header (str agent (when-let [s (:agent-strategy planned)] (str "  " s)) "  " (name strategy)
                     (when (:shared-mr planned) "  push once, open one MR after all succeed")
                     (when worktrees (str "  worktrees=" worktree-dir))
@@ -1421,6 +1448,10 @@
     {:exit (when (= :missing-cli (:status schedule)) u/exit-error)
      :data (-> planned
                (cond-> schedule (assoc :scheduling schedule))
+               (cond-> (:shared-mr planned)
+                 (update :mr-options assoc
+                         :title-source (if title :custom :commit-subjects)
+                         :text-source (if text :custom :commit-subjects)))
                (dissoc :warnings :instructions)
                (cond-> (:instructions planned) (assoc :shared-instructions true))
                (assoc :items (into {} (map (fn [[id it]]
@@ -1434,4 +1465,4 @@
                                                    (:ticket-note-target it) (assoc :ticket-note-target (:ticket-note-target it)))])
                                            items))
                       :shared-branches shared-branches))
-     :text (str/join "\n" (concat [header cols] rows (when schedule (schedule-lines schedule))))}))
+     :text (str/join "\n" (concat [header] shared-lines [cols] rows (when schedule (schedule-lines schedule))))}))

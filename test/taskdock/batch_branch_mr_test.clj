@@ -5,6 +5,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.exec :as bexec]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
@@ -2781,6 +2782,79 @@
           (is (= 0 (:failed counts)))
           (is (= 1 (:waiting counts))))))))
 
+(deftest shared-mr-summary
+  (let [render (fn [subjects]
+                 (with-redefs [bgit/run-git (constantly (str/join "\u0000" (map #(str "abcdef1234567890 " %) subjects)))]
+                   (#'bexec/shared-mr-text "repo" "base" "head" {:order ["OPS1"]})))
+        subjects (mapv #(str "Update section " %) (range 1 24))
+        {:keys [title text]} (render subjects)]
+    (is (= "23 changes — Update section 1 · Update section 12 · Update section 23" title))
+    (is (= (mapv #(str "- " %) subjects) (str/split-lines text)))
+    (is (= "Parse [] and ()" (:title (render ["Parse [] and () (OPS2)"]))))
+    (is (<= (count (:title (render (repeat 23 (apply str (repeat 200 "a")))))) 100))
+    (is (= "- Index results\n- Fix pagination\n- Commit abcdef123456\n- Commit abcdef123456\n- Commit abcdef123456"
+           (:text (render ["[OPS1] Index results" "ops002: Fix pagination" "OPS3"
+                           "Inspect /home/alice/private" "Use token=example"]))))))
+
+(deftest shared-mr-input-validation
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          _ (add! root "First")
+          shared ["--branch" "feature" "--shared-mr" "--target" "main"]
+          run (fn [draft? flags]
+                (apply command root "run" (concat (when draft? ["draft"])
+                                                  ["codex" "--items" "T1" "--grant" "commit,push,open-mr"] flags)))]
+      (doseq [draft? [true false]
+              mode [["--branch" "feature"] ["--branch-per-item"] ["--no-repo"] ["--review-only"] ["--existing-mr"]]
+              flag ["--mr-title" "--mr-text" "--mr-text-file"]]
+        (let [r (run draft? (conj mode flag "sample"))]
+          (is (= 1 (:exit r)) r)
+          (is (str/includes? (:err r) (str flag " requires --shared-mr")) r)))
+      (doseq [draft? [true false]
+              flags [["--mr-text" "a" "--mr-text-file" "file.md"] ["--mr-title" "a" "--mr-title" "b"]]]
+        (is (= 1 (:exit (run draft? (into shared flags))))))
+      (is (nil? (latest root))))))
+
+(deftest single-item-shared-mr
+  (when (fs/which "git")
+    (doseq [[flags title text] [[[] "Index results" "- Index results"]
+                                [["--mr-title" "Improve search"] "Improve search" "- Index results"]
+                                [["--mr-text" "Faster lookups"] "Index results" "Faster lookups"]]]
+      (tu/with-isolated-config
+        (let [parent (tu/temp-dir)
+              remote (tu/temp-dir)
+              repo (fs/path parent "backend")
+              _ (init-bare-and-clone! remote repo)
+              _ (git-in repo "checkout" "-qb" "feature")
+              state (atom {:mrs [] :head-sha #(git-in remote "rev-parse" (str "refs/heads/" %))})]
+          (tu/with-fake-server [srv (partial fake-mr-server :gitlab state)]
+            (let [root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                             :gates {:grantable [:commit :push :open-mr]}
+                                             :git-host (host-cfg-for :gitlab srv)
+                                             :done-at :mr-open}})
+                  args ["codex" "--branch" "feature" "--shared-mr" "--target" "main"
+                        "--items" "T1" "--grant" "commit,push,open-mr"]]
+              (add! root "Private title" "--checkout" "backend")
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url (fake-remote-url-for :gitlab srv)})
+                            worker/run (fn [{:keys [repo]} _]
+                                         (spit (str (fs/path repo "index")) "ok")
+                                         (git-in repo "add" "index")
+                                         (git-in repo "commit" "-qm" "T1: Index results\n\nPrivate body")
+                                         (str (ready-in repo) " private worker notes"))]
+                (when (empty? flags)
+                  (spit (str (fs/path config/*cwd* "empty.md")) "  ")
+                  (doseq [invalid [["--mr-title" " "] ["--mr-title" "multi\nline"] ["--mr-text" " "]
+                                   ["--mr-text-file" "missing.md"] ["--mr-text-file" "empty.md"]
+                                   ["--mr-text" "/merge"] ["--mr-title" "Draft: Search"]]
+                          r [(apply command root "run" "draft" (into args invalid))
+                             (apply command root "run" (into args invalid))]]
+                    (is (= 1 (:exit r)) (pr-str [invalid r])))
+                  (is (nil? (latest root))))
+                (let [r (apply command root "run" (into args flags))]
+                  (is (zero? (:exit r)) r)
+                  (is (= [{:title title :description text}]
+                         (mapv #(select-keys % [:title :description]) (:mrs @state)))))))))))))
+
 (deftest shared-mr-finalization-output
   (when (fs/which "git")
     (doseq [done-at [:mr-open :manual]]
@@ -2806,7 +2880,8 @@
                                          (swap! calls conj item)
                                          (spit (str (fs/path repo item)) "ok")
                                          (git-in repo "add" item)
-                                         (git-in repo "commit" "-qm" (str "Change " item))
+                                         (git-in repo "commit" "-qm" (str item ": " ({"T1" "Index results" "T2" "Fix pagination" "T3" "Add filters"} item)
+                                                                          "\n\nPrivate details"))
                                          (ready-in repo))]
                 (let [{:keys [exit err out]} (command root "run" "codex" "--branch" "feature" "--shared-mr"
                                                       "--target" "main" "--items" "T1-T3" "--grant" "commit,push,open-mr")
@@ -2814,6 +2889,8 @@
                       paths (mapv #(str (:path (files/get-item! ws %))) ["T3" "T1" "T2"])
                       finalizing #(str/includes? % "finalizing shared MR owner/repo/pull/12")]
                   (is (= (if manual? u/exit-unavailable 0) exit) err)
+                  (is (= "3 changes — Index results · Fix pagination · Add filters" (:title (first (:mrs @state)))))
+                  (is (= "- Index results\n- Fix pagination\n- Add filters" (:body (first (:mrs @state)))))
                   (is (= ["T1" "T2" "T3"] @calls (mapv second (re-seq #" (T\d+) codex-" err))))
                   (is (= 1 (count (filter finalizing lines))) err)
                   (is (= paths (take 3 (rest (drop-while (complement finalizing) lines)))) err)
@@ -2843,7 +2920,12 @@
                                            :git-host (host-cfg-for :github srv)
                                            :done-at :mr-open}})
                 ws (config/load-workspace root {} nil)
-                args ["--branch" "feature" "--shared-mr" "--target" "main" "--items" "T1-T2" "--grant" "commit,push,open-mr"]]
+                defaults ["--branch" "feature" "--shared-mr" "--target" "main" "--items" "T1-T2" "--grant" "commit,push,open-mr"]
+                title "Improve search and filtering"
+                description "## Search\n\nIndex results and add filters."
+                file (str (fs/path config/*cwd* "summary.md"))
+                args (conj defaults "--mr-title" title "--mr-text-file" "summary.md")]
+            (spit file description)
             (add! root "First" "--checkout" "backend")
             (add! root "Second" "--checkout" "backend" "--waits-on" "T1")
             (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url (fake-remote-url-for :github srv)})
@@ -2860,7 +2942,13 @@
                                            (git-in repo "add" item)
                                            (git-in repo "commit" "-qm" (str "Change " item))
                                            (ready-in repo))))]
-              (let [draft (apply command root "run" "draft" "codex" args)]
+              (let [draft (apply command root "run" "draft" "codex" args)
+                    preview #(-> (apply command root "run" "draft" "codex" (conj % "--json")) :out
+                                 (json/parse-string true) :mr-options)]
+                (is (= ["commit-subjects" "commit-subjects"] ((juxt :title-source :text-source) (preview defaults))))
+                (is (= [title description] ((juxt :title :text) (preview args))))
+                (is (str/includes? (:out draft) title))
+                (is (str/includes? (:out draft) description))
                 (is (str/includes? (:out draft) "push once") draft)
                 (is (str/includes? (:out draft) "done"))
                 (doseq [done-at [:mr-merged :manual]]
@@ -2875,6 +2963,7 @@
                     id (:id (newest root))
                     resume #(command root "resume" id)]
                 (is (pos? (:exit r)) r)
+                (spit file "Changed since the run started")
                 (is (= ["T1" "T2"] @calls) r)
                 (is (str/includes? (:err r) "running  feature  verified-workers=1/2  commits=1  publication=pending  completed=0/2"))
                 (is (str/includes? (:err r) "failed  feature  verified-workers=1/2  commits=1  publication=pending  completed=0/2  failed=1"))
@@ -2972,7 +3061,8 @@
                 (is (= 1 @pushes))
                 (is (= ["T1" "T2" "T2"] @calls))
                 (is (= 1 (count (:mrs @state))))
-                (is (= "- Change T1\n\n- Change T2" (:body (first (:mrs @state)))))
+                (is (= [title description] ((juxt :title :body) (first (:mrs @state)))))
+                (is (not (str/includes? (str (newest root) (report root id)) "Index results and add filters.")))
                 (doseq [id ["T1" "T2"]]
                   (let [it (files/get-item! ws id)]
                     (is (= :done (:state it)))

@@ -19,7 +19,9 @@
      :worktree-dir    canonical-dir-or-nil
      :no-mr           boolean
      :branch-prefix   string-or-nil
-     :mr-options      {:draft? bool :target str :reviewers [...] :assignees [...]} (optional)
+     :shared-mr       true for one combined MR (optional)
+     :mr-options      {:draft? bool :target str :reviewers [...] :assignees [...]
+                       :title str :text str} (optional, title and text are shared MR overrides)
      :ticket-tracker  {:adapter kw :base-url str} (optional)
      :order           [item-id ...]
      :status          :new | :running | :done | :paused | :waiting | :failed

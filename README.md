@@ -2222,7 +2222,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report questions in Needs from the user in selection order. Warn about explicit requests for user decisions in prompts without recorded answers.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -2240,6 +2240,9 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
+| `--mr-text` | description for --shared-mr (default lists all commit subjects) |
+| `--mr-text-file` | UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume |
+| `--mr-title` | single-line title for --shared-mr (default uses the batch's commit subjects) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
@@ -2259,7 +2262,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If a worker needs a decision, save the safe summary and fail without prompting. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2277,6 +2280,9 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
+| `--mr-text` | description for --shared-mr (default lists all commit subjects) |
+| `--mr-text-file` | UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume |
+| `--mr-title` | single-line title for --shared-mr (default uses the batch's commit subjects) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
@@ -3452,11 +3458,24 @@ Choose how to run the items.
   For one combined MR, use `--shared-mr --target main` with a single checkout. Every
   item must grant `commit,push,open-mr`. Workers commit separately. Verified items stay
   claimed while later items run, and their commits satisfy dependencies inside the batch.
-  The runner pushes once after all items succeed, then opens one MR using the first commit
-  subject and a list of all commit messages. It links the MR to each item and applies the
-  live `:done-at` policy. A failed worker leaves the batch unpublished. Resume the run
-  to continue from verified commits. Shared MR runs do not support skipping items or
-  post-MR ticket notes.
+  The runner pushes once after all items succeed, then opens one MR for the batch.
+  It links the MR to each item and applies the live `:done-at` policy. A failed worker
+  leaves the batch unpublished. Resume the run to continue from verified commits.
+  Shared MR runs do not support skipping items or post-MR ticket notes.
+
+  By default a single commit supplies the title. For several commits the title gives
+  the count and up to three subjects from the beginning, middle and end of the batch.
+  The description lists every commit subject in order. The runner strips workspace
+  item IDs and uses a short commit hash for empty or potentially sensitive subjects.
+  It leaves out commit bodies, item text and worker replies. Keep commit subjects
+  suitable for publication.
+
+  With `--shared-mr`, override either field independently. Use `--mr-title T` for a
+  single-line title and `--mr-text T` or `--mr-text-file F` for a description.
+  Supply nonblank, publishable text. `agent run draft` shows each override and
+  explains how omitted fields will be generated. With `--json`, see `mr-options`.
+  The run saves the supplied text in its local checkpoint. Resume uses that copy
+  even if the UTF-8 file changes or disappears.
 
   With `--shared-mr`, `agent run` and `agent resume` show progress during work and
   again on failure. For example, if the nineteenth worker stops the batch, you might see
@@ -3511,8 +3530,10 @@ taskdock agent run draft codex --items T1-T3 --existing-mr --parallel 2 --grant 
 taskdock agent run codex --items T1-T3 --existing-mr --parallel 2 --grant commit,push,mr-comment
 
 # Shared branch, one push and one MR for the whole batch
-taskdock agent run draft codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
-taskdock agent run codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
+taskdock agent run draft codex --items T1-T12 --branch feat/search --shared-mr --target main \
+  --mr-title "Improve search and filtering" --mr-text-file summary.md --grant commit,push,open-mr
+taskdock agent run codex --items T1-T12 --branch feat/search --shared-mr --target main \
+  --mr-title "Improve search and filtering" --mr-text-file summary.md --grant commit,push,open-mr
 
 # Shared branch, pushing each verified item
 taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
