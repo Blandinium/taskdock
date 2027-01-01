@@ -3000,6 +3000,7 @@
               source (git-in repo "rev-parse" "HEAD")
               _ (spit (fs/file repo "README.md") "private")
               state (atom {:posts 0 :lost? true})
+              pushes (atom 0)
               calls (atom [])
               push! bgit/push-branch!]
           (tu/with-fake-server [srv (partial review-server remote state)]
@@ -3017,6 +3018,8 @@
               (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
                             bgit/push-branch! (fn [& args]
                                                 (is (= source (nth args 3)))
+                                                (when (= 1 (swap! pushes inc))
+                                                  (throw (ex-info "push refused" {})))
                                                 (apply push! args)
                                                 (throw (ex-info "lost push response" {})))
                             worker/run
@@ -3053,6 +3056,11 @@
                   (is (not (zero? (:exit r))) r)
                   (when conflict?
                     (is (= [:resolve] @calls))
+                    (is (= source (git-in remote "rev-parse" "feature")))
+                    (is (str/includes? (:out (command root "resume" "draft" id "--existing-mr")) "MR match"))
+                    (is (not (zero? (:exit (command root "resume" id "--existing-mr")))))
+                    (is (= 2 @pushes))
+                    (is (not= source (git-in remote "rev-parse" "feature")))
                     (is (str/includes? (:out (command root "resume" "draft" id "--existing-mr")) "MR match"))
                     (is (not (zero? (:exit (command root "resume" id "--existing-mr"))))))
                   (is (= 1 (:posts @state)))
@@ -3067,6 +3075,7 @@
                     (is (= (if conflict? 1 0) (get-in summary [:commits :commit-count])))
                     (is (= (if conflict? "verified" "not-applicable") (get-in summary [:outcomes :push]))))
                   (is (= (if conflict? [:resolve :review] [:review]) @calls))
+                  (is (= (if conflict? 2 0) @pushes))
                   (is (= 1 (:posts @state)))
                   (is (= (git-in remote "rev-parse" "feature") (get-in @state [:review :commit_id])))
                   (is (= target (git-in remote "rev-parse" "main")))

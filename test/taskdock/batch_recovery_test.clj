@@ -562,6 +562,9 @@
                   (is (= by (:claimed-by t1-before)))
                   (is (nil? (:result t1-before)))
                   (is (some? (:phase t1-before)))
+                  (is (nil? (:reconcile-items run)))
+                  (is (str/includes? (:err (command root "reconcile" id)) "agent resume"))
+                  (is (= ckpt (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))))
                   (is (seq (json/parse-string (:out (run-cli "lock" "list" "--root" root "--json")) true))))
 
                 :state-3

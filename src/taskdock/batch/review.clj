@@ -60,7 +60,7 @@
 
 (defn- check-live!
   "Recheck the claim, live gates, MR identity, source and target before each phase."
-  [ws facts owner! expected]
+  [ws facts owner! expected & alternatives]
   (let [fresh (config/load-workspace (:root ws))
         live (owner! fresh facts)
         actual (when (:existing-mr facts) (plan/existing-mr! fresh facts live))
@@ -71,10 +71,11 @@
     (owner! current facts)
     (plan/check-item-grants! current facts false)
     (if-let [mr (:existing-mr facts)]
-      (policy/check! (= (assoc mr :sha expected) actual) "MR source, target or head changed")
+      (policy/check! (some #(= (assoc mr :sha %) actual) (cons expected alternatives))
+                     "MR source, target or head changed")
       (policy/check! (= expected (:base facts) (git/git (:repo facts) "rev-parse" "HEAD"))
                      "checkout HEAD changed"))
-    current))
+    {:workspace current :source-sha (:sha actual)}))
 
 (defn- resolve! [run-atom save-lock facts launch!]
   (let [{:keys [id worktree existing-mr grants]} facts
@@ -112,9 +113,13 @@
         _ (policy/check! (not (and saved (:review-only? facts))) "unexpected merge in review-only run")
         head (or saved sha)
         target {:repo worktree :workspace (:workspace @run-atom) :branch ""}
-        ;; After a lost push response accept only the recorded candidate on both Git and host.
-        expected (if (:push-intent publication) head sha)]
-    (check-live! ws facts owner! expected)
+        ;; Intent precedes the push. Only an unconfirmed push may still have
+        ;; the original source on both Git and the host.
+        intent (:push-intent publication)
+        _ (when intent (policy/check! (= intent saved) "unexpected push candidate"))
+        live (if (and intent (not (:pushed-sha publication)))
+               (check-live! ws facts owner! intent sha)
+               (check-live! ws facts owner! (or intent sha)))]
     (prepare! facts head)
     (check-tree! facts)
     (policy/check! (= head (if (and recover? (not saved)) (git/branch-head target) (git/head target)))
@@ -123,7 +128,7 @@
     (let [merge-sha (when-not (:review-only? facts)
                       (or saved (resolve! run-atom save-lock facts launch!)))
           tip (or merge-sha sha)]
-      (when (and merge-sha (not (:push-intent publication)))
+      (when (and merge-sha (= sha (:source-sha live)))
         (check-live! ws facts owner! sha)
         (policy/check! (= merge-sha (git/head target)) "merge HEAD changed")
         (store/swap-save! run-atom save-lock assoc-in [:items id :publication :push-intent] merge-sha)
@@ -168,7 +173,7 @@
                  (policy/check! (= sha (git/head {:repo worktree :workspace (:workspace @run-atom) :branch ""}))
                                 "review HEAD changed before publication")
                  (check-live! ws facts owner! sha))
-        fresh (check!)]
+        fresh (:workspace (check!))]
     (policy/check! (= sha (or (get-in execution [:merge :sha]) (:base facts)))
                    "unexpected reviewed revision")
     (when-not (= :verified (:stage publication))

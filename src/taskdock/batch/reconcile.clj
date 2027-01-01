@@ -310,6 +310,11 @@
             save-lock (Object.)
             closed (bstore/closed-items ws)
             ids (bstore/reconciliation-items run closed)]
+        (doseq [item-id (:order run)
+                :when (and (= :done (closed item-id))
+                           (= :completing (get-in run [:items item-id :completion :stage]))
+                           (not (some #{item-id} ids)))]
+          (u/warn! (str item-id ": interrupted completion. Run agent resume " id)))
         ;; A worker can outlive a crashed runner. Never release its session or scratch.
         (doseq [item-id ids
                 :let [execution (get-in run [:items item-id :execution])]]

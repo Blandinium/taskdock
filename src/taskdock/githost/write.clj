@@ -1008,6 +1008,12 @@
   (some #(when (= draft-hash (get-in % [:change :transition-hash])) (:change %))
         (rseq (writes/read-audit-since ws))))
 
+(defn- verify-transition-note! [host {:keys [ref] :as note} receipt]
+  (when-not (:id receipt)
+    (u/fail! u/exit-manual (str ref " comment outcome unknown. Check the conversation before retrying without text.")))
+  (writes/verify! (partial verified? host) note receipt ref)
+  (:id receipt))
+
 (defn- transition-note!
   "Reuse the receipt for an unfinished draft, even across CLI invocations. Verify the
   exact note before proceeding. A missing receipt is unsafe to retry automatically."
@@ -1028,10 +1034,7 @@
                            (u/fail! u/exit-manual
                                     (str ref " comment posted but audit failed. Retry without text. " (ex-message e)))))
                     result))]
-    (when-not (:id receipt)
-      (u/fail! u/exit-manual (str ref " comment outcome unknown. Check the conversation before retrying without text.")))
-    (writes/verify! (partial verified? host) note receipt ref)
-    (:id receipt)))
+    (verify-transition-note! host note receipt)))
 
 (defn- apply-transition!
   "Keep the comment pending until the host confirms the requested state. Both calls
@@ -1247,14 +1250,17 @@
                      (writes/draft-hash (:base-url hcfg) [(hashed-change env plan)]))
         ;; A failed read-back can leave the comment pending even though the
         ;; transition succeeded. Match the draft against its original state.
-        pending-hash (when (and apply? state? (:noop? plan) (:text plan))
-                       (let [original (assoc plan :before (if (= op :close) :opened :closed))
-                             hash (writes/draft-hash (:base-url hcfg) [(hashed-change env original)])]
-                         (when (= "note" (:op (last-transition ws hash))) hash)))]
+        [pending-hash pending-note] (when (and apply? state? (:noop? plan) (:text plan))
+                                      (let [original (assoc plan :before (if (= op :close) :opened :closed))
+                                            hash (writes/draft-hash (:base-url hcfg) [(hashed-change env original)])
+                                            prior (last-transition ws hash)]
+                                        (when (= "note" (:op prior)) [hash prior])))]
     (when apply?
       (writes/require-draft! checks (or draft-hash pending-hash)
                              (when (contains? opts :draft-hash) (cmd/opt! ctx :draft-hash))))
     (when pending-hash
+      ;; Someone else may have changed the state while the comment was uncertain.
+      (verify-transition-note! host (assoc (select-keys plan [:ref :text]) :op :note) pending-note)
       (writes/append-audit! ws (audit-entry by it approved checks plan (:ref plan) nil
                                             {:transition-hash pending-hash :reconciled true})))
     (if (or (not apply?) (:noop? plan))

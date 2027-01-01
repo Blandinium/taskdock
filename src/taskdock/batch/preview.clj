@@ -193,9 +193,11 @@
                (assoc (if offline?
                         {:status :unknown :reason :offline}
                         (try
-                          (if (= (assoc existing :sha expected) (bplan/existing-mr! ws item-facts live-item))
-                            {:status :match :sha expected}
-                            {:status :conflict})
+                          (let [actual (bplan/existing-mr! ws item-facts live-item)]
+                            (if (or (= (assoc existing :sha expected) actual)
+                                    (and (not (:pushed-sha publication)) (= existing actual)))
+                              {:status :match :sha (:sha actual)}
+                              {:status :conflict}))
                           (catch Exception _ {:status :unknown :reason :unreachable})))
                       :ref (:ref existing))
                (mr-state offline? host item-facts closed? live-item)))

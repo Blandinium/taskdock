@@ -1233,6 +1233,16 @@
             (is (= 4 (:exit (close))))
             ;; The change becomes visible after the failed read-back.
             (swap! state assoc :ignore false :state (if delayed? "closed" opened))
+            (when delayed?
+              (let [audit (writes/read-audit-since {:root root})]
+                ;; An independent close proves nothing about an uncertain POST.
+                (with-redefs [writes/read-audit-since
+                              (constantly [{:change {:op "note" :transition-hash hash :unconfirmed true}}])]
+                  (is (str/includes? (:err (close)) "comment outcome unknown")))
+                (swap! state assoc-in [:note :body] "Edited")
+                (is (= 4 (:exit (close))))
+                (is (= audit (writes/read-audit-since {:root root})))
+                (swap! state assoc-in [:note :body] text)))
             (is (zero? (:exit (close))))
             (is (str/includes? (:out (cli "mr" "close" ref "--text" text)) "already closed"))
             (is (= (if delayed? [:post method method] [:post method method method]) (mapv :method (writes))))

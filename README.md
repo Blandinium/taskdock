@@ -3117,6 +3117,8 @@ all required gates on a claimed item naming the request. Taskdock posts and veri
 the comment first, then changes the state and reads it back. If the state change fails,
 retry the same command in the same workspace. Taskdock uses the comment ID in
 `writes.log` to verify the existing comment and skips posting it again.
+If the ID is missing or the comment has changed, check the conversation manually
+even if the request has already reached the intended state.
 
 #### Commenting on merge requests
 
@@ -3723,10 +3725,12 @@ An unchanged revision counts as zero new commits.
 
 Use `agent resume draft RUN --existing-mr` and `agent resume RUN --existing-mr` to
 check and continue the saved mode. The flag is optional on resume. After an interrupted
-push the saved merge must be visible on Git and the MR. After an interrupted comment
+push, the runner continues if Git and the MR both show the saved merge. If both still
+show the original pinned source, it retries the push with the same lease. Any other
+head or disagreement stops the item. After an interrupted comment
 the runner looks for the same review by the authenticated account. If it cannot
-confirm a write, inspect the host before skipping the item. It never retries an
-uncertain write automatically.
+confirm a comment, inspect the host before skipping the item. It never posts an
+uncertain comment again automatically.
 
 #### Grants and completion
 
@@ -3830,6 +3834,9 @@ the same exclusive lock as resume. It records done items as completed and droppe
 as skipped, ends their worker sessions and removes their private scratch directories.
 Save any logs you need first. The run becomes done once every item is completed or skipped.
 You can repeat the command after an interruption or after closing more items.
+If the runner was moving an item to done when it stopped, use `agent resume RUN`
+to finish writing the result and clearing the phase. Reconciliation leaves that
+item and its session intact.
 
 Reconciliation leaves unresolved items, Git worktrees and publication history intact.
 It never starts workers, pushes commits, opens MRs or posts ticket notes. A manual link

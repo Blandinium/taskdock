@@ -938,10 +938,14 @@
         (group-by :file-id (files/item-entries ws))))
 
 (defn reconciliation-items
-  "Unfinished checkpoint items now closed in the workspace, in run order."
+  "External closures in run order. Resume owns interrupted moves to done,
+  since the archived file may still need its result and phase rewritten."
   [{:keys [order items]} closed]
   (filterv #(and (contains? closed %)
-                 (not (policy/run-finished-stages (get-in items [% :completion :stage]))))
+                 (let [{:keys [stage target-state]} (get-in items [% :completion])]
+                   (not (or (policy/run-finished-stages stage)
+                            (and (= :completing stage) (not= :blocked target-state)
+                                 (= :done (closed %)))))))
            order))
 
 (defn all-finished?
