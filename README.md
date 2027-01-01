@@ -2098,7 +2098,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2110,6 +2110,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
+| `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--no-mr` | never open a merge request (already the default) |
@@ -2128,7 +2129,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2140,6 +2141,7 @@ taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-p
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
+| `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--no-mr` | never open a merge request (already the default) |
@@ -3236,13 +3238,24 @@ taskdock agent run draft claude --where Batch=search --branch-per-item --worktre
 taskdock agent run claude --where Batch=search --branch-per-item --worktrees --parallel 3 \
   --grant commit,push,open-mr --mr-draft --reviewer alice
 
-# Local commits only or repo-free items
-taskdock agent run opencode --where Batch=search --branch feat/search --grant commit
+# Local commits with shared instructions, or repo-free items
+taskdock agent run opencode --where Batch=search --branch feat/search --grant commit --instructions-file ../checks.md
 taskdock agent run codex --items T10,T11 --no-repo --grant none
 ```
 
 The agent is `codex`, `claude`, `copilot`, `opencode` or `antigravity`. Codex, Claude and
 Antigravity take `--reasoning`.
+
+Use `--instructions-file F` for directions that apply to every item, such as which tests
+to run. Give a nonblank UTF-8 file, relative to the directory you run the command from
+or by absolute path. `agent run draft` checks the file without saving or displaying its
+contents. `agent run` reads it again before claiming any item and saves the text in the
+local run checkpoint. `agent resume` uses that copy even if the file changes or disappears.
+
+Each worker receives the shared text once per attempt, followed by the original item.
+The item prompt, approval gates, runner restrictions and READY/BLOCKED protocol stay
+unchanged. Taskdock omits the instructions from logs and reports. Keep secrets out of
+the file since the checkpoint and worker transcripts can contain the text.
 
 `--items` keeps the order you give; a range includes every ID between its endpoints.
 `--where Batch=search` selects matching open items in dependency order (ready items by

@@ -127,7 +127,7 @@
 
 (defn- prompt
   "Build the full prompt sent to the worker CLI on stdin for one item attempt."
-  [{run-id :id :keys [workspace]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by agent scratch]}
+  [{run-id :id :keys [workspace instructions]} {:keys [mode branch grants ticket-note-target] :as item-facts} {:keys [by agent scratch]}
    cursor-head it current-head found retry-ctx]
   (let [id (:id it)
         work-dir (bgit/item-work-dir item-facts)]
@@ -182,6 +182,9 @@
                 "Complete only missing work. If already complete, test and report READY at the existing HEAD.\n"))
          (side-effect-retry-prompt item-facts retry-ctx)
          (when (seq found) (recovery-prompt id found))
+         (when instructions
+           (str "\nShared batch instructions (the runner's restrictions, grants and reply format above take precedence):\n"
+                instructions "\n\nAssigned item follows.\n"))
          (item/render (:doc it)))))
 
 ;; ------------------------------------------------------------- ownership & post-worker checks

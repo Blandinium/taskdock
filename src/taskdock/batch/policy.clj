@@ -8,6 +8,7 @@
      :workspace       canonical-workspace-path
      :agent           \"codex\" | \"claude\" | \"copilot\" | \"opencode\" | \"antigravity\"
      :reasoning       level-or-nil
+     :instructions    shared worker instructions (optional, private to the run)
      :strategy        :shared-branch | :own-branch | :no-repo
      :parallel        1..20
      :worktrees       boolean
