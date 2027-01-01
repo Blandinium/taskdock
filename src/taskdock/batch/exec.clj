@@ -1363,6 +1363,8 @@
                          (link-mr-step! ws run-atom save-lock id verified-item))
                        (when (= :linked (get-in @run-atom [:items id :publication :stage]))
                          (bstore/swap-save! run-atom save-lock assoc-in [:items id :publication :stage] :verified)))
-            shared? (publish-shared-mr! ctx run-atom save-lock id target)
+            ;; A verified MR may already be merged with its source branch deleted.
+            shared? (when-not (= :verified (get-in verified-item [:publication :stage]))
+                      (publish-shared-mr! ctx run-atom save-lock id target))
             :else (publish! ctx run-atom save-lock id))
           (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

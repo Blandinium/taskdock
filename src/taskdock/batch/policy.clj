@@ -349,7 +349,9 @@
         ;; finds every direct and transitive dependent of a predicted-blocked item.
         [_ waiting-deps]
         (reduce (fn [[tainted waiting] id]
-                  (let [waits (filter order-set (:waits (live-items id)))
+                  (let [;; Shared MR workers satisfy internal waits before completion policy applies.
+                        waits (when-not (:shared-mr (items id))
+                                (filter order-set (:waits (live-items id))))
                         waits-on-blocked? (boolean (some tainted waits))
                         self-blocked? (contains? predicted-blocked id)]
                     [(if (or waits-on-blocked? self-blocked?) (conj tainted id) tainted)
@@ -675,6 +677,11 @@
 
       nil)))
 
+(defn skip-hint
+  "Offer skipping only when the run permits it."
+  [{:keys [id shared-mr]}]
+  (when-not shared-mr (str " or pass --skip-item " id)))
+
 (defn- derive-completing-status
   "Derive recovery action when :completion :stage is :completing."
   [{:keys [id item-facts live-item live-digest live-state retry? skip?]}]
@@ -690,14 +697,14 @@
           {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
           (fail-result :stale-ready u/exit-manual
                        {:type :stale-ready
-                        :message (str id " changed since verification. Inspect the item and commits before retrying or pass --skip-item " id)}))
+                        :message (str id " changed since verification. Inspect the item and commits before retrying" (skip-hint item-facts))}))
 
         :manual-reconciliation
         (fail-result :manual-reconciliation u/exit-manual
                      {:type :manual-reconciliation
                       :message (str id " was completing as " (name target-state)
                                     " but is now " (name live-state)
-                                    " in an unexpected state. Inspect before resuming or pass --skip-item " id)})))))
+                                    " in an unexpected state. Inspect before resuming" (skip-hint item-facts))})))))
 
 (defn- derive-closed-status
   "Derive reconciliation or finished status when the live item is :done or :dropped."
@@ -733,7 +740,7 @@
           (not= (:work-digest ready) live-digest)
           (fail-result :manual-reconciliation u/exit-manual
                        {:type :manual-reconciliation
-                        :message (str id " changed since verification. Inspect the item and commits before resuming, or pass --skip-item " id)})
+                        :message (str id " changed since verification. Inspect the item and commits before resuming" (skip-hint item-facts))})
 
           :else
           {:status :runnable :reason nil :action :finish-verified-closed :obligations [] :exit nil}))
@@ -766,7 +773,7 @@
         (fail-result :manual-reconciliation u/exit-manual
                      {:type :manual-reconciliation
                       :message (str id " was opening an MR but is now " (name live-state)
-                                    ". Inspect the git host before resuming or pass --skip-item " id)}))
+                                    ". Inspect the git host before resuming" (skip-hint item-facts))}))
 
       ;; In-flight post-MR ticket note with uncertain outcome: never blindly double-post.
       (= :note-posting pub-stage)
@@ -776,14 +783,14 @@
                      {:type :manual-reconciliation
                       :message (str id " was posting a ticket note to " (or ticket-ref "(unknown)")
                                     " but is now " (name live-state)
-                                    ". Inspect the tracker before resuming or pass --skip-item " id)})
+                                    ". Inspect the tracker before resuming" (skip-hint item-facts))})
 
         (and ready-ok? (not= (:work-digest ready) live-digest))
         (fail-result :manual-reconciliation u/exit-manual
                      {:type :manual-reconciliation
                       :message (str id " changed unexpectedly while posting a ticket note to "
                                     (or ticket-ref "(unknown)")
-                                    ". Inspect the item and tracker before resuming or pass --skip-item " id)})
+                                    ". Inspect the item and tracker before resuming" (skip-hint item-facts))})
 
         retry?
         {:status :runnable :reason nil :action :reconcile-note-posting :obligations [] :exit nil}
@@ -805,7 +812,7 @@
       (fail-result :manual-reconciliation u/exit-manual
                    {:type :manual-reconciliation
                     :message (str id " changed unexpectedly while linking MR " (or mr-ref "(unknown)")
-                                  ". Inspect the item before resuming or pass --skip-item " id)})
+                                  ". Inspect the item before resuming" (skip-hint item-facts))})
 
       ;; Already-opened/linked/verified MR (or post-MR ticket-note stage) whose claim was lost
       ;; or item edited concurrently.
@@ -816,7 +823,7 @@
                    {:type :manual-reconciliation
                     :message (str id " already opened MR " (or mr-ref "(unknown)")
                                   " but changed unexpectedly (" (name live-state)
-                                  "). Inspect the item and MR before resuming or pass --skip-item " id)})
+                                  "). Inspect the item and MR before resuming" (skip-hint item-facts))})
 
       :else nil)))
 
@@ -846,7 +853,7 @@
         :else (fail-result :state-drift u/exit-manual
                            {:type :state-drift
                             :message (str id " was " (name comp-stage) " in this run but is now "
-                                          (name live-state) ". Restore its state, retry it or pass --skip-item " id)}))
+                                          (name live-state) ". Restore its state" (when-not (:shared-mr item-facts) ", retry it") (skip-hint item-facts))}))
 
       ;; Explicit skip before execution checks (head/clean check runs in execute-skip-item!).
       skip?
@@ -868,7 +875,7 @@
               {:status :runnable :reason nil :action :retry-item :obligations [] :exit nil}
               (fail-result :stale-ready u/exit-manual
                            {:type :stale-ready
-                            :message (str id " changed since verification. Inspect the item and commits before retrying or pass --skip-item " id)}))
+                            :message (str id " changed since verification. Inspect the item and commits before retrying" (skip-hint item-facts))}))
 
             ;; Shared-branch cursor head gating.
             behind-branch?
@@ -914,7 +921,7 @@
             (fail-result :verify-failed u/exit-manual
                          {:type :verify-failed
                           :message (str id ": " (:verify-failed execution)
-                                        ". Inspect the item and commits before retrying or pass --skip-item " id)})
+                                        ". Inspect the item and commits before retrying" (skip-hint item-facts))})
 
             ;; Dirty working tree check (still required even when --retry-item was passed).
             ;; Never allow --recover-worktree when uncommitted changes sit on a different branch.
@@ -1114,8 +1121,9 @@
   (let [{:keys [id grants]} item-facts
         derive #(recovery-status (assoc input :resume-opts %))
         plain (derive {})
-        retry? (contains? #{:uncertain-liveness :uncertain-side-effects :verify-failed
-                            :stale-ready :state-drift :uncertain-ticket-note} (:reason plain))
+        retry? (and (or (not (:shared-mr item-facts)) (= :pending (get-in item-facts [:completion :stage])))
+                    (contains? #{:uncertain-liveness :uncertain-side-effects :verify-failed
+                                 :stale-ready :state-drift :uncertain-ticket-note} (:reason plain)))
         opts (when retry? {:retry-item #{id}})
         retried (if retry? (derive opts) plain)
         recover? (get-in retried [:obligations 0 :recoverable?])

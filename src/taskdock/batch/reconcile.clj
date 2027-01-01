@@ -300,7 +300,7 @@
       :conflict
       (u/fail! u/exit-manual
                (str id ": MR reconciliation conflict: " (:details rec)
-                    ". Resolve manually before resuming or pass --skip-item " id)
+                    ". Resolve manually before resuming" (policy/skip-hint item-facts))
                {::policy/safe-reason "MR reconciliation conflict" ::open-conflict true}))))
 
 (defn execute-reconcile-note-posting!
@@ -556,13 +556,13 @@
 
                   :state-1-stale
                   (u/fail! u/exit-manual
-                           (str id " changed since verification. Inspect the item and commits before retrying or pass --skip-item " id))
+                           (str id " changed since verification. Inspect the item and commits before retrying" (policy/skip-hint item-facts)))
 
                   :manual-reconciliation
                   (u/fail! u/exit-manual
                            (str id " was completing as " (name target-state)
                                 " but is now " (if live (name (:state live)) "missing")
-                                " in an unexpected state. Inspect before resuming or pass --skip-item " id))))))]
+                                " in an unexpected state. Inspect before resuming" (policy/skip-hint item-facts)))))))]
       (bexec/finish-completion-cleanup! ctx run-atom save-lock id final-stage))))
 
 (defn clear-retry-base?

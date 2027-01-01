@@ -2560,6 +2560,13 @@
               (let [draft (apply command root "run" "draft" "codex" args)]
                 (is (str/includes? (:out draft) "push once") draft)
                 (is (str/includes? (:out draft) "done"))
+                (doseq [done-at [:mr-merged :manual]]
+                  (set-done-at! root done-at)
+                  (let [d (apply command root "run" "draft" "codex" args)]
+                    (is (zero? (:exit d)) d)
+                    (is (= 2 (count (re-seq #"\bblocked\b" (:out d)))) d)
+                    (is (not (str/includes? (:err d) "dependent item")) d)))
+                (set-done-at! root :mr-open)
                 (is (pos? (:exit (apply command root "run" "draft" "codex" (conj args "--grant" "T1=commit,push"))))))
               (let [r (apply command root "run" "codex" args)
                     id (:id (newest root))
@@ -2587,12 +2594,23 @@
                 (let [r (resume)]
                   (is (= u/exit-manual (:exit r)) r)
                   (is (= 1 (count (:mrs @state))) r))
+                (with-redefs [mr-write/reconcile-open! (fn [& _] {:status :conflict :details "different target"})]
+                  (let [r (resume)]
+                    (is (= u/exit-manual (:exit r)) r)
+                    (is (str/includes? (:err r) "Resolve manually") r)
+                    (is (not (str/includes? (:err r) "--skip-item")) r)))
+                ;; Interrupt the final item after verification but before :completing.
+                (with-redefs [policy/done-result-text (fn [_] (throw (ex-info "interrupted" {})))]
+                  (is (pos? (:exit (resume)))))
+                (is (= :verified (get-in (config/read-edn-file (bstore/path id ".edn"))
+                                         [:items "T2" :publication :stage])))
+                (swap! state update-in [:mrs 0] assoc :state "closed" :merged true)
+                (git-in remote "update-ref" "-d" "refs/heads/feature")
                 (with-redefs [mr-write/link-mr! (fn [ws it & xs]
                                                   (let [res (apply link ws it xs)]
                                                     (when (= "T1" (:id it)) (throw (ex-info "interrupted" {})))
                                                     res))]
                   (is (pos? (:exit (resume)))))
-                (swap! state update-in [:mrs 0] assoc :state "closed" :merged true)
                 (let [r (resume)]
                   (is (zero? (:exit r)) r))
                 (is (= 1 @pushes))
