@@ -540,6 +540,7 @@
   [c path {:keys [op thread text after]}]
   (let [discussion (when thread (str path "/discussions/" (http/enc thread)))
         request (case op
+                  (:close :reopen) {:method :put :path path :body {:state_event (name op)}}
                   :note {:method :post :path (str path "/notes") :body {:body text}}
                   :reply {:method :post :path (str discussion "/notes") :body {:body text}}
                   :resolve {:method :put :path discussion :query {:resolved after}})

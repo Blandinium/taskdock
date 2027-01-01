@@ -1420,6 +1420,34 @@ taskdock mr draft edit REF [--title T] [--text T | --text-file F] [--draft | --r
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
 
+#### `mr draft close`
+
+Show a draft to close without merging or deleting the branch (mr-close), optionally commenting first (mr-comment).
+
+```text
+taskdock mr draft close REF [--text T | --text-file F] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr draft reopen`
+
+Show a draft to reopen a closed merge request (mr-close), optionally commenting first (mr-comment).
+
+```text
+taskdock mr draft reopen REF [--text T | --text-file F] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--item` | item whose grants the draft checks |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
 #### `mr draft note`
 
 Show a draft to post a merge request comment.
@@ -1561,6 +1589,38 @@ taskdock mr edit REF [--title T] [--text T | --text-file F] [--draft | --ready] 
 | `--text` | full text |
 | `--text-file` | file with the full text, or - for stdin |
 | `--title` | new merge request title |
+
+#### `mr close`
+
+Close without merging or deleting the branch (mr-close), optionally commenting first (mr-comment); checks the gates first.
+
+```text
+taskdock mr close REF [--text T | --text-file F] [--item ID] [--draft-hash HASH] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
+| `--item` | item for grants and audit |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
+
+#### `mr reopen`
+
+Reopen a closed merge request (mr-close), optionally commenting first (mr-comment); checks the gates first.
+
+```text
+taskdock mr reopen REF [--text T | --text-file F] [--item ID] [--draft-hash HASH] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--approved` | the user's approval in their words |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
+| `--item` | item for grants and audit |
+| `--text` | full text |
+| `--text-file` | file with the full text, or - for stdin |
 
 #### `mr note`
 
@@ -3006,6 +3066,25 @@ GitHub can silently drop an assignee who cannot be assigned in that repository. 
 the current lists before retrying. GitLab requires an `api` token, and GitHub fine-grained
 tokens need Pull requests (write).
 
+#### Closing and reopening merge requests
+
+On GitLab and GitHub, `mr close` closes a request without merging it. `mr reopen` opens
+a closed request again. Both keep the source branch and refuse merged requests. If the
+request is already in the desired state, taskdock skips the change and any comment.
+
+```sh
+taskdock mr draft close 'group/project!12' --text 'Superseded by !15'
+taskdock mr close 'group/project!12' --text 'Superseded by !15' --approved WORDS --draft-hash HASH
+taskdock mr draft reopen 'group/project!12'
+```
+
+Both commands require `mr-close`. Adding `--text T` or `--text-file F` also requires
+`mr-comment`. Use the approval and hash from the draft, or `--item ID` with grants for
+all required gates on a claimed item naming the request. Taskdock posts and verifies
+the comment first, then changes the state and reads it back. If the state change fails,
+retry the same command in the same workspace. Taskdock uses the comment ID in
+`writes.log` to verify the existing comment and skips posting it again.
+
 #### Commenting on merge requests
 
 On GitLab and GitHub, `mr note` posts a general comment, `mr reply` replies to a review thread,
@@ -3613,7 +3692,7 @@ T2 to publish in a branch-per-item run.
 Only worker grants appear in the item's `Granted:` field. The runner strips inherited
 `TASKDOCK_BY`, `TASKDOCK_ROOT` and `TASKDOCK_WORKSPACE` from each worker and sets
 `TASKDOCK_BY` only when the item grants a worker-owned Taskdock-mediated remote write
-(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update` or `mr-comment`). The
+(`ticket-create`, `ticket-note` without `open-mr`, `ticket-update`, `mr-close` or `mr-comment`). The
 runner handles pushes, MR creation, and post-MR ticket notes itself. It pushes verified
 commits to origin's single push URL without force, checks the remote head, links and verifies
 any requested MR, and posts and verifies any requested post-MR ticket note. Workers follow

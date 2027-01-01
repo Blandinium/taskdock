@@ -12,6 +12,7 @@
    {:id :push :desc "push to any remote (new branch or existing)"}
    {:id :open-mr :desc "open a merge request or pull request, or change its title, description, labels or reviewers"}
    {:id :merge :desc "merge a merge request or pull request (requires approvals and passing checks, or an explicit --no-checks choice if none exist)"}
+   {:id :mr-close :desc "close or reopen a merge request or pull request"}
    {:id :mr-comment :desc "post a review comment or reply, request changes, or resolve a thread"}
    {:id :ticket-create :desc "create a ticket"}
    {:id :ticket-note :desc "post a note or comment on a ticket"}
@@ -40,7 +41,7 @@
 (def taskdock-write-gates
   "Taskdock-mediated remote write gates exercisable by a worker via CLI commands that audit
   their writes in writes.log."
-  #{:mr-comment :ticket-create :ticket-note :ticket-update})
+  #{:mr-close :mr-comment :ticket-create :ticket-note :ticket-update})
 
 (defn- normalize
   "A config gate list: keywords keep a built-in gate, maps add one. nil = the defaults."

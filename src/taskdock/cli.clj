@@ -195,6 +195,12 @@
     :spec (merge ticket-text-spec mr-people-spec
                  {:title (s "new merge request title")
                   :draft (b "mark as draft") :ready (b "mark as ready for review")})}
+   {:verb "close" :max-args 1 :args "REF [--text T | --text-file F]"
+    :what "close without merging or deleting the branch (mr-close), optionally commenting first (mr-comment)"
+    :spec ticket-text-spec}
+   {:verb "reopen" :max-args 1 :args "REF [--text T | --text-file F]"
+    :what "reopen a closed merge request (mr-close), optionally commenting first (mr-comment)"
+    :spec ticket-text-spec}
    {:verb "note" :max-args 1 :args "REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) [--sha SHA]]"
     :write-args "REF (--text T | --text-file F) [--thread | --file PATH (--line N [--old-line N] | --old-line N) --sha SHA]"
     :what "post a merge request comment"

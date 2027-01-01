@@ -211,6 +211,22 @@
          :current current :fields fields :people (select-keys people (keys fields))
          :noop? (empty? fields)}))))
 
+(defn- state-plan!
+  "A repeated transition leaves both state and conversation alone."
+  [adapter op {:keys [opts] :as ctx}]
+  (let [ref (target-ref! adapter ctx)
+        {:keys [state title url]} (live! adapter :mr-info ref)
+        after (if (= op :close) :closed :opened)
+        text (when (or (:text opts) (:text-file opts)) (writes/text-input! ctx))]
+    (when-not (same-host? ref url)
+      (u/fail! u/exit-error "the MR URL does not match the configured git host"))
+    (when-not (#{:opened :closed} state)
+      (u/fail! u/exit-error (str "cannot " (name op) " " ref " in state " (name state))))
+    (when (and text (str/blank? text))
+      (u/fail! u/exit-error "give nonblank comment text or omit it"))
+    (cond-> {:op op :ref ref :title title :url url :before state :after after :noop? (= state after)}
+      text (assoc :text text))))
+
 (defn- comment-plan!
   "Read the MR and check thread membership before building the draft or sending a write."
   [adapter op ctx]
@@ -524,10 +540,13 @@
   "Show the intended change, gate status and draft hash, or report a no-op."
   [{:keys [op ref title thread before after text noop? event note-only unapprove threads already-approved as-thread
            comments sha] :as plan} checks draft-hash]
-  (let [{:keys [gate granted forbidden]} (first checks)]
+  (let [gate-lines (for [{:keys [gate granted forbidden]} checks]
+                     (str "\n" (name gate) ": "
+                          (cond forbidden "forbidden" granted "granted" :else "not granted")))]
     {:text (if noop?
              (case op
                :edit (str ref " already has the requested fields. Nothing to do.")
+               (:close :reopen) (str ref " already " (name after) ". Nothing to do.")
                :approve (if unapprove
                           (str ref ": nothing to withdraw")
                           (str ref " already approved.\nHead: " (:sha plan)))
@@ -536,6 +555,9 @@
                   (when thread (str "\nThread: " thread))
                   (case op
                     (:open :edit) (field-draft plan)
+                    (:close :reopen) (str "\nState: " (name before) " -> " (name after)
+                                          "\nDelete source branch: no"
+                                          (when text (str "\nComment:\n" text)))
                     :resolve (str "\nResolution: " (resolution before) " -> " (resolution after))
                     :merge (str "\nTarget branch: " (:target plan)
                                 "\nMerge method: " (:method plan)
@@ -564,8 +586,7 @@
                          (apply str (for [comment comments]
                                       (str "\n" (diff/location comment)
                                            "\n  | " (:code comment) "\n" (:text comment))))))
-                  "\nGates:\n" (name gate) ": "
-                  (cond forbidden "forbidden" granted "granted" :else "not granted")
+                  "\nGates:" (apply str gate-lines)
                   (when draft-hash (str "\nDraft hash: " draft-hash))
                   (when (seq comments) (str "\nTo post, use --sha " sha))))
      :data (cond-> {:draft (not noop?) :no-op (boolean noop?)
@@ -624,6 +645,7 @@
                  ((:verify-review adapter) plan receipt))
     :approve ((:verify-review adapter) plan receipt)
     :merge (= :merged (:state (live! adapter :mr-info ref)))
+    (:close :reopen) (= after (:state (live! adapter :mr-info ref)))
     :reply (when id
              (let [target (find-thread (live! adapter :mr-threads ref) thread)]
                (some #(matching-note? adapter id text %) (:notes target))))
@@ -931,6 +953,57 @@
          :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
                  (= :unavailable read-back) (assoc :read-back read-back))}))))
 
+(defn- transition-note!
+  "Reuse the receipt for an unfinished draft, even across CLI invocations. Verify the
+  exact note before proceeding. A missing receipt is unsafe to retry automatically."
+  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [ref text]} draft-hash]
+  (let [note {:op :note :ref ref :text text}
+        prior (some #(when (= draft-hash (get-in % [:change :transition-hash])) (:change %))
+                    (rseq (writes/read-audit-since ws)))
+        record! (fn [extra]
+                  (lookups/forget-mr! env ref)
+                  (writes/append-audit! ws (audit-entry by it approved (rest checks) note ref nil
+                                                        (assoc extra :transition-hash draft-hash))))
+        receipt (if (= "note" (:op prior))
+                  prior
+                  (let [result (writes/apply-checked! ws it checks check-gates
+                                                      #((:apply-write host) note)
+                                                      #(record! {:unconfirmed true}))]
+                    (try (record! {:id (:id result)})
+                         (catch Exception e
+                           (u/fail! u/exit-manual
+                                    (str ref " comment posted but audit failed. Retry without text. " (ex-message e)))))
+                    result))]
+    (when-not (:id receipt)
+      (u/fail! u/exit-manual (str ref " comment outcome unknown. Check the conversation before retrying without text.")))
+    (writes/verify! (partial verified? host) note receipt ref)
+    (:id receipt)))
+
+(defn- apply-transition!
+  "Keep the comment pending until the host confirms the requested state. Both calls
+  recheck both gates, but each audit entry records the gate for its own write."
+  [{:keys [ws host check-gates] :as env} by it approved checks {:keys [ref op text] :as plan} draft-hash]
+  (let [id (when text (transition-note! env by it approved checks plan draft-hash))
+        record! (fn [extra]
+                  (lookups/forget-mr! env ref)
+                  (writes/append-audit! ws (audit-entry by it approved checks plan ref nil extra)))]
+    (try
+      (let [receipt (writes/apply-checked! ws it checks check-gates
+                                           #((:apply-write host) (dissoc plan :text))
+                                           #(record! {:unconfirmed true}))]
+        (try (writes/verify! (partial verified? host) plan receipt ref)
+             (catch Exception e
+               (record! {:unconfirmed true})
+               (throw e)))
+        (record! (when id {:transition-hash draft-hash}))
+        {:text (str ref (if (= op :close) " closed" " reopened") (when id (str " (comment " id ")")))
+         :data (cond-> (select-keys plan [:op :ref :after]) id (assoc :comment-id id))})
+      (catch Exception e
+        (if id
+          (throw (ex-info (str ref " comment " id " posted, but " (name op) " failed or could not be confirmed: "
+                               (ex-message e)) (ex-data e) e))
+          (throw e))))))
+
 (defn post-review!
   "Publish a runner-verified comment through the normal gate, audit and read-back path."
   [{:keys [host check-gates ws] :as env} by it ref sha text]
@@ -1013,7 +1086,9 @@
         it (when (contains? opts :item) (writes/claimed-item! ws by (cmd/opt! ctx :item)))
         approved (when (contains? opts :approved) (cmd/opt! ctx :approved))
         fields? (#{:open :edit} op)
+        state? (#{:close :reopen} op)
         plan (cond
+               state? (state-plan! adapter op ctx)
                fields? (field-plan! adapter op ctx)
                (= :merge op) (merge-plan! adapter apply? ctx)
                (#{:review :approve} op) (review-plan! adapter op apply? ctx)
@@ -1031,10 +1106,12 @@
             (doseq [text (concat [(:text plan) (get-in plan [:fields :text])] (map :text (:comments plan)))
                     :when text]
               (validate text)))
-        required (when-not (:noop? plan) [(cond approval? :approve-mr
-                                                fields? :open-mr
-                                                (= :merge op) :merge
-                                                :else :mr-comment)])
+        required (when-not (:noop? plan)
+                   (cond state? (cond-> [:mr-close] (:text plan) (conj :mr-comment))
+                         approval? [:approve-mr]
+                         fields? [:open-mr]
+                         (= :merge op) [:merge]
+                         :else [:mr-comment]))
         ;; Search once, before the rechecks that run ahead of every HTTP write. They still read
         ;; the item again, so the short ref must still be there. An approval needs no search.
         short (when-not (or approved (= :open op)) (resolve-short-ref! env it plan required))
@@ -1049,10 +1126,12 @@
     (if (or (not apply?) (:noop? plan))
       (draft plan checks draft-hash)
       (let [human [{:gate :approve-mr :basis :human :granted true}]
-            result (if approval?
+            env (assoc env :check-gates check-gates)
+            result (cond
+                     state? (apply-transition! env by it approved checks plan draft-hash)
                      ;; require-human! already decided this; gates do not apply to a person.
-                     (approve-and-resolve! (assoc env :check-gates (constantly human)) by it human plan)
-                     (apply-plan! (assoc env :check-gates check-gates) by it approved checks plan))]
+                     approval? (approve-and-resolve! (assoc env :check-gates (constantly human)) by it human plan)
+                     :else (apply-plan! env by it approved checks plan))]
         (if-let [sha (:sha plan)]
           (-> result
               (update :text str "\nHead: " sha)

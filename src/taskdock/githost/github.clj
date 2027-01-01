@@ -37,7 +37,7 @@
   [pr]
   (with-meta
     {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
-     :state (cond (:merged_at pr) :merged (= "closed" (:state pr)) :closed :else :opened)
+     :state (cond (or (:merged pr) (:merged_at pr)) :merged (= "closed" (:state pr)) :closed :else :opened)
      :merged-at (:merged_at pr)
      :title (:title pr)
      :url (:html_url pr)
@@ -934,6 +934,10 @@
   [c {:keys [repo num] :as parsed} {:keys [op thread text after event unapprove sha comments] :as plan}]
   (case op
     :merge (merge! c repo num plan)
+    (:close :reopen) (do (http/json! c {:method :patch :path (pull-path repo num)
+                                        :body {:state (if (= :close op) "closed" "open")}
+                                        :omit-error-detail? true})
+                         {})
     :note (if (seq comments)
             (write-inline! c parsed plan)
             (select-keys (http/json! c {:method :post

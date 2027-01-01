@@ -260,6 +260,8 @@ item produced. Once recorded, only produced MRs count in the `mrs` completion su
 ```sh
 taskdock mr draft open --repo R --source BRANCH --title T --text-file F --item ITEM   # open-mr
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready] --item ITEM # open-mr
+taskdock mr draft close REF [--text-file F] --item ITEM              # mr-close, also mr-comment with text
+taskdock mr draft reopen REF [--text-file F] --item ITEM             # same gates as close
 taskdock mr draft note REF --text-file F --item ITEM                  # mr-comment
 taskdock mr draft reply REF THREAD --text-file F --item ITEM          # mr-comment
 taskdock mr draft resolve REF THREAD [--unresolve] --item ITEM        # mr-comment
@@ -406,6 +408,7 @@ taskdock mr checks REF [--failed] [--log JOB] [--tail N]
 taskdock mr diff REF [--stat] [--file PATH]... [--since SHA | --since-review]
 taskdock mr draft open --repo R --source BRANCH --title T [--text-file F] [--draft]
 taskdock mr draft edit REF [--title T] [--text-file F] [--draft | --ready]
+taskdock mr draft close REF [--text-file F]    taskdock mr draft reopen REF [--text-file F]
 taskdock mr draft note REF --text-file F    taskdock mr draft reply REF THREAD --text-file F
 taskdock mr draft resolve REF THREAD [--unresolve]    taskdock mr draft merge REF [--squash]
 taskdock mr draft review REF (--comment | --request-changes) [--text-file F] [--comments-file F]

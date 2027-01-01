@@ -1182,6 +1182,79 @@
       (and (= method :post) (or (not= uri "/api/graphql")
                                 (str/starts-with? (:query json) "mutation")))))
 
+(deftest mr-close-and-reopen
+  (doseq [[adapter handler ref path method opened]
+          [[:gitlab gitlab-writes "group/project!12" "/api/v4/projects/group%2Fproject/merge_requests/12" :put "opened"]
+           [:github github-writes "owner/repo#12" "/api/v3/repos/owner/repo/pulls/12" :patch "open"]]]
+    (tu/with-isolated-config
+      (let [state (atom {:state opened :reject true})
+            change (fn [close?] (if (= adapter :gitlab)
+                                  {:state_event (if close? "close" "reopen")}
+                                  {:state (if close? "closed" "open")}))
+            serve (fn [req]
+                    (cond
+                      (not= path (:uri req)) (handler state req)
+                      (= :get (:method req))
+                      [200 (merge (second (handler state req)) (select-keys @state [:state :merged_at]))]
+                      (:reject @state) [422 {}]
+                      :else (do (when-not (:ignore @state)
+                                  (swap! state assoc :state (if (= (change true) (:json req)) "closed" opened)))
+                                [200 {}])))]
+        (tu/with-fake-server [srv serve]
+          (let [cfg (case adapter
+                      :gitlab {:base-url (:url srv)}
+                      :github {:base-url (str (:url srv) "/api/v3") :token-env "PATH"})
+                root (tu/make-ws {:config {:git-host (assoc cfg :adapter adapter)
+                                           :gates {:grantable [:mr-close :mr-comment]}}})
+                cli #(apply run-cli "--root" root "--by" "alice" %&)
+                item (tu/add! root (str "Replace " (if (= adapter :github)
+                                                     "https://example.com/owner/repo/pull/12" ref)))
+                writes #(filter remote-write? @(:requests srv))
+                text "Superseded by the new export"
+                draft (as-json (cli "mr" "draft" "close" ref "--text" text "--json"))
+                hash (:draft-hash draft)
+                close #(cli "mr" "close" ref "--text" text "--approved" "yes" "--draft-hash" hash)]
+            (is (= ["mr-close" "mr-comment"] (mapv :gate (:gates draft))))
+            (is (zero? (:exit (cli "claim" item))))
+            (is (zero? (:exit (cli "grant" item "mr-close" "--note" "close granted"))))
+            (is (str/includes? (:err (cli "mr" "close" ref "--text" text "--item" item)) "mr-comment"))
+            (is (= 1 (:exit (cli "mr" "close" ref "--text" text "--approved" "yes"))))
+            (is (= 3 (:exit (cli "mr" "close" ref "--text" "changed" "--approved" "yes" "--draft-hash" hash))))
+            (is (empty? (writes)))
+            (is (str/includes? (:err (close)) "comment 55 posted, but close failed"))
+            ;; An edited comment cannot be silently reused or replaced on retry.
+            (swap! state assoc-in [:note :body] "Edited")
+            (is (= 4 (:exit (close))))
+            (is (= 2 (count (writes))))
+            (swap! state assoc-in [:note :body] text)
+            (swap! state assoc :reject false :ignore true)
+            (is (= 4 (:exit (close))))
+            (swap! state assoc :ignore false)
+            (is (zero? (:exit (close))))
+            (is (str/includes? (:out (cli "mr" "close" ref "--text" text)) "already closed"))
+            (is (= [:post method method method] (mapv :method (writes))))
+            (is (every? #(= (change true) (:json %)) (rest (writes))))
+            (is (= ["mr-close"] (mapv :gate (:gates (as-json (cli "mr" "draft" "reopen" ref "--json"))))))
+            (is (zero? (:exit (cli "mr" "reopen" ref "--item" item))))
+            (is (= (change false) (:json (last (writes)))))
+            (is (= opened (:state @state)))
+            ;; A completed close does not suppress the same comment in a new cycle.
+            (is (zero? (:exit (close))))
+            (is (= 2 (count (filter #(= :post (:method %)) (writes)))))
+            (is (zero? (:exit (cli "grant" item "mr-comment" "--note" "comment granted"))))
+            (let [file (fs/path root "comment.txt")]
+              (spit (str file) "Restoring export")
+              (is (zero? (:exit (cli "mr" "reopen" ref "--item" item "--text-file" (str file)))))
+              (is (= "Restoring export" (get-in @state [:note :body]))))
+            (swap! state assoc :state (if (= adapter :gitlab) "merged" "closed") :merged_at date)
+            (doseq [verb ["close" "reopen"]]
+              (is (str/includes? (:err (cli "mr" "draft" verb ref)) "merged"))
+              (is (str/includes? (:err (cli "mr" verb ref "--text" text "--approved" "yes" "--draft-hash" hash)) "merged")))
+            (is (= 9 (count (writes))))
+            (is (= ["mr-comment" "mr-close" "mr-close" "mr-close"
+                    "mr-comment" "mr-close" "mr-comment" "mr-close"]
+                   (mapv :gate (writes/read-audit-since {:root root}))))))))))
+
 (defn- merge-server
   "Serve live readiness and accept a merge only when its SHA still matches the head."
   [adapter state {:keys [uri method json]}]
