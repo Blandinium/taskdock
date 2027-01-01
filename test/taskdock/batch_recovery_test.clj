@@ -1253,6 +1253,16 @@
         (is (= 1 (:exit run)) run)
         (is (str/ends-with? failure expected))
         (is (not (str/includes? failure "draft.txt")))
+        (let [summaries (:item-summaries (report root id))
+              both ["--retry-item" "--recover-worktree"]
+              out (:out (command root "report" id))]
+          (is (= [[] ["--recover-worktree"] both ["--retry-item"] both ["--recover-worktree"]]
+                 (mapv :recovery-flags summaries)))
+          (is (str/includes? out "--retry-item T4 --recover-worktree T4"))
+          (is (not (str/includes? out "draft.txt")))
+          (doseq [{:keys [item live-worktree]} summaries :when (dirty item)]
+            (is (= {:path (wt item) :state "dirty" :changed-files 1 :untracked 1} live-worktree))
+            (is (str/includes? out (wt item)))))
         (with-redefs [worker/run (fn [& _] (is false "no workers during resume validation"))]
           (doseq [r [run (command root "resume" id)
                      (command root "resume" id "--recover-worktree" "T3,T6,T1" "--retry-item" "T2,T6")
@@ -1268,6 +1278,11 @@
           ;; recommend either consent for an item whose audit log cannot be read.
           (fs/delete (fs/path (wt "T1") "draft.txt"))
           (with-redefs [writes/read-audit-since (fn [& _] (throw (ex-info "unreadable" {})))]
+            (let [by-id (into {} (map (juxt :item identity)) (:item-summaries (report root id)))]
+              (is (= "clean" (get-in by-id ["T1" :live-worktree :state])))
+              (is (= [] (get-in by-id ["T1" :recovery-flags])))
+              (is (= "audit-log-error" (get-in by-id ["T6" :recovery-blocker])))
+              (is (= [] (get-in by-id ["T6" :recovery-flags]))))
             (let [r (command root "resume" id "--skip-item" "T3")]
               (is (= u/exit-manual (:exit r)) r)
               (is (str/includes? (:err r) "cannot inspect writes.log for T6"))

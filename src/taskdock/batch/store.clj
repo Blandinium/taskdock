@@ -6,6 +6,7 @@
   rename (`fsx/atomic-write!`) under an in-process `save-lock` monitor."
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
+            [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -708,6 +709,29 @@
                 (if tests (name tests) "-") (or (short-failure failure) "-")])]
     (map #(u/truncate % 80) (report/table (cons header rows) ""))))
 
+(defn- live-lines [summaries]
+  ;; A shared checkout can be dirty for just one worker. Show its state once
+  ;; without attributing the edits to every item that uses the same directory.
+  (let [tree-for (fn [{:keys [live-worktree]}]
+                   ;; A completed batch can have many removed private worktrees.
+                   (if (= :missing (:state live-worktree))
+                     {:state :missing}
+                     live-worktree))
+        groups (group-by tree-for summaries)]
+    (concat
+     (for [{:keys [state path changed-files untracked] :as tree}
+           (distinct (keep tree-for summaries))]
+       (str (str/join "," (map :item (groups tree))) "  live worktree  " (name state)
+            (when changed-files (str "  " changed-files " changed (" untracked " untracked)"))
+            (when path (str "  " path))))
+     (for [{:keys [item recovery-flags recovery-blocker]} summaries
+           :when (or recovery-blocker (seq recovery-flags))]
+       (str item "  "
+            (cond
+              (= :unknown recovery-blocker) "recovery unchecked"
+              recovery-blocker (str "resolve before resume  " (name recovery-blocker))
+              :else (str "inspect before resume  " (str/join " " (map #(str % " " item) recovery-flags)))))))))
+
 (defn format-report
   "Render the offline report with one row per item, or detailed item and attempt tables."
   ([data] (format-report data false))
@@ -728,6 +752,7 @@
                         "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
                        [""]
+                       (live-lines item-summaries)
                        (for [{:keys [item outcome]} item-summaries :when (= :done outcome)]
                          (str "Worker reply in Result: taskdock show " item))
                        (for [{:keys [item external-grants]} item-summaries :when (seq external-grants)]
@@ -737,15 +762,46 @@
                          (str item "  scratch  " (get scratch item)))
                        (when-not full? ["Use --full for attempt history and complete failure messages."]))))))
 
+(defn- recovery-fields [check? input tree]
+  ;; Only return structured decisions. Obligations can contain paths, audit
+  ;; details and private error messages. Old checkpoints can lack probe inputs.
+  (let [recovery (when (and input (not (#{:unknown :inaccessible} (:state tree))))
+                   (try (policy/recovery-requirements input) (catch Exception _ nil)))]
+    {:recovery-flags (when recovery
+                       (cond-> []
+                         (:retry? recovery) (conj "--retry-item")
+                         (:recover? recovery) (conj "--recover-worktree")))
+     :recovery-blocker (cond
+                         (:manual? recovery) (get-in recovery [:obligations 0 :type])
+                         (and check? (nil? recovery)) :unknown)}))
+
+(defn- live-summaries [run {:keys [status item-summaries]} derive]
+  (bgit/with-local-reads
+    (fn []
+      (let [observe (memoize (partial bgit/worktree-state (:workspace run)))
+            ;; Resume refuses an active or completed run. A missing lock leaves
+            ;; activity uncertain. Never offer consent flags in those cases.
+            check? (#{:failed :interrupted :paused :waiting} status)
+            derived (when check?
+                      (try (derive run) (catch Exception _ nil)))]
+        (mapv (fn [{:keys [item mode] :as summary}]
+                (let [dir (when-not (= :no-repo mode) (bgit/item-work-dir (get-in run [:items item])))
+                      tree (if (= :no-repo mode) {:state :no-repo} (observe dir))
+                      input (get-in derived [item :input])]
+                  (merge summary {:live-worktree (assoc tree :path dir)}
+                         (recovery-fields check? input tree))))
+              item-summaries)))))
+
 (defn report
-  "Read one workspace checkpoint without consulting Git, items or worker logs."
-  [ctx]
+  "Read the saved checkpoint and add local observations without changing run state."
+  [ctx derive]
   (let [run (load-run ctx)
         scratch (into {} (for [id (:order run)
                                :let [dir (scratch-dir (:id run) id)]
                                :when (fs/directory? dir {:nofollow-links true})]
                            [id (str dir)]))
-        data (assoc (report-data run) :scratch scratch)]
+        saved (report-data run)
+        data (assoc saved :scratch scratch :item-summaries (live-summaries run saved derive))]
     {:data data
      :text (format-report data (get-in ctx [:opts :full]))}))
 

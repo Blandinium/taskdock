@@ -2163,7 +2163,7 @@ taskdock agent runs
 
 #### `agent report`
 
-Show run totals and each item's outcome, duration, MR, worker-reported tests and failure. List granted external gates and point to worker replies in Result. Use --json for all details.
+Show saved run totals, item outcomes, durations, MRs, worker-reported tests, failures and external grants. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -3438,6 +3438,20 @@ order. Each row gives the outcome, elapsed duration, MR, worker-reported test st
 the latest attempt's failure. A dash under `TESTS` means the worker reported no test
 status. Long MR references and failure messages are shortened to fit the table.
 
+The **live worktree** lines show what is on disk now. Items sharing a checkout share
+one line. The path is the private worktree when assigned, otherwise the checkout.
+`dirty` counts distinct changed paths, including untracked files. A staged file edited
+again counts once. A rename counts as a deletion and an addition. The same exclusions
+as for the runner apply. `clean` means zero changes. A `missing` directory may have
+been cleaned up or never created. An `inaccessible` tree, an `unknown` path in an old
+checkpoint and a `no-repo` item have no count. The check leaves the Git index alone
+and omits changed filenames and file contents.
+
+For a stopped run, the report checks local items, worker liveness, Git and the write
+audit using the same rules as resume. Review any listed blockers and inspect the edits
+and external effects before passing `--retry-item` or `--recover-worktree`. Resume checks
+again and may need more information from the server. The report never contacts it.
+
 Below the table, each done item has a command such as `taskdock show OPS12`. Read the
 item's **Result** for the worker's reply, including any caveats about testing. The report
 omits reply text and worker logs in every format because they can contain credentials.
@@ -3447,7 +3461,10 @@ cannot tell whether the worker used them.
 Use `--full` for detailed item summaries and the full attempt history, including session
 IDs and complete failure messages. Use `--json` for `summary`, `item-summaries` and
 `attempts`, with durations in milliseconds. Each item summary includes `tests`, `failure`
-and `external-grants`.
+and `external-grants`. The saved `worktree` path stays separate from `live-worktree`
+(`path`, `state` and, when known, `changed-files` and `untracked`). Each summary also
+includes `recovery-blocker` and `recovery-flags`. The flags are an array of option names
+or `null` when unchecked, including for running, unconfirmed and completed runs.
 
 - **Elapsed** runs from batch start to the last checkpoint, including waits and pauses. For
   an item it spans the first attempt's start through the last attempt's end, including gaps.

@@ -17,12 +17,32 @@
   {"GIT_TERMINAL_PROMPT" "0"
    "GIT_OPTIONAL_LOCKS" "0"})
 
+(def ^:dynamic ^:private *local-reads* nil)
+
+(defn- invoke-git [repo env options args]
+  (apply p/sh {:dir (str repo) :extra-env (merge git-base-env env)}
+         "git" (concat options args)))
+
+(defn- local-read [repo env options args]
+  (let [r (invoke-git repo (assoc env "GIT_NO_LAZY_FETCH" "1" "GIT_ALLOW_PROTOCOL" "")
+                      (concat ["-c" "core.fsmonitor=false"] options) args)]
+    ;; Status can exit successfully after warning that a directory was unreadable.
+    (when (= "status" (first args))
+      (policy/check! (str/blank? (:err r)) "incomplete Git status"))
+    r))
+
+(defn with-local-reads
+  "Reuse local Git results across report counts and resume checks. Never fetch
+  missing objects in a partial clone or launch a filesystem monitor for a report."
+  [f]
+  (binding [*local-reads* (memoize local-read)]
+    (f)))
+
 (defn git-sh
   "Run git in repo with prompts and optional locks disabled, returning the babashka.process map."
   ([repo args] (git-sh repo nil nil args))
   ([repo env options args]
-   (apply p/sh {:dir (str repo) :extra-env (merge git-base-env env)}
-          "git" (concat options args))))
+   ((or *local-reads* invoke-git) repo env options args)))
 
 (defn run-git
   "Run git command in repo, failing with exit 1 on nonzero exit without echoing remote URLs."
@@ -282,6 +302,27 @@
   its isolated :worktree when set, otherwise its main :repo checkout."
   [{:keys [worktree repo]}]
   (or worktree repo))
+
+(defn worktree-state
+  "Summarize a live checkout without returning changed names, Git diagnostics or file data.
+  A removed private worktree must never fall back to the main checkout or a parent repo."
+  [workspace dir]
+  (try
+    (cond
+      (str/blank? dir) {:state :unknown}
+      (java.nio.file.Files/notExists (fs/path dir) (make-array java.nio.file.LinkOption 0))
+      {:state :missing}
+      (not= (str (fs/canonicalize dir)) (git-toplevel! dir "checkout"))
+      {:state :inaccessible}
+      :else
+      (let [found (changes {:repo dir :workspace workspace})
+            ;; A staged deletion and its untracked replacement have separate status records.
+            paths (set (map second found))
+            untracked (into #{} (keep (fn [[xy path]] (when (= "??" xy) path))) found)]
+        {:state (if (seq paths) :dirty :clean)
+         :changed-files (count paths)
+         :untracked (count untracked)}))
+    (catch Exception _ {:state :inaccessible})))
 
 (defn canonicalize-existing-prefix
   "Canonicalize p if it exists, or canonicalize its deepest existing ancestor and re-join

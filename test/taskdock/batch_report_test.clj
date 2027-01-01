@@ -3,14 +3,16 @@
   retries vs publication/completion recovery, verified commits, partial/paused/resumed runs,
   unchanged HEAD, repeated SHAs, and legacy/incomplete checkpoints."
   (:require [babashka.fs :as fs]
+            [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.store :as bstore]
-            [taskdock.batch-test-util :refer [bare-origin! command failing-origin! git git-in
-                                              init-bare-and-clone! latest newest
-                                              ready ready-in report setup! start]]
+            [taskdock.batch-test-util :as fixture :refer [bare-origin! command failing-origin! git git-in
+                                                          init-bare-and-clone! latest newest
+                                                          ready ready-in report setup! start]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.test-util :as tu :refer [add!]]
@@ -25,6 +27,109 @@
         path (fs/path dir (str id ".edn"))]
     (spit (str path) (pr-str (assoc run :id id)))
     id))
+
+(deftest interrupted-checkout-live-changes
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            _ (fixture/tracked-files!)
+            _ (fixture/write! "replaced" "original")
+            _ (fixture/write! "unchanged" "original")
+            _ (git "add" "replaced" "unchanged")
+            _ (git "commit" "-qm" "Track files")
+            id (fixture/interrupt! root "commit"
+                                   #(do (fixture/partial-work!)
+                                        (fixture/write! "staged.txt" "private change")
+                                        (fixture/write! "assets/second" "private contents")
+                                        (git "rm" "--cached" "replaced")
+                                        (fixture/write! ".taskdock.edn" "{}")))
+            ;; An ordinary status would refresh the cached stat data for this file.
+            _ (fs/set-last-modified-time (fs/path config/*cwd* "unchanged") 1000)
+            index (git "ls-files" "--debug")
+            saved (slurp (str (bstore/path id ".edn")))
+            calls (atom 0)
+            sh p/sh
+            data (with-redefs [p/sh (fn [opts & args]
+                                      (when (some #{"status"} args)
+                                        (swap! calls inc)
+                                        (is (= "0" (get-in opts [:extra-env "GIT_OPTIONAL_LOCKS"])))
+                                        (is (= "1" (get-in opts [:extra-env "GIT_NO_LAZY_FETCH"]))))
+                                      (apply sh opts args))]
+                   (report root id))
+            [first-item waiting] (:item-summaries data)
+            dir (get-in data [:items :T1 :repo])]
+        (is (= 1 @calls) "shared items and recovery use one Git status")
+        (is (= {:state "dirty" :path dir :changed-files 5 :untracked 3}
+               (:live-worktree first-item) (:live-worktree waiting)))
+        (is (= [["--recover-worktree"] []] (mapv :recovery-flags (:item-summaries data))))
+        (is (nil? (get-in data [:items :T1 :live-worktree])))
+        (doseq [args [[] ["--full"] ["--json"]]]
+          (let [{:keys [exit out err]} (apply command root "report" id "-q" args)]
+            (is (zero? exit))
+            (is (not (re-find #"private change|private contents|staged.txt|assets/|replaced" (str out err))))
+            (when-not (= args ["--json"])
+              (is (str/includes? out (str "T1,T2  live worktree  dirty  5 changed (3 untracked)  " dir)))
+              (is (str/includes? out "--recover-worktree T1")))))
+        (with-open [_ (bstore/acquire-run-lock! id)]
+          (let [active (report root id)]
+            (is (= "running" (:status active)))
+            (is (every? nil? (map :recovery-flags (:item-summaries active))))))
+        (is (= index (git "ls-files" "--debug")))
+        (is (= saved (slurp (str (bstore/path id ".edn")))))))))
+
+(deftest legacy-worktree-observations
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [root (setup!)
+            repo (str (fs/canonicalize config/*cwd*))
+            run {:workspace root :agent "codex" :items ["T1"] :index 0 :status :failed
+                 :attempted true :repo repo :head (git "rev-parse" "HEAD") :branch "feature"}
+            id (write-checkpoint! run)
+            summary #(first (:item-summaries (report root %)))]
+        (is (= {:path repo :state "clean" :changed-files 0 :untracked 0}
+               (:live-worktree (summary id))))
+        (is (= [] (:recovery-flags (summary id))))
+        (fixture/write! "nested/file" "unfinished")
+        (is (= ["--recover-worktree"] (:recovery-flags (summary id))))
+        (let [other (summary (write-checkpoint! (assoc run :branch "other")))]
+          (is (= "dirty" (get-in other [:live-worktree :state])))
+          (is (= "git-state" (:recovery-blocker other)))
+          (is (empty? (:recovery-flags other))))
+        (doseq [[dir state] [[nil "unknown"]
+                             [(str (fs/path repo "gone")) "missing"]
+                             [(str (fs/path repo "nested")) "inaccessible"]
+                             [(tu/temp-dir) "inaccessible"]]]
+          (let [it (summary (write-checkpoint! (assoc run :repo dir)))]
+            (is (= {:state state :path dir} (:live-worktree it)))
+            (is (empty? (:recovery-flags it)))))
+        (let [sh p/sh]
+          (with-redefs [p/sh (fn [opts & args]
+                               (if (some #{"status"} args)
+                                 {:exit 0 :out "" :err "private warning"}
+                                 (apply sh opts args)))]
+            (let [it (summary id)]
+              (is (= "inaccessible" (get-in it [:live-worktree :state])))
+              (is (nil? (:recovery-flags it)))
+              (is (not (str/includes? (str it) "private warning"))))))
+        (with-redefs [bgit/git-sh (fn [& _] (throw (ex-info "private diagnostic" {})))]
+          (let [data (report root id)]
+            (is (= "inaccessible" (get-in data [:item-summaries 0 :live-worktree :state])))
+            (is (not (str/includes? (str data) "private diagnostic")))))))))
+
+(deftest no-repo-recovery-without-git
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          item (add! root "Review" "--checkout" "none")
+          id (write-checkpoint! {:workspace root :status :failed :order [item]
+                                 :items {item {:id item :mode :no-repo :grants #{:deploy}
+                                               :execution {:stage :worker-started}}}})]
+      (with-redefs [bgit/git-sh (fn [& _] (is false "Unexpected Git probe"))]
+        (let [it (first (:item-summaries (report root id)))
+              out (:out (command root "report" id))]
+          (is (= {:state "no-repo" :path nil} (:live-worktree it)))
+          (is (= ["--retry-item"] (:recovery-flags it)))
+          (is (str/includes? out "--retry-item T1"))
+          (is (not (str/includes? out "--recover-worktree"))))))))
 
 (deftest compact-and-full-offline-reports
   (tu/with-isolated-config

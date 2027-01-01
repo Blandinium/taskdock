@@ -30,9 +30,9 @@
   (bstore/runs ctx))
 
 (defn report
-  "Read one workspace checkpoint without consulting Git, items or worker logs."
+  "Combine the checkpoint with local worktree observations and resume checks."
   [ctx]
-  (bstore/report ctx))
+  (bstore/report ctx #(scheduler/derive-all ctx (:ws ctx) % {})))
 
 (defn stop
   "Request a pause via a separate .stop file so it never races checkpoint writes."
