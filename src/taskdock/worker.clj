@@ -414,10 +414,22 @@
   ;; Only report documented Antigravity terminal statuses. The error field can contain provider data.
   #{"ERROR" "CANCELED" "INTERRUPTED" "INVALID" "WAITING" "RUNNING"})
 
+(defn- antigravity-denial? [error]
+  ;; agy 1.6.7 can include an allow rule with the target on stderr. Match the fixed
+  ;; diagnostic only. Never search the transcript, tool parameters or tool output.
+  (let [message (if (map? error) (:message error) error)]
+    (and (string? message)
+         (or (str/includes? message "that headless mode cannot prompt for, so it was auto-denied")
+             (str/includes? message "that headless mode cannot prompt for, so they were auto-denied")
+             (str/starts-with? message "Print mode: soft-denying tool confirmation ")
+             (= message "headless soft-deny tool confirmation")
+             (str/starts-with? message "tool call denied automatically: confirmation required")
+             (str/starts-with? message "tool call denied: confirmation declined")))))
+
 (defn- antigravity-step
   "Track the latest agent_response step by index. Commentary before a tool call is cleared
   once another step runs; checkpoint steps after the final response keep it."
-  [{:keys [response] :as state} {:keys [step_index step_type text_delta] step-state :state}]
+  [{:keys [response] :as state} {:keys [step_index step_type text_delta tool_info] step-state :state}]
   (case step_type
     "agent_response"
     (if (integer? step_index)
@@ -428,8 +440,26 @@
                 :text (if same? (str (:text response) text) text)
                 :done? (= "DONE" step-state)}))
       (dissoc state :response))
+    "tool"
+    (let [error (:error tool_info)]
+      (cond-> (dissoc state :response)
+        (or (antigravity-denial? error)
+            (and (string? (:type error))
+                 (re-matches #"(?i)permission_denied|confirmation_declined" (:type error))))
+        (assoc :denied? true)))
     "checkpoint" state
     (dissoc state :response)))
+
+(defn- antigravity-result [state {:keys [status error] :as result}]
+  (let [denied? (or (:denied? state) (antigravity-denial? error))]
+    (if (= "SUCCESS" status)
+      {:answer (when (get-in state [:response :done?]) (get-in state [:response :text]))
+       :denied? denied?}
+      ;; A canceled turn can report an explicit permission error even with exit 0.
+      (let [facts (failure/facts result)]
+        {:terminal-error (if (antigravity-statuses status) (str "status " status) "unsuccessful result")
+         :provider-error (when (or (= "ERROR" status) (= :permission (:category facts))) facts)
+         :denied? denied?}))))
 
 (defn- antigravity-event
   "Reduce one Antigravity stream-json event into the running answer/failure state."
@@ -438,19 +468,12 @@
   ;; before tool calls. Keep only the last completed agent_response after any tool step and
   ;; wait for a SUCCESS result before accepting it.
   (cond
-    (:failure state) state
+    (or (:failure state) (:terminal-error state)) state
     (contains? state :answer) {:failure "unexpected output after result"}
     :else
     (case event
       "step_update" (antigravity-step state step_update)
-      "result" (if (= "SUCCESS" (:status result))
-                 {:answer (when (get-in state [:response :done?])
-                            (get-in state [:response :text]))}
-                 {:failure (if-let [s (antigravity-statuses (:status result))]
-                             (str "status " s)
-                             "unsuccessful result")
-                  :provider-error (when (= "ERROR" (:status result))
-                                    (failure/facts result))})
+      "result" (antigravity-result state result)
       state)))
 
 (defn- antigravity-session-id
@@ -465,20 +488,35 @@
 (def ^:private antigravity-auto-warning "warning: --mode auto is not available")
 
 (defn- antigravity-stderr!
-  "Drain agy's stderr on another thread and return a future that reports whether auto mode
-  fell back to default mode. Stop the process tree as soon as that warning appears."
+  "Drain agy's stderr concurrently. A soft denial allows recovery, but fallback from
+  auto mode must stop the process immediately, even after a denial."
   [proc]
   (future
-    (let [unavailable? (volatile! false)]
+    (let [signal (volatile! nil)]
       (try
         ;; Decode with replacement: malformed UTF-8 on stderr must not fail the run, and no
         ;; stderr text is kept, printed or logged.
         (with-open [reader (io/reader (:err proc) :encoding "UTF-8")]
-          (when (some #(str/starts-with? % antigravity-auto-warning) (line-seq reader))
-            (vreset! unavailable? true)
+          (when (some (fn [line]
+                        (when (antigravity-denial? line) (vreset! signal :denied))
+                        (str/starts-with? line antigravity-auto-warning))
+                      (line-seq reader))
+            (vreset! signal :auto-unavailable)
             (p/destroy-tree proc)))
         (catch Exception _ nil))
-      @unavailable?)))
+      @signal)))
+
+(defn- antigravity-outcome [{:keys [answer failure terminal-error denied? provider-error] :as result} stderr]
+  ;; A soft denial can be followed by a valid final answer or an unrelated API failure.
+  ;; Keep those outcomes, as well as local errors such as an unreadable event stream.
+  (cond
+    (or failure (not (str/blank? answer))) result
+    (and (or denied? (= :denied stderr))
+         (or (nil? provider-error) (#{:unknown :permission} (:category provider-error))))
+    {:failure (str (when terminal-error (str terminal-error ", ")) "tool permission denied in print mode")
+     :provider-error (assoc provider-error :category :permission)}
+    terminal-error {:failure terminal-error :provider-error provider-error}
+    :else {:failure "missing final answer. Check whether a tool needed confirmation in print mode"}))
 
 (defn- antigravity
   "Run one noninteractive Antigravity CLI worker and return its trimmed final answer."
@@ -494,14 +532,15 @@
                               "--mode" "auto" "--disable-slash-commands"]
                              (extra-dir batch)
                              (when reasoning ["--effort" reasoning])))
-        auto-unavailable (antigravity-stderr! proc)
-        result (events proc antigravity-event batch antigravity-session-id uuid-pattern)]
+        stderr (antigravity-stderr! proc)
+        result (events proc antigravity-event batch antigravity-session-id uuid-pattern)
+        signal @stderr]
     ;; Wait for stderr to finish before accepting any answer: the warning can arrive or be read
     ;; after stdout's SUCCESS result, and it must win over effects of stopping the process.
-    (if @auto-unavailable
+    (if (= :auto-unavailable signal)
       (do @proc
           (failure! "antigravity run failed: auto mode is unavailable"))
-      (final-answer! "antigravity" proc result))))
+      (final-answer! "antigravity" proc (antigravity-outcome result signal)))))
 
 (defn run
   "Start one worker in the saved checkout with the supplied item prompt."

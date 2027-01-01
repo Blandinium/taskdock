@@ -385,6 +385,91 @@
             (is (str/includes? out expected))))
         (is (not (str/includes? (str checkpoint run attempt r listing text) "private")))))))
 
+(def ^:private denial-notice
+  (str "Edit required the private approval that headless mode cannot prompt for, so it was auto-denied. "
+       "Add an allow-rule under permissions.allow in settings.json (e.g. private)"))
+
+(defn- with-notice [script]
+  ;; The diagnostic can arrive after stdout closes.
+  (str script " (flush) (.close System/out) (binding [*out* *err*] (println " (pr-str denial-notice) "))"))
+
+(deftest antigravity-confirmation-in-reports
+  (when (fs/which "git")
+    (doseq [[notice? native?] [[true true] [false true] [false false]]]
+      (tu/with-isolated-config
+        (let [root (setup!)
+              session (when native? (str (random-uuid)))
+              commentary (ready)
+              script (antigravity-output
+                      {:event "init" :conversation_id (or session "private invalid ID")}
+                      (antigravity-response 1 commentary)
+                      {:event "step_update"
+                       :step_update {:step_type "tool" :step_index 2 :state "DONE" :tool_name "private"
+                                     :tool_info {:parameters {:path "private"} :output denial-notice}}}
+                      (antigravity-success {:response commentary}))
+              r (with-redefs [p/process (fake-antigravity (constantly (cond-> script notice? with-notice)))]
+                  (start root "antigravity" "--grant" "commit"))
+              run (latest root)
+              id (:id run)
+              checkpoint (config/read-edn-file (fs/path (config/state-dir) "runs" (str id ".edn")))
+              attempt (first (:attempts (report root id)))
+              category (if notice? :permission :unknown)
+              listing (:out (command root "runs"))
+              text (:out (command root "report" id))]
+          (is (= 1 (:exit r)))
+          (is (zero? (finished-count run)))
+          (is (= {:category category} (get-in checkpoint [:items "T1" :history 0 :provider-error])))
+          (is (= {:category (name category)} (:provider-error attempt) (get-in run [:items :T1 :provider-error])))
+          (doseq [out [(:err r) (:failure attempt) listing text]]
+            (is (str/includes? out "transcript"))
+            (is (str/includes? out (if session (str "agy --resume " session)
+                                       (str "taskdock session " (item-by run "T1")))))
+            (when-not session (is (not (str/includes? out "agy --resume"))))
+            (is (str/includes? out (if notice? "tool permission denied" "missing final answer")))
+            (when-not notice?
+              (is (str/includes? out "whether a tool needed confirmation"))
+              (is (not (str/includes? out "permission denied")))))
+          (is (not (str/includes? (str checkpoint run attempt r listing text) "private"))))))))
+
+(deftest antigravity-denial-and-cancellation
+  (tu/with-isolated-config
+    (let [batch {:agent "antigravity" :repo config/*cwd*}
+          canceled {:event "result" :result {:status "CANCELED"}}
+          tool (fn [error] {:event "step_update"
+                            :step_update {:step_type "tool" :step_index 2 :state "DONE"
+                                          :tool_info {:error error :parameters {:path "private"}}}})
+          denied (tool {:type "PERMISSION_DENIED" :message "private"})
+          commentary (antigravity-response 1 "READY private")
+          answer (antigravity-response 3 "READY verified")]
+      (doseq [[script expected category]
+              [[(antigravity-output commentary canceled) "status CANCELED" :unknown]
+               [(with-notice (antigravity-output commentary canceled)) "status CANCELED" :permission]
+               [(antigravity-output (assoc-in canceled [:result :error] "PERMISSION_DENIED: private"))
+                "status CANCELED" :permission]
+               [(antigravity-output commentary denied (antigravity-success {:response "READY private"}))
+                "tool permission denied" :permission]
+               [(antigravity-output (tool {:message "tool call denied: confirmation declined: private"}) canceled)
+                "status CANCELED" :permission]
+               [(antigravity-output (assoc-in canceled [:result :error] "headless soft-deny tool confirmation"))
+                "tool permission denied" :permission]
+               [(str "(binding [*out* *err*] (println \"Print mode: soft-denying tool confirmation private at step 1\")) "
+                     (antigravity-output canceled))
+                "status CANCELED" :permission]
+               [(str (antigravity-output denied) " (System/exit 7)") "exit 7" :permission]
+               [(antigravity-output (tool {:type "CANCELED" :message "private"}) (antigravity-success))
+                "missing final answer" :unknown]
+               [(antigravity-output denied {:event "result" :result {:status "ERROR" :error "HTTP 429 private"}})
+                "status ERROR" :throttled]]]
+        (with-redefs [p/process (fake-antigravity (constantly script))]
+          (let [e (try (worker/run batch "test") nil (catch Exception e e))]
+            (is (= category (:category (::worker/provider-error (ex-data e)))))
+            (is (str/includes? (ex-message e) expected))
+            (is (not (str/includes? (str e (ex-data e)) "private"))))))
+      (testing "a later final answer can recover from a soft denial"
+        (let [script (with-notice (antigravity-output commentary denied answer (antigravity-success)))]
+          (with-redefs [p/process (fake-antigravity (constantly script))]
+            (is (= "READY verified" (worker/run batch "test")))))))))
+
 (deftest antigravity-session-on-retry
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -528,13 +613,14 @@
               (is (not (str/includes? (str (ex-message val) (ex-data val)) "private")))
               (is (not (str/includes? (str (ex-message val) (ex-data val)) "namespaces"))))
             (is (= id @saved)))))
-      (testing "warning stops a running worker promptly and still saves its session ID"
+      (testing "even after a denial, the warning stops the worker promptly and preserves its session ID"
         (let [id (str (random-uuid))
               saved (atom nil)
               script (str "(println " (pr-str (lines {:event "init" :conversation_id id
                                                       :init {:permission_mode "request-review"}})) ") "
                           "(flush) "
-                          "(binding [*out* *err*] (println " (pr-str warning) ") (flush)) "
+                          "(binding [*out* *err*] (println " (pr-str denial-notice) ") "
+                          "(println " (pr-str warning) ") (flush)) "
                           "(Thread/sleep 60000)")
               [[kind val] proc] (run-bounded {:agent "antigravity" :repo config/*cwd*
                                               :on-session #(reset! saved %)} script)]

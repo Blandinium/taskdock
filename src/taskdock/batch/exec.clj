@@ -313,6 +313,13 @@
 (defn- stop-worker! [reason recovery]
   (u/fail! u/exit-error reason {::policy/failure (str reason ". " recovery)}))
 
+(defn- transcript-hint [{:keys [agent session by]}]
+  (if session
+    (str "See the transcript of worker session " session
+         (when-let [command (worker/resume-command agent session)]
+           (str " (" command ")")))
+    (str "See the worker transcript (taskdock session " by ")")))
+
 (defn- record-worker-exit [run id provider-error]
   ;; Save the facts with the exit timestamp before any post-worker checks.
   (let [fields (cond-> {:worker-ended (u/epoch-ms)}
@@ -339,16 +346,11 @@
         (stop-worker! (str "worker process failed: " failure " (" (name category)
                            (when http-status (str ", HTTP " http-status))
                            (when reset-at (str ", reset " reset-at)) ")")
-                      (str "Check " (if session "worker" "taskdock") " session " (or session by)
-                           " and CLI access"))))
+                      (if (= "antigravity" (:agent attempt))
+                        (transcript-hint attempt)
+                        (str "Check " (if session "worker" "taskdock") " session " (or session by)
+                             " and CLI access")))))
     {:answer answer :attempt attempt}))
-
-(defn- blocker-hint [{:keys [agent session by]}]
-  (if session
-    (str "See the transcript of worker session " session " for the explanation"
-         (when-let [command (worker/resume-command agent session)]
-           (str " (" command ")")))
-    (str "See the worker transcript for the explanation (taskdock session " by ")")))
 
 (defn- check-recovered!
   "Every path that was dirty before the worker must be in its commits. A clean tree alone could
@@ -378,7 +380,7 @@
                         (= :failed tests) "tests failed"
                         (re-find #"^BLOCKED ." (or answer ""))
                         (or (second (re-find blocker-pattern answer)) "other blocker"))]
-      (stop-worker! (str "BLOCKED: " reason) (blocker-hint attempt)))
+      (stop-worker! (str "BLOCKED: " reason) (transcript-hint attempt)))
     (when (= :malformed tests)
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (if no-repo?

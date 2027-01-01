@@ -2125,7 +2125,7 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME | --br
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. For BLOCKED replies, show the reason and point to the worker transcript.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. With --branch-per-item, warn about target drift and merge conflicts before publication. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
 taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] --grant SPEC... [--no-mr] [--reasoning LEVEL]
@@ -3321,6 +3321,19 @@ removes the directory when the item finishes or is skipped.
   rules) as well as project hooks, MCP servers and plugins, so check that your settings allow
   the worker to edit, run checks and commit without asking, and only run it in a checkout you
   trust. See [Antigravity's headless mode reference](https://antigravity.google/docs/cli/headless).
+
+  Antigravity can deny a tool that needs confirmation and still exit 0. If the turn
+  ends without a final answer or `agy` reports `CANCELED`, taskdock checks for an explicit
+  denial in the tool error, result error or headless notice on stderr. A confirmed denial
+  appears as `permission` in `agent report`. A cancellation or missing answer alone stays
+  `unknown`. Commentary before a tool call never counts as completion. A later completed
+  answer with `SUCCESS` can still pass verification.
+
+  For `missing final answer`, open the transcript with the reported `agy --resume` command
+  when available. Check whether a tool such as Edit or ReadFile needed confirmation.
+  Review the affected path and the CLI's permission rules before retrying. A taskdock
+  grant does not answer a CLI prompt. Failure reports omit tool arguments, suggested
+  allow rules and raw diagnostics.
 
 #### Grants and completion
 
