@@ -3644,6 +3644,10 @@ Use `taskdock agent resume draft RUN` before choosing recovery flags. It shows s
 worker, push, MR, ticket note and completion outcomes alongside live item, worktree
 and remote branch checks. Each row says whether a worker would start, publication
 would continue from verified work, or the item would finish, wait or need attention.
+The draft shows the proposed completion as `target=` (JSON `target-state`) and the
+checkpoint outcome under `saved` (JSON `outcomes.completion`). If the runner blocked
+an item and you later marked it done or dropped it, the target is `done` or
+`skipped`, respectively. The saved outcome stays `blocked` until reconciliation.
 The draft never starts workers, changes local state or writes to a remote.
 
 After an uncertain MR open, the draft searches the host by source and target branch.

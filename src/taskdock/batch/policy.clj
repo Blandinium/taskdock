@@ -427,6 +427,11 @@
 
         nil))))
 
+(defn archived-stage
+  "Completion stage when a runner-blocked item was closed outside the run."
+  [live-state]
+  (case live-state :done :done :dropped :skipped))
+
 (defn classify-completing
   "Classify live item state for 3-state crash recovery when :completion :stage is :completing.
   `files/transition!` moves the item file first and rewrites its metadata second, leaving three

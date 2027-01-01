@@ -211,6 +211,30 @@
           (is (= ["configuration"] (get-in preview [:items 0 :blockers])))
           (is (nil? (:command preview))))))))
 
+(deftest resume-draft-predicts-manual-closures
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          targets ["done" "skipped" "blocked"]]
+      (set-done-at! root :manual)
+      (dotimes [i 3] (add! root (str "change " i)))
+      (with-redefs [worker/run (constantly "READY verified")]
+        (is (= 2 (:exit (command root "run" "codex" "--items" "T1-T3" "--no-repo" "--grant" "none")))))
+      (let [id (:id (latest root))]
+        (is (zero? (:exit (run-cli "done" "T1" "--root" root "--result" "finished"))))
+        (is (zero? (:exit (run-cli "drop" "T2" "--root" root "--result" "obsolete"))))
+        (doseq [flags [[] ["-q"]]]
+          (let [rows (:items (apply resume-draft root id flags))
+                text (:out (apply command root "resume" "draft" id flags))]
+            (is (= targets (mapv :target-state rows)))
+            (is (= ["done" "dropped" "blocked"] (mapv :live-state rows)))
+            (is (every? #(= "blocked" (get-in % [:outcomes :completion])) rows))
+            (is (str/includes? text "T1  completion  reconcile-blocked-finished  target=done"))
+            (is (str/includes? text "T2  completion  reconcile-blocked-finished  target=skipped"))
+            (is (str/includes? text "T3  none  wait  blocked  target=blocked"))
+            (is (= 3 (count (re-seq #"saved  .*completion=blocked" text))))))
+        (is (= 2 (:exit (command root "resume" id))) "T3 still waits")
+        (is (= targets (mapv #(get-in % [:outcomes :completion]) (:item-summaries (report root id)))))))))
+
 (deftest externally-blocked-then-unblocked-preserves-obligations
   (when (fs/which "git")
     (tu/with-isolated-config
@@ -701,6 +725,7 @@
                   by (item-by run "T1")]
               (is (fs/exists? (fs/path (config/state-dir) "runs" id "work" "T1")))
               (is (zero? (:exit (apply run-cli (concat ext-cmd ["--root" root])))))
+              (is (= (name expected-stage) (get-in (resume-draft root id "-q") [:items 0 :target-state])))
               (set-done-at! root :commit)
               (with-redefs [worker/run worker-fn]
                 (let [r (command root "resume" id)]

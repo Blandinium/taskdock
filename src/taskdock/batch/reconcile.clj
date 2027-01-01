@@ -249,7 +249,7 @@
         item-facts (get-in run [:items id])
         {:keys [execution]} item-facts
         by (:by execution)
-        stage (if (= :done (:state live-item)) :done :skipped)]
+        stage (policy/archived-stage (:state live-item))]
     (bexec/release-item-session! ctx by)
     (bstore/cleanup-scratch-dir! (:id run) id)
     (when cleanup-worktree? (bgit/cleanup-worktree! run item-facts))
@@ -592,7 +592,7 @@
                   target-state
 
                   :external-after-block
-                  (if (= :done (:state live)) :done :skipped)
+                  (policy/archived-stage (:state live))
 
                   :state-1-stale
                   (u/fail! u/exit-manual

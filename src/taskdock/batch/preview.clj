@@ -141,6 +141,20 @@
       step [:publication step]
       :else [:completion (or (when (= :finish-verified-closed action) action) :complete)])))
 
+(defn- proposed-target [ws {:keys [item-facts live-item]} {:keys [action status]}]
+  (let [live (:state live-item)
+        saved (get-in item-facts [:completion :target-state])]
+    (case action
+      :reconcile-blocked-finished (policy/archived-stage live)
+      :finish-completing (if (and (= :blocked saved) (#{:done :dropped} live))
+                           (policy/archived-stage live)
+                           (or saved :done))
+      :reconcile-external-finish :skipped
+      :finish-verified-closed :done
+      (or (when (not= :retry-item action) saved)
+          (when (not= :finished status)
+            (policy/target-completion-state (policy/live-done-at ws) item-facts))))))
+
 (defn- note-blocker [run-id {:keys [id publication]} proposed]
   (when (#{:post-ticket-note :retry-ticket-note :verify-ticket-note} proposed)
     (let [posted? (= :verify-ticket-note proposed)
@@ -203,9 +217,7 @@
             :live-state (:state live-item) :worktree (:tree d) :head (:head git-state)
             :remote remote :mr mr :mr-ref (or (:ref mr) (:mr summary)) :ticket ticket-note-target
             :mr-branches (some-> (:mr publication) (select-keys [:repo :source :target]))
-            :target-state (or (when (not= :retry-item (:action decision))
-                                (get-in item-facts [:completion :target-state]))
-                              (when-not finished? (policy/target-completion-state (policy/live-done-at ws) item-facts)))
+            :target-state (proposed-target ws input decision)
             :kind (if blocked? :none kind) :action (if blocked? :blocked proposed)
             :reason reason :blockers blockers :uncertainties unknowns
             :worker-pid (some :pid (:obligations req))
