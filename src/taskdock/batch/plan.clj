@@ -733,11 +733,41 @@
                 ticket-note-target (assoc :ticket-note-target ticket-note-target))]
     (assoc facts :locks (derive-effective-locks! ws (assoc facts :worktrees? worktrees?) (:resources it)))))
 
+(defmulti select-agent
+  "Choose a pool member before lock acquisition. Selection must be repeatable while
+  waiting. A quota policy can use the same inputs and a read-only quota snapshot."
+  :agent-strategy)
+
+(defmethod select-agent "ordered" [{:keys [pool]}]
+  (first pool))
+
+(defmethod select-agent "round-robin" [{:keys [pool turn]}]
+  (nth pool (mod turn (count pool))))
+
+(defmethod select-agent "least-busy" [{:keys [pool busy]}]
+  ;; Stable sort breaks ties in the user's order.
+  (first (sort-by #(get busy % 0) pool)))
+
+(defn agent-settings!
+  "Parse both the positional pool and legacy single-agent checkpoints. Validate
+  every member before checking executables so bad options fail consistently."
+  [agent strategy reasoning]
+  (let [pool (mapv str/trim (str/split agent #"," -1))
+        strategy (or strategy "round-robin")]
+    (policy/check! (get-method select-agent strategy)
+                   "--agent-strategy must be ordered, round-robin or least-busy")
+    (policy/check! (every? seq pool) "empty agent name")
+    (policy/check! (apply distinct? pool) "duplicate agent name")
+    (doseq [member pool]
+      (worker/validate! {:agent member :reasoning reasoning}))
+    {:pool pool :agent-strategy strategy :reasoning reasoning}))
+
 (defn- parse-plan-opts!
   "Validate CLI flags and cross-flag combinations for `agent run` / `agent run draft`."
   [ws {:keys [opts] :as ctx}]
   (let [agent (cmd/arg! ctx 0 "AGENT")
         effort (:reasoning opts)
+        settings (agent-settings! agent (:agent-strategy opts) effort)
         no-mr? (boolean (:no-mr opts))
         no-repo? (boolean (:no-repo opts))
         parallel (if (contains? opts :parallel) (:parallel opts) 1)
@@ -755,7 +785,6 @@
         has-any-mr-opt? (or has-target-opt? mr-draft? has-reviewer-opt? has-assignee-opt?)]
     (policy/check! (and (integer? parallel) (<= 1 parallel 20))
                    "--parallel must be an integer from 1 to 20")
-    (worker/validate! {:agent agent :reasoning effort})
     (when no-repo?
       (policy/check! (not (or branch branch-per-item? worktrees? has-worktree-dir?
                               has-prefix-opt? has-base-opt? has-any-mr-opt? has-ticket-opt?))
@@ -808,7 +837,7 @@
         (policy/check! (and (not (re-find #"[\r\n]" target-opt))
                             (bgit/valid-branch-name? (:root ws) target-opt))
                        (str "invalid --target branch: " target-opt)))
-      {:agent agent :reasoning effort :no-mr? no-mr? :no-repo? no-repo? :parallel parallel
+      {:settings settings :no-mr? no-mr? :no-repo? no-repo? :parallel parallel
        :branch branch :branch-per-item? branch-per-item? :worktrees? worktrees?
        :worktree-dir worktree-dir :branch-prefix branch-prefix :base-opt base-opt
        :target-opt target-opt :mr-draft? mr-draft? :has-any-mr-opt? has-any-mr-opt?
@@ -916,9 +945,10 @@
   "Build and validate the complete offline execution plan for `agent run` and `agent run draft`."
   [{:keys [opts] :as ctx}]
   (let [ws (cmd/ws! ctx)
-        {:keys [agent reasoning no-mr? no-repo? parallel branch branch-per-item? worktrees?
+        {:keys [settings no-mr? no-repo? parallel branch branch-per-item? worktrees?
                 worktree-dir branch-prefix base-opt target-opt mr-draft? has-any-mr-opt?
                 has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
+        {:keys [pool agent-strategy reasoning]} settings
         instructions (when (contains? opts :instructions-file)
                        (read-instructions! (cmd/opt! ctx :instructions-file)))
         order (select-items ctx)
@@ -1026,9 +1056,11 @@
         items (reduce-kv (fn [acc id b] (assoc-in acc [id :branch] b)) pre-items own-branches)
         shared-branches (build-shared-branch-cursors! order items branch)
         warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
-    (validate-scratch! agent (vals items))
+    (doseq [agent pool]
+      (validate-scratch! agent (vals items))
+      (when (next pool) (worker/check-available! agent)))
     (cond-> {:workspace (str (:root ws))
-             :agent agent
+             :agent (str/join "," pool)
              :reasoning reasoning
              :strategy strategy
              :parallel parallel
@@ -1040,6 +1072,7 @@
              :items items
              :shared-branches shared-branches
              :warnings warnings}
+      (or (next pool) (:agent-strategy opts)) (assoc :agent-strategy agent-strategy)
       shared? (assoc :shared-mr true)
       instructions (assoc :instructions instructions)
       branch-prefix (assoc :branch-prefix branch-prefix)
@@ -1093,7 +1126,7 @@
         _ (doseq [w warnings] (u/warn! w))
         _ (warn-done-at-policy! ws planned)
         has-ticket-note? (boolean (some :ticket-note-target (vals items)))
-        header (str agent "  " (name strategy)
+        header (str agent (when-let [s (:agent-strategy planned)] (str "  " s)) "  " (name strategy)
                     (when (:shared-mr planned) "  push once, open one MR after all succeed")
                     (when worktrees (str "  worktrees=" worktree-dir))
                     "  parallel=" parallel

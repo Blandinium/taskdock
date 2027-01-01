@@ -72,6 +72,7 @@
    :ticket (many "override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant)")
    :checkout (many "override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable")
    :no-repo (b "run all selected items without a Git repository, in private per-attempt scratch directories")
+   :agent-strategy (s "AGENTS is one name or a comma-separated pool. Select by round-robin (default), ordered (first eligible) or least-busy (ties in pool order)")
    :parallel {:coerce :long :desc "maximum active workers (1-20, default 1)"}
    :instructions-file (s "UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume")
    :grant (many "required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable")
@@ -477,10 +478,10 @@
       :spec {:claude-status (s "Claude Code status line JSON file with rate_limits")
              :copilot-quota (s "GitHub Copilot SDK account.getQuota JSON file")}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
+      :usage "agent run draft AGENTS [--agent-strategy POLICY] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
       :desc "preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order" :run batch/draft :spec batch-spec :read-only-fs true}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
+      :usage "agent run AGENTS [--agent-strategy POLICY] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
       :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs [--json]"
       :desc "show local batches for this workspace. For running batches, show lock waits, each active item's phase, elapsed time and latest worker event. Flag 10 minutes of silence without stopping the worker. A running checkpoint shows unknown if the run lock cannot be checked" :run batch/runs :spec {} :read-only-fs true}
@@ -498,7 +499,7 @@
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
       :usage "agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]..."
       :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
-      :spec {:agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent)")
+      :spec {:agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent or pool)")
              :reasoning (:reasoning batch-spec)
              :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")
              :retry-item (many "item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable")

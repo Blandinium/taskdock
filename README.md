@@ -2133,11 +2133,12 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch for codex, claude, copilot, opencode or antigravity without claiming, launching, pushing or opening MRs. Report all unanswered questions in selection order.
 
 ```text
-taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by round-robin (default), ordered (first eligible) or least-busy (ties in pool order) |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
@@ -2165,11 +2166,12 @@ taskdock agent run draft AGENT (--items IDS | --where N=V) [--branch NAME [--sha
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion pauses dispatch and lets active workers finish. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENT (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] (--items IDS | --where N=V) [--branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
 |---|---|
+| `--agent-strategy` | AGENTS is one name or a comma-separated pool. Select by round-robin (default), ordered (first eligible) or least-busy (ties in pool order) |
 | `--assignee` | MR assignee username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--base` | base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD) |
 | `--branch` | required current Git branch in the checkout |
@@ -2239,7 +2241,7 @@ taskdock agent resume RUN [--agent AGENT] [--reasoning LEVEL] [--recover-worktre
 | Flag | What it does |
 |---|---|
 | `--accept-commit` | accept a reviewed commit after a worker reports BLOCKED. Use ID=full-SHA, comma list, repeatable. Reuse the saved grants without rerunning the worker |
-| `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent) |
+| `--agent` | use this agent for fresh workers on this resume only (defaults to the saved agent or pool) |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
 | `--retry-item` | item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable |
@@ -3329,8 +3331,24 @@ taskdock agent run opencode --where Batch=search --branch feat/search --grant co
 taskdock agent run codex --items T10,T11 --no-repo --grant none
 ```
 
-The agent is `codex`, `claude`, `copilot`, `opencode` or `antigravity`. Codex, Claude and
-Antigravity take `--reasoning`.
+Choose one agent or a comma-separated pool of distinct names from `codex`, `claude`,
+`copilot`, `opencode` and `antigravity`. Draft and run check that all pool CLIs are
+on PATH. Every member must support the requested `--reasoning` level.
+
+```sh
+taskdock agent run codex,claude,antigravity --items T1-T6 --no-repo --grant none --parallel 2 --agent-strategy least-busy
+```
+
+- `round-robin` (default) rotates through the pool in dispatch order, even in serial runs.
+  An item waiting for locks takes no turn. A retry takes a new turn.
+- `ordered` always selects the first eligible member, even if it is already busy.
+- `least-busy` picks the agent with the fewest active assignments in this run.
+  Ties go to the first such agent in the pool.
+
+`--parallel` limits the whole run. Multiple workers can use the same agent.
+Plain resume restores the pool, policy and next turn. A single-agent `--agent`
+override leaves the saved rotation in place. See `agent report RUN --full` for the
+actual agent on each attempt.
 
 Use `--instructions-file F` for directions that apply to every item, such as which tests
 to run. Give a nonblank UTF-8 file, relative to the directory you run the command from
@@ -3691,8 +3709,8 @@ object in `attempts`. `agent runs --json` shows it on the item if its latest att
 The runner keeps the failure string for older checkpoints. It records no raw provider
 messages, request or response bodies, or worker stderr in failure reports.
 
-When a worker reports `quota-exhausted`, the runner **pauses dispatch** for the agent
-used by this invocation. It leaves unstarted items open, gives up their places in the
+When a worker reports `quota-exhausted`, the runner **pauses dispatch** for the whole
+batch, including other agents in the pool. It leaves unstarted items open, gives up their places in the
 lock queue and lets active workers finish. The run ends as `failed` because the worker
 failed. The failed item keeps its claim and follows the usual lock and recovery rules.
 Throttling and other item failures still allow independent work to continue.
@@ -3758,7 +3776,7 @@ you check again. A draft grants no permission. Actual resume reads the checkpoin
 and checks live state again, including another host lookup for an uncertain open.
 
 `agent stop` takes effect between items, letting in-flight workers finish cleanly. `agent resume`
-reuses the saved agent, strategy, checkouts and grants on the same machine and workspace.
+reuses the saved agent or pool, strategy, checkouts and grants on the same machine and workspace.
 
 If the saved CLI is unavailable, use `taskdock agent resume RUN --agent codex`. The chosen
 CLI must be on PATH. The override applies only to fresh workers on this invocation. A later

@@ -737,27 +737,25 @@
         retries (summarize-run-retries item-summaries)
         commits (summarize-run-commits status item-summaries)
         slowest (slowest-workers rows)]
-    {:id (:id run)
-     :agent (:agent run)
-     :strategy (:strategy run)
-     :parallel (or (:parallel run) 1)
-     :worktrees (boolean (:worktrees run))
-     :worktree-dir (:worktree-dir run)
-     :status status
-     :quota-pause (:quota-pause run)
-     :started (:started run)
-     :updated (:updated run)
-     :order (:order run)
-     :shared-branches (:shared-branches run)
-     :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
-     :summary {:counts counts
-               :outcomes (outcome-totals item-summaries)
-               :timing timing
-               :retries retries
-               :commits commits
-               :slowest-workers slowest}
-     :item-summaries item-summaries
-     :attempts rows}))
+    (merge (select-keys run [:id :agent :agent-strategy :strategy])
+           {:parallel (or (:parallel run) 1)
+            :worktrees (boolean (:worktrees run))
+            :worktree-dir (:worktree-dir run)
+            :status status
+            :quota-pause (:quota-pause run)
+            :started (:started run)
+            :updated (:updated run)
+            :order (:order run)
+            :shared-branches (:shared-branches run)
+            :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
+            :summary {:counts counts
+                      :outcomes (outcome-totals item-summaries)
+                      :timing timing
+                      :retries retries
+                      :commits commits
+                      :slowest-workers slowest}
+            :item-summaries item-summaries
+            :attempts rows})))
 
 (defn- outcome-table [summaries]
   (let [header ["ITEM" "EXECUTOR" "WORKER" "PUSH" "MR" "TICKET-NOTE" "COMPLETION"]
@@ -878,7 +876,7 @@
    (let [{:keys [counts timing retries commits slowest-workers outcomes]} summary
          {:keys [finished total]} counts
          {:keys [worker-success push-verified mr-verified ticket-note-verified completed]} outcomes
-         title-line (str id "  " agent "  " (name status)
+         title-line (str id "  " agent (when-let [s (:agent-strategy data)] (str "  " s)) "  " (name status)
                          (when strategy (str "  " (name strategy)))
                          "  parallel=" parallel
                          "  " finished "/" total)]
@@ -1071,7 +1069,7 @@
   "Build the sanitized JSON data summary for one run."
   [run]
   (let [summary (summary-fields run)]
-    (-> (select-keys run [:workspace :agent :reasoning :strategy :worktree-dir
+    (-> (select-keys run [:workspace :agent :agent-strategy :reasoning :strategy :worktree-dir
                           :order :started :updated :shared-branches])
         (merge summary)
         (assoc :parallel (or (:parallel run) 1)

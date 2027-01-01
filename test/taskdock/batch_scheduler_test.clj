@@ -4,6 +4,7 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.plan :as plan]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.batch-test-util :refer [setup! command latest newest report finished-count item-by init-git-repo! git-in ready-in]]
@@ -22,6 +23,94 @@
 (defn- provider-failure! [event]
   (u/fail! 1 "private diagnostic" {::worker/failure "worker exited"
                                    ::worker/provider-error (failure/facts event)}))
+
+(deftest agent-pool-validation
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          checked (atom [])]
+      (add! root "audit" "--checkout" "none")
+      (with-redefs [worker/check-available! #(swap! checked conj %)]
+        (doseq [[pool & args] [["codex,codex"] ["codex,"] ["codex,,claude"] ["codex,unknown"]
+                               ["codex,claude" "--agent-strategy" "random"]
+                               ["claude,codex" "--reasoning" "max"]
+                               ["codex,copilot" "--reasoning" "high"]]]
+          (let [r (apply command root "run" pool "--items" "T1" "--grant" "none" args)]
+            (is (= 1 (:exit r)) r)))
+        (is (empty? @checked))
+        (let [r (command root "run" "draft" "codex,claude,antigravity" "--items" "T1"
+                         "--grant" "none" "--agent-strategy" "ordered" "--reasoning" "high")]
+          (is (zero? (:exit r)) r)
+          (is (str/includes? (:out r) "codex,claude,antigravity  ordered"))
+          (is (= ["codex" "claude" "antigravity"] @checked))))
+      (with-redefs [fs/which #(when-not (= "agy" %) "available")]
+        (let [r (command root "run" "codex,antigravity" "--items" "T1" "--grant" "none")]
+          (is (str/includes? (:err r) "agy not found on PATH") r)))
+      (is (nil? (latest root)))))
+  (let [settings {:pool ["claude" "codex"] :busy {"codex" 1 "claude" 1}}]
+    (doseq [strategy ["ordered" "least-busy"]]
+      (is (= "claude" (plan/select-agent (assoc settings :agent-strategy strategy)))))))
+
+(deftest serial-pool-resumes-at-next-turn
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          calls (atom [])]
+      (dotimes [i 2] (add! root (str "audit " i) "--checkout" "none"))
+      (with-redefs [worker/check-available! (constantly true)
+                    worker/run (fn [{:keys [agent item by reasoning]} _]
+                                 (swap! calls conj [agent item by reasoning])
+                                 (when (= 1 (count @calls))
+                                   (provider-failure! {:code "quota_exhausted"}))
+                                 "READY done")]
+        (let [r (command root "run" "codex,claude,antigravity" "--items" "T1,T2"
+                         "--grant" "none" "--reasoning" "high")
+              {:keys [id agent agent-strategy]} (latest root)]
+          (is (= 1 (:exit r)) r)
+          (is (= "codex,claude,antigravity" agent))
+          (is (= "round-robin" agent-strategy))
+          (is (= 1 (count @calls)))
+          (is (zero? (:exit (command root "resume" id))))
+          (let [rows (:attempts (report root id))]
+            (is (= ["codex" "claude" "antigravity"] (mapv :agent rows)))
+            (is (= @calls (mapv (juxt :agent :item :by :reasoning) rows)))
+            (is (= (:by (first rows)) (:by (second rows))))
+            (is (every? #(= "high" (:reasoning %)) rows))))))))
+
+(deftest parallel-pool-locks-and-grants
+  (doseq [strategy ["round-robin" "least-busy"]]
+    (tu/with-isolated-config
+      (let [root (tu/make-ws {:config {:resources {:static ["staging-1"]}}})
+            ws (config/load-workspace root {} nil)
+            started (promise)]
+        (add! root "waiting" "--checkout" "none" "--resources" "staging-1")
+        (add! root "free" "--checkout" "none")
+        (is (zero? (:exit (run-cli "lock" "take" "staging-1" "--root" root "--by" "ext-1"))))
+        (with-redefs [worker/check-available! (constantly true)
+                      worker/run
+                      (fn [{:keys [agent item by scratch grants]} prompt]
+                        (is (= agent (:agent (session/read-session by))))
+                        (is (str/starts-with? by (str agent "-")))
+                        (is (str/includes? prompt (str scratch)))
+                        (is (= by (:claimed-by (files/get-item! ws item))))
+                        (if (= "T2" item)
+                          (do
+                            (is (= :open (:state (files/get-item! ws "T1"))))
+                            (is (= "codex" agent))
+                            (is (empty? grants))
+                            (is (str/includes? prompt "No write gates"))
+                            (is (zero? (:exit (run-cli "lock" "release" "staging-1" "--root" root "--by" "ext-1"))))
+                            (is (deref started 10000 false)))
+                          (do
+                            (deliver started true)
+                            (is (= "copilot" agent))
+                            (is (= #{:deploy} grants))
+                            (is (str/includes? prompt "Workspace instructions from"))
+                            (is (str/includes? prompt "Authorized external gates: deploy"))
+                            (is (= by (:holder (first (lock/list-locks (:locks-dir ws))))))))
+                        "READY done")]
+          (let [r (command root "run" "codex,copilot" "--items" "T1,T2" "--parallel" "2"
+                           "--agent-strategy" strategy "--grant" "T1=deploy" "--grant" "T2=none")]
+            (is (zero? (:exit r)) r)
+            (is (empty? (lock/list-locks (:locks-dir ws))))))))))
 
 (deftest serial-quota-pause-and-agent-override
   (tu/with-isolated-config

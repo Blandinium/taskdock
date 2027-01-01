@@ -6,7 +6,9 @@
   Checkpoint EDN schema (saved in <state-dir>/runs/<run-id>.edn):
     {:id              uuid-string
      :workspace       canonical-workspace-path
-     :agent           \"codex\" | \"claude\" | \"copilot\" | \"opencode\" | \"antigravity\"
+     :agent           agent name or comma-separated pool in preference order
+     :agent-strategy  optional selection policy, independent of Git :strategy
+     :agent-turn      round-robin dispatch count
      :reasoning       level-or-nil
      :instructions    shared worker instructions (optional, private to the run)
      :strategy        :shared-branch | :own-branch | :no-repo
