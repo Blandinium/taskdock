@@ -497,8 +497,10 @@
       (case mode
         :shared-branch
         (let [target {:repo repo :branch branch :workspace (:workspace run) :push? (:push? cursor)}]
-          (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing")
-          (bgit/check-shared-amends! item-facts (:head cursor) sha))
+          (if (:shared-mr run)
+            (policy/check! (= (get-in item-facts [:publication :mr :sha]) (bgit/head target)) "shared MR HEAD changed")
+            (do (policy/check! (= sha (bgit/head target)) "local HEAD changed while completing")
+                (bgit/check-shared-amends! item-facts (:head cursor) sha))))
 
         :own-branch
         (do

@@ -2519,3 +2519,78 @@
                                                         :history [{:outcome :failed}]}}})]
           (is (= 0 (:failed counts)))
           (is (= 1 (:waiting counts))))))))
+
+(deftest shared-mr-publication
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          remote (tu/temp-dir)
+          repo (fs/path parent "backend")
+          _ (init-bare-and-clone! remote repo)
+          _ (git-in repo "checkout" "-qb" "feature")
+          state (atom {:mrs [] :post-mode :503-after-create
+                       :head-sha #(git-in remote "rev-parse" (str "refs/heads/" %))})
+          calls (atom [])
+          pushes (atom 0)
+          push bgit/push-branch!
+          link mr-write/link-mr!]
+      (tu/with-fake-server [srv (partial fake-mr-server :github state)]
+        (let [root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                         :gates {:grantable [:commit :push :open-mr]}
+                                         :git-host (host-cfg-for :github srv)
+                                         :done-at :mr-open}})
+              ws (config/load-workspace root {} nil)
+              args ["--branch" "feature" "--shared-mr" "--target" "main" "--items" "T1-T2" "--grant" "commit,push,open-mr"]]
+          (add! root "First" "--checkout" "backend")
+          (add! root "Second" "--checkout" "backend" "--waits-on" "T1")
+          (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url (fake-remote-url-for :github srv)})
+                        bgit/push-branch! (fn [& xs]
+                                            (apply push xs)
+                                            (when (= 1 (swap! pushes inc)) (throw (ex-info "lost response" {}))))
+                        worker/run (fn [{:keys [item repo]} _]
+                                     (is (= #{:commit} (writes/item-grants (files/get-item! ws item))))
+                                     (swap! calls conj item)
+                                     (if (= 2 (count @calls))
+                                       "BLOCKED tests failed"
+                                       (do
+                                         (spit (str (fs/path repo item)) "ok")
+                                         (git-in repo "add" item)
+                                         (git-in repo "commit" "-qm" (str "Change " item))
+                                         (ready-in repo))))]
+            (let [draft (apply command root "run" "draft" "codex" args)]
+              (is (str/includes? (:out draft) "push once") draft)
+              (is (str/includes? (:out draft) "done"))
+              (is (pos? (:exit (apply command root "run" "draft" "codex" (conj args "--grant" "T1=commit,push"))))))
+            (let [r (apply command root "run" "codex" args)
+                  id (:id (newest root))
+                  resume #(command root "resume" id)]
+              (is (pos? (:exit r)) r)
+              (is (= ["T1" "T2"] @calls) r)
+              (is (zero? @pushes))
+              (let [path (str (fs/path root "config.edn"))
+                    saved (config/read-edn-file path)]
+                (spit path (pr-str (assoc-in saved [:gates :grantable] [:commit :push])))
+                (is (str/includes? (:err (resume)) "not grantable: open-mr"))
+                (is (zero? @pushes))
+                (spit path (pr-str saved)))
+              (is (= :in-progress (:state (files/get-item! ws "T1"))))
+              (let [r (resume)]
+                (is (= 1 @pushes) r)
+                (is (pos? (:exit r))))
+              (let [r (resume)]
+                (is (= u/exit-manual (:exit r)) r)
+                (is (= 1 (count (:mrs @state))) r))
+              (with-redefs [mr-write/link-mr! (fn [ws it & xs]
+                                                (let [res (apply link ws it xs)]
+                                                  (when (= "T1" (:id it)) (throw (ex-info "interrupted" {})))
+                                                  res))]
+                (is (pos? (:exit (resume)))))
+              (let [r (resume)]
+                (is (zero? (:exit r)) r))
+              (is (= 1 @pushes))
+              (is (= ["T1" "T2" "T2"] @calls))
+              (is (= 1 (count (:mrs @state))))
+              (is (= "- Change T1\n\n- Change T2" (:body (first (:mrs @state)))))
+              (doseq [id ["T1" "T2"]]
+                (let [it (files/get-item! ws id)]
+                  (is (= :done (:state it)))
+                  (is (= ["owner/repo/pull/12"] (item/related-entries (:related it)))))))))))))

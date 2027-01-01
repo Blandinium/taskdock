@@ -124,7 +124,7 @@
 (defn check-item-grants!
   "Verify an item's resolved grant set against live workspace gates and execution mode
   compatibility (no silent gate dropping)."
-  [ws {:keys [id mode grants]} no-mr?]
+  [ws {:keys [id mode grants shared-mr]} no-mr?]
   (check-gates! ws grants)
   (if (= :no-repo mode)
     (when-let [bad (seq (sort (set/intersection grants policy/repo-only-gates)))]
@@ -134,7 +134,7 @@
     (do
       (policy/check! (contains? grants :commit) (str id ": repo items require commit in --grant"))
       (when (contains? grants :open-mr)
-        (policy/check! (= :own-branch mode) (str id ": open-mr requires --branch-per-item"))
+        (policy/check! (or (= :own-branch mode) shared-mr) (str id ": open-mr requires --branch-per-item or --shared-mr"))
         (policy/check! (contains? grants :push) (str id ": open-mr requires push in --grant"))
         (policy/check! (not no-mr?) "cannot combine --no-mr with open-mr in --grant")))))
 
@@ -415,7 +415,7 @@
 (defn- resolve-mr-config!
   "Validate same-project remote URLs against :git-host and build the per-item :mr-config map."
   [host-info id repo base {:keys [target-opt mr-draft? reviewers assignees]}]
-  (let [tracking (bgit/remote-tracking-ref repo base)
+  (let [tracking (when base (bgit/remote-tracking-ref repo base))
         target (resolve-mr-target-branch! id repo base target-opt)
         base-remote (:remote tracking)
         {:keys [push-url fetch-url]} (mr-remote-urls! repo base-remote)
@@ -769,7 +769,7 @@
     (when has-base-opt?
       (policy/check! branch-per-item? "--base requires --branch-per-item"))
     (when has-target-opt?
-      (policy/check! branch-per-item? "--target requires --branch-per-item"))
+      (policy/check! (or branch-per-item? (:shared-mr opts)) "--target requires --branch-per-item or --shared-mr"))
     (when mr-draft?
       (policy/check! branch-per-item? "--mr-draft requires --branch-per-item"))
     (when has-reviewer-opt?
@@ -913,6 +913,16 @@
                    branch :shared-branch
                    :else :no-repo)
         resolved-grants (resolve-grants! ws order (:grant opts))
+        shared? (:shared-mr opts)
+        _ (when shared?
+            (policy/check! (and branch target-opt (not= branch target-opt))
+                           "--shared-mr requires --branch and a distinct --target")
+            (policy/check! (and (every? :repo (vals resolved))
+                                (= 1 (count (set (map :repo (vals resolved))))))
+                           "--shared-mr requires one checkout for all items")
+            (doseq [[id grants] resolved-grants]
+              (policy/check! (contains? grants :open-mr) (str id ": --shared-mr requires open-mr"))
+              (policy/check! (not (contains? grants :ticket-note)) "--shared-mr does not support ticket-note")))
         final-mode-for (fn [id]
                          (cond
                            (= :no-repo (:mode (get resolved id))) :no-repo
@@ -921,7 +931,7 @@
         ;; Validate every item's grants and mode compatibility before checking :git-host
         ;; or MR flags so mode/grant errors report directly even without :git-host configured.
         _ (doseq [id order]
-            (check-item-grants! ws {:id id :mode (final-mode-for id) :grants (get resolved-grants id)} no-mr?))
+            (check-item-grants! ws {:id id :mode (final-mode-for id) :shared-mr shared? :grants (get resolved-grants id)} no-mr?))
         any-open-mr? (boolean (some #(contains? % :open-mr) (vals resolved-grants)))
         any-ticket-note? (boolean (some policy/post-mr-ticket-note? (vals resolved-grants)))
         _ (when (and has-any-mr-opt? (not any-open-mr?))
@@ -970,15 +980,16 @@
                                               (resolve-mr-config! host-info id repo base mr-opts))
                                      ticket-target (when (policy/post-mr-ticket-note? grants)
                                                      (resolve-ticket-note-target! ws it (get ticket-overrides id)))]
-                                 [id (initial-item-facts ws it {:mode final-mode
-                                                                :checkout checkout
-                                                                :repo repo
-                                                                :branch (when (= :shared-branch final-mode) branch)
-                                                                :base base
-                                                                :grants grants
-                                                                :mr-config mr-cfg
-                                                                :ticket-note-target ticket-target
-                                                                :worktrees? worktrees?})])))
+                                 [id (cond-> (initial-item-facts ws it {:mode final-mode
+                                                                        :checkout checkout
+                                                                        :repo repo
+                                                                        :branch (when (= :shared-branch final-mode) branch)
+                                                                        :base base
+                                                                        :grants grants
+                                                                        :mr-config mr-cfg
+                                                                        :ticket-note-target ticket-target
+                                                                        :worktrees? worktrees?})
+                                       shared? (assoc :shared-mr true))])))
                         order)
         own-branches (if branch-per-item?
                        (resolve-own-branches! ws order raw-items pre-items branch-prefix (:kind host-info))
@@ -1000,6 +1011,7 @@
              :items items
              :shared-branches shared-branches
              :warnings warnings}
+      shared? (assoc :shared-mr true)
       branch-prefix (assoc :branch-prefix branch-prefix)
       any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
                                         target-opt (assoc :target target-opt)
@@ -1052,6 +1064,7 @@
         _ (warn-done-at-policy! ws planned)
         has-ticket-note? (boolean (some :ticket-note-target (vals items)))
         header (str agent "  " (name strategy)
+                    (when (:shared-mr planned) "  push once, open one MR after all succeed")
                     (when worktrees (str "  worktrees=" worktree-dir))
                     "  parallel=" parallel
                     "  " (draft-mr-header planned) "  " (or reasoning "default") "  " (count order) " items")

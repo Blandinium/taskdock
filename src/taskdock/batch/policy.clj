@@ -203,7 +203,7 @@
    (first (remove (fn [id]
                     (let [it (get items id)
                           live (when live-items (live-items id))]
-                      (and (contains? shared-branch-finished-stages
+                      (and (contains? (conj shared-branch-finished-stages :awaiting-mr)
                                       (get-in it [:completion :stage]))
                            (not (item-drifted? it live)))))
                   (:order cursor)))))
@@ -1003,6 +1003,21 @@
                      (not= :completing comp-stage))
             (derive-liveness-failure dctx))
           (cond
+            (and (:shared-mr item-facts)
+                 (not (or (shared-branch-finished-stages comp-stage) (= :completing comp-stage)))
+                 (or (nil? live-item) (#{:done :dropped} live-state)
+                     (and (ready-verified? item-facts)
+                          (or (not= :in-progress live-state)
+                              (not= (:by execution) (:claimed-by live-item))
+                              (not (and live-digest
+                                        (or (= live-digest (:work-digest ready))
+                                            (= live-digest (get-in item-facts [:publication :post-link-digest])))))))))
+            (fail-result :manual-reconciliation u/exit-manual
+                         {:type :manual-reconciliation :message (str id " changed during shared MR run")})
+
+            (= :awaiting-mr comp-stage)
+            {:status :waiting :reason :waiting-branch :action nil :obligations [] :exit nil}
+
             (nil? live-item)
             (cond
               (run-finished-stages comp-stage)
