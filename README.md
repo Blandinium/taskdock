@@ -3175,6 +3175,8 @@ time, or the time of the response for live reads.
 or an explicit provider limit gives `exhausted`. Observations older than five minutes
 or past a reported reset are `stale`. Window values on those rows are historical.
 Failed reads are `unavailable`. Missing or inconclusive evidence gives `unknown`.
+If Codex omits `ordinaryUsageAllowed` or returns `null`, the default bucket shows
+`unknown` with no current estimate, even when its windows show remaining quota.
 Check each row's status and reason. A missing value appears as `-` or JSON `null`.
 `-q` skips all live probes and exits 2 if there is no local observation. Otherwise
 a completed report exits 0 even if some providers have no data.

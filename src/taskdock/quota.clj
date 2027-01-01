@@ -53,7 +53,9 @@
      (fn [i [id limit]]
        (let [pool (case id :codex "codex" :codex_other "codex-other" (str "limit-" (inc i)))]
          (cond-> (codex-pool pool limit)
-           (and (= id :codex) (false? ordinaryUsageAllowed)) (assoc :reached true))))
+           (and (= id :codex) (false? ordinaryUsageAllowed)) (assoc :reached true)
+           (and (= id :codex) (not (boolean? ordinaryUsageAllowed)))
+           (assoc :unknown "ordinary usage permission unavailable"))))
      (sort-by key limits))))
 
 (defn- claude [{:keys [rate_limits]}]
@@ -116,7 +118,7 @@
     (:q opts) {:reason "offline (-q), no local snapshot"}
     :else (probe/live agent)))
 
-(defn- summarize [base now {:keys [pool reached windows]}]
+(defn- summarize [base now {:keys [pool reached windows unknown]}]
   (let [valid (vec (remove nil? windows))
         row (assoc base :pool pool :windows valid)
         least (when (seq valid) (apply min (map :remaining-percent valid)))]
@@ -125,6 +127,7 @@
       (or (> (:age-seconds row) 300)
           (some #(when-let [t (:resets-at %)] (not (.isAfter (Instant/parse t) now))) valid))
       (assoc row :status "stale" :reason "old observation or reset passed")
+      unknown (assoc row :reason unknown)
       ;; A known zero is conclusive even if another window could not be read.
       (and least (zero? least)) (assoc row :status "exhausted" :remaining-percent 0)
       reached (assoc row :status "exhausted" :reason "provider reports a limit reached")

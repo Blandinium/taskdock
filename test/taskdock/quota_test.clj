@@ -30,7 +30,8 @@
     (read-rows agent)))
 
 (deftest codex-buckets
-  (let [limits {:rateLimits {:primary {:usedPercent 100}}
+  (let [limits {:ordinaryUsageAllowed true
+                :rateLimits {:primary {:usedPercent 100}}
                 :accountId "private"
                 :rateLimitsByLimitId
                 {:codex {:limitName "private"
@@ -45,16 +46,25 @@
     (is (= "2026-03-01T01:00:00Z" (get-in standard [:windows 0 :resets-at])))
     (is (= ["exhausted" 0] ((juxt :status :remaining-percent) extra))))
   (testing "a spend cap can be the limiting window"
-    (let [r (first (live-rows "codex" {:rateLimits {:primary {:usedPercent 50}
+    (let [r (first (live-rows "codex" {:ordinaryUsageAllowed true
+                                       :rateLimits {:primary {:usedPercent 50}
                                                     :individualLimit {:limit "20" :remainingPercent 8}}}))]
       (is (= 8 (:remaining-percent r)))))
   (testing "never infer permission from a positive percentage"
+    (let [bucket {:primary {:usedPercent 10 :resetsAt reset-at}}
+          [standard other] (live-rows "codex" {:ordinaryUsageAllowed nil
+                                               :rateLimitsByLimitId {:codex bucket :codex_other bucket}})
+          legacy (first (live-rows "codex" {:rateLimits bucket}))]
+      (doseq [r [standard legacy]]
+        (is (= ["unknown" nil] ((juxt :status :remaining-percent) r))))
+      (is (= ["fresh" 90] ((juxt :status :remaining-percent) other))))
     (let [r (first (live-rows "codex" {:ordinaryUsageAllowed false
                                        :rateLimits {:primary {:usedPercent 10}}}))]
       (is (= "exhausted" (:status r)))
       (is (nil? (:remaining-percent r)))))
   (doseq [bad [nil -1 101 "20"]]
-    (let [r (first (live-rows "codex" {:rateLimits {:primary {:usedPercent bad}
+    (let [r (first (live-rows "codex" {:ordinaryUsageAllowed true
+                                       :rateLimits {:primary {:usedPercent bad}
                                                     :secondary {:usedPercent 5}}}))]
       (is (= "unknown" (:status r)))
       (is (nil? (:remaining-percent r))))))
@@ -140,7 +150,7 @@
                                (let [read (request)]
                                  (assert (= \"account/rateLimits/read\" (:method read)))
                                  (println (cheshire.core/generate-string {:method \"private\"}))
-                                 (println (cheshire.core/generate-string {:id (:id read) :result {:rateLimits {:primary {:usedPercent 76}}}}))))")]
+                                 (println (cheshire.core/generate-string {:id (:id read) :result {:ordinaryUsageAllowed true :rateLimits {:primary {:usedPercent 76}}}}))))")]
                          opts))]
     (with-redefs [p/process start u/utc-str (constantly (str now))]
       (is (= 24 (:remaining-percent (first (read-rows "codex")))))
