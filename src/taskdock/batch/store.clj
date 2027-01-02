@@ -9,6 +9,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.review-render :as render]
             [taskdock.batch.review-summary :as reviews]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -877,39 +878,6 @@
          "\nMarkdown  " markdown "\nJSON  " json
          (when (= :pending state) (str "\nRebuild with taskdock agent resume " id " --report-only")))))
 
-(defn- review-line [{:keys [item host ref url status outcome reviewed-sha findings inline-findings pass
-                            private-drafts no-findings verdict action-counts reason http-status path]}]
-  ;; The compact item table truncates long refs. Always print the complete
-  ;; target here, including when a worker never started or a link is absent.
-  (str/join "  " (remove nil? [item host ref (name status)
-                               (when (and (#{:failed :interrupted :blocked} outcome) (not= outcome status))
-                                 (str "item=" (name outcome)))
-                               reason http-status url (when pass (str "pass=" pass))
-                               (when reviewed-sha (str "reviewed  " reviewed-sha))
-                               (when verdict (str "advisory=" verdict))
-                               (when findings (str "findings=" findings))
-                               (when no-findings "no findings")
-                               (when inline-findings (str "inline=" inline-findings))
-                               (when private-drafts (str "verified-private-drafts=" private-drafts))
-                               (when (seq action-counts) (str "threads=" (frequencies-text action-counts)))
-                               path])))
-
-(defn- review-lines [{:keys [as-of totals results discovery]}]
-  (when totals
-    (let [counts (fn [m] (str "  skipped=" (:skipped m) "  preserved=" (:preserved m) "  failed=" (:failed m)))]
-      (concat [""
-               (str "MR reviews" (when as-of (str " as of " (timestamp as-of))) "  total=" (:reviews totals)
-                    "  findings=" (:findings totals) "  no-findings=" (:no-findings totals)
-                    "  staged=" (:staged totals) "  verified-private-drafts=" (:private-drafts totals)
-                    "  posted=" (:posted totals) (counts totals))
-               "Private draft counts reflect verification during the run. Later manual submission is unknown."]
-              (when (seq (:action-counts totals))
-                [(str "Suggested thread actions  " (frequencies-text (:action-counts totals)))])
-              (map review-line results)
-              (when (seq (:results discovery))
-                (cons (str "Review discovery" (counts discovery)) (map review-line (:results discovery))))
-              (distinct (keep :guidance (concat results (:results discovery))))))))
-
 (defn- agent-lines [agents]
   (when (seq agents)
     (concat ["" "Workers by executor:"]
@@ -928,6 +896,15 @@
                                      (when resets-at (str "  reset=" resets-at)))
                                 "unknown"))))))
 
+(defn preview-data
+  "Build only the checkpoint facts needed by resume draft. Do not load
+  private review evidence for an unrelated recovery preview."
+  [run]
+  (let [status (visible-status run)
+        run (if (= :interrupted status) (interrupt-running-attempts run) run)]
+    {:id (:id run) :status status
+     :item-summaries (:item-summaries (build-item-summaries run status))}))
+
 (defn report-data
   "Build the structured offline report map for a normalized run checkpoint."
   [run]
@@ -940,7 +917,8 @@
         retries (summarize-run-retries item-summaries)
         commits (summarize-run-commits status item-summaries)
         slowest (slowest-workers rows)
-        reviews (reviews/summary run item-summaries)]
+        reviews (reviews/summary run item-summaries)
+        targets (into {} (map (juxt :item identity)) (:results reviews))]
     (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy :review-report])
            {:parallel (or (:parallel run) 1)
             :worktrees (boolean (:worktrees run))
@@ -961,7 +939,14 @@
                               :slowest-workers slowest}
                        reviews (assoc :reviews reviews)
                        shared-publication (assoc :shared-publication shared-publication))
-            :item-summaries item-summaries
+            :item-summaries (mapv (fn [{:keys [item] :as s}]
+                                    (if-let [row (or (targets item)
+                                                     (when (:existing-mr (get-in run [:items item]))
+                                                       (reviews/review-target (get-in run [:items item]))))]
+                                      (assoc s :mr (:ref row) :review-label (or (:label row) (:ref row))
+                                             :review-url (:url row))
+                                      s))
+                                  item-summaries)
             :attempts rows})))
 
 (defn- outcome-table [summaries shared?]
@@ -975,10 +960,13 @@
                          (map (comp label outcomes) [:worker :push :mr :ticket-note :completion])) (or claim-owner "-"))))
      "")))
 
+(defn- item-ref [{:keys [review-label review-url mr]}]
+  (if review-label (render/reference false {:label review-label :url review-url}) (or mr "-")))
+
 (defn- full-tables [{:keys [items item-summaries attempts]}]
   (let [has-worktrees? (boolean (some :worktree (vals items)))
         item-header "ITEM  MODE  OUTCOME  ELAPSED  ACTIVE  WORKER  WORKER-RETRIES  PUB-RECOVERIES  COMP-RECOVERIES  COMMITS  SHA  MR  TIMING"
-        item-lines (for [{:keys [item mode outcome timing retries commits mr]} item-summaries]
+        item-lines (for [{:keys [item mode outcome timing retries commits] :as row} item-summaries]
                      (str/join "  "
                                [item
                                 (if mode (name mode) "-")
@@ -991,7 +979,7 @@
                                 (if (:complete? retries) (str (:completion-recoveries retries)) "-")
                                 (format-item-commits-col commits)
                                 (or (:sha commits) "-")
-                                (or mr "-")
+                                (item-ref row)
                                 (if (:partial? timing) "partial" "complete")]))
         attempt-header (str "ITEM  CHECKOUT  BRANCH  " (when has-worktrees? "WORKTREE  ")
                             "RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
@@ -1005,17 +993,22 @@
     (concat [item-header] item-lines ["" "Attempts:" attempt-header] attempt-lines)))
 
 (defn- short-table [item-summaries]
-  ;; Keep the number at the end of long MR refs. Limit the last column after
-  ;; padding so short refs leave more room for the reason.
-  (let [header ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"]
-        rows (for [{:keys [item outcome timing mr tests failure]} item-summaries]
-               [item (name outcome) (fmt-dur (:elapsed-ms timing))
-                (if (> (count mr) 24) (str "…" (subs mr (- (count mr) 23))) (or mr "-"))
-                (if tests (name tests) "-")
-                (if (str/starts-with? (or failure "") decision-prefix)
-                  decision-prefix
-                  (or (short-failure failure) "-"))])]
-    (map #(u/truncate % 80) (report/table (cons header rows) ""))))
+  ;; Existing reviews need the complete target even in the compact table.
+  ;; Put it last so long links do not pad every other row.
+  (let [reviews? (some :review-label item-summaries)
+        header (if reviews? ["ITEM" "OUTCOME" "DURATION" "TESTS" "FAILURE" "MR"]
+                   ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"])
+        rows (for [{:keys [item outcome timing mr tests failure] :as row} item-summaries
+                   :let [reason (if (str/starts-with? (or failure "") decision-prefix)
+                                  decision-prefix (or (short-failure failure) "-"))
+                         test-label (if tests (name tests) "-")]]
+               (into [item (name outcome) (fmt-dur (:elapsed-ms timing))]
+                     (if reviews?
+                       [test-label reason (item-ref row)]
+                       [(if (> (count mr) 24) (str "…" (subs mr (- (count mr) 23))) (or mr "-"))
+                        test-label reason])))
+        lines (report/table (cons header rows) "")]
+    (if reviews? lines (map #(u/truncate % 80) lines))))
 
 (defn- live-lines [summaries]
   ;; A shared checkout can be dirty for just one worker. Show its state once
@@ -1097,7 +1090,8 @@
                          "  parallel=" parallel
                          "  " finished "/" total)]
      (str/join "\n"
-               (concat [title-line]
+               (concat (render/text-lines (:reviews summary) (report-paths data) full?)
+                       [title-line]
                        (when-let [hint (reconcile-hint data)] [hint])
                        (when-let [pause (:quota-pause data)] [(describe-quota-pause (:id data) pause)])
                        [(str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
@@ -1108,8 +1102,6 @@
                         (format-retries-line retries)
                         (format-commits-line item-summaries commits)
                         (format-slowest-line slowest-workers full?)]
-                       (review-lines (:reviews summary))
-                       (when-let [paths (report-paths data)] [paths])
                        (agent-lines (:agents summary))
                        [""
                         "Outcomes:"]

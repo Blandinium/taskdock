@@ -311,7 +311,7 @@
   "Show proposed actions in checkpoint order. Only suggest a resume after its
   required reads succeed. A subsequent resume always starts with its own probes."
   [{:keys [ws opts] :as ctx} run]
-  (let [{:keys [id status item-summaries]} (bstore/report-data run)
+  (let [{:keys [id status item-summaries]} (bstore/preview-data run)
         offline? (boolean (:q opts))
         unavailable? (#{:running :unknown :done} status)
         host (delay (bplan/host-adapter! ws))

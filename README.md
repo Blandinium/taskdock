@@ -2392,7 +2392,7 @@ taskdock agent runs [--json]
 
 #### `agent report`
 
-Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures, decision summaries and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Summarize existing MR reviews, advisory verdicts, verified private drafts and discovery skips from saved results. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
+Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures, decision summaries and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. For existing MR reviews, lead with outcomes and advisory verdicts, new and outstanding concerns, verified drafts and suggested thread actions. Both --full and --json include private review evidence. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -2400,7 +2400,7 @@ taskdock agent report RUN [--full] [--json]
 
 | Flag | What it does |
 |---|---|
-| `--full` | show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts |
+| `--full` | show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts, plus private MR findings, evidence and thread recommendations |
 
 #### `agent reconcile`
 
@@ -3968,7 +3968,8 @@ general comment.
 The runner checks the host diff against the pinned source and target. It keeps
 a validated copy under the run's private state directory after scratch cleanup.
 `agent report` shows the count and file path. The comments stay out of the item,
-EDN checkpoint and terminal output. The private reports below include them.
+EDN checkpoint and compact terminal output. The private reports, `--full`
+and `--json` include them.
 Without `--draft-review`, local summaries and public
 `review.md` reviews work as before.
 
@@ -4158,8 +4159,31 @@ in the host UI. The runner never edits, submits or discards private drafts.
 
 ```sh
 taskdock agent report RUN
+taskdock agent report RUN --full
 taskdock agent report RUN --json
 ```
+
+Start with the outcome and advisory verdict totals. Failed, stale, incomplete
+or uncertain reviews and preserved drafts come first, followed by blockers,
+other concerns and thread actions, skips and clean reviews. Ties keep the
+selection order. For example, a second pass can have no new remarks while
+an earlier blocker still needs work.
+
+```text
+group/subgroup/api!42  https://example.com/group/subgroup/api/-/merge_requests/42  T1  reviewer=9  reviewed  no-drafts
+  pass=2  reviewed  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  advisory=REQUEST CHANGES  Blocking concerns remain.
+  No new remarks. 1 concern remains.  findings=1  inline=0  verified-private-drafts=0
+  New  blocking=0  minor=0  suggestion=0  Outstanding  blocking=1  minor=0  suggestion=0
+  Suggested thread actions  Keep open=1  Resolve=1  Fixed threads awaiting manual resolution=1
+  Next  Check the remaining concerns against the current head before responding.
+```
+
+**No remarks** means the assessment is clean. **No new remarks** means
+earlier concerns remain. Check the reviewed SHA before acting on any verdict.
+Verify each suggested fix and resolve the thread manually. Taskdock leaves
+these threads open. Use `--full` for the change summary, findings, supporting
+evidence and individual thread recommendations. Treat both `--full` and
+`--json` output as private.
 
 When an existing MR run finishes, pauses, waits or fails, the runner saves
 two private files under `<state-dir>/runs/<run-id>/`. Resuming the run updates
@@ -4191,22 +4215,31 @@ is marked unavailable. The verified draft counts remain as recorded. Treat
 both reports as private because they may quote source code or review evidence.
 
 The **MR reviews** section shows each full target reference, browser link,
-reviewed SHA when available and outcome. For example, `group/app!7` and
-`other/app!7` have separate rows even if they share a commit. The report
+reviewed SHA when available and outcome. The entire label links to the
+request in Markdown, for example [owner/web#42](https://example.com/owner/web/pull/42).
+When the same reference occurs on different hosts the label includes the host.
+Linked findings point to a known discussion or the request itself. The report
 uses only saved links matching the host, web root, repository and number.
 If a link is missing or unsafe, use the full reference. JSON returns
 `url: null` in that case.
 
 In JSON, `summary.reviews.results` contains the rows, including `host`,
-`repo`, `number`, `ref`, `url` and recovery `guidance`. The `totals` count each
+`repo`, `number`, `ref`, `label`, `url` and recovery `guidance`. The `totals` count each
 request once per host installation and reviewer across retries. Read
 `as-of` as the checkpoint time in epoch milliseconds.
 
+- `outcome-counts` groups rows by `result`, separate from the item's `outcome`
+  and publication `status`. `verdict-counts` excludes stale or failed attempts.
+  A reviewed revision can have an `attempted-pass` without a completed `pass`.
+  Check `paths` for the saved Markdown and JSON files.
 - `findings` counts all known outstanding concerns. Version 2 includes
   local concerns and outstanding threads. `inline-findings` counts new
   line remarks. A missing assessment cannot establish `no-findings`.
-  The advisory `verdict`, suggested `thread-actions` and `action-counts`
-  describe the saved assessment. Open the private file for the evidence.
+  `new-counts` includes inline and local findings by severity.
+  `outstanding-counts` covers remaining earlier concerns and threads.
+  Older runs may lack this split if evidence is unavailable.
+  See `verdict-reason`, `remarks`, `action-counts` and `fixed-awaiting-resolution`
+  for the summary, and each attempt's `assessment` for evidence and thread links.
 - `staged` counts reviews with verified private drafts. `private-drafts`
   counts the individual comments verified during the run. Partial or
   uncertain receipts contribute zero. `posted` counts public reviews
@@ -4467,7 +4500,8 @@ can leave a verified item `blocked`.
 
 The **Items** table gives the overall outcome, elapsed duration, MR, worker-reported
 test status and the latest attempt's failure. A dash under `TESTS` means the worker
-reported no test status. Long MR references and failure messages are shortened to fit.
+reported no test status. Long MR references and failure messages are shortened to fit
+except that existing MR reviews always show the complete reference.
 
 A repository worker may report `READY <full HEAD SHA> [tests=baseline-failures] suite/a,suite/b`
 only after running the same tests on the unchanged base commit and confirming that every

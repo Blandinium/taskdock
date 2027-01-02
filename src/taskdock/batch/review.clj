@@ -272,6 +272,9 @@
                                       :thread-actions (mapv #(select-keys % [:thread-id :comment-id :outcome :action
                                                                              :severity :resolved :regression])
                                                             (:thread-actions doc))
+                                      ;; Keep the severity split even if private evidence
+                                      ;; becomes unavailable before the next report.
+                                      :new-counts (frequencies (map :severity (concat (:findings doc) (:local-findings doc))))
                                       :local-count (count (:local-findings doc))
                                       :prior-count (count (:prior-concerns doc))})))))
 

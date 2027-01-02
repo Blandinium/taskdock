@@ -3327,6 +3327,12 @@
                     (is (str/includes? (:body @note) (if (= :findings change) "Missing guard." "No findings.")))
                     (is (str/includes? (:body @note) @sha))))))))))))
 
+(defn- without-assessments [data]
+  ;; Only the private assessment inside an attempt may contain finding text.
+  (let [strip (fn [attempts] (mapv #(dissoc % :assessment) attempts))]
+    (update-in data [:summary :reviews :results]
+               (fn [rows] (mapv #(update % :attempts strip) rows)))))
+
 (deftest private-review-attempts
   (when (fs/which "git")
     (doseq [kind [:github :gitlab]]
@@ -3410,7 +3416,7 @@
                     (is (= doc (json/parse-string (slurp path) true)))
                     (is (str/includes? (:out (command root "report" id "-q")) path))
                     (is (empty? (:scratch data)))
-                    (is (not (re-find #"Private (fix|reply)" (str data (files/get-item! (config/load-workspace root) "T1")
+                    (is (not (re-find #"Private (fix|reply)" (str (without-assessments data) (files/get-item! (config/load-workspace root) "T1")
                                                                   (slurp (str (bstore/path id ".edn")))))))
                     (is (every? #{:get} @requests))))))))))))
 
@@ -3570,8 +3576,10 @@
                     (is (not (str/includes? (str doc (slurp markdown)) "Private reply."))))
                   (let [{:keys [totals results]} (get-in data [:summary :reviews])]
                     (is (= [3 6 1 2 1 0] ((juxt :reviews :findings :staged :private-drafts :no-findings :posted) totals)))
-                    (is (= [4 0 2] (mapv :findings results)))
-                    (is (= [false true false] (mapv :no-findings results)))
+                    (is (= [4 2 0] (mapv :findings results)))
+                    (is (= [3 1 0] (mapv #(get-in % [:new-counts :minor]) results)))
+                    (is (= [1 1 0] (mapv #(get-in % [:outstanding-counts :blocking]) results)))
+                    (is (= [false false true] (mapv :no-findings results)))
                     (is (= (str (:url srv) (if github? "/owner/repo/pull/1" "/group/project/-/merge_requests/1"))
                            (:url (first results)))))
                   (is (= ["REQUEST CHANGES" "APPROVE" "REQUEST CHANGES"] (mapv #(get-in % [:findings :verdict]) summaries)))
@@ -3586,7 +3594,8 @@
                     (is (= :done (:state (files/get-item! ws item))))
                     (is (fs/exists? (:path findings))))
                   (is (not (re-find #"Private (fix|deletion|reply|rationale|local|previous|evidence)"
-                                    (str data (slurp (str (bstore/path id ".edn")))
+                                    (str (without-assessments data)
+                                         (slurp (str (bstore/path id ".edn")))
                                          (slurp (str (writes/audit-path ws))) (files/get-item! ws "T1")))))
                   (is (= ["Private fix." "Private deletion."]
                          (if github? (mapv :body (get-in @state [1 :pins])) (mapv :note (get-in @state [1 :drafts]))))))

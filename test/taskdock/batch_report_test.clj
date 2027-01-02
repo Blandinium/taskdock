@@ -78,24 +78,32 @@
               {:keys [results totals discovery as-of manual-submission]} (get-in data [:summary :reviews])]
           (is (= [1000 "unknown"] [as-of manual-submission]))
           (is (= [3 2 1 0] ((juxt :reviews :skipped :failed :private-drafts) totals)))
-          (is (= [["example.com:8443" "one/sub/app" 7 "one/sub/app!7" (link "one/sub/app")]
-                  ["example.com:8443" "TWO/sub/app" 7 "TWO/sub/app!7" (link "two/sub/app")]
+          (is (= [["example.com:8443" "TWO/sub/app" 7 "TWO/sub/app!7" (link "two/sub/app")]
+                  ["example.com:8443" "one/sub/app" 7 "one/sub/app!7" (link "one/sub/app")]
                   ["example.com:8443" "six/sub/app" 7 "six/sub/app!7" nil]]
                  (mapv (juxt :host :repo :number :ref :url) results)))
           (is (= [2 1 2] ((juxt :skipped :preserved :failed) discovery)))
-          (is (= ["three/sub/app!7" "four/sub/app!7" "four/sub/app!7" "five/sub/app!7" nil]
+          (is (= ["three/sub/app!7" "five/sub/app!7" nil "four/sub/app!7" "four/sub/app!7"]
                  (mapv :ref (:results discovery))))
-          (is (nil? (get-in discovery [:results 3 :url])))
+          (is (nil? (get-in discovery [:results 1 :url])))
+          (is (= (link "four/sub/app") (get-in discovery [:results 3 :url])))
           (is (not (str/includes? (str data) "private-value")))
           (doseq [opts [[] ["--full"]]]
             (let [{:keys [exit out]} (apply command root "report" id opts)]
               (is (zero? exit))
               (is (every? #(str/includes? out %) ["one/sub/app!7" "TWO/sub/app!7" "six/sub/app!7"
-                                                  (link "one/sub/app") (link "two/sub/app")
+                                                  (str "one/sub/app!7  " (link "one/sub/app"))
+                                                  (str "four/sub/app!7  " (link "four/sub/app"))
+                                                  (link "two/sub/app")
                                                   "three/sub/app!7" "pending-review" "five/sub/app!7"
                                                   "Review discovery" "manual submission is unknown"]))
               (is (not (str/includes? out "private-value"))))))
-        (is (= before (slurp (str file))))))))
+        (is (= before (slurp (str file)))))
+      (is (zero? (:exit (command root "resume" id "--report-only" "-q"))))
+      (let [md (slurp (get-in (report root id) [:review-report :markdown]))]
+        (doseq [repo ["one/sub/app" "four/sub/app"]]
+          (is (str/includes? md (str "[" repo "!7](" (link repo) ")"))))
+        (is (not (str/includes? md "private-value")))))))
 
 (deftest review-receipts-by-project
   (let [sha (apply str (repeat 40 "a"))
@@ -184,7 +192,7 @@
           (is (= [1 id snapshot-id (:updated saved) "failed"]
                  ((juxt :version :run-id :snapshot-id :as-of :status) data)))
           (is (= [3 1 1 0] ((juxt :reviews :skipped :failed :private-drafts) (:totals data))))
-          (is (= [4] (get-in data [:results 1 :partial-receipt :draft-ids])))
+          (is (= [4] (get-in data [:results 0 :partial-receipt :draft-ids])))
           (is (every? #(str/includes? out %) [json markdown snapshot-id]))
           (is (not (str/includes? (str first-md data) "private-value")))
           (is (every? #(str/includes? first-md %) [snapshot-id "Still reachable." "Check input"
@@ -215,11 +223,162 @@
               (is (= (dissoc saved :review-report) (dissoc saved-again :review-report)))
               (is (= (dissoc data :snapshot-id) (dissoc doc :snapshot-id)))
               (is (= [:ready (:snapshot-id doc)] ((juxt :state :snapshot-id) (:review-report saved-again))))
-              (is (= [(link "one/sub/app") (link "two/sub/app") nil] (mapv :url (:results doc))))
+              (is (= [(link "two/sub/app") (link "one/sub/app") nil] (mapv :url (:results doc))))
               (is (every? #(str/includes? md %) [(:snapshot-id doc) (link "one/sub/app") (link "two/sub/app")])))
             (spit path "changed")
             (is (zero? (:exit (rebuild))))
             (is (str/includes? (slurp markdown) "Evidence unavailable"))))))))
+
+(defn- reviewed-item [run-id id repo pass verdict assessment]
+  (fs/create-dirs (fs/path (bstore/folder) run-id))
+  (let [url (str "https://example.com:8443/code/" repo "/-/merge_requests/7")
+        sha (apply str (repeat 40 "a"))
+        doc (merge {:version 2 :reviewed-sha sha :verdict verdict :complete true :certain true
+                    :scope "Whole change" :change-summary "Check input before parsing."
+                    :rationale "Checked the caller." :findings [] :local-findings [] :prior-concerns []}
+                   assessment)
+        raw (json/generate-string doc)
+        findings (merge (select-keys doc [:version :verdict :complete :certain :counts :action-counts])
+                        {:path (bstore/save-findings! run-id id raw) :digest (u/text-digest raw)
+                         :count (count (:findings doc)) :local-count (count (:local-findings doc))
+                         :prior-count (count (:prior-concerns doc))})
+        ready {:attempt-id "worker" :sha sha :reviewed-sha sha :reviewed-at 1000 :findings findings}]
+    (cond-> (assoc (review-item id repo url :done)
+                   :review-pass pass :execution {:stage :verified :ready ready}
+                   :completion {:stage :done}
+                   :history [{:attempt-id "worker" :kind :worker :review ready :outcome :done}])
+      (> pass 1) (assoc :previous-review {:pass (dec pass) :run-id (str (random-uuid))}))))
+
+(defn- save-dashboard! [root id items]
+  (let [run {:workspace root :id id :agent "codex" :strategy :existing-mr
+             :order (mapv :id items) :items (into {} (map (juxt :id identity)) items)}]
+    (:review-report (reports/finalize! (atom run) (Object.) #(assoc % :status :done)))))
+
+(deftest morning-dashboard
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          host "https://example.com:8443/code/"
+          link #(str host % "/-/merge_requests/7")
+          repo "group/subgroup/api"
+          other "https://other.example.com/group/subgroup/api/-/merge_requests/7"
+          github "https://github.example.com/owner/web/pull/7"
+          fixed (str (link repo) "#note_31")
+          clean (reviewed-item id "T1" "group/clean" 1 "APPROVE" {:counts {}})
+          prior (reviewed-item id "T2" repo 2 "REQUEST CHANGES"
+                               {:counts {"blocking" 1} :action-counts {"Keep open" 1 "Resolve" 1}
+                                :thread-actions [{:thread-id "open" :finding-id "guard" :action "Keep open"
+                                                  :url (str (link repo) "#note_30") :severity "blocking"
+                                                  :concern "Check empty inputs." :evidence "Still reachable."}
+                                                 {:thread-id "fixed" :action "Resolve" :url fixed
+                                                  :evidence "Guard added." :reasoning "The guard runs first."}]})
+          comment (-> (reviewed-item id "T3" "owner/web" 1 "COMMENT"
+                                     {:counts {"minor" 1 "suggestion" 1}
+                                      :local-findings [{:id "note" :text "Name the guard." :severity "suggestion"}]
+                                      :findings [{:id "pin" :text "Label the error." :severity "minor"
+                                                  :file "app.clj" :side "new" :line 1 :evidence "Empty label."}]})
+                      (assoc :review-url github)
+                      (assoc-in [:existing-mr :host] {:host "github.example.com" :kind :github})
+                      (assoc-in [:existing-mr :ref] "owner/web#7"))
+          failure (-> (review-item "T4" repo other :failed)
+                      (assoc-in [:existing-mr :host] {:host "other.example.com" :kind :gitlab})
+                      (assoc :history [{:kind :worker :outcome :failed :failure "cannot verify existing private drafts"}
+                                       {:kind :check :outcome :failed :failure "completion failed"}]))
+          preserved (assoc-in (review-item "T5" "group/pending" (link "group/pending") :failed)
+                              [:history 0 :failure] "pending review preserved")
+          unsafe (review-item "T6" "group/skipped" (link "other/repo") :skipped)
+          {:keys [markdown json] :as paths} (save-dashboard! root id [clean prior comment failure preserved unsafe])
+          md (slurp markdown)
+          doc (json/parse-string (slurp json) true)
+          unexpected (fn [& _] (is false "reports are read-only and offline"))]
+      (with-redefs [fsx/atomic-write! unexpected fsx/create-exclusive! unexpected
+                    http/request! unexpected worker/run unexpected hooks/invoke! unexpected]
+        (let [data (report root id)
+              reviews (get-in data [:summary :reviews])
+              text (:out (command root "report" id "-q"))
+              full (:out (command root "report" id "--full" "-q"))
+              results (:results reviews)
+              [failed kept blocker advice skip approved] results]
+          (is (= (update reviews :results #(mapv (fn [r] (dissoc r :path)) %))
+                 (select-keys doc (keys reviews))))
+          (is (= (select-keys paths [:markdown :json]) (:paths reviews)))
+          (is (= ["failed" "preserved" "reviewed" "reviewed" "skipped" "reviewed"] (mapv :result results)))
+          (is (= ["T4" "T5" "T2" "T3" "T6" "T1"] (mapv :item results)))
+          (is (= ["completion failed" 2] [(:reason failed) (count (:attempts failed))]))
+          (is (= [0 nil nil] ((juxt :private-drafts :remarks :verdict) kept)))
+          (is (= [2 "REQUEST CHANGES" 0 1 1] [(:pass blocker) (:verdict blocker) (:private-drafts blocker)
+                                              (get-in blocker [:outstanding-counts :blocking])
+                                              (:fixed-awaiting-resolution blocker)]))
+          (is (= {:blocking 0 :minor 1 :suggestion 1} (:new-counts advice)))
+          (is (= [1 "No remarks"] ((juxt :pass :remarks) approved)))
+          (is (= "No new remarks. 1 concern remains." (:remarks blocker)))
+          (is (= [nil "group/skipped!7"] ((juxt :url :label) skip)))
+          (is (not (str/includes? (str md text full reviews) (link "other/repo"))))
+          (is (= ["MR reviews  total=6  failed=1  preserved=1  reviewed=3  skipped=1"
+                  "Advisory verdicts  APPROVE=1  COMMENT=1  REQUEST CHANGES=1"]
+                 (-> text (str/replace #"  as of .*" "") str/split-lines (subvec 0 2))))
+          (doseq [[row label url] [[failed "other.example.com/group/subgroup/api!7" other]
+                                   [kept "group/pending!7" (link "group/pending")]
+                                   [blocker "example.com:8443/code/group/subgroup/api!7" (link repo)]
+                                   [advice "owner/web#7" github]
+                                   [approved "group/clean!7" (link "group/clean")]]]
+            (is (= [label url] ((juxt :label :url) row)))
+            (is (str/includes? md (str "## [" label "](" url ")")))
+            (is (str/includes? md (str "\n\n[" label "](" url ")")))
+            (doseq [out [text full]]
+              (is (str/includes? out (str label "  " url))))
+            (is (str/includes? full (str "Review details  " label "  " url))))
+          (is (str/includes? md "## group/skipped!7"))
+          (is (str/includes? md (str "[thread-actions](" fixed ")")))
+          (is (str/includes? md (str "[findings](" github ")")))
+          (is (= github (get-in advice [:attempts 0 :assessment :findings 0 :url])))
+          (is (= fixed (get-in blocker [:attempts 0 :assessment :thread-actions 1 :url])))
+          (doseq [out [text full md]]
+            (is (every? #(str/includes? out %) ["No new remarks" "No remarks" "Fixed threads awaiting manual resolution=1"
+                                                "Outstanding  blocking=1" "New  blocking=0  minor=1  suggestion=1"
+                                                "agent resume draft" "Check the existing private review"])))
+          (doseq [out [full md]]
+            (is (every? #(str/includes? out %) ["Check input before parsing." "Still reachable." "The guard runs first."
+                                                "Empty label." "Name the guard." fixed])))
+          (is (not (str/includes? text "Still reachable."))))))))
+
+(deftest historical-approval-is-not-current
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          item #(dissoc (reviewed-item id (str "T" %) (str "group/project" %) 1 "APPROVE" {:counts {}})
+                        :review-pass)
+          failed (-> (item 1)
+                     (assoc :completion {:stage :pending})
+                     (update :history conj {:kind :completion :outcome :failed :failure "completion failed"}))
+          stale (assoc-in (item 2) [:existing-mr :sha] (apply str (repeat 40 "b")))
+          incomplete (assoc-in (item 3) [:execution :ready :findings :complete] false)
+          {:keys [markdown json]} (save-dashboard! root id [failed stale incomplete])
+          {:keys [totals results]} (get-in (report root id) [:summary :reviews])]
+      (is (= ["failed" "stale" "incomplete"] (mapv :result results)))
+      (is (not-any? :remarks results))
+      (is (= [0 {}] ((juxt :no-findings :verdict-counts) totals)))
+      (is (= totals (:totals (json/parse-string (slurp json) true))))
+      (doseq [out [(slurp markdown) (:out (command root "report" id)) (:out (command root "report" id "--full"))]]
+        (is (not (re-find #"No remarks|advisory=APPROVE" out)))
+        (is (every? #(str/includes? out %) ["attempt-verdict=APPROVE" "agent resume draft"
+                                            "mr import-reviews draft" "incomplete or uncertain"]))))))
+
+(deftest clean-and-empty-dashboards
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})]
+      (doseq [n [0 2]]
+        (let [id (str (random-uuid))
+              items (mapv #(reviewed-item id (str "T" %) (str "group/project" %) 1 "APPROVE" {:counts {}})
+                          (range 1 (inc n)))
+              {:keys [markdown json]} (save-dashboard! root id items)
+              {:keys [totals results]} (get-in (report root id) [:summary :reviews])]
+          (is (= [n n 0] ((juxt :reviews :no-findings :private-drafts) totals)))
+          (is (= (vec (repeat n "No remarks")) (mapv :remarks results)))
+          (is (= totals (:totals (json/parse-string (slurp json) true))))
+          (doseq [out [(slurp markdown) (:out (command root "report" id)) (:out (command root "report" id "--full"))]]
+            (is (str/includes? out (str "MR reviews  total=" n)))
+            (is (= n (count (re-seq #"No remarks" out))))))))))
 
 (deftest interrupted-checkout-live-changes
   (when (fs/which "git")

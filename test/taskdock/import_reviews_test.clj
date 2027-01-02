@@ -562,7 +562,11 @@
                   (is (= {:Resolve 1} (get-in data [:summary :reviews :totals :action-counts])))
                   (is (= ["input" "addressed" "Resolve"]
                          ((juxt :thread-id :outcome :action) (first (:thread-actions row)))))
-                  (is (not (re-find #"Private response|Checked the new guard|The guard runs" (str data)))))
+                  (is (not (str/includes? (str data) "Private response")))
+                  (is (= "The guard runs before the call."
+                         (get-in row [:attempts 0 :assessment :thread-actions 0 :reasoning])))
+                  (is (not (re-find #"Checked the new guard|The guard runs"
+                                    (:out (command root "report" (:id (newest root)) "-q"))))))
                 (is (= [concern] (:local-findings doc)))
                 (is (= [1 2] (get-in doc [:review-context :discussions 0 :note-ids])))
                 (is (= ["thread:input"] (:required @seen)))))
@@ -623,6 +627,7 @@
                 (let [id (:id (newest root))]
                   (is (not (zero? (:exit (command root "resume" id)))))
                   (is (str/includes? (str (report root id)) "review activity changed"))
+                  (is (= "stale" (get-in (report root id) [:summary :reviews :results 0 :result])))
                   (is (= "inconclusive" (get-in (report root id) [:item-summaries 0 :review-status])))
                   (swap! state assoc :edit false :missing-page true)
                   (reset! seen nil)
