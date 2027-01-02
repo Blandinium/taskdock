@@ -3872,8 +3872,11 @@ Dispatch uses the live [quota sources](#check-agent-quota) and keeps results in
 memory for up to 60 seconds or until a reported reset, whichever comes first.
 Resume probes anew. A reset triggers a fresh check and never implies a refill.
 Claude, Copilot and OpenCode have no live probe here and count as unknown.
-Drafts, single-agent defaults and other strategies without a positive reserve
-skip quota reads during normal dispatch. After confirmed exhaustion, pools also
+Single-agent defaults and strategies other than `most-quota` without a positive
+reserve skip quota reads during normal dispatch. The report shows `not checked`
+when no observation was recorded. Use `--agent-strategy most-quota` to check a
+single agent even with a zero reserve. Drafts preview the same checks unless
+you pass `-q`. After confirmed exhaustion, pools also
 check for shared allowances under the other strategies.
 
 `--parallel` limits the whole run. For example, with `codex,claude`,

@@ -1794,7 +1794,7 @@
           (is (= "codex" (get-in result [:item-summaries 0 :executor])))
           (is (not-any? :mr (:attempts result)))))
       (doseq [label ["saved-agent=antigravity" "antigravity  antigravity-1" "codex  antigravity-1"
-                     "quota-exhausted=1" "codex  unknown"]]
+                     "quota-exhausted=1" "codex  not checked"]]
         (is (str/includes? text label) text)))))
 
 (deftest executor-overlap-legacy-and-quota-windows
@@ -1811,5 +1811,9 @@
         [codex legacy] (get-in (bstore/report-data run) [:summary :agents])]
     (is (= [2 3 1 40 50] ((juxt :items :attempts :retries :active-ms :worker-ms) codex)))
     (is (= [-15 nil] (mapv :change-pp (:quota codex))))
+    (is (= "fresh" (:quota-status codex)))
+    (is (= "not-checked" (:quota-status legacy)))
+    (let [failed (assoc-in run [:items "T1" :history 0 :quota] [{:status "unavailable"}])]
+      (is (= "mixed" (get-in (bstore/report-data failed) [:summary :agents 0 :quota-status]))))
     (is (every? nil? (map :attributable-usage-pp (:quota codex))))
     (is (= ["unknown" nil true []] ((juxt :agent :active-ms :partial? :quota) legacy)))))

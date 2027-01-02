@@ -883,6 +883,11 @@
                :active-ms (merge-intervals-ms intervals)
                :worker-ms (when (seq timed) (reduce + (map :worker-ms timed)))
                :partial? (not= (count timed) (count launches))
+               :quota-status (let [statuses (set (map :status (mapcat :quota launches)))]
+                               (cond
+                                 (empty? statuses) "not-checked"
+                                 (= 1 (count statuses)) (first statuses)
+                                 :else "mixed"))
                :quota (quota-summary launches)}))
           (sort-by key (group-by #(or (:executor %) "unknown") indexed)))))
 
@@ -908,14 +913,14 @@
                      [agent items attempts retries (str (fmt-dur active-ms) (when partial? " partial"))
                       (fmt-dur worker-ms) (frequencies-text outcomes) (frequencies-text failures)])) "")
             ["Quota observed at dispatch (shared balances, usage unknown):"]
-            (for [{:keys [agent quota]} agents
+            (for [{:keys [agent quota quota-status]} agents
                   {:keys [provider pool window resets-at remaining-percent change-pp]} (or (seq quota) [nil])]
               (str agent "  " (if remaining-percent
                                 (str (str/join "/" (keep identity [provider pool window]))
                                      "  " remaining-percent "% remaining"
                                      (when change-pp (str "  change=" change-pp "pp"))
                                      (when resets-at (str "  reset=" resets-at)))
-                                "unknown"))))))
+                                (if (= quota-status "not-checked") "not checked" (or quota-status "unknown"))))))))
 
 (defn preview-data
   "Build only the checkpoint facts needed by resume draft. Do not load
