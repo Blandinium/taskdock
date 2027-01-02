@@ -356,6 +356,8 @@
           :outcome outcome
           :sha sha
           :verification verification
+          :tests (:tests attempt)
+          :test-metrics (:test-metrics attempt)
           :failure failure
           :publication-error (:publication-error attempt)
           :provider-error (:provider-error attempt)}))
@@ -477,6 +479,7 @@
         verification (or (:verification ready) (:verification worker) "")]
     (cond
       (str/starts-with? (or (:failure worker) "") "BLOCKED: tests failed") :failed
+      (:tests worker) (:tests worker)
       (str/ends-with? verification "; worker: tests passed") :passed
       (str/ends-with? verification "; worker: tests not run") :not-run
       (:summary ready) (policy/test-outcome (:summary ready)))))
@@ -612,6 +615,7 @@
                                                   :worker (item-worker-outcome it worker tests)
                                                   :completion (or (get-in it [:completion :stage]) :unknown))
                                  :tests tests
+                                 :test-metrics (:test-metrics worker)
                                  :baseline-tests (when (= :baseline-failures tests)
                                                    (policy/baseline-tests (get-in it [:execution :ready :summary])))
                                  :failure (:failure (peek item-rows))
@@ -1010,6 +1014,19 @@
         lines (report/table (cons header rows) "")]
     (if reviews? lines (map #(u/truncate % 80) lines))))
 
+(defn- test-lines [rows]
+  (for [{:keys [item attempt tests test-metrics]} rows
+        :when test-metrics
+        :let [quantity (fn [n unit] (when n (str n " " unit (when (not= n 1) "s"))))
+              details [(quantity (:tests test-metrics) "test")
+                       (quantity (:assertions test-metrics) "assertion")
+                       (case (:rerun test-metrics)
+                         :passed "passed on rerun"
+                         :failed "failed on rerun"
+                         nil)]]]
+    (str item (when (some? attempt) (str " attempt=" attempt))
+         "  Tests " (name tests) " (" (str/join ", " (remove nil? details)) ")")))
+
 (defn- live-lines [summaries]
   ;; A shared checkout can be dirty for just one worker. Show its state once
   ;; without attributing the edits to every item that uses the same directory.
@@ -1122,6 +1139,7 @@
                          (str item "  reviewed  " reviewed-sha "  " (name review-status)
                               (when-let [verdict (:verdict findings)] (str "  advisory=" verdict))
                               (when (:path findings) (str "  findings=" (:count findings) "  " (:path findings)))))
+                       (test-lines (if full? (:attempts data) item-summaries))
                        (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
                          (str item "  baseline-failures  " (str/join ", " baseline-tests)))
                        (for [{:keys [item branch blocked-sha]} item-summaries :when blocked-sha]

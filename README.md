@@ -4689,6 +4689,27 @@ test status and the latest attempt's failure. A dash under `TESTS` means the wor
 reported no test status. Long MR references and failure messages are shortened to fit
 except that existing MR reviews always show the complete reference.
 
+Workers can add one optional metrics block immediately after the test marker or
+`BLOCKED tests failed`. For example, a worker that fixed a failure and reran the
+suite could reply with the first line below. A worker whose rerun failed could use
+the second.
+
+```text
+READY <full HEAD SHA> [tests=passed] [metrics tests=629 assertions=1842 rerun=passed] Fixed the parser
+BLOCKED tests failed [metrics tests=629 rerun=failed]
+```
+
+Give nonnegative integer counts for the final run only. Omit unknown fields and
+leave out logs. Use `rerun=passed` only when all checks that failed earlier in
+this worker attempt passed on rerun and the final status is `passed`. Omit
+`rerun` for a first-pass success. Invalid or conflicting fields are ignored.
+
+The first example adds `Tests passed (629 tests, 1842 assertions, passed on rerun)`
+below the table. In JSON, `item-summaries` shows the latest worker's `tests` status
+and `test-metrics` with optional `tests`, `assertions` and `rerun` fields. Missing
+counts stay unknown. A rerun adds no worker retries. A new worker starts with no
+metrics, and earlier attempts remain visible in `--full` and the JSON `attempts` array.
+
 A repository worker may report `READY <full HEAD SHA> [tests=baseline-failures] suite/a,suite/b`
 only after running the same tests on the unchanged base commit and confirming that every
 failure occurs there in the same way. The runner relies on the worker for this comparison.

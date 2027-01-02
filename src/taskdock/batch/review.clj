@@ -119,6 +119,7 @@
            "[tests=not-run] Draft complete. Keep findings out of your reply. "
            "[tests=passed] <one-line summary and findings> or use [tests=not-run]. ")
          "On failure reply BLOCKED tests failed or BLOCKED cannot verify. "
+         (when-not draft-review? policy/test-metrics-prompt)
          policy/decision-prompt "These restrictions take precedence.\n" instructions "\n")))
 
 (defn- check-tree! [{:keys [repo worktree]}]

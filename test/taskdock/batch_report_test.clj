@@ -527,6 +527,54 @@
           (is (str/includes? out "--retry-item T1"))
           (is (not (str/includes? out "--recover-worktree"))))))))
 
+(deftest optional-test-metrics
+  (is (= {:rerun :failed}
+         (policy/test-metrics :failed "tests=1.5 assertions=9223372036854775808 rerun=failed")))
+  (is (= {:assertions 0}
+         (policy/test-metrics :passed "tests=1 tests=2 assertions=0 rerun=failed")))
+  (is (nil? (policy/test-metrics :not-run "tests=0 assertions=0 rerun=passed")))
+  (is (nil? (policy/test-metrics :baseline-failures "tests=-1 rerun=passed"))))
+
+(deftest worker-test-metrics-across-resume
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          rerun {:tests 629 :assertions 1842 :rerun "passed"}
+          line "T1  Tests passed (629 tests, 1842 assertions, passed on rerun)"]
+      (add! root "rerun")
+      (add! root "first pass" "--waits-on" "T1")
+      (add! root "retry" "--waits-on" "T2")
+      (with-redefs [worker/run
+                    (fn [{:keys [item]} prompt]
+                      (is (str/includes? prompt "[metrics tests="))
+                      (case item
+                        "T1" "READY [tests=passed] [metrics tests=629 assertions=1842 rerun=passed] fixed"
+                        "T2" "READY [tests=passed] [metrics tests=0 assertions=-1 log=private-log] checked"
+                        "T3" "BLOCKED tests failed [metrics assertions=1 rerun=passed] private-log"))]
+        (is (= 1 (:exit (command root "run" "codex" "--no-repo" "--items" "T1-T3" "--grant" "none")))))
+      (let [id (:id (latest root))
+            before (report root id)
+            text (:out (command root "report" id))]
+        (is (= ["passed" "passed" "failed"] (mapv :tests (:item-summaries before))))
+        (is (= [rerun {:tests 0} {:assertions 1}] (mapv :test-metrics (:item-summaries before))))
+        (is (zero? (get-in before [:summary :retries :worker-retries])))
+        (is (str/includes? text line))
+        (is (str/includes? text "T2  Tests passed (0 tests)"))
+        (is (str/includes? text "T3  Tests failed (1 assertion)"))
+        (is (not (str/includes? (slurp (str (bstore/path id ".edn"))) "private-log")))
+        (with-redefs [worker/run (fn [_ _] "READY [tests=passed] 10 tests passed on rerun")]
+          (is (zero? (:exit (command root "resume" id)))))
+        (let [after (report root id)
+              short (:out (command root "report" id))
+              full (:out (command root "report" id "--full"))]
+          (is (= 1 (get-in after [:summary :retries :worker-retries])))
+          (is (= ["passed" "passed" "passed"] (mapv :tests (:item-summaries after))))
+          (is (= [rerun {:tests 0} nil] (mapv :test-metrics (:item-summaries after))))
+          (is (= [rerun {:tests 0} {:assertions 1} nil] (mapv :test-metrics (:attempts after))))
+          (is (str/includes? short line))
+          (is (not (str/includes? short "T3  Tests ")))
+          (is (str/includes? full "T3 attempt=0  Tests failed (1 assertion)"))
+          (is (not (str/includes? full "T3 attempt=1  Tests "))))))))
+
 (deftest compact-and-full-offline-reports
   (tu/with-isolated-config
     (let [root (tu/make-ws {})
@@ -1378,7 +1426,8 @@
                                      (when on-session (on-session (str "sess-" item "-" (swap! step inc))))
                                      (case item
                                        ;; T1: unchanged HEAD (0 new commits)
-                                       "T1" (ready)
+                                       "T1" (str "READY " (git "rev-parse" "HEAD")
+                                                 " [tests=baseline-failures] [metrics tests=3] suite/a")
                                        ;; T2: 2 new commits after the push recovery
                                        "T2" (do
                                               (git "commit" "--allow-empty" "-qm" "T2 first commit")
@@ -1395,6 +1444,7 @@
                      (get-in partial-rep [:attempts 0 :publication-error])))
               (is (str/includes? (:out (command root "report" id "--full")) "T1 attempt=0  "))
               (is (= "uncertain" (get-in partial-rep [:item-summaries 0 :outcomes :push])))
+              (is (= {:tests 3} (get-in partial-rep [:item-summaries 0 :test-metrics])))
               ;; T1 verified with 0 commits, push failed before T1 finished (or on T1).
               (is (false? (get-in partial-rep [:summary :commits :exact?])))
               (is (nil? (get-in partial-rep [:summary :commits :commit-count]))))
@@ -1409,6 +1459,8 @@
                 (is (= {:worker-success 3 :push-verified 3 :mr-verified 0 :ticket-note-verified 0 :completed 3}
                        (get-in rep [:summary :outcomes])))
                 ;; T1: 0 commits (unchanged HEAD), 0 worker retries, 1 publication recovery (push failed -> resumed).
+                (is (= ["suite/a"] (get-in by-item ["T1" :baseline-tests])))
+                (is (str/includes? text "T1  Tests baseline-failures (3 tests)"))
                 (is (= 0 (get-in by-item ["T1" :commits :commit-count])))
                 (is (false? (get-in by-item ["T1" :commits :head-changed])))
                 (is (= 0 (get-in by-item ["T1" :retries :worker-retries])))

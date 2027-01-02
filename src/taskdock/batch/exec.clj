@@ -180,11 +180,12 @@
                 "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
                 "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
                 "Use [tests=not-run] instead if you skipped the tests. "
-                "If tests fail, reply READY <full HEAD SHA> [tests=baseline-failures] <comma-separated test identifiers> "
+                "If tests still fail, reply READY <full HEAD SHA> [tests=baseline-failures] <comma-separated test identifiers> "
                 "only if you ran the same tests on the unchanged base commit " cursor-head
                 " and every failure occurred there in the same way. List all failing tests by name, without spaces or prose. "
                 "[tests=passed] is wrong in this case. For any new, different or unconfirmed failure reply BLOCKED tests failed. "))
-         (when (= :no-repo mode) "If any test failed reply BLOCKED tests failed. ")
+         (when (= :no-repo mode) "If tests still fail reply BLOCKED tests failed. ")
+         policy/test-metrics-prompt
          "If blocked reply BLOCKED <reason>. Put the reason first, before any explanation. "
          "Choose one exact reason from this list (" (str/join ", " blockers) "). "
          policy/decision-prompt "\n"
@@ -369,10 +370,29 @@
         (.offer changed true)
         @writer))))
 
-(defn- record-worker-exit [run id agent provider-error pool]
+(defn- parse-worker-reply [answer no-repo?]
+  (let [[_ sha summary] (if no-repo?
+                          (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
+                            [answer nil (str/trim s)])
+                          (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer "")))
+        blocker (when (re-find #"^BLOCKED ." (or answer ""))
+                  (or (second (re-find blocker-pattern answer)) "other blocker"))
+        ;; Strip the optional block before validating the summary (including
+        ;; baseline names). Never swallow a second, conflicting status marker.
+        [_ marker raw tail] (re-matches #"(\[tests=[a-z-]+\]|BLOCKED tests failed) +\[metrics(?: ([^\[\]\r\n]*))?\]( .*)?"
+                                        (or summary answer ""))
+        summary (if (and summary marker) (str marker tail) summary)
+        tests (if (= blocker "tests failed") :failed (policy/test-outcome summary))]
+    {:sha sha :summary summary :tests tests
+     :test-metrics (policy/test-metrics tests raw)
+     :blocker (if (= :failed tests) "tests failed" blocker)}))
+
+(defn- record-worker-exit [run id agent provider-error pool {:keys [tests test-metrics]}]
   ;; Publish exhaustion with the exit facts, before failure cleanup can free a
   ;; lock for the scheduler.
   (let [fields (cond-> {:worker-ended (u/epoch-ms)}
+                 (#{:passed :not-run :failed :baseline-failures} tests) (assoc :tests tests)
+                 test-metrics (assoc :test-metrics test-metrics)
                  provider-error (assoc :provider-error provider-error))
         exhausted? (= :quota-exhausted (:category provider-error))]
     (-> run
@@ -390,7 +410,8 @@
           (catch Exception e
             {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
              :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
-        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error pool)
+        reply (parse-worker-reply answer (:no-repo? worker-ctx))
+        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error pool reply)
         attempt (peek (get-in saved [:items item :history]))]
     (when failure
       (when (= item (get-in saved [:quota-pause :item]))
@@ -404,7 +425,7 @@
                         (transcript-hint attempt)
                         (str "Check " (if session "worker" "taskdock") " session " (or session by)
                              " and CLI access")))))
-    {:answer answer :attempt attempt}))
+    (assoc reply :answer answer :attempt attempt)))
 
 (defn- check-recovered!
   "Every path that was dirty before the worker must be in its commits. A clean tree alone could
@@ -444,20 +465,11 @@
                       "Inspect the branch, commits and working tree")))))
 
 (defn- worker-result
-  "Parse READY/BLOCKED and [tests=...] markers and verify Git state
+  "Check the parsed worker reply and verify Git state
   (HEAD, ancestry, own-paths, and recovered paths) for repository items."
-  [{:keys [answer attempt]} target base-sha before found]
-  (let [mode (:mode target)
-        no-repo? (= :no-repo mode)
-        [_ sha summary] (if no-repo?
-                          (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
-                            [answer nil (str/trim s)])
-                          (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer "")))
-        tests (policy/test-outcome summary)]
-    (when-let [reason (cond
-                        (= :failed tests) "tests failed"
-                        (re-find #"^BLOCKED ." (or answer ""))
-                        (or (second (re-find blocker-pattern answer)) "other blocker"))]
+  [{:keys [answer attempt sha summary tests blocker]} target base-sha before found]
+  (let [no-repo? (= :no-repo (:mode target))]
+    (when-let [reason blocker]
       (let [decision? (= reason "needs a decision")
             summary (when decision? (policy/decision-summary answer))]
         ;; Keep the category independent of any detail for attention notifications.

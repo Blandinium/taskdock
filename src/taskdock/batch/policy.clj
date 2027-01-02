@@ -69,6 +69,7 @@
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
+                   :tests final worker status, :test-metrics {:tests :assertions :rerun} (optional)
                    :quota normalized admission observations for this worker (optional)
                    :last-event-ms epoch-ms-or-nil (absent before activity tracking)
                    :last-event fixed-keyword (optional)
@@ -191,6 +192,31 @@
           (when (approval-gates gate) summary))
         (when-let [[_ a b] (re-matches #"choose between ([a-z-]+) and ([a-z-]+)" summary)]
           (when (and (not= a b) (approval-gates a) (approval-gates b)) summary)))))
+
+(def test-metrics-prompt
+  "Optional test detail shared by repository, repo-free and review workers."
+  (str "After the test marker or BLOCKED tests failed, include known final counts like "
+       "[metrics tests=629 assertions=1842 rerun=passed]. Omit unknown fields and logs. "
+       "Include rerun only for checks that failed earlier in this attempt: "
+       "rerun=passed only if you reran all affected checks successfully and tests passed, "
+       "or rerun=failed if the rerun still failed. "))
+
+(defn test-metrics
+  "Keep only unique, valid fields consistent with the final test status."
+  [status raw]
+  (when (and raw (#{:passed :failed :baseline-failures} status))
+    (let [fields (group-by first (map #(str/split % #"=" 2) (str/split raw #" +")))
+          value (fn [k] (let [entries (fields k)]
+                          (when (= 1 (count entries)) (second (first entries)))))
+          number (fn [k] (some->> (value k) (re-matches #"[0-9]+") parse-long))
+          tests (number "tests")
+          assertions (number "assertions")
+          rerun (if (= status :passed) :passed :failed)
+          metrics (cond-> {}
+                    tests (assoc :tests tests)
+                    assertions (assoc :assertions assertions)
+                    (= (name rerun) (value "rerun")) (assoc :rerun rerun))]
+      (when (seq metrics) metrics))))
 
 (defn test-outcome
   "Parse the optional [tests=passed|failed|not-run|baseline-failures] marker from a worker's READY summary.
