@@ -3639,8 +3639,14 @@ again from the current workspace.
 
 Choose how to run the items.
 
-- **Shared branch** (`--branch NAME`): work through items in order on one existing branch
-  already checked out in each participating repo.
+- **Shared branch** (`--branch NAME`) runs items in order. Check out the named local branch
+  in every participating checkout before you draft or start the run. Neither command
+  creates or switches branches. For an existing branch, use `git switch NAME` in the
+  checkout. If another worktree holds the branch, use that worktree for the run.
+  For a new branch, use `git switch -c NAME` only if the current `HEAD` is the intended
+  base. Otherwise, specify the starting commit with `git switch -c NAME START`.
+  The suggested commands use POSIX shell quoting (Git Bash on Windows).
+
   For one combined MR, use `--shared-mr --target main` with a single checkout. Every
   item must grant `commit,push,open-mr`. Workers commit separately. Verified items stay
   claimed while later items run, and their commits satisfy dependencies inside the batch.

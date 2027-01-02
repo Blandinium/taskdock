@@ -1055,9 +1055,9 @@
                                                 :upstream nil})))
                                    acc)))
                              (array-map) order)]
-    (doseq [[repo {:keys [branch]}] raw-branches]
-      (policy/check! (= branch (bgit/git repo "branch" "--show-current"))
-                     (str "expected checked-out branch " branch " in " repo)))
+    (bgit/with-local-reads
+      #(doseq [repo (keys raw-branches)]
+         (bgit/check-shared-branch! repo branch)))
     (let [push-by-branch (check-shared-branch-push-policy! items raw-branches)
           shared-branches (into {}
                                 (map (fn [[k cursor]]

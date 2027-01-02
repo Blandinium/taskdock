@@ -403,6 +403,49 @@
          (not (str/starts-with? s "-"))
          (zero? (:exit (git-sh dir ["check-ref-format" "--branch" s]))))))
 
+(defn check-shared-branch!
+  "Require the requested local branch in this checkout. Only suggest a manual switch
+  when local Git can establish both the branch state and worktree ownership."
+  [repo branch]
+  (let [name-arg (u/shell-quote branch)
+        checkout (u/shell-quote repo)
+        context (str "local branch " name-arg " in " checkout)
+        cmd (str "git -C " checkout)
+        retry (str "could not verify " context ". Check the branch name and run " cmd " branch -vv")
+        probe (fn [& args]
+                (let [{:keys [exit out err]} (try (git-sh repo args) (catch Exception _ nil))]
+                  ;; Git can skip a broken ref with only a warning. Never infer absence
+                  ;; from an incomplete listing or include Git diagnostics in the hint.
+                  (policy/check! (and (= 0 exit) (string? out) (str/blank? err))
+                                 (str "git " (first args) " " retry))
+                  (str/trim-newline out)))]
+    ;; An unborn branch has a name but no commit to run on or branch from.
+    (probe "rev-parse" "--verify" "HEAD^{commit}")
+    (when-not (= branch (probe "branch" "--show-current"))
+      ;; --branch can expand previous-checkout shorthand. Require a literal name.
+      (policy/check! (= branch (probe "check-ref-format" "--branch" branch))
+                     (str "expected a literal " context ". Use a branch name for --branch"))
+      (let [ref (str "refs/heads/" branch)
+            ;; A positive match can also be a descendant (topic/sub for topic).
+            ;; NUL separates the full ref from the unquoted path, including spaces.
+            row (probe "for-each-ref" "--count=1" "--format=%(refname)%00%(worktreepath)" ref)
+            [found owner] (str/split row #"\u0000" 2)]
+        (policy/check! (or (empty? row) (some? owner)) retry)
+        (u/fail! u/exit-error
+                 (cond
+                   (empty? row)
+                   (str context " does not exist. If the current HEAD is the intended base, run "
+                        cmd " switch -c " name-arg)
+
+                   (not= found ref)
+                   (str context " conflicts with " (u/shell-quote found) ". Choose another branch name")
+
+                   (seq owner)
+                   (str context " is checked out in another worktree. Use the checkout at " (u/shell-quote owner))
+
+                   :else
+                   (str context " exists but is not checked out. Run " cmd " switch " name-arg)))))))
+
 (defn local-branch-exists?
   "True when refs/heads/<branch> already exists in repo's Git metadata store."
   [repo branch]
