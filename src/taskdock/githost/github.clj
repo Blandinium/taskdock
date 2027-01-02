@@ -11,6 +11,7 @@
             [taskdock.githost.core :as core]
             [taskdock.githost.diff :as diff]
             [taskdock.githost.review :as review]
+            [taskdock.githost.review-ref :as refs]
             [taskdock.http :as http]
             [taskdock.tickets.github :as tg]
             [taskdock.util :as u]
@@ -27,17 +28,17 @@
         {:error (str "not a GitHub pull request ref: " ref)})))
 
 (defn ref-key
-  "The canonical form of a PR ref, `owner/repo#123`, so the URL and the short forms match."
+  "The canonical form of a PR ref, `owner/repo/pull/123`, so the URL and the short forms match."
   [ref]
   (let [{:keys [repo num]} (parse-ref ref)]
-    (when repo (str repo "#" num))))
+    (when repo (refs/format-ref :github repo num))))
 
 (defn ->mr
   "One GitHub pull request (from the pulls API) as the map `:mr-info`
   returns (see taskdock.githost.core)."
   [pr]
   (with-meta
-    {:ref (str (get-in pr [:base :repo :full_name]) "#" (:number pr))
+    {:ref (refs/format-ref :github (get-in pr [:base :repo :full_name]) (:number pr))
      :state (cond (or (:merged pr) (:merged_at pr)) :merged (= "closed" (:state pr)) :closed :else :opened)
      :merged-at (:merged_at pr)
      :title (:title pr)
@@ -56,7 +57,7 @@
     (u/fail! u/exit-error "give --repo as owner/repo"))
   (mapv (fn [pr]
           (assoc (select-keys (->mr pr) [:state :title])
-                 :ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
+                 :ref (refs/format-ref :github (get-in pr [:base :repo :full_name] repo) (:number pr))
                  :target (get-in pr [:base :ref])
                  :source (get-in pr [:head :ref])
                  :description (:body pr)))
@@ -118,7 +119,7 @@
 (defn- pr-row
   "The common result columns for both GraphQL searches."
   [repo {:keys [number state title baseRefName]}]
-  {:ref (str repo "/pull/" number)
+  {:ref (refs/format-ref :github repo number)
    :state (case state "OPEN" :opened "MERGED" :merged "CLOSED" :closed)
    :title title
    :target baseRefName})
@@ -314,7 +315,7 @@
             required (get-in pr [:baseRef :refUpdateRule :requiredApprovingReviewCount])]
         (with-meta
           (assoc (pr-status pr)
-                 :ref (str repo "#" num)
+                 :ref (refs/format-ref :github repo num)
                  :source (:headRefName pr) :author (get-in pr [:author :login])
                  :approvals {:given (count (filter #(= "APPROVED" (:state %)) reviews))
                              :required required}
@@ -447,7 +448,7 @@
                                          :query {:state "open" :head (str owner ":" source)
                                                  :base target :per_page 1}}))]
       {:repo repo :target target
-       :existing (when existing (str repo "/pull/" (:number existing)))})))
+       :existing (when existing (refs/format-ref :github repo (:number existing)))})))
 
 (defn- same-project-pr?
   "True when a PR originates from the same repository (ignoring case), or when GitHub
@@ -472,7 +473,7 @@
           (comp
            (filter #(same-project-pr? repo %))
            (map (fn [pr]
-                  {:ref (str (get-in pr [:base :repo :full_name] repo) "/pull/" (:number pr))
+                  {:ref (refs/format-ref :github (get-in pr [:base :repo :full_name] repo) (:number pr))
                    :url (:html_url pr)
                    :state (cond (:merged_at pr) :merged
                                 (= "closed" (:state pr)) :closed
@@ -575,7 +576,7 @@
                           :body body :omit-error-detail? true})
         repo (get-in pr [:base :repo :full_name] repo)
         num (:number pr)
-        receipt {:ref (str repo "/pull/" num) :url (:html_url pr)}
+        receipt {:ref (refs/format-ref :github repo num) :url (:html_url pr)}
         current {:reviewers (mapv :login (:requested_reviewers pr))}]
     (apply-people! c {:repo repo :num num} fields current receipt true)))
 
@@ -634,7 +635,7 @@
         fields (str status-fields latest-reviews-fields opinionated-reviewers-fields requests)]
     (when-let [pr (pr-page c parsed fields nil)]
       (assoc (pr-status pr)
-             :ref (str repo "/pull/" num)
+             :ref (refs/format-ref :github repo num)
              :review-state (if-let [login (:login @viewer)]
                              (get (latest-states (pr-pages c parsed pr) requests) login)
                              :unknown)))))
@@ -774,7 +775,7 @@
                          (u/fail! u/exit-error "GitHub truncated the review search")
                          hits)
                    :let [{:keys [id title url updated]} (tg/->ticket hit)]]
-               {:ref id :state :opened :merged-at nil :title title :url url
+               {:ref (ref-key id) :state :opened :merged-at nil :title title :url url
                 :draft (boolean (:draft hit)) :updated updated})]
     (map (into {} (map (juxt :ref identity)) rows) (distinct (map :ref rows)))))
 

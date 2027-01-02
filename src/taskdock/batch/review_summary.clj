@@ -37,7 +37,7 @@
 
 (defn- target [info reviewer-id repo number url]
   (let [ref (when (and repo (pos-int? number))
-              (str repo (if (= :github (:kind info)) "#" "!") number))]
+              (refs/format-ref (:kind info) repo number))]
     {:key (when ref (refs/review-key info reviewer-id repo number))
      :host (refs/authority info) :instance (refs/instance info) :reviewer-id reviewer-id
      :ref ref :repo repo :number number :url (refs/safe-url info ref url)}))
@@ -196,7 +196,7 @@
   ;; Older import rows have no instance. Only a direct link at the root
   ;; can then be checked. Never infer a trusted prefix from the URL itself.
   (let [[_ kind prefix] (re-matches #"(gitlab|github)(/.*)?" (or instance ""))
-        info {:host host :kind (if kind (keyword kind) (if (str/includes? (str ref) "#") :github :gitlab))
+        info {:host host :kind (if kind (keyword kind) (if (re-find #"(?:#|/pull/)" (str ref)) :github :gitlab))
               :path-prefix prefix}]
     (target info reviewer-id repo number url)))
 

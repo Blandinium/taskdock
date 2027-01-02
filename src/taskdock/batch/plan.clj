@@ -506,8 +506,8 @@
                                   (= (:port info) (when (pos? (.getPort uri)) (str (.getPort uri)))))
                              (str id ": wrong MR host"))))
         key ((:ref-key host) ref)
-        [project number] (str/split (or key "") #"[!#]")
-        _ (policy/check! (and (seq number) (re-matches #"[1-9][0-9]*" number)
+        [_ project number] (re-matches #"(.+)(?:!|/pull/)([1-9]\d*)" (or key ""))
+        _ (policy/check! (and number
                               (= (str/lower-case project) (origin-project! info repo)))
                          (str id ": MR does not match origin"))
         {:keys [state same-project? source target sha] :as mr} ((:mr-fields host) key)

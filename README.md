@@ -2725,7 +2725,9 @@ request's URL match. To change the ticket pattern, set `:tickets :ref-regex` to 
 With `:adapter :none`, any system's pattern is accepted.
 
 On GitHub, issues and pull requests share numbers. When the ticket system is GitHub and
-`owner/repo#12` turns out to be a pull request, `refs` shows it as a merge request.
+`owner/repo#12` turns out to be a pull request, `refs` shows it as `owner/repo/pull/12`.
+Use that same spelling from MR lists, batch reports and review results with
+`add --mr` or `link --mr`. The browser URL remains a separate field.
 
 ### What `:query` does
 

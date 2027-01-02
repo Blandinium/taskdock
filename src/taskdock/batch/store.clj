@@ -719,8 +719,14 @@
   :publication :mr :fields, and internal ticket-note recovery fields so private prose never
   leaks into report or runs JSON."
   [item-facts]
-  (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
+  (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))
+        ;; Match the summary even for a saved review pinned using GitHub's issue syntax.
+        pr (when (= :github (get-in item-facts [:existing-mr :host :kind]))
+             (:ref (reviews/review-target item-facts)))]
     (cond-> (dissoc item-facts :history :review-url :pending-follow-ups)
+      pr (assoc-in [:existing-mr :ref] pr)
+      (and pr (= (get-in item-facts [:existing-mr :ref]) (get-in item-facts [:publication :mr :ref])))
+      (assoc-in [:publication :mr :ref] pr)
       (:reviews item-facts) (update :reviews #(mapv sanitize-item-for-report %))
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.

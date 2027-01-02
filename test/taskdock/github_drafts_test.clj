@@ -14,7 +14,7 @@
 (def ^:private pending {:id 42 :user reviewer :state "PENDING" :commit_id head})
 (def ^:private comments [{:file "old.clj" :old-line 10 :text "Keep the fallback"}
                          {:file "new.clj" :line 20 :text "Check empty input"}])
-(def ^:private evidence {:ref "owner/repo#12" :reviewer-id 7 :sha head})
+(def ^:private evidence {:ref "owner/repo/pull/12" :reviewer-id 7 :sha head})
 
 (defn- pages [query rows]
   (if (and (next rows) (= "1" (get (tu/query-params query) "page")))

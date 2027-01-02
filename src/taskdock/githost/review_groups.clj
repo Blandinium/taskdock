@@ -38,8 +38,9 @@
 
 (defn- mentions? [a b]
   (let [text (str (:text a))
-        refs (cond-> [(:ref b) (:url b)]
-               (= (:repo a) (:repo b)) (conj (re-find #"[!#]\d+$" (:ref b))))]
+        short (str/replace (:ref b) #"/pull/(\d+)$" "#$1")
+        refs (cond-> [(:ref b) (:url b) short]
+               (= (:repo a) (:repo b)) (conj (re-find #"[!#]\d+$" short)))]
     (some #(when % (re-find (re-pattern (str "(?i)(?<![\\w/.-])" (java.util.regex.Pattern/quote %)
                                              "(?![\\w/])")) text)) refs)))
 

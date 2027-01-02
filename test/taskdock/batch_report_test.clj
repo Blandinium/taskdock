@@ -348,6 +348,7 @@
           (is (= (select-keys paths [:markdown :json]) (:paths reviews)))
           (is (= ["failed" "preserved" "reviewed" "reviewed" "skipped" "reviewed"] (mapv :result results)))
           (is (= ["T4" "T5" "T2" "T3" "T6" "T1"] (mapv :item results)))
+          (is (= "owner/web/pull/7" (:ref advice) (get-in data [:items :T3 :existing-mr :ref])))
           (is (= ["completion failed" 2] [(:reason failed) (count (:attempts failed))]))
           (is (= [0 nil nil] ((juxt :private-drafts :remarks :verdict) kept)))
           (is (= [2 "REQUEST CHANGES" 0 1 1] [(:pass blocker) (:verdict blocker) (:private-drafts blocker)
@@ -364,7 +365,7 @@
           (doseq [[row label url] [[failed "other.example.com/group/subgroup/api!7" other]
                                    [kept "group/pending!7" (link "group/pending")]
                                    [blocker "example.com:8443/code/group/subgroup/api!7" (link repo)]
-                                   [advice "owner/web#7" github]
+                                   [advice "owner/web/pull/7" github]
                                    [approved "group/clean!7" (link "group/clean")]]]
             (is (= [label url] ((juxt :label :url) row)))
             (is (str/includes? md (str "## [" label "](" url ")")))

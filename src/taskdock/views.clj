@@ -35,17 +35,22 @@
         mrefs (lk/mr-refs e text)
         ts (lk/tickets! e trefs)
         trows (mapv (fn [r] (let [k (lk/ticket-key e r)] {:ref r :key k :ticket (get ts k)})) trefs)
-        prs (filter #(get-in % [:ticket :pull-request]) trows)
-        ms (lk/mrs! e mrefs {:github-prs (map :key prs)})]
+        ;; The same PR can occur as an issue number and an explicit link.
+        linked (set (map #(lk/mr-key e %) mrefs))
+        prs (distinct (for [{:keys [key ticket]} trows :when (:pull-request ticket)
+                            :let [pr (lk/github-pr-key e key)] :when (and pr (not (linked pr)))]
+                        pr))
+        ms (lk/mrs! e mrefs {:github-prs prs})]
     {:tickets (vec (remove #(get-in % [:ticket :pull-request]) trows))
      :mrs (vec (concat (map (fn [r]
                               (let [k (lk/mr-key e r)
                                     mr (get ms k)]
                                  ;; An unaliased GitLab slug gets its full path only from
                                  ;; the live or cached result. Keep the original display ref.
-                                {:ref r :key (if-let [full (:ref mr)] (lk/mr-key e full) k) :mr mr}))
+                                {:ref (if (= :github (get-in e [:host :kind])) k r)
+                                 :key (if-let [full (:ref mr)] (lk/mr-key e full) k) :mr mr}))
                             mrefs)
-                       (map (fn [{:keys [ref key]}] {:ref ref :key key :mr (get ms key)}) prs)))}))
+                       (map (fn [key] {:ref key :key key :mr (get ms key)}) prs)))}))
 
 (defn refs
   "`taskdock refs ID`: each ticket and MR ref of the item, with its live state."

@@ -158,11 +158,6 @@
                       rows details)]
     (into current (previous-peers adapter info origins baselines current))))
 
-(defn- review-link [{:keys [ref repo number]}]
-  ;; GitHub's #N search key also names an issue. Related must contain an
-  ;; unambiguous PR ref that the existing-MR runner can parse offline.
-  (if (str/includes? ref "#") (str repo "/pull/" number) ref))
-
 (defn- review-fields [{:keys [host repo number url sha target-sha review-state review-reasons
                               reviewer-id activity request target review-key]}]
   [["Review host" host] ["Review repo" repo] ["Review number" (str number)]
@@ -179,7 +174,7 @@
   (if (seq resources) (str/join ", " resources) "none"))
 
 (defn- review-item [ws row]
-  (let [link (or (:links-text row) (review-link row))
+  (let [link (or (:links-text row) (:ref row))
         instructions (get-in ws [:config :git-host :review-instructions])]
     {:title (str "Review " link)
      :fields (into [["Added" (u/date-str)] ["Related" link] ["Waits on" (or (item/field (:schedule row) "Waits on") "-")]
@@ -198,7 +193,7 @@
 (defn- member [row]
   (cond-> (assoc (select-keys row [:review-key :ref :checkout :url :sha :target-sha :source :target
                                    :activity :request :review-state :review-reasons :review-base])
-                 :link (review-link row))
+                 :link (:ref row))
     (:reason row) (assoc :context true)))
 
 (defn- changed-snapshot? [observed it row]

@@ -47,6 +47,11 @@
   [{:keys [host tcfg]}]
   (if (= :github (:kind host)) host (githost/adapter (assoc tcfg :adapter :github))))
 
+(defn github-pr-key
+  "Convert a confirmed GitHub pull request from its issue key to its MR key."
+  [env ticket-key]
+  ((:ref-key (github-pr-host env)) ticket-key))
+
 ;; ------------------------------------------------------------- refs in items
 
 (defn item-text

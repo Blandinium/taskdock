@@ -260,6 +260,28 @@
         (is (= 2 (:exit (run-cli "tickets" "--root" root "-q"))))
         (is (empty? @(:requests srv)))))))
 
+(deftest github-issue-confirmed-as-pr
+  (tu/with-isolated-config
+    (tu/with-fake-server
+      [srv (fn [{:keys [uri]}]
+             (case uri
+               "/repos/owner/repo/issues/6"
+               [200 {:number 6 :title "Review" :state "open" :comments 0
+                     :repository_url "https://api.github.com/repos/owner/repo"
+                     :pull_request {:url "https://example.com/owner/repo/pull/6"}}]
+               "/repos/owner/repo/pulls/6"
+               [200 {:number 6 :title "Review" :state "open" :base {:repo {:full_name "owner/repo"}}}]
+               [404 {:message "no route"}]))]
+      (let [cfg {:adapter :github :base-url (:url srv)}
+            root (tu/make-ws {:config {:tickets cfg :git-host cfg}})]
+        (doseq [title ["Review owner/repo#6" "Review owner/repo#6 and owner/repo/pull/6"]]
+          (let [id (add! root title)
+                result (run-cli "--root" root "refs" id "--json")
+                data (json/parse-string (:out result) true)]
+            (is (empty? (:tickets data)))
+            (is (= [["owner/repo/pull/6" "owner/repo/pull/6" "opened"]]
+                   (mapv (juxt :ref :key :state) (:mrs data))))))))))
+
 (deftest tickets-with-only-a-closed-issue
   (tu/with-isolated-config
     (let [issue {:number 1 :title "Fixed bug" :state "closed"
@@ -478,7 +500,7 @@
           (is (= [{:username "bob" :state "requested-changes"} {:username "carol" :state "unreviewed"}]
                  (:reviewers (first rows))))
           (is (re-find #"changes requested, 1 open thread, merge conflict, failed checks" out))
-          (is (re-find #"WAITS ON THE REVIEWERS \(1\)\n  org/app#2.*all approved.*bob \(approved\)" out))
+          (is (re-find #"WAITS ON THE REVIEWERS \(1\)\n  org/app/pull/2.*all approved.*bob \(approved\)" out))
           (is (not (str/includes? (:out r) "Review details")))
           ;; One search, one query per distinct PR, two continuations, no calls for -q.
           (is (= 10 (count @(:requests srv)))))))))
@@ -572,9 +594,9 @@
             r (run-cli "mrs" "--root" root)
             rows (:mrs (json/parse-string (:out (run-cli "mrs" "--root" root "--json")) true))]
         (is (zero? (:exit r)) (:err r))
-        (is (re-find #"org/app#1 .*no reviewers, checks unknown" (:out r)) (:out r))
-        (is (re-find #"UNREADABLE \(1\)\n  org/app#3 .*GraphQL query failed" (:out r)) (:out r))
-        (is (= (map #(str "org/app#" %) (range 12 0 -1)) (map :ref rows)) "in the order of the search")
+        (is (re-find #"org/app/pull/1 .*no reviewers, checks unknown" (:out r)) (:out r))
+        (is (re-find #"UNREADABLE \(1\)\n  org/app/pull/3 .*GraphQL query failed" (:out r)) (:out r))
+        (is (= (map #(str "org/app/pull/" %) (range 12 0 -1)) (map :ref rows)) "in the order of the search")
         (is (= #{"unknown" nil} (set (map :checks rows))))))))
 
 (deftest github-unreadable-reviewers
@@ -788,25 +810,25 @@
               out (:out (run-cli "mrs" "--reviewing" "--root" root "-q"))
               hidden (run-cli "mrs" "--reviewing" "--hide-approved" "--root" root "-q" "--json")]
           (is (zero? (:exit r)) (:err r))
-          (is (re-find #"org/app#6\s+opened\s+approved\s+-" out))
+          (is (re-find #"org/app/pull/6\s+opened\s+approved\s+-" out))
           (is (str/includes? out "changes-requested (re-check: review requested again, 1 new commit)"))
-          (is (re-find #"org/app#10\s+opened\s+changes-requested\s+-" out))
-          (is (= (remove #(= "org/app#6" (:ref %)) rows)
+          (is (re-find #"org/app/pull/10\s+opened\s+changes-requested\s+-" out))
+          (is (= (remove #(= "org/app/pull/6" (:ref %)) rows)
                  (:mrs (json/parse-string (:out hidden) true))))
-          (is (= [["org/app#1" "requested" nil []]
-                  ["org/app#2" "changes-requested" {:new-commits 1 :review-requested true} [item]]
-                  ["org/app#7" "re-check" {:new-commits 1} []]
+          (is (= [["org/app/pull/1" "requested" nil []]
+                  ["org/app/pull/2" "changes-requested" {:new-commits 1 :review-requested true} [item]]
+                  ["org/app/pull/7" "re-check" {:new-commits 1} []]
                   ;; Requested again, after an approval and after a comment.
-                  ["org/app#11" "re-check" {:new-commits 1} []]
-                  ["org/app#12" "requested" nil []]
+                  ["org/app/pull/11" "re-check" {:new-commits 1} []]
+                  ["org/app/pull/12" "requested" nil []]
                   ;; Nothing new except the request itself, after asking for changes.
-                  ["org/app#13" "changes-requested" {:review-requested true} []]
-                  ["org/app#3" "waiting-on-author" nil []]
-                  ["org/app#5" "re-check" {:replies 2 :resolved-threads 1} []]
-                  ["org/app#6" "approved" nil []]
-                  ["org/app#8" "re-check" {:head-changed true} []]
-                  ["org/app#9" "waiting-on-author" nil []]
-                  ["org/app#10" "changes-requested" nil []]]
+                  ["org/app/pull/13" "changes-requested" {:review-requested true} []]
+                  ["org/app/pull/3" "waiting-on-author" nil []]
+                  ["org/app/pull/5" "re-check" {:replies 2 :resolved-threads 1} []]
+                  ["org/app/pull/6" "approved" nil []]
+                  ["org/app/pull/8" "re-check" {:head-changed true} []]
+                  ["org/app/pull/9" "waiting-on-author" nil []]
+                  ["org/app/pull/10" "changes-requested" nil []]]
                  (mapv (juxt :ref :review-state :review-reasons :items) rows)))
           (is (= 14 (count (filter #(= "/graphql" (:uri %)) @(:requests srv))))))))))
 

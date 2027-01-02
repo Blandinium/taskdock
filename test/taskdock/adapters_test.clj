@@ -267,9 +267,14 @@
                                   (str "page " (q "page") " of size " (q "per_page")))))
       (is (:pull-request i6))
       (is (:missing i7))
-      (let [m ((:mr-info (githost/adapter cfg)) "acme/app/pull/6")]
+      (let [host (githost/adapter cfg)
+            m ((:mr-info host) "acme/app/pull/6")]
         (is (= :merged (:state m)))
-        (is (= "acme/app#6" (:ref m))))
+        (is (githost/valid-ref? cfg (:ref m)))
+        (is (not (githost/valid-ref? cfg "acme/app#6")))
+        (doseq [ref ["acme/app#6" "acme/app/pull/6" "https://github.com/acme/app/pull/6"]]
+          (is (= (:ref m) ((:ref-key host) ref))))
+        (is (= "acme/app/pull/6" (:ref m))))
       (is (= "Bearer gh-tok" (get-in (first @(:requests srv)) [:headers "authorization"]))))))
 
 (deftest github-issue-writes
