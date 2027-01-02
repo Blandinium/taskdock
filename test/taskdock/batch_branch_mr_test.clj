@@ -3251,9 +3251,11 @@
                     (is (= "uncertain" (:review-status pending)))
                     (is (not= "done" (get-in pending [:outcomes :completion]))))
                   (let [res (command root "resume" id)
-                        summary (first (:item-summaries (report root id)))]
+                        data (report root id)
+                        summary (first (:item-summaries data))]
                     (is (zero? (:exit res)) res)
                     (is (= "posted" (:review-status summary)))
+                    (is (= [1 0] ((juxt :posted :private-drafts) (get-in data [:summary :reviews :totals]))))
                     (is (= (get-in @state [:review :commit_id]) (:reviewed-sha summary)))
                     (is (= (if conflict? 1 0) (get-in summary [:commits :commit-count])))
                     (is (= (if conflict? "verified" "not-applicable") (get-in summary [:outcomes :push]))))
@@ -3415,7 +3417,7 @@
 (defn- private-host
   "Model only private writes. Each MR has its own pending drafts and can change
   independently while its worker runs."
-  [github? state head target {:keys [uri method json]}]
+  [github? state head target {:keys [uri method json headers]}]
   (let [[_ number endpoint] (re-find #"/(?:pulls|merge_requests)/(\d+)(.*)" uri)
         n (some-> number parse-long)
         {:keys [changed drafts review pins]} (get @state n)
@@ -3429,9 +3431,11 @@
       (= endpoint "")
       [200 (if github?
              {:number n :state (if (= :closed changed) "closed" "open")
+              :html_url (str "http://" (get headers "host") "/owner/repo/pull/" n)
               :head {:ref branch :sha sha :repo {:full_name "owner/repo"}}
               :base {:ref "main" :sha base :repo {:full_name "owner/repo"}}}
              {:iid n :state (if (= :closed changed) "closed" "opened") :reviewers [viewer]
+              :web_url (str "http://" (get headers "host") "/group/project/-/merge_requests/" n)
               :source_project_id 6 :target_project_id 6
               :source_branch branch :target_branch "main" :sha sha
               :diff_refs {:base_sha target :start_sha base :head_sha sha}})]
@@ -3548,6 +3552,12 @@
                       receipt (get-in (latest root) [:items :T1 :publication :draft-receipt])]
                   (is (zero? (:exit r)) r)
                   (is (= ["staged" "no-drafts" "no-drafts"] (mapv :review-status summaries)))
+                  (let [{:keys [totals results]} (get-in data [:summary :reviews])]
+                    (is (= [3 6 1 2 1 0] ((juxt :reviews :findings :staged :private-drafts :no-findings :posted) totals)))
+                    (is (= [4 0 2] (mapv :findings results)))
+                    (is (= [false true false] (mapv :no-findings results)))
+                    (is (= (str (:url srv) (if github? "/owner/repo/pull/1" "/group/project/-/merge_requests/1"))
+                           (:url (first results)))))
                   (is (= ["REQUEST CHANGES" "APPROVE" "REQUEST CHANGES"] (mapv #(get-in % [:findings :verdict]) summaries)))
                   (is (= [2 0 0] (mapv #(get-in % [:findings :count]) summaries)))
                   (is (= [101 102] (if github? (:comment-ids receipt) (:draft-ids receipt))))
@@ -3566,11 +3576,19 @@
                          (if github? (mapv :body (get-in @state [1 :pins])) (mapv :note (get-in @state [1 :drafts]))))))
                 (let [r (run "T4-T10")
                       id (:id (newest root))
-                      summaries (:item-summaries (report root id))
+                      data (report root id)
+                      summaries (:item-summaries data)
                       by-id (into {} (map (juxt :item identity)) summaries)
                       sent (count (writes))]
                   (is (not (zero? (:exit r))))
                   (is (= existing (@state 4)))
+                  (let [{:keys [totals results]} (get-in data [:summary :reviews])]
+                    (is (= [7 1 2 0 1 5] ((juxt :reviews :staged :private-drafts :no-findings :preserved :failed) totals)))
+                    (is (= ["preserved" "inconclusive" "failed" "failed" "failed" "uncertain" "staged"]
+                           (mapv :status results)))
+                    (is (every? :url results))
+                    (is (nil? (:reviewed-sha (first results))))
+                    (is (str/includes? (:guidance (nth results 5)) "writes.log")))
                   (is (= "inconclusive" (:review-status (by-id "T5"))))
                   (is (str/includes? (slurp (get-in (by-id "T5") [:findings :path])) "Private rationale."))
                   (doseq [id ["T6" "T7" "T8"]]
@@ -3676,6 +3694,9 @@
                   (swap! state assoc 3 (assoc-in pending edited "Human edit."))
                   (fs/delete path)
                   (let [requests (count @(:requests srv))]
+                    ;; Only the last item reached verified staging. The
+                    ;; missing local file cannot erase that receipt.
+                    (is (= [1 2] ((juxt :staged :private-drafts) (get-in (report root id) [:summary :reviews :totals]))))
                     (resume-draft root id "-q")
                     (is (= requests (count @(:requests srv)))))
                   ;; A lost response plus no matching draft never permits a
@@ -3733,6 +3754,10 @@
                     (resume)
                     (is (= (+ sent (if github? 0 1)) (count (writes)))))
                   (is (= (mapv #(str "T" %) numbers) (sort @workers)))
+                  (let [requests (count @(:requests srv))
+                        totals (get-in (report root id) [:summary :reviews :totals])]
+                    (is (= [5 5 10 20 0] ((juxt :reviews :staged :private-drafts :findings :failed) totals)))
+                    (is (= requests (count @(:requests srv)))))
                   (is (= (update-vals items ready) (update-vals (:items (saved)) ready)))
                   (is (= original (slurp path)))
                   (doseq [n numbers]

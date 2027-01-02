@@ -266,7 +266,12 @@
            :findings (cond-> {:path (store/save-findings! run-id id text)
                               :count n :digest (u/text-digest text)}
                        stage? (merge (select-keys doc [:version :verdict :counts :action-counts :complete :certain])
-                                     {:local-count (count (:local-findings doc))
+                                     {;; Persist only the validated decisions. The private file
+                                       ;; holds all discussion links, text and evidence.
+                                      :thread-actions (mapv #(select-keys % [:thread-id :comment-id :outcome :action
+                                                                             :severity :resolved :regression])
+                                                            (:thread-actions doc))
+                                      :local-count (count (:local-findings doc))
                                       :prior-count (count (:prior-concerns doc))})))))
 
 (defn work!

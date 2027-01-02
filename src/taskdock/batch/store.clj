@@ -9,6 +9,7 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.review-summary :as reviews]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -588,16 +589,13 @@
                         next-shared (if shared?
                                       (assoc shared-state repo (:sha commits))
                                       shared-state)
-                        assessment (:assessment (peek (:history it)))
-                        reviewed (or (get-in it [:execution :ready :reviewed-sha])
-                                     (when assessment (:base it)))
-                        findings (or assessment (get-in it [:execution :ready :findings]))
                         summary {:item id
                                  :mode (:mode it)
                                  :checkout (:checkout it)
                                  :branch (:branch it)
                                  :worktree (:worktree it)
-                                 :mr (if shared (:ref shared) (get-in it [:publication :mr :ref]))
+                                 :mr (if shared (:ref shared) (or (get-in it [:existing-mr :ref])
+                                                                  (get-in it [:publication :mr :ref])))
                                  :outcome outcome
                                  :executor (:executor worker)
                                  :claim-owner (or (:by worker) (get-in it [:execution :by]))
@@ -614,28 +612,14 @@
                                  :retries retries
                                  :commits commits}]
                     {:summaries (conj summaries
-                                      (cond-> summary
+                                      (cond-> (merge summary (reviews/item-fields it))
                                         ;; A refused resume adds a check, but the worker's
                                         ;; decision still applies until a retry or completion.
                                         (and (= :failed outcome)
                                              (= :worker-started (get-in it [:execution :stage]))
                                              (str/starts-with? (or (:failure worker) "") decision-prefix))
                                         (assoc :decision (short-failure (:failure worker)))
-                                        shared (assoc :shared-mr true)
-                                        findings (assoc :findings (dissoc findings :digest))
-                                        reviewed
-                                        (assoc :reviewed-sha reviewed
-                                               :review-status (cond
-                                                                assessment :inconclusive
-                                                                (policy/stage-review? it)
-                                                                (case (get-in it [:publication :stage])
-                                                                  :review-staging :uncertain
-                                                                  :verified (if (get-in it [:publication :draft-receipt]) :staged :no-drafts)
-                                                                  :pending)
-                                                                (not (:publish-review? it)) :local
-                                                                (get-in it [:publication :review-id]) :posted
-                                                                (= :review-posting (get-in it [:publication :stage])) :uncertain
-                                                                :else :pending))))
+                                        shared (assoc :shared-mr true)))
                      :rows (into rows item-rows)
                      :shared-state next-shared}))
                 {:summaries [] :rows [] :shared-state {}}
@@ -713,7 +697,7 @@
   leaks into report or runs JSON."
   [item-facts]
   (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
-    (cond-> (dissoc item-facts :history)
+    (cond-> (dissoc item-facts :history :review-url)
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.
       (:provider-error (peek (:history item-facts)))
@@ -877,6 +861,39 @@
     (str/join "," (for [[k n] (sort-by (comp name key) counts)] (str (name k) "=" n)))
     "-"))
 
+(defn- review-line [{:keys [item host ref url status outcome reviewed-sha findings inline-findings
+                            private-drafts no-findings verdict action-counts reason http-status path]}]
+  ;; The compact item table truncates long refs. Always print the complete
+  ;; target here, including when a worker never started or a link is absent.
+  (str/join "  " (remove nil? [item host ref (name status)
+                               (when (and (#{:failed :interrupted :blocked} outcome) (not= outcome status))
+                                 (str "item=" (name outcome)))
+                               reason http-status url
+                               (when reviewed-sha (str "reviewed  " reviewed-sha))
+                               (when verdict (str "advisory=" verdict))
+                               (when findings (str "findings=" findings))
+                               (when no-findings "no findings")
+                               (when inline-findings (str "inline=" inline-findings))
+                               (when private-drafts (str "verified-private-drafts=" private-drafts))
+                               (when (seq action-counts) (str "threads=" (frequencies-text action-counts)))
+                               path])))
+
+(defn- review-lines [{:keys [as-of totals results discovery]}]
+  (when totals
+    (let [counts (fn [m] (str "  skipped=" (:skipped m) "  preserved=" (:preserved m) "  failed=" (:failed m)))]
+      (concat [""
+               (str "MR reviews" (when as-of (str " as of " (timestamp as-of))) "  total=" (:reviews totals)
+                    "  findings=" (:findings totals) "  no-findings=" (:no-findings totals)
+                    "  staged=" (:staged totals) "  verified-private-drafts=" (:private-drafts totals)
+                    "  posted=" (:posted totals) (counts totals))
+               "Private draft counts reflect verification during the run. Later manual submission is unknown."]
+              (when (seq (:action-counts totals))
+                [(str "Suggested thread actions  " (frequencies-text (:action-counts totals)))])
+              (map review-line results)
+              (when (seq (:results discovery))
+                (cons (str "Review discovery" (counts discovery)) (map review-line (:results discovery))))
+              (distinct (keep :guidance (concat results (:results discovery))))))))
+
 (defn- agent-lines [agents]
   (when (seq agents)
     (concat ["" "Workers by executor:"]
@@ -906,7 +923,8 @@
                                  (and (= :done status) (every? #(get-in % [:timing :complete?]) item-summaries)))
         retries (summarize-run-retries item-summaries)
         commits (summarize-run-commits status item-summaries)
-        slowest (slowest-workers rows)]
+        slowest (slowest-workers rows)
+        reviews (reviews/summary run item-summaries)]
     (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy])
            {:parallel (or (:parallel run) 1)
             :worktrees (boolean (:worktrees run))
@@ -925,6 +943,7 @@
                               :retries retries
                               :commits commits
                               :slowest-workers slowest}
+                       reviews (assoc :reviews reviews)
                        shared-publication (assoc :shared-publication shared-publication))
             :item-summaries item-summaries
             :attempts rows})))
@@ -1073,6 +1092,7 @@
                         (format-retries-line retries)
                         (format-commits-line item-summaries commits)
                         (format-slowest-line slowest-workers full?)]
+                       (review-lines (:reviews summary))
                        (agent-lines (:agents summary))
                        [""
                         "Outcomes:"]
@@ -1088,7 +1108,8 @@
                              :when publication-error]
                          (str item (when (some? retry) (str " retry=" retry)) "  "
                               (pubdiag/describe publication-error)))
-                       (for [{:keys [item reviewed-sha review-status findings]} item-summaries :when reviewed-sha]
+                       (for [{:keys [item mode reviewed-sha review-status findings]} item-summaries
+                             :when (and reviewed-sha (not= :existing-mr mode))]
                          (str item "  reviewed  " reviewed-sha "  " (name review-status)
                               (when-let [verdict (:verdict findings)] (str "  advisory=" verdict))
                               (when (:path findings) (str "  findings=" (:count findings) "  " (:path findings)))))

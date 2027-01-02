@@ -13,6 +13,7 @@
             [taskdock.config :as config]
             [taskdock.githost.core :as host]
             [taskdock.githost.review :as review]
+            [taskdock.githost.review-ref :as review-ref]
             [taskdock.http :as http]
             [taskdock.item :as item]
             [taskdock.lookups :as lookups]
@@ -544,6 +545,14 @@
             (testing "a full first review keeps an unpinned concern and the discussion snapshot"
               (swap! state assoc :findings [concern])
               (let [doc (check! "full")]
+                (let [data (report root (:id (newest root)))
+                      row (get-in data [:summary :reviews :results 0])]
+                  (is (= ["group/app!1" (str url "/-/merge_requests/1") "REQUEST CHANGES" 1 0]
+                         ((juxt :ref :url :verdict :findings :private-drafts) row)))
+                  (is (= {:Resolve 1} (get-in data [:summary :reviews :totals :action-counts])))
+                  (is (= ["input" "addressed" "Resolve"]
+                         ((juxt :thread-id :outcome :action) (first (:thread-actions row)))))
+                  (is (not (re-find #"Private response|Checked the new guard|The guard runs" (str data)))))
                 (is (= [concern] (:local-findings doc)))
                 (is (= [1 2] (get-in doc [:review-context :discussions 0 :note-ids])))
                 (is (= ["thread:input"] (:required @seen)))))
@@ -699,7 +708,7 @@
                   info {:kind kind :host "example.com"}
                   ref (if github? "group/app#1" "group/app!1")
                   pins #(merge {:ref ref :reviewer-id 7 :host info :repo "group/app" :target "main"
-                                :review-key (history/review-key info 7 "group/app" 1) :target-sha base}
+                                :review-key (review-ref/review-key info 7 "group/app" 1) :target-sha base}
                                (select-keys (meta ((:review-activity adapter) ref)) [:activity :sha :threads]))
                   context #(let [row (pins)]
                              (history/context repo row {:threads (:threads row) :baseline %}))

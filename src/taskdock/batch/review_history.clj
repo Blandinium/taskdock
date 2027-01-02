@@ -9,21 +9,10 @@
             [taskdock.batch.store :as store]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
+            [taskdock.githost.review-ref :as review-ref]
             [taskdock.item :as item]
             [taskdock.store.files :as files]
             [taskdock.util :as u]))
-
-(defn authority
-  "Normalized browser host and optional non-default port."
-  [{:keys [host port]}]
-  (str host (when port (str ":" port))))
-
-(defn review-key
-  "Use the target path after adapter alias resolution. Neither number nor
-  commit identifies a request across projects or host installations."
-  [{:keys [kind path-prefix] :as info} reviewer-id repo number]
-  [(authority info) (str (name kind) path-prefix) (str reviewer-id)
-   (str/lower-case repo) (str number)])
 
 (defn item-key
   "Only imported items carry review identity. Related alone is insufficient."
@@ -112,7 +101,7 @@
   The worker must not inherit another reviewer's item after a token change."
   [host pins live]
   (let [{:keys [ref repo reviewer-id]} pins
-        key (review-key (:host pins) reviewer-id repo (:num ((:parse-ref host) ref)))
+        key (review-ref/review-key (:host pins) reviewer-id repo (:num ((:parse-ref host) ref)))
         field #(item/field (:doc live) %)]
     (policy/check! (and (= key (item-key live))
                         (= (:sha pins) (field "Review head"))
@@ -194,7 +183,7 @@
   (let [github? (= :github (:kind host))
         comment (if github? (:database-id root) (:id root))]
     (when (pos-int? comment)
-      (str scheme "://" (authority host) (:path-prefix host) "/" repo
+      (str scheme "://" (review-ref/authority host) (:path-prefix host) "/" repo
            (if github? "/pull/" "/-/merge_requests/") (last review-key)
            (if github? "#discussion_r" "#note_") comment))))
 

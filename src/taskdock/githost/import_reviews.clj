@@ -9,11 +9,11 @@
             [taskdock.config :as config]
             [taskdock.deps :as deps]
             [taskdock.githost.core :as host]
+            [taskdock.githost.review-ref :as review-ref]
             [taskdock.http :as http]
             [taskdock.item :as item]
             [taskdock.store.files :as files]
-            [taskdock.util :as u])
-  (:import [java.net URI]))
+            [taskdock.util :as u]))
 
 (defn- checkouts [ws info]
   ;; Inspect each registered origin once. A missing or unrelated origin is
@@ -27,35 +27,15 @@
                  index))
              {} (config/repo-dirs ws)))
 
-(defn- browser-ref
-  "Read the project relative to the configured web root. The root can itself
-  have several path components. Never persist credentials from a malformed link."
-  [{:keys [kind host port path-prefix]} url]
-  (when-let [uri (when (string? url)
-                   (try (URI. url) (catch java.net.URISyntaxException _ nil)))]
-    (let [scheme (.getScheme uri)
-          path (.getPath uri)
-          prefix (str path-prefix "/")
-          p (.getPort uri)]
-      (when (and (#{"http" "https"} scheme) (= host (some-> uri .getHost str/lower-case))
-                 (= port (when-not (or (= -1 p) (= p (if (= "https" scheme) 443 80))) (str p)))
-                 (nil? (.getUserInfo uri)) (nil? (.getRawQuery uri)) (nil? (.getFragment uri))
-                 (str/starts-with? path prefix))
-        (let [pattern (case kind
-                        :gitlab #"([\w.-]+(?:/[\w.-]+)+)/-/merge_requests/([1-9]\d*)/?"
-                        :github #"([\w.-]+/[\w.-]+)/pull/([1-9]\d*)/?")]
-          (when-let [[_ repo number] (re-matches pattern (subs path (count prefix)))]
-            (str repo (if (= :gitlab kind) "!" "#") number)))))))
-
 (defn- result-row [adapter info mr]
-  (let [url-ref (browser-ref info (:url mr))
+  (let [url-ref (review-ref/browser-ref info (:url mr))
         ;; GitLab can omit references.full and return only !N in the list.
         iid (some->> (:ref mr) (re-matches #"!(\d+)") second parse-long)
         ref (or ((:ref-key adapter) (:ref mr))
                 (when (and iid (str/ends-with? (str url-ref) (str "!" iid))) url-ref))
         {:keys [repo project num]} ((:parse-ref adapter) ref)]
     (cond-> (assoc (select-keys mr [:review-state :review-reasons])
-                   :host (history/authority info)
+                   :host (review-ref/authority info) :instance (review-ref/instance info)
                    :reviewer-id (:reviewer-id (meta mr))
                    :activity (:activity (meta mr))
                    :request (:request (meta mr))
@@ -84,7 +64,7 @@
 
 (defn- candidate [adapter info origins baselines mr]
   (let [{:keys [repo number reviewer-id] :as row} (result-row adapter info mr)
-        key (when repo (history/review-key info reviewer-id repo number))]
+        key (when repo (review-ref/review-key info reviewer-id repo number))]
     ;; Only a prior assessment justifies probing a waiting MR for a target
     ;; change. An unrelated waiting MR may have no local checkout at all.
     (if-let [reason (or (review-skip mr)
@@ -112,7 +92,7 @@
       (or missing error) (skip row :api-error)
       (not= :opened state) (skip row :not-open)
       (not= key (some-> ((:ref-key adapter) (:ref mr)) str/lower-case)) (skip row :repository-changed)
-      (not= key (some-> (browser-ref info link) str/lower-case)) (skip row :invalid-url)
+      (not= key (some-> (review-ref/browser-ref info link) str/lower-case)) (skip row :invalid-url)
       (not same-project?) (skip (assoc row :url link) :unsupported-repository)
       (not-every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
       (skip (assoc row :url link) :missing-revision)
@@ -263,7 +243,7 @@
         observed (into {} (map (juxt :id :doc)) (mapcat val (live-reviews ws)))
         mrs (try ((:review-candidates adapter)) (catch Exception e e))]
     (if (instance? Exception mrs)
-      (report [(api-error {:host (history/authority info)} mrs)] draft?)
+      (report [(api-error {:host (review-ref/authority info)} mrs)] draft?)
       (let [rows (discover ws adapter info mrs)
             results (cond
                       (every? :reason rows) rows

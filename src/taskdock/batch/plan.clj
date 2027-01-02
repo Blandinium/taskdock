@@ -16,6 +16,7 @@
             [taskdock.fsx :as fsx]
             [taskdock.gates :as gates]
             [taskdock.githost.core :as githost]
+            [taskdock.githost.review-ref :as review-ref]
             [taskdock.githost.write :as mr-write]
             [taskdock.item :as item]
             [taskdock.quota :as quota]
@@ -473,7 +474,7 @@
     (or (githost/adapter hcfg)
         (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))))
 
-(defn existing-mr!
+(defn- resolve-existing-mr!
   "Resolve exactly one linked MR and require a same-project origin and matching Git heads.
   Keep only public identity and immutable revision facts in the checkpoint."
   [ws {:keys [id repo grants]} live]
@@ -509,21 +510,29 @@
                    (str id ": MR and Git heads disagree or branch missing"))
     (let [pins {:host info :ref key :repo project :source source :sha sha :target target :target-sha target-sha}
           imported? (history/item-key live)]
-      (if (or imported? (contains? grants :mr-review-draft))
+      [(if (or imported? (contains? grants :mr-review-draft))
         ;; A changed token can select a different user's empty draft list. Pin
         ;; the account before launching and compare it on every live check.
-        (let [reviewer-id (:id ((:viewer host)))]
-          (policy/check! (pos-int? reviewer-id) "cannot identify the authenticated reviewer")
-          (policy/check! (= target-sha (:target-sha mr)) "MR diff does not match the pinned target")
-          (let [pins (assoc pins :reviewer-id reviewer-id)]
-            (if imported? (history/pin-review! host pins live) pins)))
-        pins))))
+         (let [reviewer-id (:id ((:viewer host)))]
+           (policy/check! (pos-int? reviewer-id) "cannot identify the authenticated reviewer")
+           (policy/check! (= target-sha (:target-sha mr)) "MR diff does not match the pinned target")
+           (let [pins (assoc pins :reviewer-id reviewer-id)]
+             (if imported? (history/pin-review! host pins live) pins)))
+         pins)
+       (or (review-ref/safe-url info key (:url mr))
+           (when imported? (review-ref/safe-url info key (item/field (:doc live) "Review URL"))))])))
+
+(defn existing-mr!
+  "Recheck the live pins. A browser link is display data and can disappear
+  or change without invalidating the revision or older checkpoints."
+  [ws facts live]
+  (first (resolve-existing-mr! ws facts live)))
 
 (defn- plan-review [facts ws live]
-  (let [mr (existing-mr! ws facts live)]
+  (let [[mr url] (resolve-existing-mr! ws facts live)]
     ;; The publication grant never enters worker permissions or worker retry policy.
     (-> facts
-        (assoc :existing-mr mr :branch (:source mr) :base (:sha mr)
+        (assoc :existing-mr mr :review-url url :branch (:source mr) :base (:sha mr)
                :publish-review? (contains? (:grants facts) :mr-comment))
         (update :grants disj :mr-comment))))
 

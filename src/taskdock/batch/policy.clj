@@ -23,6 +23,7 @@
      :mr-options      {:draft? bool :target str :reviewers [...] :assignees [...]
                        :title str :text str} (optional, title and text are shared MR overrides)
      :ticket-tracker  {:adapter kw :base-url str} (optional)
+     :import-results  optional mr import-reviews result rows or {:results [...]}, for reports only
      :order           [item-id ...]
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
@@ -39,9 +40,10 @@
   :review-only pins local HEAD in :base. Both local and existing MR reviews record
   :reviewed-sha in :execution :ready separately from any new :commit-shas.
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
-  and :publish-review? separately from worker grants. A local :draft-review? saves
-  {:path :count :digest} in :execution :ready :findings. Private staging also pins
-  :reviewer-id, saves assessment counts and verdict, and records :draft-intent
+  with a separate :review-url for display and :publish-review? outside worker grants.
+  A local :draft-review? saves {:path :count :digest} in :execution :ready :findings.
+  Private staging also pins :reviewer-id, saves assessment counts, advisory verdict
+  and thread decisions without prose, and records :draft-intent
   at :review-staging. :draft-state marks each POST :sending until a refusal
   or a receipt. :partial-receipt and :receipt-history survive reconciliation
   and the final verified :draft-receipt. Conflict resolution saves an

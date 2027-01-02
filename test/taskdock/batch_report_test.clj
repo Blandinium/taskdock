@@ -15,6 +15,8 @@
                                                           ready ready-in report setup! start]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.hooks :as hooks]
+            [taskdock.http :as http]
             [taskdock.test-util :as tu :refer [add!]]
             [taskdock.util :as u]
             [taskdock.worker :as worker]))
@@ -34,6 +36,112 @@
         path (fs/path dir (str id ".edn"))]
     (spit (str path) (pr-str (assoc run :id id)))
     id))
+
+(defn- review-item [id repo url outcome]
+  {:id id :mode :existing-mr :review-url url
+   :existing-mr {:ref (str repo "!7") :repo repo :reviewer-id 9
+                 :host {:kind :gitlab :host "example.com" :port "8443" :path-prefix "/code"}}
+   :completion {:stage (if (= :skipped outcome) :skipped :pending)}
+   :history [{:outcome outcome :kind :check}]})
+
+(deftest offline-review-summary
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          link #(str "https://example.com:8443/code/" % "/-/merge_requests/7")
+          skip (fn [repo reason]
+                 {:host "example.com:8443" :instance "gitlab/code" :reviewer-id 9
+                  :repo repo :number 7 :ref (str repo "!7") :url (link repo)
+                  :action "skip" :reason reason})
+          imports [(assoc (skip "one/sub/app" nil) :action "reused" :id "T1")
+                   (skip "one/sub/app" "duplicate") (skip "TWO/sub/app" "already-reviewed")
+                   (skip "three/sub/app" "pending-review") (skip "three/sub/app" "pending-review")
+                   (skip "four/sub/app" "no-checkout")
+                   (assoc (skip "four/sub/app" "no-checkout") :reviewer-id 10)
+                   (assoc (skip "five/sub/app" "api-error") :http-status 503
+                          :url (str (link "five/sub/app") "?token=private-value"))
+                   {:action "skip" :host "example.com" :reason "api-error"}]
+          id (write-checkpoint!
+              {:workspace root :agent "codex" :status :failed :updated 1000
+               :order ["T1" "T2" "T3" "T4"]
+               :items {"T1" (review-item "T1" "one/sub/app" nil :skipped)
+                       "T2" (review-item "T2" "two/sub/app" (link "two/sub/app") :failed)
+                       "T3" (review-item "T3" "TWO/sub/app" nil :failed)
+                       "T4" (review-item "T4" "six/sub/app" nil :skipped)}
+               :import-results {:selected-ids ["T1"] :results imports}})
+          file (bstore/path id ".edn")
+          before (slurp (str file))
+          unexpected (fn [& _] (is false "offline reports cannot write, notify or call a host"))]
+      (with-redefs [hooks/invoke! unexpected http/request! unexpected bstore/save! unexpected]
+        (let [data (report root id)
+              {:keys [results totals discovery as-of manual-submission]} (get-in data [:summary :reviews])]
+          (is (= [1000 "unknown"] [as-of manual-submission]))
+          (is (= [3 2 1 0] ((juxt :reviews :skipped :failed :private-drafts) totals)))
+          (is (= [["example.com:8443" "one/sub/app" 7 "one/sub/app!7" (link "one/sub/app")]
+                  ["example.com:8443" "TWO/sub/app" 7 "TWO/sub/app!7" (link "two/sub/app")]
+                  ["example.com:8443" "six/sub/app" 7 "six/sub/app!7" nil]]
+                 (mapv (juxt :host :repo :number :ref :url) results)))
+          (is (= [2 1 2] ((juxt :skipped :preserved :failed) discovery)))
+          (is (= ["three/sub/app!7" "four/sub/app!7" "four/sub/app!7" "five/sub/app!7" nil]
+                 (mapv :ref (:results discovery))))
+          (is (nil? (get-in discovery [:results 3 :url])))
+          (is (not (str/includes? (str data) "private-value")))
+          (doseq [opts [[] ["--full"]]]
+            (let [{:keys [exit out]} (apply command root "report" id opts)]
+              (is (zero? exit))
+              (is (every? #(str/includes? out %) ["one/sub/app!7" "TWO/sub/app!7" "six/sub/app!7"
+                                                  (link "one/sub/app") (link "two/sub/app")
+                                                  "three/sub/app!7" "pending-review" "five/sub/app!7"
+                                                  "Review discovery" "manual submission is unknown"]))
+              (is (not (str/includes? out "private-value"))))))
+        (is (= before (slurp (str file))))))))
+
+(deftest review-receipts-by-project
+  (let [sha (apply str (repeat 40 "a"))
+        target (apply str (repeat 40 "b"))
+        staged (fn [id repo]
+                 (let [url (str "https://example.com:8443/code/" repo "/-/merge_requests/7")
+                       it (-> (review-item id repo url :done)
+                              (update :existing-mr assoc :sha sha :target-sha target)
+                              (assoc :draft-review? true :grants #{:mr-review-draft}
+                                     :execution {:stage :verified
+                                                 :ready {:sha sha :reviewed-sha sha :summary "Checked" :work-digest "checked"
+                                                         :findings {:count 2 :digest "saved" :complete true :certain true
+                                                                    :version 2 :verdict "REQUEST CHANGES"
+                                                                    :counts {"minor" 2 "blocking" 1}
+                                                                    :action-counts {"Keep open" 1}}}}))
+                       mr (select-keys (:existing-mr it) [:ref :sha])]
+                   (assoc it :publication {:stage :verified :mr mr :draft-intent (policy/staging-intent it)
+                                           :draft-receipt (assoc mr :reviewer-id 9 :diff-refs {:start_sha target}
+                                                                 :draft-ids [1 2])})))
+        run {:status :done :order ["T1" "T2"]
+             :items {"T1" (staged "T1" "group/app") "T2" (staged "T2" "other/app")}}
+        reviews #(get-in (bstore/report-data %) [:summary :reviews])
+        {:keys [results totals]} (reviews run)]
+    (is (= ["group/app!7" "other/app!7"] (mapv :ref results)))
+    (is (= 2 (count (set (map :url results)))))
+    (is (= [2 6 2 4 {"Keep open" 2}] ((juxt :reviews :findings :staged :private-drafts :action-counts) totals)))
+    (testing "a verified stage label cannot make an incomplete or mismatched receipt count"
+      (doseq [change [{:draft-ids [1]} {:draft-ids [1 1]} {:ref "other/app!7"} {:sha target}]]
+        (let [report (reviews (update-in run [:items "T1" :publication :draft-receipt] merge change))]
+          (is (= [:uncertain :staged] (mapv :status (:results report))))
+          (is (= 2 (get-in report [:totals :private-drafts]))))))))
+
+(deftest unsafe-review-links
+  (let [path "/code/group/app/-/merge_requests/7"
+        origin "https://example.com:8443"]
+    (doseq [url [(str "https://alice:private-value@example.com:8443" path)
+                 (str origin path "?access_token=private-value") (str origin path "#private-value")
+                 (str origin "/code/group/app/-/merge_requests/8")
+                 (str origin "/code/other/app/-/merge_requests/7")
+                 (str origin "/code/%67roup/app/-/merge_requests/7")
+                 (str "https://other.example.com:8443" path) (str "https://example.com" path)
+                 (str "file://example.com:8443" path) "invalid URL" nil]]
+      (let [data (bstore/report-data {:status :failed :order ["T1"]
+                                      :items {"T1" (review-item "T1" "group/app" url :failed)}})
+            row (get-in data [:summary :reviews :results 0])]
+        (is (= ["group/app!7" nil] ((juxt :ref :url) row)))
+        (is (contains? row :url))
+        (is (not (str/includes? (str data) "private-value")))))))
 
 (deftest interrupted-checkout-live-changes
   (when (fs/which "git")

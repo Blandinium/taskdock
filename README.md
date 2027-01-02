@@ -2392,7 +2392,7 @@ taskdock agent runs [--json]
 
 #### `agent report`
 
-Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures, decision summaries and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
+Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures, decision summaries and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Summarize existing MR reviews, advisory verdicts, verified private drafts and discovery skips from saved results. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -3209,7 +3209,7 @@ the MR stay separate.
 With `--json`, `selected-ids` lists the items to review. A draft can only return
 IDs for existing items. Each entry in `results` includes `action` (`create` or
 `reuse` in a preview, `created` or `reused` after import, or `skip` with a
-`reason`). Rows include `host`, `repo`, `number`, `ref` and `url` when known,
+`reason`). Rows include `host`, `instance`, `repo`, `number`, `ref` and `url` when known,
 including on skips. Selected rows include `checkout`, `sha` and `target-sha`.
 No matches gives empty lists and exit 0. An API failure gives `api-error`
 and exit 1. Independent successful rows are still imported and reported.
@@ -4151,6 +4151,44 @@ repeats staging to rebuild a report. Independent reviews can still finish.
 A verified review follows the live `:done-at` policy without waiting for
 submission. [Review and submit drafts yourself](#staging-a-private-review)
 in the host UI. The runner never edits, submits or discards private drafts.
+
+#### Reading the morning review report
+
+```sh
+taskdock agent report RUN
+taskdock agent report RUN --json
+```
+
+The **MR reviews** section shows each full target reference, browser link,
+reviewed SHA when available and outcome. For example, `group/app!7` and
+`other/app!7` have separate rows even if they share a commit. The report
+uses only saved links matching the host, web root, repository and number.
+If a link is missing or unsafe, use the full reference. JSON returns
+`url: null` in that case.
+
+In JSON, `summary.reviews.results` contains the rows, including `host`,
+`repo`, `number`, `ref`, `url` and recovery `guidance`. The `totals` count each
+request once per host installation and reviewer across retries. Read
+`as-of` as the checkpoint time in epoch milliseconds.
+
+- `findings` counts all known outstanding concerns. Version 2 includes
+  local concerns and outstanding threads. `inline-findings` counts new
+  line remarks. A missing assessment cannot establish `no-findings`.
+  The advisory `verdict`, suggested `thread-actions` and `action-counts`
+  describe the saved assessment. Open the private file for the evidence.
+- `staged` counts reviews with verified private drafts. `private-drafts`
+  counts the individual comments verified during the run. Partial or
+  uncertain receipts contribute zero. `posted` counts public reviews
+  confirmed by the runner. Later manual submission is unknown.
+- A preserved review leaves existing drafts alone. For uncertain staging,
+  inspect the host and `writes.log` before changing anything. Use
+  `taskdock agent resume draft RUN` to preview recovery.
+
+When a job saves the `mr import-reviews` results with the run, the separate
+`discovery` section lists skipped requests, preserved reviews and API
+failures. These do not increase execution totals. Runs without saved import
+results cannot report discovery skips. Reading a report works offline,
+writes nothing and never sends an attention notification.
 
 #### Grants and completion
 
