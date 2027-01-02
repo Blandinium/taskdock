@@ -1352,7 +1352,7 @@ taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
 
 #### `mr import-reviews draft`
 
-Preview live review candidates, matching checkouts and skips without writing items or cache.
+Preview live review candidates, groups, links, matching checkouts and skips without writing items or cache.
 
 ```text
 taskdock mr import-reviews draft [--json]
@@ -2331,7 +2331,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--draft-review` | with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review |
-| `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
+| `--existing-mr` | review each linked open MR in a detached worktree. Imported groups require --review-only --draft-review. For single MRs grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
@@ -2375,7 +2375,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
 | `--draft-review` | with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review |
-| `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
+| `--existing-mr` | review each linked open MR in a detached worktree. Imported groups require --review-only --draft-review. For single MRs grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
@@ -2619,6 +2619,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:project-aliases` | GitLab short names pinned to projects, e.g. `{"server" "group/server"}`. Aliases take precedence over search. |
 | `:project-namespace` | Optional GitLab namespace, e.g. `"example-group"`. Limit short MR ref searches to this group and its subgroups, or to this user's projects. |
 | `:review-instructions` | Optional text to append to the prompt of each new item created by `mr import-reviews`. |
+| `:review-groups` | [Private review group limits](#small-private-review-groups), default `{:size 3 :lines 1200}`. |
 
 **`:gates`.** Leave it empty for the built-in lists, which the workspace `AGENTS.md` prints in
 full. Each key replaces one list:
@@ -3181,7 +3182,7 @@ remote requests untouched.
 taskdock mr import-reviews draft --json
 taskdock mr import-reviews --json
 # If the import selected T7 and T9, preview a local review of those two requests.
-taskdock agent run draft codex --items T7,T9 --review-only --existing-mr --grant none
+taskdock agent run draft codex --items T7,T9 --review-only --existing-mr --draft-review --grant none
 ```
 
 The first import follows `mrs --reviewing`. It includes `requested`, `re-check`
@@ -3241,7 +3242,7 @@ the diff version separately because its starting commit can lag behind the
 branch tip. Imported items pin the source revision and reject `commit,push`
 grants. Use `--review-only --existing-mr` to review them even with conflicts.
 
-Each new item has one MR in `Related`, a `Checkout`, no unanswered questions
+Each singleton item has one MR in `Related`, a `Checkout`, no unanswered questions
 and no grants. Its `Review` fields record the host, reviewer, full repository
 path, number, browser URL, head and target revisions, activity fingerprints,
 review state and reasons for offline use.
@@ -3265,6 +3266,47 @@ IDs for existing items. Each entry in `results` includes `action` (`create` or
 including on skips. Selected rows include `checkout`, `sha` and `target-sha`.
 No matches gives empty lists and exit 0. An API failure gives `api-error`
 and exit 1. Independent successful rows are still imported and reported.
+
+#### Small private review groups
+
+The importer looks for a common ticket or a reference to another request in
+a description. It also requires evidence of shared work, such as a matching
+feature phrase in titles or branch names, a shared API route or a named
+request or response type. For example, two halves of `PROJ-123 invoice export`
+can share a worker across repositories. A ticket, incidental mention,
+repository or test server alone is insufficient. A stacked change that
+includes another request's head shares its code directly. The worker checks
+the new commits above the nearest included head and uses the full host diff
+for line positions.
+
+Under `:git-host`, set `:review-groups {:size 3 :lines 1200}` to adjust the
+defaults. Size ranges from 1 to 10. The budget counts additions and deletions
+across the full diffs. The importer packs requests in canonical ref order,
+requiring direct evidence for every pair. Unknown sizes, weak links and
+changes over either limit stay separate. A single large change stays eligible.
+Preview `group.members` and `group.links` for URLs and reasons. The JSON
+keeps one row per MR and lists each selected ID once.
+
+For related changes the importer can save a second read of the same code or
+interface. A group requires `--existing-mr --review-only --draft-review`.
+The item lists the requests in `Related`, uses the first checkout in
+`Checkout` and reserves the union of explicit and mapped `Resources` before
+claim. Its `Review members` field is a JSON array with each ref, checkout,
+reviewer, URL, source and target pins, activity and review state. A member
+marked `context` supplies code only. For example, after a client update the
+worker can read the previously reviewed server without drafting for it again.
+Split items link to each other by item ID in `Related`. A split stack
+retains the lower head in `Review base`. The runner checks its ancestry
+before handing the upper change to a reviewer.
+
+The run checkpoint keeps scheduling, the claim and worker session on the
+item. An ordered `:reviews` vector holds each member's detached worktree,
+pinned MR, review base, attempt history, assessment digest, publication
+intent and receipts. Each verified member records its own success immediately.
+Resume reuses validated assessments and reconciles uncertain drafts against
+the host before sending anything else. A stale or failed member leaves the
+item unfinished while its successful peers retain their passes. The report
+shows a separate verdict and history for each reviewed request.
 See [Nightly private reviews](#nightly-private-reviews) for a runnable job
 with optional [completion notifications](#notifications-for-review-completion).
 
@@ -3721,10 +3763,12 @@ Choose how to run the items.
 - **Review only** (`--review-only`) pins the checkout's committed HEAD in a private
   detached worktree. Add `--existing-mr` to review the linked MR head instead.
   The worker gets no write grants, even when the runner will post a comment.
-- **Existing MR** (`--existing-mr`) reviews one linked open GitHub PR or GitLab MR per item.
+- **Existing MR** (`--existing-mr`) reviews one linked open GitHub PR or GitLab MR per item
+  or a [private review group](#small-private-review-groups).
   The online draft checks the source project, branch, head and target against `origin`
   without fetching or creating worktrees. Forks, duplicate sources, missing or ambiguous
-  links and mismatched heads stop planning. Each worker gets a detached worktree even
+  links and mismatched heads stop singleton planning. Group members with stale
+  pins fail independently. Each request gets a detached worktree even
   if the source is checked out locally. Explicit resources still lock. Use
   `--worktree-dir DIR` to choose the parent directory.
 - **Branch per item** (`--branch-per-item`): create a dedicated branch per repo item from
@@ -4339,6 +4383,16 @@ Return the same object with a `status` field on stdout (at most 2048 bytes,
 exit 0). Never relay test output. The broker owns the command allowlist,
 source mirror, server access and sandbox lifecycle. It must enforce these
 rules independently for each request.
+
+For private groups, the default is independent checks. Only add
+`:combined-checks ["integration"]` under `:review-tests` if the broker
+supports that scenario on multiple revisions. Include it in `:checks` too.
+When several members select it on the same server, the runner sends one
+probe, run and cleanup. An ordered `revisions` array of objects with `repo`,
+`sha` and `target-sha` replaces those three top-level fields. The broker
+must isolate that exact combination and echo the entire array. Reports
+identify the shared build and its pins. A pass covers only the combination.
+Without authorization or a successful isolation probe, no build runs.
 
 | Operation | Required behavior and status |
 |---|---|

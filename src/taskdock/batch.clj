@@ -11,7 +11,8 @@
   - `taskdock.batch.reconcile` resume options, writes.log probing, crash/manual reconciliation
   - `taskdock.batch.preview`   read-only recovery plan and live publication observations
   - `taskdock.batch.scheduler` lock-decoupled `--parallel N` DAG scheduler and runner loop"
-  (:require [taskdock.batch.git :as bgit]
+  (:require [babashka.fs :as fs]
+            [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.preview :as preview]
@@ -75,7 +76,11 @@
           (into {}
                 (map (fn [[item-id it]]
                        [item-id (if (#{:review-only :existing-mr :own-branch} (:mode it))
-                                  (assoc it :worktree (bgit/planned-worktree-path (:worktree-dir planned) id item-id))
+                                  (let [path (bgit/planned-worktree-path (:worktree-dir planned) id item-id)]
+                                    (if (:reviews it)
+                                      (update (assoc it :worktree path) :reviews
+                                              #(mapv (fn [m] (assoc m :worktree (str (fs/path path (str (:index m)))))) %))
+                                      (assoc it :worktree path)))
                                   it)]))
                 (:items planned))
           (:items planned))]

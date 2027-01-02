@@ -15,13 +15,26 @@
             [taskdock.store.files :as files]
             [taskdock.util :as u]))
 
+(defn members
+  "Read the ordered imported snapshots. A malformed group must never fall
+  through to ordinary single-request handling."
+  [{:keys [doc]}]
+  (when-let [value (item/field doc "Review members")]
+    (let [rows (try (json/parse-string-strict value true) (catch Exception _ nil))]
+      (policy/check! (and (vector? rows) (<= 2 (count rows) 10)
+                          (every? #(and (:review-key %) (:checkout %) (:ref %) (:link %)) rows)
+                          (= (count rows) (count (set (map :review-key rows)))))
+                     "invalid Review members")
+      rows)))
+
 (defn item-key
   "Only imported items carry review identity. Related alone is insufficient."
-  [{:keys [doc]}]
-  (when-let [host (item/field doc "Review host")]
-    [host (item/field doc "Review instance") (item/field doc "Review reviewer")
-     (some-> (item/field doc "Review repo") str/lower-case)
-     (item/field doc "Review number")]))
+  [{:keys [doc member]}]
+  (or (:review-key member)
+      (when-let [host (item/field doc "Review host")]
+        [host (item/field doc "Review instance") (item/field doc "Review reviewer")
+         (some-> (item/field doc "Review repo") str/lower-case)
+         (item/field doc "Review number")])))
 
 (defn snapshot
   "Include retargeting even when two target branches currently share a tip."
@@ -78,23 +91,30 @@
               (if (> at (get-in index [key :at] -1)) (assoc index key result) index))
             {}
             (for [run runs :when (and (= (str (:root ws)) (:workspace run)) (map? (:items run)))
-                  facts (vals (:items run))
+                  parent (vals (:items run)) facts (or (:reviews parent) [parent])
                   :let [result (or (completing-success ws facts) (saved-success facts))]
                   :when result]
-              result))))
+              (cond-> result
+                (:reviews parent)
+                (assoc :peers (vec (for [m (:reviews parent)
+                                         :when (or (:context m) (:review-success m))
+                                         :let [mr (:existing-mr m)]
+                                         :when (not= (:key result) (:review-key mr))]
+                                     (select-keys mr [:review-key :reviewer-id :ref :repo])))))))))
 
 (defn with-previous-reviews
   "Freeze the previous completed pass when starting a run. Re-rendering a
   historical report must never pick up later reviews. Unlike import baselines,
   this history also covers reviews without imported activity metadata."
   [{:keys [workspace items] :as run}]
-  (if-not (some :existing-mr (vals items))
+  (if-not (some #(or (:reviews %) (:existing-mr %)) (vals items))
     run
     (let [successes
           (for [file (fsx/list-files (store/folder) ".edn")
                 :let [prior (config/read-edn-file file)]
                 :when (and (= workspace (:workspace prior)) (map? (:items prior)))
-                [id {:keys [review-success review-pass execution] :as it}] (:items prior)
+                [id parent] (:items prior)
+                {:keys [review-success review-pass execution] :as it} (or (:reviews parent) [parent])
                 ;; A manual closure, skip or failed staging is not a pass.
                 :when (and (:existing-mr it) (or review-pass review-success))
                 :let [ready (:ready execution)
@@ -109,13 +129,14 @@
           previous (into {} (for [[key rows] (group-by :key successes)
                                   :let [latest (last (sort-by (juxt :reviewed-at :run-id) rows))]]
                               [key (-> latest (dissoc :key)
-                                       (update :pass #(or % (count (set (map :run-id rows))))))]))]
-      (assoc run :items
-             (update-vals items
-                          (fn [it]
-                            (if-let [row (and (:existing-mr it) (previous (:key (summary/review-target it))))]
-                              (assoc it :previous-review row)
-                              it)))))))
+                                       (update :pass #(or % (count (set (map :run-id rows))))))]))
+          attach (fn [it]
+                   (if-let [row (and (:existing-mr it) (previous (:key (summary/review-target it))))]
+                     (assoc it :previous-review row)
+                     it))]
+      (assoc run :items (update-vals items #(if (:reviews %)
+                                              (update % :reviews (partial mapv attach))
+                                              (attach %)))))))
 
 (defn- same-activity? [previous {:keys [activity request]}]
   ;; Submitting drafts or withdrawing a request can remove the request.
@@ -197,11 +218,17 @@
   [host pins live]
   (let [{:keys [ref repo reviewer-id]} pins
         key (review-ref/review-key (:host pins) reviewer-id repo (:num ((:parse-ref host) ref)))
-        field #(item/field (:doc live) %)]
+        member (:member live)
+        field (if member
+                {"Review head" (:sha member) "Review target" (:target-sha member)
+                 "Review target branch" (:target member) "Review activity" (:activity member)
+                 "Review request" (:request member)}
+                #(item/field (:doc live) %))]
     (policy/check! (and (= key (item-key live))
                         (= (:sha pins) (field "Review head"))
                         (= (:target-sha pins) (field "Review target"))
-                        (= (:target pins) (field "Review target branch")))
+                        (= (:target pins) (field "Review target branch"))
+                        (or (nil? member) (= (:source pins) (:source member))))
                    "review identity or revisions changed, import reviews again")
     (assoc pins :review-key key :activity (field "Review activity")
            :request (when-not (= "-" (field "Review request")) (field "Review request")))))

@@ -1201,6 +1201,11 @@
      :ref-key ref-key
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
      :mr-diff (fn [ref opts] (fetch ref #(mr-diff @c % opts)))
+     :review-commits (fn [ref sha]
+                       (fetch ref (fn [{:keys [repo num] :as parsed}]
+                                    (let [commits (tg/paged @c (str (pull-path repo num) "/commits"))]
+                                      (check-head! @c parsed sha)
+                                      (set (map :sha commits))))))
      :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
      :check-inline-review! (fn [plan]
                              (binding [http/*recorder* nil]

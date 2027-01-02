@@ -56,7 +56,10 @@
     (cons (str "Live tests  " (if approval-blocked "approval blocked" "no test restriction")
                (when reason (str " · skipped " (fmt reason))))
           (for [check checks]
-            (fields fmt check [:check :server :build :sha :target-sha :result :remaining])))))
+            (str (fields fmt check [:check :server :build :sha :target-sha :result :remaining])
+                 (when-let [pins (:revisions check)]
+                   (str " · combined only · "
+                        (str/join " + " (map #(fields fmt % [:repo :sha :target-sha]) pins)))))))))
 
 (defn- overview [md? {:keys [item reviewer-id result status pass attempted-pass reviewed-sha
                              verdict verdict-reason reason http-status remarks private-drafts

@@ -596,16 +596,18 @@
                        "review HEAD changed while completing")
 
         :existing-mr
-        (do
-          (policy/check! (= sha (bgit/head {:repo worktree :branch "" :workspace (:workspace run)}))
-                         "detached HEAD changed while completing")
+        (if (:reviews item-facts)
+          (policy/check-review-receipt! item-facts)
+          (do
+            (policy/check! (= sha (bgit/head {:repo worktree :branch "" :workspace (:workspace run)}))
+                           "detached HEAD changed while completing")
           ;; Before the move a human may have edited or submitted drafts.
           ;; After it, only local metadata and cleanup are left.
-          (if (policy/stage-review? item-facts)
-            (review/check-completing! ws item-facts bexec/check-owner!)
-            (policy/check! (= (assoc (:existing-mr item-facts) :sha sha)
-                              (bplan/existing-mr! ws item-facts pre-live))
-                           "MR changed while completing")))
+            (if (policy/stage-review? item-facts)
+              (review/check-completing! ws item-facts bexec/check-owner!)
+              (policy/check! (= (assoc (:existing-mr item-facts) :sha sha)
+                                (bplan/existing-mr! ws item-facts pre-live))
+                             "MR changed while completing"))))
 
         :own-branch
         (do

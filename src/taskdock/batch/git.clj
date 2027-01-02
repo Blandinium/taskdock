@@ -334,6 +334,17 @@
          :untracked (count untracked)}))
     (catch Exception _ {:state :inaccessible})))
 
+(defn item-tree-state
+  "Summarize actual detached trees, never their common parent directory."
+  [observe {:keys [reviews] :as it}]
+  (if reviews
+    (let [states (mapv (comp observe :worktree) reviews)]
+      (or (some #(when (= :inaccessible (:state %)) %) states)
+          (some #(when (= :dirty (:state %)) %) states)
+          (some #(when (= :clean (:state %)) %) states)
+          {:state :missing}))
+    (observe (item-work-dir it))))
+
 (defn canonicalize-existing-prefix
   "Canonicalize p if it exists, or canonicalize its deepest existing ancestor and re-join
   the remaining relative components so planned paths match fs/canonicalize once created."
@@ -369,8 +380,12 @@
   worktree metadata when the directory was already removed on disk. Removing the empty
   <worktree-dir>/<run-id> parent folder is deferred to finalize-run! so concurrent workers
   never race with sibling git worktree add calls."
-  [run {:keys [id repo worktree]}]
-  (when worktree
+  [run {:keys [id repo worktree reviews]}]
+  (when reviews
+    (doseq [member reviews] (cleanup-worktree! run member))
+    (when (and (fs/directory? worktree) (empty? (fs/list-dir worktree)))
+      (fs/delete-if-exists worktree)))
+  (when (and worktree (not reviews))
     (if-not (fs/exists? worktree)
       (with-git-meta-lock repo
         (fn []

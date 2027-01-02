@@ -42,6 +42,9 @@
 
   :review-only pins local HEAD in :base. Both local and existing MR reviews record
   :reviewed-sha in :execution :ready separately from any new :commit-shas.
+  A private group keeps :reviews in item order. The parent owns dispatch,
+  claim, lock union and completion. Each member has independent :execution,
+  :history, :publication and :review-success, or :context true for code only.
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
   with a separate :review-url for display and :publish-review? outside worker grants.
   A local :draft-review? saves {:path :count :digest} in :execution :ready :findings.
@@ -429,7 +432,12 @@
   "Require verified publication or a complete assessment with zero eligible drafts.
   Run the same checks after an interrupted completion."
   [{:keys [publish-review? publication execution] :as facts}]
-  (when (stage-review? facts)
+  (when-let [members (:reviews facts)]
+    (doseq [m members :when (not (:context m))]
+      (check! (and (:review-success m) (ready-verified? m)
+                   (= :verified (get-in m [:publication :stage]))) "unfinished review group")
+      (check-review-receipt! m)))
+  (when (and (not (:reviews facts)) (stage-review? facts))
     (check! (staged-review-verified? facts) "private review staging unverified"))
   (when publish-review?
     (check! (and (= :verified (:stage publication)) (:review-id publication)
@@ -443,6 +451,10 @@
         {:keys [sha summary]} (get-in item-facts [:execution :ready])
         mr-ref (get-in item-facts [:publication :mr :ref])]
     (cond
+      (:reviews item-facts) (str "Reviewed privately "
+                                 (str/join ", " (for [{:keys [existing-mr context]} (:reviews item-facts)
+                                                      :when (not context)]
+                                                  (str (:ref existing-mr) "@" (:sha existing-mr)))))
       (= :no-repo mode) summary
       (#{:review-only :existing-mr} mode) (str "Reviewed " sha (when mr-ref (str " " mr-ref))
                                                (cond (:publish-review? item-facts) " (posted) "

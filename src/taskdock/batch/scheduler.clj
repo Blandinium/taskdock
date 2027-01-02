@@ -357,7 +357,7 @@
                                st))))
 
                        (:review-only :existing-mr)
-                       (when (fs/exists? (:worktree item-facts))
+                       (when (and (not (:reviews item-facts)) (fs/exists? (:worktree item-facts)))
                          (bgit/probe-git-state run {:repo (:worktree item-facts) :branch ""
                                                     :head (:base item-facts)}))
 

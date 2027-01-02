@@ -33,6 +33,7 @@
     taskdock.ticket-read-test
     taskdock.views-test
     taskdock.import-reviews-test
+    taskdock.review-groups-test
     taskdock.mr-test
     taskdock.github-drafts-test
     taskdock.gitlab-drafts-test

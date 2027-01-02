@@ -549,7 +549,7 @@
   "Launch the worker and verify its reply against the checkout and item."
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
-           phase review-context update-before-launch]}]
+           phase review-context members planning? update-before-launch]}]
   ;; A verified result can drift between scheduling and acquisition. Never
   ;; turn a publication-only dispatch into an unadmitted worker launch.
   (policy/check! (:worker-dispatch? ctx) (str id " changed since verification. Review before retrying."))
@@ -600,13 +600,18 @@
                             :item id
                             :on-start record-start!
                             :on-session record-session!}
+                     members (assoc :review-group? true)
                      no-repo? (assoc :no-repo? true)
                      (:skills-dir updated) (assoc :skills-dir (:skills-dir updated)))
-        p (if phase
+        p (cond
+            members (str (review/group-prompt updated updated-item worker-ctx members planning?
+                                              (workspace-instructions (:workspace updated) (:agent worker-ctx)))
+                         (item/render (:doc it)))
+            phase
             (str (review/prompt updated updated-item (assoc worker-ctx :review-context review-context) phase before
                                 (workspace-instructions (:workspace updated) (:agent worker-ctx)))
                  (item/render (:doc it)))
-            (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
+            :else (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
         p (if-let [dir (:skills-dir updated)]
             (str "Use applicable skills from " (pr-str dir) ". Leave that folder unchanged. "
                  (if no-repo?
@@ -617,6 +622,7 @@
             p)
         reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)
+        _ (when members (policy/check! (= before (:sha reply)) "wrong review group reply"))
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (assoc result :work-digest verified-digest)))
 
@@ -831,14 +837,24 @@
   (case (get-in @run-atom [:items id :mode])
     :no-repo (work-no-repo! ctx run-atom save-lock id it retry-ctx)
     (:review-only :existing-mr)
-    (let [{:keys [worktree base mode]} (get-in @run-atom [:items id])
+    (let [{:keys [worktree base mode reviews]} (get-in @run-atom [:items id])
           target {:repo worktree :branch "" :mode mode :workspace (:workspace @run-atom)}
           launch! (fn [phase head review-context]
                     (launch-and-verify! ctx run-atom save-lock id it
                                         {:phase phase :review-context review-context :work-dir worktree :target target
                                          :base-sha base :before head
                                          :found (found-changes! (get-in @run-atom [:items id]) target recover?)}))]
-      (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?))
+      (if reviews
+        ;; The common directory isn't a Git checkout. Check every detached
+        ;; HEAD and worktree individually before trusting its assessment.
+        (review/work-group! (:ws ctx) run-atom save-lock id (review-owner it)
+                            (fn [members planning?]
+                              (launch-and-verify! ctx run-atom save-lock id it
+                                                  {:phase :review :members members :planning? planning?
+                                                   :work-dir worktree :target {:mode :no-repo}
+                                                   :before (:base (first (remove :context members)))}))
+                            (policy/work-digest it))
+        (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?)))
     :own-branch (work-own-branch! ctx run-atom save-lock id it recover? retry-ctx)
     :shared-branch (work-shared-branch! ctx run-atom save-lock id it recover? retry-ctx)))
 
@@ -1510,6 +1526,11 @@
         {:keys [mode repo branch publication]} after-acq
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         claimed-digest (policy/work-digest claimed)
+        _ (when (:reviews after-acq)
+            (policy/check! (= (:group-digest after-acq) (u/text-digest (item/field (:doc claimed) "Review members")))
+                           "review group changed after planning")
+            (doseq [m (:reviews after-acq) :when (policy/ready-verified? m)]
+              (check-result! (get-in m [:execution :ready]) claimed)))
         post-link-match? (and (= :opened (:stage publication))
                               (some? (:post-link-digest publication))
                               (= (:post-link-digest publication) claimed-digest))
@@ -1556,6 +1577,7 @@
             ;; A verified MR may already be merged with its source branch deleted.
             shared? (when-not (= :verified (get-in verified-item [:publication :stage]))
                       (publish-shared-mr! ctx run-atom save-lock id target))
+            (:reviews verified-item) (review/publish-group! ws run-atom save-lock id (review-owner claimed))
             (#{:review-only :existing-mr} mode) (review/publish! ws run-atom save-lock id (review-owner claimed))
             :else (publish! ctx run-atom save-lock id))
           (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

@@ -94,7 +94,7 @@
         {:keys [exit data]} (command root ["mr" "import-reviews" "--notify-empty" job] nil)
         {:keys [results selected-ids]} data]
     (when-not (and (false? (:draft data)) (vector? selected-ids) (vector? results)
-                   (= selected-ids (mapv :id (remove #(= "skip" (:action %)) results))))
+                   (= selected-ids (distinct (map :id (remove #(= "skip" (:action %)) results)))))
       (u/fail! 1 "Review discovery failed"))
     (let [planned (plan root opts data)
           ids (:selected-ids planned)

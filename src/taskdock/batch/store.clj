@@ -198,13 +198,23 @@
 
 ;; ------------------------------------------------------------- history, reporting & stop
 
+(defn- update-running [attempts fields]
+  (if (= :running (:outcome (peek attempts)))
+    (conj (pop attempts) (merge (peek attempts) fields))
+    attempts))
+
 (defn update-item-attempt
   "Merge fields into the latest running attempt in item id's :history."
   [run id fields]
-  (let [attempts (get-in run [:items id :history])]
-    (if (= :running (:outcome (peek attempts)))
-      (assoc-in run [:items id :history] (conj (pop attempts) (merge (peek attempts) fields)))
-      run)))
+  (let [parent (get-in run [:items id])]
+    (cond-> run
+      (:history parent) (update-in [:items id :history] update-running fields)
+      ;; A worker can exit before returning any assessments. Close only
+      ;; still-running member attempts and keep completed peers intact.
+      (and (:reviews parent) (#{:failed :interrupted} (:outcome fields)))
+      (update-in [:items id :reviews]
+                 (partial mapv #(update % :history update-running
+                                        (select-keys fields [:ended :outcome :failure])))))))
 
 (defn append-item-attempt
   "Append one attempt entry to item id's :history vector."
@@ -711,6 +721,7 @@
   [item-facts]
   (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
     (cond-> (dissoc item-facts :history :review-url)
+      (:reviews item-facts) (update :reviews #(mapv sanitize-item-for-report %))
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.
       (:provider-error (peek (:history item-facts)))
@@ -922,7 +933,7 @@
         commits (summarize-run-commits status item-summaries)
         slowest (slowest-workers rows)
         reviews (reviews/summary run item-summaries)
-        targets (into {} (map (juxt :item identity)) (:results reviews))]
+        targets (group-by :item (:results reviews))]
     (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy :review-report])
            {:parallel (or (:parallel run) 1)
             :worktrees (boolean (:worktrees run))
@@ -944,7 +955,10 @@
                        reviews (assoc :reviews reviews)
                        shared-publication (assoc :shared-publication shared-publication))
             :item-summaries (mapv (fn [{:keys [item] :as s}]
-                                    (if-let [row (or (targets item)
+                                    (if-let [row (or (when-let [rows (targets item)]
+                                                       (if (next rows)
+                                                         {:ref (str/join "," (map :ref rows))}
+                                                         (first rows)))
                                                      (when (:existing-mr (get-in run [:items item]))
                                                        (reviews/review-target (get-in run [:items item]))))]
                                       (assoc s :mr (:ref row) :review-label (or (:label row) (:ref row))
@@ -1179,7 +1193,8 @@
                       (try (derive run) (catch Exception _ nil)))]
         (mapv (fn [{:keys [item mode] :as summary}]
                 (let [dir (when-not (= :no-repo mode) (bgit/item-work-dir (get-in run [:items item])))
-                      tree (if (= :no-repo mode) {:state :no-repo} (observe dir))
+                      tree (if (= :no-repo mode) {:state :no-repo}
+                               (bgit/item-tree-state observe (get-in run [:items item])))
                       input (get-in derived [item :input])
                       facts (get-in run [:items item])
                       ;; Read the named branch even if a sibling now owns the checkout.

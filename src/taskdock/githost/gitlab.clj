@@ -1184,6 +1184,11 @@
      :pin-ref! (fn [ref offline?] (pin-ref! cfg search ref offline?))
      :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}) @c)))
      :mr-diff (fn [ref opts] (read-ref ref #(mr-diff @c % opts)))
+     :review-commits (fn [ref sha]
+                       (read-ref ref (fn [path]
+                                       (let [commits (tg/paged @c (str path "/commits") {})]
+                                         (when (= sha (:sha (http/json! @c {:path path})))
+                                           (set (map :id commits)))))))
      :line-plan (fn [ref sha comments] (read-ref ref #(line-plan @c % sha comments)))
      ;; Even a preview can encounter the user's existing private notes.
      :check-inline-review! (fn [plan]

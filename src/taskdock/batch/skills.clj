@@ -63,7 +63,8 @@
 (defn validate-roots!
   "Recheck writable roots on resume too. An existing ancestor may now be a link."
   [ws pool {dir :skills-dir :keys [worktree-dir items]}]
-  (let [roots (remove nil? (concat [(store/folder) worktree-dir] (mapcat (juxt :repo :worktree) (vals items))))]
+  (let [checkouts (mapcat #(or (:reviews %) [%]) (vals items))
+        roots (remove nil? (concat [(store/folder) worktree-dir] (mapcat (juxt :repo :worktree) checkouts)))]
     (doseq [agent pool]
       (worker/validate-skills! agent dir roots))
     (doseq [path (map git/canonicalize-existing-prefix roots)]

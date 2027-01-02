@@ -25,11 +25,13 @@
 (defn settings!
   "Validate operator settings without starting a process or exposing its path."
   [ws]
-  (let [{:keys [enabled executor targets checks timeout-seconds] :as cfg}
+  (let [{:keys [enabled executor targets checks combined-checks timeout-seconds] :as cfg}
         (get-in ws [:config :git-host :review-tests])]
     (policy/check! (true? enabled) "--live-tests requires :git-host :review-tests :enabled true")
     (policy/check! (and (string? executor) (fs/absolute? executor)
-                        (names? checks) (map? targets) (seq targets)
+                        (names? checks) (or (nil? combined-checks)
+                                            (and (names? combined-checks) (every? (set checks) combined-checks)))
+                        (map? targets) (seq targets)
                         (every? target? (keys targets)) (every? names? (vals targets))
                         (integer? timeout-seconds) (<= 1 timeout-seconds 3600))
                    "invalid review-tests executor, checks, targets or timeout-seconds")
@@ -110,7 +112,8 @@
             (let [bytes (.readNBytes in 2049)]
               (when (<= (alength bytes) 2048)
                 (when-let [doc (findings/parse-object (String. bytes "UTF-8"))]
-                  (update-keys (select-keys doc (conj (mapv name (keys request)) "status")) keyword))))))
+                  (let [reply (update-keys (select-keys doc (conj (mapv name (keys request)) "status")) keyword)]
+                    (cond-> reply (:revisions reply) (update :revisions (partial mapv #(update-keys % keyword))))))))))
         :timeout)
       (finally
         (when (p/alive? proc)
@@ -139,12 +142,10 @@
           (assoc cfg :executor (str path))))
       (catch Exception _ nil))))
 
-(defn- record! [run-atom save-lock id tests]
+(defn- evidence [tests]
   (let [blocked? (or (#{"permission-denied" "invalid-plan"} (:reason tests))
-                     (some #(not= ["passed" "clean"] ((juxt :result :remaining) %)) (:checks tests)))
-        evidence (assoc tests :approval-blocked (boolean blocked?))]
-    (store/swap-save! run-atom save-lock assoc-in [:items id :live-tests] evidence)
-    evidence))
+                     (some #(not= ["passed" "clean"] ((juxt :result :remaining) %)) (:checks tests)))]
+    (assoc tests :approval-blocked (boolean blocked?))))
 
 (defn- execute! [cfg request verify! intent!]
   (let [probe (if cfg
@@ -173,7 +174,10 @@
             checks (mapv #(assoc pins :server server :check % :build (str (random-uuid))
                                  :result (if server "not-started" "unmapped") :remaining "unchanged")
                          (:checks plan))
-            save! #(record! run-atom save-lock id %)
+            save! (fn [tests]
+                    (let [value (evidence tests)]
+                      (store/swap-save! run-atom save-lock assoc-in [:items id :live-tests] value)
+                      value))
             initial (save! (assoc plan :checks checks))]
         (reduce-kv
          (fn [tests index row]
@@ -184,3 +188,66 @@
              ;; Do not start another scenario on a possibly contaminated server.
              (if (#{"clean" "unchanged"} (:remaining outcome)) saved (reduced saved))))
          initial (if server checks [])))))
+
+(defn member-dir
+  "Each request owns a numeric subdirectory of the group's private scratch."
+  [scratch {:keys [index]}]
+  (fs/path scratch (str index)))
+
+(defn- scenarios [ws scratch members]
+  (let [common (set (:combined-checks (settings! ws)))
+        plans (into {} (for [{:keys [index test-checks] :as m} members]
+                         [index (or (read-plan (member-dir scratch m) test-checks)
+                                    {:checks [] :reason "invalid-plan"})]))
+        requests (for [{:keys [index test-resources existing-mr]} members
+                       check (:checks (plans index))]
+                   {:index index :check check :server (first test-resources)
+                    :pins (select-keys existing-mr [:repo :sha :target-sha])})
+        key-fn (fn [{:keys [index check server]}]
+                 [server check (when-not (and server (common check)) index)])
+        groups (group-by key-fn requests)]
+    (reduce
+     (fn [result k]
+       (let [rows (groups k)
+             {:keys [check server pins]} (first rows)
+             task (merge {:check check :server server :build (str (random-uuid))
+                          :result (if server "not-started" "unmapped") :remaining "unchanged"}
+                         (if (next rows)
+                           {:revisions (mapv :pins rows)}
+                           pins))]
+         (reduce #(update-in %1 [(:index %2) :checks] conj task) result rows)))
+     (update-vals plans #(assoc % :checks [])) (distinct (map key-fn requests)))))
+
+(defn run-group!
+  "Run shared scenarios once only with explicit operator authorization.
+  Write the same build identity and exact revisions into each participant's
+  evidence in one checkpoint, including the intent before contacting a server."
+  [ws run-atom save-lock id members verify!]
+  (let [scratch (store/scratch-dir (:id @run-atom) id)
+        initial (scenarios ws scratch members)
+        jobs (group-by :build (mapcat :checks (vals initial)))
+        save! (fn [results]
+                (store/swap-save! run-atom save-lock
+                                  (fn [run]
+                                    (reduce-kv #(assoc-in %1 [:items id :reviews %2 :live-tests] (evidence %3))
+                                               run results)))
+                results)
+        update! (fn [results build delta]
+                  (save! (update-vals results
+                                      #(update % :checks
+                                               (partial mapv (fn [c] (if (= build (:build c)) (merge c delta) c)))))))]
+    (reduce
+     (fn [results [build [job]]]
+       (if-not (:server job)
+         results
+         (let [verify-all! #(mapv verify! members)
+               cfgs (try (mapv executor (verify-all!) members) (catch Exception _ nil))
+               intent! #(update! results build {:result "uncertain" :remaining "unknown"})
+               ;; A stale pin invalidates the combined check. Keep reviewing
+               ;; the remaining revisions without executing repository code.
+               outcome (try (execute! (when (every? some? cfgs) (first cfgs))
+                                      (dissoc job :result :remaining) verify-all! intent!)
+                            (catch Exception _ {:result "unavailable" :remaining "unknown"}))
+               saved (update! results build outcome)]
+           (if (#{"clean" "unchanged"} (:remaining outcome)) saved (reduced saved)))))
+     (save! initial) (sort-by (comp (juxt :server :check) first val) jobs))))

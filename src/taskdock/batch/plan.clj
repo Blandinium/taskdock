@@ -20,6 +20,7 @@
             [taskdock.fsx :as fsx]
             [taskdock.gates :as gates]
             [taskdock.githost.core :as githost]
+            [taskdock.githost.review-groups :as groups]
             [taskdock.githost.review-ref :as review-ref]
             [taskdock.githost.write :as mr-write]
             [taskdock.item :as item]
@@ -485,8 +486,14 @@
 (defn- resolve-existing-mr!
   "Resolve exactly one linked MR and require a same-project origin and matching Git heads.
   Keep only public identity and immutable revision facts in the checkpoint."
-  [ws {:keys [id repo grants draft-review? existing-mr]} live]
-  (let [host (host-adapter! ws)
+  [ws {:keys [id repo grants draft-review? existing-mr index]} live]
+  (let [member (when index (get (history/members live) index))
+        live (if index
+               (do (policy/check! (and member (some #{(:link member)} (item/related-entries (:related live))))
+                                  "missing group member")
+                   (assoc live :member member :related (:link member)))
+               live)
+        host (host-adapter! ws)
         info (parse-git-host-config! (get-in ws [:config :git-host]))
         refs (distinct (mapcat (:refs host) (item/related-entries (:related live))))
         _ (policy/check! (= 1 (count refs)) (str id ": expected exactly one linked MR"))
@@ -513,6 +520,10 @@
                          (str id ": invalid MR branches"))
         tip #(bgit/live-target-sha repo {:remote "origin" :branch % :mr? true})
         target-sha (tip target)]
+    (when (and member existing-mr
+               (not= [sha target-sha source target]
+                     (mapv existing-mr [:sha :target-sha :source :target])))
+      (u/fail! u/exit-error "review pins changed" {::policy/safe-reason "MR source, target or reviewer changed"}))
     (policy/check! (and (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
                         (= sha (tip source)))
                    (str id ": MR and Git heads disagree or branch missing"))
@@ -543,7 +554,7 @@
              (if imported? (history/pin-review! host pins live) pins)))
          pins)
        (or (review-ref/safe-url info key (:url mr))
-           (when imported? (review-ref/safe-url info key (item/field (:doc live) "Review URL"))))])))
+           (when imported? (review-ref/safe-url info key (or (:url member) (item/field (:doc live) "Review URL")))))])))
 
 (defn existing-mr!
   "Recheck the live pins. A browser link is display data and can disappear
@@ -551,7 +562,7 @@
   [ws facts live]
   (first (resolve-existing-mr! ws facts live)))
 
-(defn- plan-review [facts ws live]
+(defn- plan-single [facts ws live]
   (let [[mr url] (resolve-existing-mr! ws facts live)]
     ;; The publication grant never enters worker permissions or worker retry policy.
     (cond-> (-> facts
@@ -559,6 +570,49 @@
                        :publish-review? (contains? (:grants facts) :mr-comment))
                 (update :grants disj :mr-comment))
       (:live-tests? facts) (tests/pin-policy ws))))
+
+(defn- plan-member [ws live facts i {:keys [checkout context review-key ref url] :as member}]
+  (let [host (host-adapter! ws)
+        info (parse-git-host-config! (get-in ws [:config :git-host]))
+        {:keys [repo project num iid]} ((:parse-ref host) ref)
+        reviewer (parse-long (nth review-key 2))
+        project (or repo project)
+        _ (policy/check! (and (pos-int? reviewer) (pos-int? (or num iid)) project
+                              (= review-key (review-ref/review-key info reviewer project (or num iid)))
+                              (= ref ((:ref-key host) (:link member)))
+                              (review-ref/safe-url info ref url)
+                              (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %))
+                                      [(:sha member) (:target-sha member)]))
+                         "invalid review group identity")
+        repo (bgit/git-toplevel! (get (config/repo-dirs ws) (config/check-checkout! ws checkout)) checkout)
+        child (assoc facts :index i :checkout checkout :repo repo :context context
+                     :review-base (:review-base member))
+        ;; A push between import and planning must not lose the other
+        ;; reviews. Preserve the imported identity for reporting only.
+        planned (try (plan-single child ws live)
+                     (catch Exception _ nil))]
+    (or planned
+        (assoc child :plan-error true :review-url url :base (:sha member)
+               :existing-mr (merge (history/snapshot member)
+                                   {:ref ref :repo project :host info :reviewer-id reviewer
+                                    :review-key review-key :source (:source member)})))))
+
+(defn- plan-review [facts ws live]
+  (if-let [members (history/members live)]
+    (let [[size] (groups/limits (get-in ws [:config :git-host]))
+          _ (policy/check! (and (= (:checkout facts) (:checkout (first members)))
+                                (<= (count members) size) (some (complement :context) members))
+                           "check the imported review group and its checkouts")
+          children (mapv (partial plan-member ws live facts) (range) members)
+          resources (vec (distinct (mapcat :test-resources children)))]
+      (assoc facts :reviews children :test-resources resources
+             :locks (vec (distinct (concat (:locks facts) resources)))
+             :group-digest (u/text-digest (item/field (:doc live) "Review members"))))
+    (let [planned (plan-single facts ws live)
+          base (item/field (:doc live) "Review base")]
+      (cond-> planned
+        (and (:draft-review? facts) (history/item-key live) base)
+        (assoc :review-base base)))))
 
 ;; ------------------------------------------------------------- post-MR ticket note config & targeting
 
@@ -1161,6 +1215,9 @@
         repos (config/repo-dirs ws)
         cwd-repo-delay (delay (bgit/git-toplevel! (str (or config/*cwd* (fs/cwd))) "working directory"))
         raw-items (into {} (map (fn [id] [id (files/get-item! ws id)])) order)
+        _ (when (some history/members (vals raw-items))
+            (policy/check! (and existing? review? (:draft-review opts))
+                           "review groups require --review-only --existing-mr --draft-review"))
         resolved (into {}
                        (map (fn [id]
                               [id (resolve-item-target! ws repos (get raw-items id)
@@ -1272,7 +1329,7 @@
                        {})
         items (reduce-kv (fn [acc id b] (assoc-in acc [id :branch] b)) pre-items own-branches)
         _ (when existing?
-            (let [sources (for [{:keys [existing-mr]} (vals items)]
+            (let [sources (for [it (vals items) {:keys [existing-mr context]} (or (:reviews it) [it]) :when (not context)]
                             [(str/lower-case (:repo existing-mr)) (:source existing-mr)])]
               (policy/check! (= (count sources) (count (set sources))) "duplicate MR source branch in batch")))
         shared-branches (build-shared-branch-cursors! order items branch)
@@ -1359,8 +1416,9 @@
     (str/join "," (sort (map name grants)))
     "none"))
 
-(defn- mr-col [{:keys [mr-config existing-mr]}]
+(defn- mr-col [{:keys [mr-config existing-mr reviews]}]
   (cond
+    reviews (str/join "," (map #(str (mr-col %) (cond (:plan-error %) "(unavailable)" (:context %) "(context)")) reviews))
     existing-mr (str (:ref existing-mr) "->" (:target existing-mr) "@" (:target-sha existing-mr))
     mr-config (str (if (:draft? mr-config) "draft" "yes") "->" (:target mr-config))
     :else "no"))
@@ -1537,10 +1595,10 @@
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
                                                              (select-keys [:id :mode :checkout :repo :worktree
-                                                                           :branch :base :grants :locks :title :existing-mr :review-only? :publish-review? :draft-review?
+                                                                           :branch :base :grants :locks :title :reviews :existing-mr :review-only? :publish-review? :draft-review?
                                                                            :live-tests? :test-resources :test-checks])
                                                              (update :grants #(vec (sort (map name (cond-> % (:publish-review? it) (conj :mr-comment))))))
-                                                             (assoc :mr (boolean (or (:mr-config it) (:existing-mr it)))
+                                                             (assoc :mr (boolean (or (:mr-config it) (:existing-mr it) (:reviews it)))
                                                                     :end-state (policy/target-completion-state done-at it)))
                                                    (:mr-config it) (assoc :mr-config (:mr-config it))
                                                    (:ticket-note-target it) (assoc :ticket-note-target (:ticket-note-target it)))])

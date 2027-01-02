@@ -68,7 +68,7 @@
    :review-import-file (s "with --draft-review, include discovery skips and errors from mr import-reviews --json in reports (- for stdin). Must match selected items")
    :draft-review (b "with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review")
    :live-tests (b "with --draft-review and --grant review-test, let the runner execute selected isolated checks on configured locked servers. Off by default")
-   :existing-mr (b "review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings")
+   :existing-mr (b "review each linked open MR in a detached worktree. Imported groups require --review-only --draft-review. For single MRs grant commit,push for conflict resolution and mr-comment to publish findings")
    :branch-per-item (b "create and work on a dedicated Git branch per repo item")
    :branch-prefix (s "prefix for generated branch names (requires --branch-per-item)")
    :base (s "base Git ref for every --branch-per-item item (overrides item Base: and origin/HEAD)")
@@ -398,7 +398,7 @@
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
      {:cmd ["mr" "import-reviews" "draft"] :group "Merge requests" :read-only-fs true
       :usage "mr import-reviews draft [--json]"
-      :desc "preview live review candidates, matching checkouts and skips without writing items or cache"
+      :desc "preview live review candidates, groups, links, matching checkouts and skips without writing items or cache"
       :run #(reviews/import-reviews % true) :spec {}}
      {:cmd ["mr" "import-reviews"] :group "Merge requests"
       :usage "mr import-reviews [--notify-empty JOB-ID] [--json]"

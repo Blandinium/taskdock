@@ -254,7 +254,7 @@
     "codex" (concat ["codex" "exec" "--approve-for-me"]
                     (extra-dir batch)
                     (cond skills-dir (codex-skills batch)
-                          no-repo? ["--skip-git-repo-check"])
+                          (or no-repo? (:review-group? batch)) ["--skip-git-repo-check"])
                     (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                     ["-o" (str out) "--json" "-"])
     "claude" (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
