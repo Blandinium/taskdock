@@ -1206,13 +1206,15 @@
           (is (nil? (newest root)))
           (is (every? #(= :get (:method %)) @(:requests srv))))))))
 
-(defn- review-worker [state {:keys [scratch agent grants]} prompt]
+(defn- review-worker [state {:keys [scratch agent grants skills-dir repo]} prompt]
   (let [{:keys [request sha]} @state
         app? (str/includes? prompt "group/app!1")
         context (json/parse-string (slurp (fs/file scratch "review-context.json")) true)
         blocker {:id "input" :text "Validate input first." :evidence "No guard before use."
                  :file "README.md" :side "new" :line 1 :severity "blocking"}]
     (is (= "claude" agent))
+    (is (= (:skills-dir @state) skills-dir))
+    (is (str/includes? prompt (pr-str repo)))
     (is (empty? grants))
     (is (str/includes? prompt "Check empty inputs."))
     (is (= (if (and app? (> request 1)) ["input"] [])
@@ -1265,7 +1267,10 @@
           _ (clone-remote! remote (fs/path parent "two"))
           instructions (str (fs/path config/*cwd* "review instructions.txt"))
           _ (spit instructions "Check empty inputs.")
-          state (atom {:sha (git-in repo "rev-parse" "HEAD") :base base :reviewer 7 :drafts [] :request 1})
+          skills (fs/create-dirs (fs/path config/*cwd* "team skills" ".agents" "skills" "example"))
+          _ (spit (fs/file skills "SKILL.md") "---\nname: example\ndescription: Check inputs.\n---\nCheck inputs.")
+          state (atom {:sha (git-in repo "rev-parse" "HEAD") :base base :reviewer 7 :drafts [] :request 1
+                       :skills-dir (str (fs/real-path (fs/path config/*cwd* "team skills")))})
           handler (fn [{:keys [method uri json] :as req}]
                     (cond
                       (= :post method)
@@ -1285,7 +1290,8 @@
                                                       :gates {:grantable [:mr-review-draft]}
                                                       :git-host {:adapter :gitlab :base-url (:url srv)
                                                                  :project-aliases {"app" "group/app"}}}})
-              job #(night "--agent" "claude" "--parallel" "2" "--instructions-file" instructions)]
+              job #(night "--agent" "claude" "--parallel" "2" "--instructions-file" instructions
+                          "--skills-dir" "team skills")]
           ;; Both synthetic projects use identical Git tips and MR numbers.
           ;; Only the host identity differs. Git itself stays entirely local.
           (with-redefs [plan/mr-remote-urls!
@@ -1293,6 +1299,11 @@
                           (let [url (str (:url srv) (if (= "one" (str (fs/file-name dir))) "/group/app" "/other/app"))]
                             {:fetch-url url :push-url url}))
                         worker/run (partial review-worker state)]
+            (testing "invalid skill settings fail before importing reviews"
+              (is (= 1 (:exit (night "--skills-dir" "missing"))))
+              (is (= 1 (:exit (night "--skills-dir" "team skills" "--skills-dir" "team skills"))))
+              (is (= 1 (:exit (night "--agent" "antigravity" "--skills-dir" "team skills"))))
+              (is (empty? @(:requests srv))))
             (testing "failed plans create no empty batch, the next job reuses the items"
               (let [bad (night "--instructions-file" (str instructions ".missing"))]
                 (is (= 1 (:exit bad)))

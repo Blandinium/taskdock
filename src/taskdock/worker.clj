@@ -37,6 +37,23 @@
   (when (and (= agent "opencode") (some #(not= :no-repo (:mode %)) items))
     (opencode-path (config/state-dir))))
 
+(defn validate-skills!
+  "Require a discovery mechanism that does not grant writes to the skill source."
+  [agent dir write-roots]
+  (case agent
+    ;; In particular a literal directory named ** would grant its parent.
+    "codex" (when (some #(re-find #"[?*\[\]{}\p{Cntrl}]" (str %)) write-roots)
+              (u/fail! u/exit-error "Codex --skills-dir needs write paths without glob or control characters"))
+    "claude" nil
+    "copilot" (when (str/includes? dir ",")
+                (u/fail! u/exit-error "Copilot --skills-dir cannot contain a comma"))
+    "opencode" (do
+                 (when (System/getenv "OPENCODE_CONFIG_CONTENT")
+                   (u/fail! u/exit-error "OpenCode --skills-dir needs OPENCODE_CONFIG_CONTENT unset"))
+                 (when (re-find #"[{}]" dir)
+                   (u/fail! u/exit-error "OpenCode --skills-dir cannot contain braces")))
+    (u/fail! u/exit-error (str "--skills-dir is not supported for " agent))))
+
 (defn validate!
   "Check both new plans and saved settings before the runner claims an item."
   [{:keys [agent reasoning]}]
@@ -218,18 +235,32 @@
   ;; Repo-free workers already start in their private directory.
   (when (and scratch (not no-repo?)) ["--add-dir" scratch]))
 
+(defn- codex-skills [{:keys [repo scratch]}]
+  ;; Codex scans from cwd. Its built-in workspace profile would make cwd
+  ;; writable too. List only the original write roots in a strict profile,
+  ;; retaining the normal protections on project metadata under each root.
+  (let [writes (for [dir (distinct [repo scratch])]
+                 (str (pr-str (str dir)) "=\"write\""))]
+    ["--skip-git-repo-check" "--add-dir" repo "--strict-config"
+     "-c" "default_permissions=\"taskdock\""
+     "-c" (str "permissions.taskdock.filesystem={\":root\"=\"read\","
+               "\":workspace_roots\"={\".git\"=\"read\",\".agents\"=\"read\",\".codex\"=\"read\"},"
+               (str/join "," writes) "}")]))
+
 (defn argv
   "Build the unattended command line shared by worker launch and preflight."
-  [{:keys [agent reasoning no-repo?] :as batch} out]
+  [{:keys [agent reasoning no-repo? skills-dir] :as batch} out]
   (case agent
     "codex" (concat ["codex" "exec" "--approve-for-me"]
                     (extra-dir batch)
-                    (when no-repo? ["--skip-git-repo-check"])
+                    (cond skills-dir (codex-skills batch)
+                          no-repo? ["--skip-git-repo-check"])
                     (when reasoning ["-c" (str "model_reasoning_effort=" (pr-str reasoning))])
                     ["-o" (str out) "--json" "-"])
     "claude" (concat ["claude" "-p" "--output-format" "stream-json" "--verbose"
                       "--permission-mode" "auto" "--permission-prompts" "none"]
                      (extra-dir batch)
+                     (when skills-dir ["--plugin-dir" (str (fs/path skills-dir ".agents"))])
                      (when reasoning ["--effort" reasoning]))
     "antigravity" (concat ["agy" "--input-format" "stream-json" "--output-format" "stream-json"
                            "--mode" "auto" "--disable-slash-commands"]
@@ -244,13 +275,18 @@
 (defn- spawn!
   "Start the worker CLI with a sanitized :env and record its process identity via :on-start
   before reading stdout/events."
-  [opts batch args]
-  (let [env (cond-> (build-env batch)
-              (and (= "opencode" (:agent batch)) (extra-dir batch))
+  [opts {:keys [agent skills-dir] :as batch} args]
+  (let [source (when skills-dir (str (fs/path skills-dir ".agents" "skills")))
+        env (cond-> (build-env batch)
+              (and source (= "copilot" agent))
+              (update "COPILOT_SKILLS_DIRS" #(str/join "," (remove str/blank? [source %])))
+              (and (= "opencode" agent) (or source (extra-dir batch)))
               (assoc "OPENCODE_CONFIG_CONTENT"
                      (json/generate-string
-                      {:permission {:external_directory
-                                    {(str (opencode-path (:scratch batch)) "/*") "allow"}}})))
+                      (cond-> {}
+                        source (assoc :skills [source])
+                        (extra-dir batch) (assoc :permission {:external_directory
+                                                              {(str (opencode-path (:scratch batch)) "/*") "allow"}})))))
         proc (apply p/process (assoc opts :env env) args)]
     (try
       (when-let [observe (:on-process batch)] (observe proc))
@@ -262,11 +298,11 @@
 
 (defn- codex
   "Run one noninteractive Codex CLI worker and return its trimmed final answer."
-  [{:keys [repo] :as batch} prompt]
+  [{:keys [repo skills-dir] :as batch} prompt]
   (let [out (fs/create-temp-file)]
     (try
       (let [args (argv batch out)
-            proc (spawn! {:dir repo :in prompt :err :discard :shutdown p/destroy-tree} batch args)
+            proc (spawn! {:dir (or skills-dir repo) :in prompt :err :discard :shutdown p/destroy-tree} batch args)
             result (try (codex-events! proc batch)
                         ;; Without a reader or a checkpoint the run cannot continue.
                         ;; Do not leave Codex running behind it.
@@ -573,8 +609,9 @@
       (final-answer! "antigravity" proc (antigravity-outcome result signal)))))
 
 (defn run
-  "Start one worker in the saved checkout with the supplied item prompt."
-  [{:keys [agent] :as batch} prompt]
+  "Start one worker with the supplied item prompt and optional external skills."
+  [{:keys [agent skills-dir repo scratch] :as batch} prompt]
+  (when skills-dir (validate-skills! agent skills-dir [repo scratch]))
   (case agent
     "codex" (codex batch prompt)
     "claude" (claude batch prompt)

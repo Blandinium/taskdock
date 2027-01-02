@@ -2317,7 +2317,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report questions in Needs from the user in selection order. Warn about explicit requests for user decisions in prompts without recorded answers.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] [--skills-dir DIR] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -2348,6 +2348,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
+| `--skills-dir` | trusted external folder containing .agents/skills (overrides :agent :skills-dir, saved for resume) |
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
@@ -2359,7 +2360,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If a worker needs a decision, save the safe summary and fail without prompting. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] [--skills-dir DIR] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2390,6 +2391,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
+| `--skills-dir` | trusted external folder containing .agents/skills (overrides :agent :skills-dir, saved for resume) |
 | `--target` | MR target branch for --shared-mr or --branch-per-item runs with open-mr (overrides derived remote base branch) |
 | `--ticket` | override post-MR ticket note target per item: IDS=REF (e.g. T1=PROJ-123, T2-T3=#42); repeatable (requires --branch-per-item and open-mr,ticket-note in --grant) |
 | `--where` | select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items |
@@ -2541,6 +2543,7 @@ from the config.
 | `:done-at` | `:commit` | when code work counts as done, as `AGENTS.md` tells interactive agents and as `agent run` enforces when deciding whether to close as `done` or leave `blocked`: `:commit`, `:push`, `:mr-open`, `:mr-merged` or `:manual` (the item's "Done when" line decides). |
 | `:fairness` | `:fifo` | `:fifo`: lock waiters are served first come, first served. `:none`: whoever finds the lock free first takes it. |
 | `:notify-cmd` | `nil` | a command `ask` and `await-approval` run, with the message as the last argument: `["notify-send" "taskdock"]`. |
+| `:agent` | `{}` | optional [external skills](#external-skills-for-unattended-workers) for `agent run`. |
 | `:agents` | see below | per-agent settings for `AGENTS.md` and `agent spawn`. |
 
 **`:resources`.** Resource names are case-insensitive. Workspaces that share a locks folder
@@ -3885,9 +3888,10 @@ Each worker gets a private scratch directory at `<state>/runs/<run-id>/work/<ite
 Keep `TASKDOCK_STATE_DIR` outside the batch's checkouts. The runner checks this when
 planning a run and gives the worker the full path for build logs, message drafts and
 temporary test scripts. The post-MR draft `ticket-note.md` goes in the same folder.
-Only the runner posts it. Repo-free workers start in their scratch directory.
+Only the runner posts it. By default repo-free workers start in their scratch directory.
 
-For repository workers, the runner adds just that directory with `--add-dir` (OpenCode
+By default repository workers start in the checkout or worktree. The runner adds
+just the scratch directory with `--add-dir` (OpenCode
 uses a per-process permission rule). Install a CLI that supports these options.
 Existing sandbox and organization policies still apply.
 
@@ -3950,6 +3954,54 @@ removes the directory when the item finishes or is skipped.
   Review the affected path and the CLI's permission rules before retrying. A taskdock
   grant does not answer a CLI prompt. Failure reports omit tool arguments, suggested
   allow rules and raw diagnostics.
+
+#### External skills for unattended workers
+
+To share skills across reviews, put each skill in
+`~/code/team-skills/.agents/skills/<name>/SKILL.md`. Set the root in the
+workspace's `config.edn` or override it for one run with `--skills-dir`.
+
+```clojure
+{:agent {:skills-dir "~/code/team-skills"}}
+```
+
+```sh
+taskdock agent run draft codex --items T1 --review-only --grant none --skills-dir ~/code/team-skills
+taskdock agent run codex --items T1 --review-only --grant none --skills-dir ~/code/team-skills
+```
+
+Relative config paths start at the workspace. Relative flags start where you
+invoke the command. Both expand `~`. Choose a small, **trusted** folder separate
+from the code checkout, worktrees and run storage. Review its instructions,
+scripts, hooks and plugin configuration before use. For mandatory directions
+across agents use `--instructions-file`. Discovery makes a skill available to
+the model. The model still decides when to use it.
+
+The prompt names the absolute checkout for repository reads, Git and any
+permitted builds and tests. The runner still verifies the assigned worktree
+and pinned SHA. It never adds the skills folder as a writable directory.
+
+| Worker | How the CLI discovers skills |
+|---|---|
+| Codex | [Scans from its working directory](https://developers.openai.com/codex/skills/). `--add-dir` alone does not load skills. Codex starts in the skill root with `--skip-git-repo-check` and a [strict permissions profile](https://developers.openai.com/codex/config-reference/) granting writes only to the assigned checkout and scratch directory. Keep glob characters out of checkout, worktree and state paths. |
+| Claude Code | Stays in the checkout and loads `.agents` as a [session plugin](https://code.claude.com/docs/en/plugins/manifest-reference) with `--plugin-dir`. This can load other plugin components too. Using `--add-dir` would also extend edit access. |
+| GitHub Copilot CLI | Stays in the checkout and adds the skill source to [`COPILOT_SKILLS_DIRS`](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference). Commas separate sources and cannot appear in the path. |
+| OpenCode | Stays in the checkout and sets the [`skills` array](https://opencode.ai/docs/skills/) in its per-process config. Leave `OPENCODE_CONFIG_CONTENT` unset and avoid braces in the path. |
+| Antigravity | Refused before launch, including in pools and on worker replacement. Its unattended flags disable skill expansion. |
+
+Draft checks the folder and shows its resolved path. The run saves that path
+and a fingerprint. Before and after each worker, including failed attempts,
+the runner checks file contents (even ignored and untracked files) and, for
+a Git root, branch, HEAD and index status. Use regular files and directories
+without internal symlinks. Changes or unreadable files stop verification.
+Inspect the folder yourself. Taskdock leaves all files in place. A replacement
+worker needs the saved contents even if the workspace setting has changed.
+This check cannot detect edits undone before the worker exits.
+
+Local checks covered the Codex 0.180.0 skill catalog and writable roots with
+a fake provider, Claude Code 2.1.358 plugin loading and OpenCode 2.6.7 config
+parsing. Copilot discovery follows its documented interface. Tests use fake
+workers. Live model selection and execution of skills remain unverified.
 
 #### Repository and existing MR reviews
 
@@ -4240,6 +4292,9 @@ runner. **Only you submit the review.**
    name. The agent defaults to `codex` and parallelism to 1 (range 1–20).
    Omit the optional instructions file or supply a nonempty UTF-8 file,
    for example one asking reviewers to check migration rollback safety.
+   The job uses the workspace's [external skills](#external-skills-for-unattended-workers)
+   when configured. An optional `--skills-dir` replaces that path for both
+   the per-item drafts and the combined review run.
 
 ```sh
 bb examples/nightly_reviews.clj --workspace demo --agent codex --parallel 2 --instructions-file ~/review.md

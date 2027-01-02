@@ -23,6 +23,7 @@
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.review-report :as reports]
+            [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.deps :as deps]
@@ -786,15 +787,18 @@
                                 retrying? (contains? (:retry-item resume-opts) item-id)
                                 skipping? (contains? (:skip-item resume-opts) item-id)]
                             (and (not skipping?) (or (not finished?) retrying?))))
-        active-items (filter active-for-run? (:items loaded))]
+        active-items (filter active-for-run? (:items loaded))
+        needs-worker? (some (fn [[id it]]
+                              (and (not (get-in resume-opts [:accept-commit id]))
+                                   (or (contains? (:retry-item resume-opts) id)
+                                       (not (policy/ready-verified? it)))))
+                            active-items)]
+    (when (and needs-worker? (:skills-dir loaded))
+      (skills/validate-roots! ws (:pool settings) loaded)
+      (skills/check! loaded))
     ;; New pools were checked during planning. A resume that only publishes
     ;; verified work or accepts reviewed commits needs no installed pool.
-    (when (and (next (:pool settings)) (not= :new (:status loaded))
-               (some (fn [[id it]]
-                       (and (not (get-in resume-opts [:accept-commit id]))
-                            (or (contains? (:retry-item resume-opts) id)
-                                (not (policy/ready-verified? it)))))
-                     active-items))
+    (when (and needs-worker? (next (:pool settings)) (not= :new (:status loaded)))
       (doseq [member (:pool settings)] (worker/check-available! member)))
     (doseq [[_ it] active-items]
       (check-resume-item! ws loaded it))

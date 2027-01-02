@@ -107,6 +107,7 @@
    :fairness :fifo
    :cache {:max-age "2m"}
    :notify-cmd nil
+   :agent {}
    :agents default-agents})
 
 ;; Keys that may appear in a workspace config; others get an "unknown key" warning (a typo
@@ -192,6 +193,8 @@
    [[:fairness] #{:fifo :none} ":fifo or :none"]
    [[:cache] map? "a map"]
    [[:notify-cmd] #(or (nil? %) (str-vec? %)) "nil or a vector of strings"]
+   [[:agent] map? "a map"]
+   [[:agent :skills-dir] #(or (nil? %) (and (string? %) (not (str/blank? %)) (not (re-find #"[\r\n]" %)))) "a single-line path"]
    [[:agents] map? "a map"]])
 
 (defn check-fields

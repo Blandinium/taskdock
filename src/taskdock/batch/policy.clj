@@ -11,6 +11,8 @@
      :agent-strategy  optional selection policy, independent of Git :strategy
      :agent-turn      round-robin cursor, including skipped agents
      :reasoning       level-or-nil
+     :skills-dir      optional canonical external skill root
+     :skills-digest   fingerprint of the trusted folder at planning time
      :instructions    shared worker instructions (optional, private to the run)
      :strategy        :shared-branch | :own-branch | :review-only | :existing-mr | :no-repo
      :parallel        1..20

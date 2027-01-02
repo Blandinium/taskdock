@@ -14,6 +14,7 @@
             [taskdock.batch.store :as bstore]
             [taskdock.batch.review :as review]
             [taskdock.batch.review-history :as history]
+            [taskdock.batch.skills :as skills]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -364,7 +365,12 @@
                        (deref finished 1000 nil)
                        (recur event)))))]
     (try
-      (worker/run (assoc worker-ctx :on-event observe!) prompt)
+      ;; Verify even a failed attempt before accepting an answer or retrying
+      ;; on another provider. Never roll back edits in the operator's folder.
+      (skills/check! @run-atom)
+      (try
+        (worker/run (assoc worker-ctx :on-event observe!) prompt)
+        (finally (skills/check! @run-atom)))
       (finally
         (deliver finished true)
         (.offer changed true)
@@ -594,12 +600,21 @@
                             :item id
                             :on-start record-start!
                             :on-session record-session!}
-                     no-repo? (assoc :no-repo? true))
+                     no-repo? (assoc :no-repo? true)
+                     (:skills-dir updated) (assoc :skills-dir (:skills-dir updated)))
         p (if phase
             (str (review/prompt updated updated-item (assoc worker-ctx :review-context review-context) phase before
                                 (workspace-instructions (:workspace updated) (:agent worker-ctx)))
                  (item/render (:doc it)))
             (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
+        p (if-let [dir (:skills-dir updated)]
+            (str "Use applicable skills from " (pr-str dir) ". Leave that folder unchanged. "
+                 (if no-repo?
+                   (str "Work only in " (pr-str scratch) ". ")
+                   (str "The assigned checkout is " (pr-str work-dir) ". "
+                        "Use it for all repository reads, Git commands and any permitted builds or tests. "))
+                 "These instructions do not grant any additional permissions.\n" p)
+            p)
         reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]

@@ -16,6 +16,7 @@
     taskdock.worker-test
     taskdock.hooks-test
     taskdock.batch-test
+    taskdock.batch-skills-test
     taskdock.batch-report-test
     taskdock.batch-recovery-test
     taskdock.batch-scheduler-test

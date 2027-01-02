@@ -9,6 +9,7 @@
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.review :as review]
             [taskdock.batch.scheduler :as scheduler]
+            [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as bstore]
             [taskdock.githost.write :as mr-write]))
 
@@ -28,6 +29,7 @@
    :draft-unreadable "Restore ticket-note.md as a readable regular file in the item's scratch directory."
    :draft-changed "Restore the original ticket-note.md for verification. The note was already posted."
    :private-review "Check the original assessment, private drafts and writes.log before resuming."
+   :skills-dir "Check the saved skills directory and its contents before resuming."
    :no-match "Check the host for delayed creation. Retry only the MR open and only if no MR was created."
    :mr-conflict "Resolve conflicting MRs manually before resuming."
    :remote-changed "Check the remote branch against the saved push and local HEAD."
@@ -220,6 +222,7 @@
                    (= :unknown (:status mr)) (conj :unknown-mr)
                    no-match? (conj :no-match))
         blockers (cond-> (if (:manual? req) risks [])
+                   (and (= :worker kind) @(:skills-error d)) (conj :skills-dir)
                    draft-error (conj draft-error)
                    (:local-blocker d) (conj (:local-blocker d))
                    (and (not finished?) (= :inaccessible (get-in d [:tree :state]))) (conj :git-state)
@@ -268,7 +271,8 @@
     (fn []
       (let [ws (:ws ctx)
             derived (scheduler/derive-all ctx ws run {})
-            tree (memoize (partial bgit/worktree-state (:workspace run)))]
+            tree (memoize (partial bgit/worktree-state (:workspace run)))
+            skills-error (delay (try (skills/check! run) (catch Exception _ true)))]
         (update-vals derived
                      (fn [{:keys [input status action] :as d}]
                        (let [facts (:item-facts input)
@@ -276,7 +280,7 @@
                                      (assoc input :git-state (closed-git-state run facts))
                                      input)
                              dir (bgit/item-work-dir facts)]
-                         (cond-> (assoc d :input input)
+                         (cond-> (assoc d :input input :skills-error skills-error)
                            dir (assoc :tree (assoc (tree dir) :path dir))
                            (not= :finished status) (assoc :local-blocker (local-blocker ws run input))))))))))
 
@@ -327,10 +331,12 @@
         {:keys [command draft-command]} (reconcile/recovery-plan ctx run requirements)
         blocked? (or unavailable? (some #(or (seq (:blockers %))
                                              (some #{:unknown-mr :unknown-remote} (:uncertainties %))) items))
-        data {:id id :status status :offline offline? :items (mapv #(dissoc % :consent) items)
-              :command (when-not blocked? command) :draft-command draft-command}]
+        data (merge (select-keys run [:skills-dir])
+                    {:id id :status status :offline offline? :items (mapv #(dissoc % :consent) items)
+                     :command (when-not blocked? command) :draft-command draft-command})]
     {:data data
-     :text (str/join "\n" (concat [(str "Resume draft " id "  " (name status) (when offline? "  offline"))]
+     :text (str/join "\n" (concat [(str "Resume draft " id "  " (name status) (when offline? "  offline")
+                                        (when-let [dir (:skills-dir run)] (str "  skills-dir=" dir)))]
                                   (mapcat item-lines items)
                                   [(if blocked? (str "Recheck with " draft-command)
                                        (str "After review, run " command))

@@ -8,6 +8,7 @@
             [clojure.string :as str]
             [taskdock.batch.review-render :as render]
             [taskdock.batch.review-summary :as reviews]
+            [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as store]
             [taskdock.cli :as taskdock]
             [taskdock.config :as config]
@@ -20,6 +21,10 @@
    :agent {:coerce :string :default "codex"}
    :parallel {:coerce :long :default 1}
    :instructions-file {:coerce :string}
+   :skills-dir {:coerce :string
+                :collect (fn [prev dir]
+                           (when prev (u/fail! 1 "repeated flag: --skills-dir"))
+                           dir)}
    :job-id {:coerce :string}})
 
 (defn- command [root args input]
@@ -44,10 +49,11 @@
       (u/fail! 1 (str "Private review run " id " is " status
                       ". Inspect with taskdock agent report " id " before another job.")))))
 
-(defn- batch-args [{:keys [agent parallel instructions-file]} ids]
+(defn- batch-args [{:keys [agent parallel instructions-file skills-dir]} ids]
   (cond-> [agent "--items" (str/join "," ids) "--parallel" (str parallel)
            "--review-only" "--existing-mr" "--draft-review" "--grant" "mr-review-draft"]
-    instructions-file (into ["--instructions-file" instructions-file])))
+    instructions-file (into ["--instructions-file" instructions-file])
+    skills-dir (into ["--skills-dir" skills-dir])))
 
 (defn- plan [root opts {:keys [selected-ids] :as imported}]
   ;; Check each candidate separately. A broken checkout must not prevent
@@ -107,6 +113,7 @@
   (try
     (let [{:keys [agent parallel] :as opts} (cli/parse-opts args {:spec options :restrict true})
           {:keys [root]} (config/find-workspace opts (config/user-config))
+          skills-dir (skills/resolve-dir! (config/load-workspace root) opts [agent])
           ;; One OS lock per workspace, independent of date, agent and job ID.
           ;; Closing it also handles exceptions. Never unlink the lock file.
           key (str "nightly-" (str/replace (u/text-digest (fs/real-path root)) "/" "_"))]
@@ -114,7 +121,7 @@
       (when-not (<= 1 parallel 20) (u/fail! 1 "--parallel must be 1 to 20"))
       (fsx/ensure-dir! (store/folder))
       (with-open [_ (store/acquire-run-lock! key)]
-        (night root opts)))
+        (night root (assoc opts :skills-dir skills-dir))))
     (catch Exception e
       (u/warn! (if (u/exit-code e) (ex-message e)
                    "Check the workspace, job options and taskdock state directory."))

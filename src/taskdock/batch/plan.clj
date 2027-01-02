@@ -11,6 +11,7 @@
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.review-summary :as reviews]
+            [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -1144,6 +1145,7 @@
                 worktree-dir branch-prefix base-opt target-opt mr-draft? has-any-mr-opt?
                 has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
         {:keys [pool agent-strategy reasoning]} settings
+        skills-dir (skills/resolve-dir! ws opts pool)
         instructions (when (contains? opts :instructions-file)
                        (read-run-file! ctx :instructions-file))
         order (select-items ctx)
@@ -1266,7 +1268,8 @@
                             [(str/lower-case (:repo existing-mr)) (:source existing-mr)])]
               (policy/check! (= (count sources) (count (set sources))) "duplicate MR source branch in batch")))
         shared-branches (build-shared-branch-cursors! order items branch)
-        warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
+        warnings (collect-plan-warnings order raw-items resolved items worktrees?)
+        external (skills/plan! ws pool {:skills-dir skills-dir :worktree-dir worktree-dir :items items})]
     (doseq [agent pool]
       (validate-scratch! agent (vals items)))
     {:settings settings :raw-items raw-items
@@ -1287,6 +1290,7 @@
                 (:quota-reserve opts) (assoc :quota-reserve (:quota-reserve opts))
                 (seq (:agent-limits settings)) (assoc :agent-limits (:agent-limits settings))
                 shared? (assoc :shared-mr true)
+                external (merge external)
                 instructions (assoc :instructions instructions)
                 (:review-import-file opts) (assoc :import-results (read-review-import! ctx order items))
                 branch-prefix (assoc :branch-prefix branch-prefix)
@@ -1472,6 +1476,7 @@
         header (str agent (when-let [s (:agent-strategy planned)] (str "  " s)) "  " (name strategy)
                     (when (:shared-mr planned) "  push once, open one MR after all succeed")
                     (when worktrees (str "  worktrees=" worktree-dir))
+                    (when-let [dir (:skills-dir planned)] (str "  skills-dir=" dir))
                     (when-let [r (:quota-reserve planned)] (str "  reserve=" r "%"))
                     "  parallel=" parallel
                     (when (:instructions planned) "  shared-instructions=yes")
@@ -1519,7 +1524,7 @@
                  (update :mr-options assoc
                          :title-source (if title :custom :commit-subjects)
                          :text-source (if text :custom :commit-subjects)))
-               (dissoc :warnings :instructions)
+               (dissoc :warnings :instructions :skills-digest)
                (cond-> (:instructions planned) (assoc :shared-instructions true))
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
