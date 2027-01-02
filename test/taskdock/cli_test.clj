@@ -8,6 +8,7 @@
             [taskdock.cli :as cli]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.gates :as gates]
             [taskdock.item :as item]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli add!]]
@@ -912,6 +913,82 @@
     (is (str/starts-with? last-line "next: add the lines from `taskdock agent docs AGENT` (claude, "))
     (is (str/includes? last-line "(e.g. ~/.claude/CLAUDE.md)"))))
 
+(deftest workspace-instructions-fit-in-one-read
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:prefix "EXAMPLE"
+                            :config {:user {:name "Zoë"}
+                                     :agents {:codex {:max-block "3m"}}
+                                     :fields [{:name "Area" :required true :values ["web" "mobile"]}]
+                                     :done-at :mr-open
+                                     :gates {:grantable [:commit :open-mr]}}})
+          path (fs/path root "AGENTS.md")]
+      (is (<= (fs/size path) 12288) "init with all default agents and gates")
+      (is (zero? (:exit (run-cli "refresh" "--root" root))))
+      (is (<= (fs/size path) 12288) "rendered bytes including workspace settings")
+      (let [md (slurp (str path) :encoding "UTF-8")]
+        (doseq [{:keys [id desc]} (concat gates/approval gates/forbidden)]
+          (is (str/includes? md (str "- `" (name id) "`: " desc)) (name id)))
+        (doseq [snippet ["Zoë" "EXAMPLE1" "Area (required)" "`commit`, `open-mr`" "--timeout 3m"
+                         "taskdock guide agents" "taskdock guide tickets" "taskdock guide mrs"
+                         "taskdock claim" "taskdock ask" "taskdock grant" "taskdock answer"
+                         "taskdock start ITEM --wait" "taskdock lock take" "taskdock lock release"
+                         "taskdock await-approval" "taskdock done" "taskdock block" "taskdock release"
+                         "taskdock session end" "--draft-hash HASH" "Never run `mr approve`" "## Never"]]
+          (is (str/includes? md snippet) snippet))
+        (is (not (re-find #"Quick reference|\{\{|taskdock ticket draft assign|taskdock mr draft review" md)))))))
+
+(deftest oversized-instructions-never-truncate-gates
+  (tu/with-isolated-config
+    (let [root (tu/make-ws)
+          config-file (fs/file root "config.edn")
+          cfg {:gates {:approval [{:id :custom :desc "Check café"}]
+                       :forbidden [{:id :custom-ban :desc "Remove backups"}]
+                       :grantable []}}
+          path (fs/file root "AGENTS.md")
+          refresh #(run-cli "refresh" "--root" root)]
+      (spit config-file (pr-str cfg))
+      (is (zero? (:exit (refresh))))
+      ;; Fill exactly the remaining bytes, then exceed the limit by one byte.
+      ;; A character count would still fit because the gate text includes UTF-8 accents.
+      (let [pad (apply str (repeat (- 12288 (fs/size path)) "a"))
+            write-config #(spit config-file (pr-str (update-in cfg [:gates :approval 0 :desc] str pad %)))]
+        (write-config "")
+        (is (zero? (:exit (refresh))))
+        (is (= 12288 (fs/size path)))
+        (let [before (slurp path :encoding "UTF-8")]
+          (doseq [snippet ["`custom`: Check café" "`custom-ban`: Remove backups" "`approve-mr`"]]
+            (is (str/includes? before snippet)))
+          (write-config "b")
+          (let [r (refresh)]
+            (is (= 4 (:exit r)))
+            (is (str/includes? (:err r) "12289 UTF-8 bytes (limit 12288)")))
+          (is (= 4 (:exit (run-cli "doctor" "--root" root))))
+          (is (= before (slurp path :encoding "UTF-8"))))))))
+
+(deftest on-demand-guides
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:config {:user {:by "alice"} :agents {:codex {:max-block "3m"}}
+                                     :locks-dir "new-locks"}})
+          guide #(run-cli "guide" % "--root" root)
+          tickets (guide "tickets")
+          mrs (guide "mrs")
+          agents (guide "agents")]
+      (doseq [r [tickets mrs agents]]
+        (is (zero? (:exit r)) (:err r))
+        (is (not (str/includes? (:out r) "{{"))))
+      (is (not (fs/exists? (fs/path root "new-locks"))) "reading guides creates no locks folder")
+      (is (str/includes? (:out agents) "taskdock start ITEM --wait --timeout 3m"))
+      (doseq [snippet ["taskdock ticket draft assign" "ticket find" "ticket create --link" "--draft-hash HASH"]]
+        (is (str/includes? (:out tickets) snippet) snippet))
+      (doseq [snippet ["mr draft stage-review" "mr-review-draft" "--no-checks" "--draft-hash"
+                       "taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA"
+                       "taskdock mr approve 'widget!123' REVIEWED_SHA 'gadget!7' OTHER_REVIEWED_SHA --by alice"]]
+        (is (str/includes? (:out mrs) snippet) snippet))
+      (is (str/includes? (:out (run-cli "guide" "mrs")) "taskdock mr approve 'widget!123' --by <your id> --sha REVIEWED_SHA"))
+      (is (= 1 (:exit (run-cli "guide"))))
+      (is (= 1 (:exit (guide "../AGENTS.md"))))
+      (is (= 1 (:exit (run-cli "guide" "agents" "mrs")))))))
+
 (deftest workspace-rules-stay-user-owned
   (tu/with-isolated-config
     (let [root (str (fs/path (tu/temp-dir) "ws"))
@@ -978,8 +1055,6 @@
             (is (str/includes? (:out ref) "+++ AGENTS.md (template)"))
             (is (str/includes? (:out ref) "-Code work is done when its commit is verified locally."))
             (is (str/includes? (:out ref) "+Code work is done when its merge request is merged."))
-            (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' --by alice --sha REVIEWED_SHA"))
-            (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' REVIEWED_SHA 'gadget!7' OTHER_REVIEWED_SHA --by alice"))
             (is (not (str/includes? (:out ref) "CLAUDE.md")))
             (is (str/includes? (:out ref) "nothing written; run taskdock refresh to rewrite"))
             (is (= before (slurp agents-path)) "refresh draft writes nothing"))
@@ -989,12 +1064,6 @@
             (is (str/includes? (slurp agents-path) "when its merge request is merged.")))
           (is (= "up to date" (:out (run-cli "refresh" "draft" "--root" root))))
           (is (= "ok" (doctor-report (run-cli "doctor" "--root" root))))))
-
-      (testing "refresh shows a placeholder when the user has no configured id"
-        (let [root (tu/make-ws {:config {:user {}}})
-              ref (run-cli "refresh" "draft" "--root" root)]
-          (is (zero? (:exit ref)))
-          (is (str/includes? (:out ref) "taskdock mr approve 'widget!123' --by <your id> --sha REVIEWED_SHA"))))
 
       (testing "hand-edited files and missing file"
         (let [orig-agents (slurp agents-path)

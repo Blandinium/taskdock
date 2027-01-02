@@ -1,6 +1,6 @@
 (ns taskdock.agents
-  "What taskdock knows about each coding agent: the per-agent table in the workspace AGENTS.md,
-  and `taskdock agent docs AGENT`, the lines for that agent's global instructions.
+  "What taskdock knows about each coding agent: the workspace AGENTS.md summary,
+  `taskdock guide agents` and `taskdock agent docs AGENT` for global instructions.
 
   How an agent waits for a lock depends on its shell tool. An agent that can run a command in
   the background and is told when it exits runs `start --wait` that way: one call, no tokens
@@ -94,18 +94,30 @@
   (or (get-in facts [k :by])
       (str "`taskdock session new --agent " (name k) "` once; pass `--by <id>` on every command")))
 
+(defn- wait-mode [{:keys [background-wait max-block]}]
+  (if background-wait "background" (str "--timeout " (or max-block "4m"))))
+
 (defn wait-text
   "How agent k (config entry a) waits for its item's locks."
-  [k {:keys [background-wait max-block]}]
+  [k {:keys [background-wait] :as a}]
   (if background-wait
     (str "`taskdock start ITEM --wait` as a background command; you are told when it exits"
          (when (= k :opencode) " (shell `background: true`)")
          (when (= k :claude) " (Bash `run_in_background`)"))
-    (str "foreground: `taskdock start ITEM --wait --timeout " (or max-block "4m")
+    (str "foreground: `taskdock start ITEM --wait " (wait-mode a)
          "`; run it again while it exits 2 (you keep your place in the queue)")))
 
+(defn agents-summary
+  "One row per configured agent for the workspace AGENTS.md."
+  [cfg]
+  (str "| Agent | Name | Wait mode |\n|---|---|---|\n"
+       (str/join "\n"
+                 (for [[k a] (:agents cfg)]
+                   (str "| " (get-in facts [k :title] (name k)) " | `" (name k)
+                        "` | `" (wait-mode a) "` |")))))
+
 (defn agents-table
-  "The per-agent table of the workspace AGENTS.md, from config `:agents`, then a line for each
+  "The detailed table for `guide agents`, from config `:agents`, then a line for each
   configured agent whose sandbox can block taskdock."
   [cfg]
   (str "| Agent | Reads | Wait for locks | Your --by |\n|---|---|---|---|\n"

@@ -498,6 +498,9 @@
      {:cmd ["import"] :max-args 1 :group "Workspace and agents" :usage "import DIR"
       :desc "copy a taskdock root into this workspace; copy only blocks/*.md and list skipped block files"
       :run admin/import-root :spec {}}
+     {:cmd ["guide"] :max-args 1 :group "Workspace and agents" :usage "guide TOPIC"
+      :desc "print instructions for tickets, mrs or agents using workspace settings (defaults outside a workspace)"
+      :run admin/guide :read-only-fs true :spec {}}
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
      {:cmd ["agent" "preflight"] :max-args 1 :group "Workspace and agents"

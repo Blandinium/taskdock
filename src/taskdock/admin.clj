@@ -1,5 +1,5 @@
 (ns taskdock.admin
-  "Workspace commands: init, config, doctor, refresh, import; the workspace AGENTS.md."
+  "Workspace commands: init, config, doctor, refresh, import, AGENTS.md and its guides."
   (:require [babashka.fs :as fs]
             [clojure.pprint :as pp]
             [clojure.string :as str]
@@ -44,6 +44,20 @@
 
 ;; ------------------------------------------------------------- AGENTS.md
 
+(defn guide
+  "Print a guide without touching workspace state. Outside a workspace use the defaults."
+  [ctx]
+  (let [topic (cmd/arg! ctx 0 "TOPIC")
+        cfg (or (get-in ctx [:ws :config]) config/defaults)
+        guide-md (case topic
+                   "agents" (agents/agents-table cfg)
+                   "tickets" (template "guide-tickets.md")
+                   "mrs" (fill (template "guide-mrs.md")
+                               {:approve-by (or (some-> (get-in cfg [:user :by]) u/shell-quote) "<your id>")})
+                   (u/fail! u/exit-error "expected guide topic tickets, mrs or agents"))
+        text (str/trim-newline guide-md)]
+    {:text text :data {:topic topic :text text}}))
+
 (defn agents-md
   "The workspace AGENTS.md, filled from config: gate lists, the agent table, when work counts
   as done, extra fields."
@@ -55,11 +69,12 @@
     (fill (template "AGENTS.md")
           {:prefix (config/prefix ws)
            :user (or (get-in cfg [:user :name]) "the user")
-           :grantable (str/join ", " (map #(str "`" (name %) "`") (:grantable g)))
+           :grantable (if (seq (:grantable g))
+                        (str/join ", " (map #(str "`" (name %) "`") (:grantable g)))
+                        "none")
            :approval (gate-list (:approval g))
            :forbidden (gate-list (:forbidden g))
-           :approve-by (or (some-> (get-in cfg [:user :by]) u/shell-quote) "<your id>")
-           :agents (agents/agents-table cfg)
+           :agents (agents/agents-summary cfg)
            :done-at (case (:done-at cfg)
                       :commit "Code work is done when its commit is verified locally."
                       :push "Code work is done when its commit is pushed."
@@ -76,14 +91,24 @@
                           ". Give them with `--field NAME=VALUE`.")
                      "")})))
 
+(defn- size-problem [md]
+  ;; Truncating the rendered file could drop a workspace's gates.
+  (let [size (alength (.getBytes md "UTF-8"))]
+    (when (> size 12288)
+      (str "generated AGENTS.md is " size " UTF-8 bytes (limit 12288). "
+           "Shorten custom descriptions or the template without removing rules."))))
+
 (defn- agent-files
   "The agent instruction files written by `init` and checked by `refresh`."
   [ws]
-  (let [root (:root ws)]
+  (let [root (:root ws)
+        md (agents-md ws)]
+    (when-let [problem (size-problem md)]
+      (u/fail! u/exit-manual problem))
     [{:rel ["AGENTS.md"]
       :path (fs/path root "AGENTS.md")
       :label "AGENTS.md"
-      :expected (agents-md ws)}
+      :expected md}
      {:rel ["CLAUDE.md"]
       :path (fs/path root "CLAUDE.md")
       :label "CLAUDE.md"
@@ -357,8 +382,11 @@
   Never :fixable: the file may hold hand edits, so `doctor --fix` leaves it alone."
   [ws]
   (let [p (fs/path (:root ws) "AGENTS.md")
-        expected (agents-md ws)]
+        expected (agents-md ws)
+        problem (size-problem expected)]
     (cond
+      problem [{:level :error :msg problem}]
+
       (not (fs/exists? p))
       [{:level :warn :msg "AGENTS.md is missing; run taskdock refresh"}]
 

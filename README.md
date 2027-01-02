@@ -2270,6 +2270,14 @@ Copy a taskdock root into this workspace; copy only blocks/*.md and list skipped
 taskdock import DIR
 ```
 
+#### `guide`
+
+Print instructions for tickets, mrs or agents using workspace settings (defaults outside a workspace).
+
+```text
+taskdock guide TOPIC
+```
+
 #### `agent docs`
 
 Lines for that agent's global instructions.
@@ -3451,16 +3459,28 @@ listed at the end.
 
 ## Using it with each agent
 
-Agents learn taskdock from the workspace `AGENTS.md`, which `taskdock init` writes: how to
-claim, ask, start, wait and close, the gates, and a table of what differs per agent. `init`
-also writes two pointer files, `CLAUDE.md` (`@AGENTS.md`) and
+The workspace `AGENTS.md` covers session identity, the interactive workflow, unattended
+workers, locks, approval gates and prohibited actions. It points to three read-only guides
+for details as needed.
+
+- `taskdock guide agents` shows session ids, wait commands and sandbox instructions.
+- `taskdock guide tickets` covers ticket searches, drafts, writes and tracker differences.
+- `taskdock guide mrs` covers reviews, checks, merges and the user's approval command.
+
+The guides read current workspace settings, including wait timeouts and the user's
+`--by` for approval examples. Outside a workspace they use defaults.
+
+`taskdock init` writes `AGENTS.md` and two pointer files, `CLAUDE.md` (`@AGENTS.md`) and
 `.github/copilot-instructions.md`, for agents that look there first. After you change
 the config (`:user`, `:gates`, `:agents`, `:fields`, `:done-at`), `taskdock refresh draft` shows how these files would
 change and `taskdock refresh` rewrites them.
 
-The generated `AGENTS.md` tells agents to also read the workspace's optional `RULES.md`.
-After upgrading, preview and refresh existing workspaces to pick up the unattended worker
-instructions. Refresh leaves `RULES.md` alone. Update any previously copied global instructions
+Generated `AGENTS.md` is limited to 12 KiB (12,288 UTF-8 bytes) so agents can read it
+alongside the workspace's optional `RULES.md`. If the rendered instructions exceed that
+limit, `doctor` reports the size and generation stops with exit 4 before replacing any
+instructions. Keep custom descriptions concise and preserve every gate.
+After upgrading, preview and refresh existing workspaces to pick up the shorter instructions.
+Refresh leaves `RULES.md` alone. Update any previously copied global instructions
 with the latest `taskdock agent docs AGENT` output too.
 
 An interactive agent starting in a project repo may miss the workspace instructions.
