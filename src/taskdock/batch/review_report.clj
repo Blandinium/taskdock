@@ -5,6 +5,7 @@
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.review-notify :as notify]
             [taskdock.batch.review-render :as render]
             [taskdock.batch.store :as store]
             [taskdock.fsx :as fsx]
@@ -37,15 +38,17 @@
     (when-not (u/windows?) (fs/set-posix-file-permissions dir "rwx------"))
     (doseq [[path text] [[json (json/generate-string doc {:pretty true})]
                          [markdown (render/markdown doc)]]]
-      (fsx/atomic-write! path text {:private? true}))))
+      (fsx/atomic-write! path text {:private? true}))
+    doc))
 
 (defn- write-report! [run save-lock]
   (try
-    (write-pair! run)
-    ;; The OS lock excludes concurrent resumes. Keep the runner's checkpoint
-    ;; monitor free during rendering and both file writes.
-    (locking save-lock
-      (store/checkpoint! (assoc-in run [:review-report :state] :ready)))
+    ;; Reuse the exact snapshot for notifications. The OS lock excludes
+    ;; concurrent resumes. Hold the checkpoint monitor only for the save.
+    (let [doc (write-pair! run)
+          saved (locking save-lock
+                  (store/checkpoint! (assoc-in run [:review-report :state] :ready)))]
+      [saved doc])
     (catch Exception _
       ;; Do not leak private paths or input through exception messages.
       (u/fail! u/exit-error (str "Could not save both review reports. " (store/report-paths run))))))
@@ -53,14 +56,16 @@
 (defn finalize!
   "Checkpoint terminal facts before writing either report. A crash between
   renames leaves a pending marker. Never mask the original worker failure."
-  [run-atom save-lock finish]
+  [ctx run-atom save-lock finish]
   (let [run (store/swap-save! run-atom save-lock (comp pending finish))]
     (if-not (:review-report run)
       run
       (try
-        (let [saved (write-report! run save-lock)]
+        (let [[saved doc] (write-report! run save-lock)]
+          (reset! run-atom saved)
           (when (= :failed (:status saved)) (u/warn! (store/report-paths saved)))
-          (reset! run-atom saved))
+          (notify/completed! ctx doc)
+          saved)
         (catch Exception e
           (if (= :failed (:status run))
             (do (u/warn! (ex-message e)) run)
@@ -74,5 +79,5 @@
     (let [run (pending (store/load-run ctx))]
       (policy/check! (:review-report run) "no MR reviews in this run")
       (policy/check! (#{:done :failed :waiting :paused} (:status run)) "resume the unfinished run first")
-      (let [saved (write-report! (store/checkpoint! run) (Object.))]
+      (let [[saved] (write-report! (store/checkpoint! run) (Object.))]
         {:text (store/report-paths saved) :data (:review-report saved)}))))

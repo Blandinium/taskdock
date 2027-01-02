@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
+            [taskdock.batch.review-notify :as notify]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
@@ -236,6 +237,8 @@
   (when (get-in ctx [:opts :q])
     (u/fail! u/exit-error "mr import-reviews needs live data. Run without -q"))
   (let [ws (cmd/ws! ctx)
+        job (when-not draft? (get-in ctx [:opts :notify-empty]))
+        _ (when job (notify/check-job-id! job))
         cfg (get-in ws [:config :git-host])
         adapter (or (host/adapter cfg)
                     (u/fail! u/exit-error "no git host configured: set :git-host :adapter in config.edn"))
@@ -249,5 +252,7 @@
                       (every? :reason rows) rows
                       draft? (select-reviews ws adapter rows observed true)
                       :else (files/with-item-write ws "import-reviews" 30000
-                              #(select-reviews ws adapter rows observed false)))]
-        (report (mapv #(dissoc % :review-key :listed-sha :target) results) draft?)))))
+                              #(select-reviews ws adapter rows observed false)))
+            response (report (mapv #(dissoc % :review-key :listed-sha :target) results) draft?)]
+        (when job (notify/discovery! ctx job response))
+        response))))

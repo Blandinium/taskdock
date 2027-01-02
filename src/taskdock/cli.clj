@@ -398,9 +398,10 @@
       :desc "preview live review candidates, matching checkouts and skips without writing items or cache"
       :run #(reviews/import-reviews % true) :spec {}}
      {:cmd ["mr" "import-reviews"] :group "Merge requests"
-      :usage "mr import-reviews [--json]"
+      :usage "mr import-reviews [--notify-empty JOB-ID] [--json]"
       :desc "create or reuse open items for reviews needing your feedback. Use --json for selected IDs and skip reasons"
-      :run #(reviews/import-reviews % false) :spec {}}
+      :run #(reviews/import-reviews % false)
+      :spec {:notify-empty (s "use :review-completed-cmd once for this job if discovery succeeds with no eligible work. Reuse the job ID on restart")}}
      {:cmd ["mr" "find"] :group "Merge requests"
       :usage "mr find [--search TEXT]... [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]"
       :desc "find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails"

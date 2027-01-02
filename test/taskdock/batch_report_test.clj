@@ -184,7 +184,7 @@
           unexpected (fn [& _] (is false "offline reconstruction only"))]
       (with-redefs [hooks/invoke! unexpected http/request! unexpected worker/run unexpected]
         (let [saved (binding [*err* (java.io.StringWriter.)]
-                      (reports/finalize! run (Object.) #(assoc % :status :failed)))
+                      (reports/finalize! {} run (Object.) #(assoc % :status :failed)))
               {:keys [json markdown snapshot-id]} (:review-report saved)
               first-md (slurp markdown)
               data (json/parse-string (slurp json) true)
@@ -252,7 +252,51 @@
 (defn- save-dashboard! [root id items]
   (let [run {:workspace root :id id :agent "codex" :strategy :existing-mr
              :order (mapv :id items) :items (into {} (map (juxt :id identity)) items)}]
-    (:review-report (reports/finalize! (atom run) (Object.) #(assoc % :status :done)))))
+    (:review-report (reports/finalize! {} (atom run) (Object.) #(assoc % :status :done)))))
+
+(deftest review-completion-delivery
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:name "demo"})
+          id (str (random-uuid))
+          items [(reviewed-item id "T1" "group/clean" 1 "APPROVE" {:counts {}})
+                 (reviewed-item id "T2" "group/api" 1 "REQUEST CHANGES" {:counts {"blocking" 1}})
+                 (reviewed-item id "T3" "group/web" 1 "COMMENT" {:counts {"minor" 1}})]
+          run {:workspace root :id id :agent "codex" :strategy :existing-mr
+               :order (mapv :id items) :items (into {} (map (juxt :id identity)) items)}
+          log (str (fs/path (config/user-config-dir) "events"))
+          hook ["bb" "-e" "(spit \"events\" (slurp *in*) :append true)"]
+          finish (fn [cfg status]
+                   (reports/finalize! {:user-config cfg :ws {:name "demo"}} (atom run) (Object.)
+                                      #(assoc % :status status)))
+          enabled {:review-completed-cmd hook}
+          write! fsx/atomic-write!]
+      (doseq [cfg [{:attention-cmd hook} {:review-completed-cmd []}]]
+        (finish cfg :done))
+      (doseq [status [:paused :waiting]]
+        (finish enabled status))
+      (is (not (fs/exists? log)))
+      (testing "a torn report never consumes a delivery attempt"
+        (with-redefs [fsx/atomic-write! (fn [p content & opts]
+                                          (if (= "review-report.md" (str (fs/file-name p)))
+                                            (throw (ex-info "private error" {}))
+                                            (apply write! p content opts)))]
+          (is (thrown-with-msg? Exception #"Could not save both" (finish enabled :done))))
+        (is (not (fs/exists? log))))
+      (testing "a marker failure leaves the completed report usable and sends nothing"
+        (let [err (java.io.StringWriter.)]
+          (binding [*err* err]
+            (with-redefs [fsx/create-exclusive! (fn [& _] (throw (ex-info "private error" {})))]
+              (is (= :ready (get-in (finish enabled :done) [:review-report :state])))))
+          (is (= "warning: review-completed-cmd failed" (str/trim (str err))))
+          (is (not (fs/exists? log)))))
+      (let [saved (finish enabled :done)
+            event (json/parse-string (slurp log) true)]
+        (is (= {:event "review-completed" :run id :workspace "demo" :status "done"
+                :reviews 3 :no-findings 1 :outcome-counts {:reviewed 3}
+                :verdict-counts {:APPROVE 1 :COMMENT 1 (keyword "REQUEST CHANGES") 1}
+                :paths (select-keys (:review-report saved) [:json :markdown])
+                :inspect (str "taskdock agent report " id)}
+               event))))))
 
 (deftest morning-dashboard
   (tu/with-isolated-config

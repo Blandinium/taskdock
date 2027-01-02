@@ -9,7 +9,7 @@
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.store :as store]
-            [taskdock.batch-test-util :refer [git-in command init-bare-and-clone! newest report]]
+            [taskdock.batch-test-util :refer [clone-remote! git-in command init-bare-and-clone! newest report resume-draft]]
             [taskdock.config :as config]
             [taskdock.githost.core :as host]
             [taskdock.githost.review :as review]
@@ -172,6 +172,35 @@
                 (is (= 1 (:exit (run-cli "mr" "import-reviews" "--root" root "-q"))))
                 (is (= calls (count @(:requests srv))))))
             (is (every? #(= :get (:method %)) @(:requests srv)))))))))
+
+(deftest empty-night-restart
+  (tu/with-isolated-config
+    (let [state (atom {:empty true})]
+      (tu/with-fake-server [srv (partial gitlab state)]
+        (let [root (tu/make-ws {:name "demo" :config {:git-host {:adapter :gitlab
+                                                                 :base-url (str (:url srv) "/tools/git")}}})
+              log (str (fs/path (config/user-config-dir) "events"))
+              cmd ["bb" "-e" "(spit \"events\" (slurp *in*) :append true) (Thread/sleep 30000)"]
+              configure! #(spit (str (config/user-config-path)) (pr-str (merge (config/user-config) %)))
+              import! #(run-import root "--notify-empty" "night-1")]
+          (configure! {:attention-cmd cmd})
+          (is (zero? (:exit (import!))))
+          (configure! {:review-completed-cmd cmd})
+          (is (= 1 (:exit (run-cli "mr" "import-reviews" "--root" root "--notify-empty" "../unsafe"))))
+          (is (zero? (:exit (run-import root "draft"))))
+          (swap! state assoc :failed true)
+          (is (= 1 (:exit (import!))))
+          (is (not (fs/exists? log)))
+          (swap! state dissoc :failed)
+          (let [r (import!)]
+            (is (zero? (:exit r)))
+            (is (str/includes? (:err r) "warning: review-completed-cmd timed out")))
+          ;; A fresh process sees the marker even though the child timed out.
+          (let [r (tu/result (tu/spawn (tu/env) "mr" "import-reviews" "--root" root "--notify-empty" "night-1"))]
+            (is (zero? (:exit r)) (:err r))
+            (is (not (str/includes? (:err r) "timed out"))))
+          (is (= 1 (count (str/split-lines (slurp log)))))
+          (is (= "no-eligible-work" (:status (json/parse-string (slurp log) true)))))))))
 
 (defn- github [{:keys [uri headers json query]}]
   (let [base (str "http://" (get headers "host") "/code")
@@ -356,6 +385,91 @@
                                      :resolved (:resolved @state) :body (:response @state "Private response.")}]})))]
       (str/ends-with? path "/merge_requests/1") [200 (mr (if (str/includes? path "group/app") 1 2))]
       :else [404 {}])))
+
+(deftest nightly-completion
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          remote (tu/temp-dir)
+          repo (init-bare-and-clone! remote (fs/path parent "one"))
+          base (git-in repo "rev-parse" "HEAD")
+          _ (spit (fs/file repo "README.md") "changed\n")
+          _ (git-in repo "commit" "-qam" "Update example")
+          _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+          _ (clone-remote! remote (fs/path parent "two"))
+          sha (git-in repo "rev-parse" "HEAD")
+          state (atom {:sha sha :base base :reviewer 7 :drafts [] :request 1})
+          fail? (atom true)
+          log (str (fs/path (config/user-config-dir) "events"))
+          events #(when (fs/exists? log)
+                    (mapv (fn [s] (json/parse-string s true)) (str/split-lines (slurp log))))]
+      (tu/with-fake-server [srv (partial nightly-host state)]
+        (let [root (tu/make-ws {:name "demo" :config {:resources {:git-repos-under [parent]}
+                                                      :gates {:grantable [:mr-review-draft]}
+                                                      :git-host {:adapter :gitlab :base-url (:url srv)
+                                                                 :project-aliases {"app" "group/app"}}}})
+              args ["codex" "--items" "T1,T2" "--review-only" "--existing-mr" "--draft-review" "--grant" "mr-review-draft"]
+              import! #(run-import root "--notify-empty" %)]
+          ;; Read the checkpoint and both files from the child, while the
+          ;; runner still holds its OS lock. No user hook is installed.
+          (spit (str (config/user-config-path))
+                (pr-str (assoc (config/user-config) :review-completed-cmd
+                               ["bb" "-e"
+                                "(require '[cheshire.core :as json] '[babashka.fs :as fs])
+                                 (let [s (slurp *in*)
+                                       {:keys [run paths]} (json/parse-string s true)]
+                                   (when run
+                                     (let [f (fs/path (first *command-line-args*) (str run \".edn\"))
+                                           {:keys [state snapshot-id]} (:review-report (read-string (slurp (str f))))]
+                                       (assert (= :ready state))
+                                       (assert (= snapshot-id (:snapshot-id (json/parse-string (slurp (:json paths)) true))))
+                                       (assert (clojure.string/includes? (slurp (:markdown paths)) snapshot-id))))
+                                   (spit \"events\" s :append true))"
+                                (str (store/folder))])))
+          (with-redefs [plan/mr-remote-urls!
+                        (fn [dir _]
+                          (let [url (str (:url srv) (if (= "one" (str (fs/file-name dir))) "/group/app" "/other/app"))]
+                            {:fetch-url url :push-url url}))
+                        worker/run
+                        (fn [{:keys [scratch item]} _]
+                          (if (and @fail? (= "T2" item))
+                            "BLOCKED cannot verify. Private transcript."
+                            (do
+                              (spit (fs/file scratch "findings.json")
+                                    (json/generate-string {:version 2 :reviewed-sha sha :findings [] :prior-concerns []
+                                                           :scope "Whole change" :change-summary "Private summary"
+                                                           :rationale "Private rationale" :complete true :certain true}))
+                              (str "READY " sha " [tests=not-run] Private reply."))))]
+            (is (zero? (:exit (run-import root "draft"))))
+            (is (= ["T1" "T2"] (get-in (import! "night-1") [:data :selected-ids])))
+            (is (zero? (:exit (apply command root "run" "draft" args))))
+            (is (nil? (events)))
+            (is (= 1 (:exit (apply command root "run" args))))
+            (let [id (:id (newest root))
+                  paths (select-keys (:review-report (report root id)) [:json :markdown])
+                  partial {:event "review-completed" :run id :workspace "demo" :status "failed"
+                           :paths paths :inspect (str "taskdock agent report " id)
+                           :reviews 2 :no-findings 1 :outcome-counts {:reviewed 1 :failed 1}
+                           :verdict-counts {:APPROVE 1}}
+                  clean (assoc partial :status "done" :no-findings 2 :outcome-counts {:reviewed 2}
+                               :verdict-counts {:APPROVE 2})]
+              (is (= [partial] (events)))
+              (resume-draft root id "-q")
+              (is (zero? (:exit (command root "resume" id "--report-only" "-q"))))
+              (report root id)
+              (is (= 1 (:exit (command root "resume" id))))
+              (is (= [partial] (events)))
+              (reset! fail? false)
+              (let [r (command root "resume" id)]
+                (is (zero? (:exit r)) r))
+              (is (= [partial clean] (events)))
+              (is (= [] (get-in (import! "night-1") [:data :selected-ids])))
+              (is (= [partial clean] (events)))
+              (is (zero? (:exit (import! "night-2"))))
+              (is (= [partial clean {:event "review-completed" :workspace "demo" :job "night-2"
+                                     :status "no-eligible-work" :reviews 0 :no-findings 0
+                                     :outcome-counts {} :verdict-counts {}
+                                     :inspect "taskdock mr import-reviews draft --json"}]
+                     (events))))))))))
 
 (deftest nightly-review-history
   (tu/with-isolated-config

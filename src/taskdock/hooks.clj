@@ -30,12 +30,18 @@
           (p/destroy-tree proc {:force true})
           (.waitFor child 1 TimeUnit/SECONDS))))))
 
+(defn enabled?
+  "Whether delivery is requested. Leave malformed commands to invoke! for a warning."
+  [user-config k]
+  (let [cmd (get user-config k)]
+    (not (or (nil? cmd) (= [] cmd)))))
+
 (defn invoke!
   "Send one JSON line on stdin to a configured argv vector. Missing, nil or
   empty vectors disable delivery. Warn without propagating hook failures."
   [user-config k payload]
   (let [cmd (get user-config k)]
-    (when-not (or (nil? cmd) (= [] cmd))
+    (when (enabled? user-config k)
       (when-let [warning (if (and (vector? cmd) (every? string? cmd)
                                   (not (str/blank? (first cmd))))
                            ;; Exceptions can include the command or private paths.

@@ -1363,8 +1363,12 @@ taskdock mr import-reviews draft [--json]
 Create or reuse open items for reviews needing your feedback. Use --json for selected IDs and skip reasons.
 
 ```text
-taskdock mr import-reviews [--json]
+taskdock mr import-reviews [--notify-empty JOB-ID] [--json]
 ```
+
+| Flag | What it does |
+|---|---|
+| `--notify-empty` | use :review-completed-cmd once for this job if discovery succeeds with no eligible work. Reuse the job ID on restart |
 
 #### `mr find`
 
@@ -2483,6 +2487,7 @@ Windows). `taskdock init --name` writes it for you.
 | `:workspaces` | `{}` | registered workspaces: `{"demo" "~/todo"}`. A relative path is relative to your home folder. Registered workspaces must have different id prefixes. |
 | `:default-workspace` | none | the workspace to use when nothing else picks one. `init --name` sets it for the first workspace you register. |
 | `:attention-cmd` | `nil` | command vector for [worker decisions](#notifications-for-worker-decisions) across your workspaces. |
+| `:review-completed-cmd` | `nil` | command vector for [review completion](#notifications-for-review-completion), including clean runs. |
 
 Which workspace a command runs in: the first of `--root DIR`, `--workspace NAME`, env
 `TASKDOCK_ROOT`, env `TASKDOCK_WORKSPACE`, a `.taskdock.edn` in this folder or a parent, then
@@ -3214,6 +3219,8 @@ IDs for existing items. Each entry in `results` includes `action` (`create` or
 including on skips. Selected rows include `checkout`, `sha` and `target-sha`.
 No matches gives empty lists and exit 0. An API failure gives `api-error`
 and exit 1. Independent successful rows are still imported and reported.
+For a nightly job, use [`--notify-empty JOB-ID`](#notifications-for-review-completion)
+to announce a successful search with no eligible work.
 
 #### Opening and editing merge requests
 
@@ -4386,6 +4393,70 @@ home, temporary folder, locale and display environment variables. It discards bo
 output streams. A launch failure, nonzero exit or three-second timeout gives a
 warning and leaves the exit code and recovery steps unchanged. Delivery is best
 effort, with no retries. Omit the key or set it to `nil` or `[]` to disable it.
+
+#### Notifications for review completion
+
+To receive a `review-completed` event after an existing MR run, set
+`:review-completed-cmd` in your [user config](#user-config). This is separate
+from `:attention-cmd` and off by default. For example, to keep a local log,
+add this entry and save the script beside the config.
+
+```clojure
+{:review-completed-cmd ["bb" "reviews.clj"]}
+```
+
+```clojure
+(require '[cheshire.core :as json])
+(let [{:keys [workspace run job status reviews no-findings outcome-counts verdict-counts inspect]}
+      (json/parse-string (slurp *in*) true)]
+  (spit "reviews.log"
+        (str workspace " " (or run job) " " status
+             (when (pos? reviews)
+               (str " " no-findings "/" reviews " clean " outcome-counts " " verdict-counts))
+             "  " inspect "\n")
+        :append true))
+```
+
+The runner sends one JSON line after saving both [private reports](#reading-the-morning-review-report)
+and marking them ready. It includes the run ID, `status` (`done` or `failed`),
+`paths.markdown`, `paths.json`, the inspection command and the report's
+`reviews`, `no-findings`, `outcome-counts` and `verdict-counts`. A successful
+run can contain mixed verdicts. All reviews are clean only when `reviews`
+is positive and every review counts toward `no-findings`. Partial failures
+also notify. Pauses, waits, drafts, report reads and `resume --report-only`
+stay silent.
+
+For a nightly job, give each scheduled occurrence a stable, nonsecret ID
+such as `night-2026-12-01`. Use 1–128 ASCII letters, digits, dots, underscores
+or hyphens, starting with a letter or digit. Reuse it on restart. This
+Babashka example takes that ID as its only argument and runs in the workspace.
+
+```clojure
+(require '[babashka.process :as p] '[cheshire.core :as json] '[clojure.string :as str])
+(let [job (first *command-line-args*)
+      result (p/shell {:out :string} "taskdock" "mr" "import-reviews" "--notify-empty" job "--json")
+      ids (:selected-ids (json/parse-string (:out result) true))]
+  (when (seq ids)
+    (p/shell "taskdock" "agent" "run" "codex" "--items" (str/join "," ids)
+             "--review-only" "--existing-mr" "--draft-review" "--grant" "none")))
+```
+
+Only a successful empty import sends `status: no-eligible-work`, with
+`job`, zero reviews, empty counts and `taskdock mr import-reviews draft --json`
+for inspection. There is no run or report path. An API error stops this example.
+Once the import selects work, only the runner sends completion events, even
+if repeating discovery for that job later finds nothing. Resume an existing
+run by its run ID.
+
+The event includes the workspace name when it is a safe identifier. It
+omits titles, review text, credentials and transcripts. The same direct
+invocation, environment limits, three-second timeout and nonfatal warnings
+as for worker decisions apply. Taskdock saves a marker under
+`<state-dir>/review-completed/` before invoking the command. Each workspace
+job and each distinct terminal outcome of a run gets at most one attempt.
+Resume can notify again if the status or individual review results change.
+A crash can lose a notification, and a failed or timed-out command is never
+retried for that outcome.
 
 #### Monitoring and recovery
 
