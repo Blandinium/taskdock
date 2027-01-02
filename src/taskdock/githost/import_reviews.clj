@@ -88,19 +88,22 @@
   (let [{:keys [state same-project? sha target-sha url missing error] :as mr}
         ((:mr-fields adapter) ref)
         key (str/lower-case ref)
-        link (or url (:url row))]
+        link (or url (:url row))
+        tip (delay (if-let [lookup (:review-target-sha adapter)]
+                     (when-not (str/blank? (:target mr)) (lookup (:repo row) (:target mr)))
+                     target-sha))]
     (cond
       (or missing error) (skip row :api-error)
       (not= :opened state) (skip row :not-open)
       (not= key (some-> ((:ref-key adapter) (:ref mr)) str/lower-case)) (skip row :repository-changed)
       (not= key (some-> (review-ref/browser-ref info link) str/lower-case)) (skip row :invalid-url)
       (not same-project?) (skip (assoc row :url link) :unsupported-repository)
-      (not-every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
+      (not-every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha @tip])
       (skip (assoc row :url link) :missing-revision)
       (or (not (pos-int? reviewer-id)) (not (:activity row))) (skip row :api-error)
       (and listed-sha (not= listed-sha sha)) (skip row :revision-changed)
       ((:pending-review? adapter) ref reviewer-id) (skip row :pending-review)
-      :else (assoc row :url link :sha sha :target-sha target-sha :target (:target mr)))))
+      :else (assoc row :url link :sha sha :target-sha @tip :target (:target mr)))))
 
 (defn- unique-candidates [rows]
   ;; Changes during pagination can put the same request on two pages. Both

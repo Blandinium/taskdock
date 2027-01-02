@@ -479,7 +479,7 @@
 (defn- resolve-existing-mr!
   "Resolve exactly one linked MR and require a same-project origin and matching Git heads.
   Keep only public identity and immutable revision facts in the checkpoint."
-  [ws {:keys [id repo grants]} live]
+  [ws {:keys [id repo grants draft-review? existing-mr]} live]
   (let [host (host-adapter! ws)
         info (parse-git-host-config! (get-in ws [:config :git-host]))
         refs (distinct (mapcat (:refs host) (item/related-entries (:related live))))
@@ -511,13 +511,28 @@
                         (= sha (tip source)))
                    (str id ": MR and Git heads disagree or branch missing"))
     (let [pins {:host info :ref key :repo project :source source :sha sha :target target :target-sha target-sha}
-          imported? (history/item-key live)]
+          imported? (history/item-key live)
+          ;; Older checkpoints pinned only the branch tip. Preserve their
+          ;; original checks when resuming instead of inventing new evidence.
+          pin-diff? (and (= :gitlab (:kind info)) (or imported? draft-review?)
+                         (or (nil? existing-mr) (:diff-refs existing-mr)))
+          pins (cond-> pins pin-diff? (assoc :diff-refs (:diff-refs mr)))]
+      (when (and pin-diff? draft-review?)
+        (let [{:keys [head_sha start_sha base_sha]} (:diff-refs mr)]
+          (policy/check! (and (= sha head_sha) (seq start_sha) (seq base_sha))
+                         "MR diff is not ready for the pinned head")))
+      ;; An imported snapshot cannot follow a runner-created merge commit.
+      (when imported?
+        (policy/check! (not (contains? grants :push))
+                       "imported reviews cannot resolve conflicts, use --review-only without commit,push"))
       [(if (or imported? (contains? grants :mr-review-draft))
         ;; A changed token can select a different user's empty draft list. Pin
         ;; the account before launching and compare it on every live check.
          (let [reviewer-id (:id ((:viewer host)))]
            (policy/check! (pos-int? reviewer-id) "cannot identify the authenticated reviewer")
-           (policy/check! (= target-sha (:target-sha mr)) "MR diff does not match the pinned target")
+           (when-not pin-diff?
+             (policy/check! (= target-sha (or (:target-sha mr) (get-in mr [:diff-refs :start_sha])))
+                            "MR diff does not match the pinned target"))
            (let [pins (assoc pins :reviewer-id reviewer-id)]
              (if imported? (history/pin-review! host pins live) pins)))
          pins)

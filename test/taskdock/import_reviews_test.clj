@@ -54,14 +54,17 @@
                 :references {:full (str repo "!" n)}
                 :source_project_id (if (= 5 id) 6 id) :target_project_id id
                 :web_url (str base "/" repo "/-/merge_requests/" n)
-                :sha (:sha @state) :diff_refs {:start_sha target}}))
+                :sha (:sha @state) :target_branch "main" :diff_refs {:start_sha target}}))
         path (str/replace-first uri "/tools/git/api/v4" "")]
     (case path
       "/user" [200 {:id 45}]
+      ("/projects/group%2Fsub%2Fapp/repository/branches/main"
+       "/projects/other%2Fsub%2Fapp/repository/branches/main") [200 {:commit {:id target}}]
       "/merge_requests"
       (cond
         (not= "45" (get (tu/query-params query) "reviewer_id")) [400 {}]
         (:failed @state) [503 {}]
+        (:null-page @state) [200 nil]
         (:empty @state) [200 []]
         :else [200 (concat (map #(mr % 1) (range 1 6))
                            (map #(mr 1 %) (range 2 8))
@@ -195,6 +198,10 @@
           (is (= 1 (:exit (import!))))
           (is (not (fs/exists? log)))
           (swap! state dissoc :failed)
+          (swap! state assoc :null-page true)
+          (is (= 1 (:exit (import!))))
+          (is (not (fs/exists? log)))
+          (swap! state dissoc :null-page)
           (let [r (import!)]
             (is (zero? (:exit r)))
             (is (str/includes? (:err r) "warning: review-completed-cmd timed out")))
@@ -224,6 +231,8 @@
                    {:pullRequest
                     {:state "OPEN" :url (url n) :headRefOid head
                      :reviewRequests {:nodes (when (= 1 n) [{:requestedReviewer {:login "alice"}}])}
+                     ;; A conversation comment does not satisfy a direct request.
+                     :comments {:nodes (when (= 1 n) [{:author {:login "alice"} :createdAt before}])}
                      :reviews {:nodes (when (not= 1 n)
                                         [{:author {:login "alice"} :submittedAt before :commit {:oid head}
                                           :state (if (= 3 n) "APPROVED" "COMMENTED")}])}
@@ -389,11 +398,13 @@
                {:project_id id :iid 1 :state "opened" :reviewers [viewer] :sha sha
                 :references {:full (str repo "!1")} :source_project_id id :target_project_id id
                 :source_branch "topic" :target_branch (:target @state "main") :changes_count "1"
-                :diff_refs {:base_sha base :head_sha sha :start_sha base}
+                :diff_refs {:base_sha base :head_sha sha :start_sha (:diff-start @state base)}
                 :web_url (str "http://" (get headers "host") "/" repo "/-/merge_requests/1")}))
         path (java.net.URLDecoder/decode uri "UTF-8")]
     (cond
       (= "/api/v4/user" path) [200 viewer]
+      (str/ends-with? path (str "/repository/branches/" (:target @state "main")))
+      [200 {:commit {:id base}}]
       (= "/api/v4/merge_requests" path)
       [200 [(mr 1) (assoc-in (mr 1) [:references :full] "app!1") (mr 2)]]
       (str/ends-with? path "/reviewers") [200 [{:user viewer :state (if request "unreviewed" "reviewed")}]]
@@ -571,7 +582,7 @@
         (let [root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
                                          :git-host {:adapter :gitlab :base-url (:url srv)
                                                     :project-aliases {"app" "group/app"}}
-                                         :gates {:grantable [:mr-review-draft]}}})
+                                         :gates {:grantable [:mr-review-draft :commit :push]}}})
               ws (config/load-workspace root)
               second-url (str (:url srv) "/other/app")
               _ (checkout! parent "two" second-url)
@@ -614,6 +625,10 @@
                 (is (= head (item/field (:doc (files/get-item! ws "T1")) "Review head")))
                 (swap! state assoc :sha sha)
                 (is (= "T1" (:id (first-row))))))
+            (testing "an imported snapshot cannot be pushed past its own pinned head"
+              (let [r (command root "run" "draft" "codex" "--items" "T1" "--existing-mr" "--grant" "commit,push")]
+                (is (str/includes? (str (:err r) (:out r)) "imported reviews cannot resolve conflicts") r)
+                (is (zero? @launches))))
             (testing "a verified zero survives cleanup and only covers one target project"
               (let [r (run "T1")]
                 (is (zero? (:exit r)) r))
@@ -796,7 +811,8 @@
               (check! "full")
               (let [first-tip (git-in repo "rev-parse" "HEAD^")]
                 (git-in repo "push" "-q" "origin" (str first-tip ":refs/heads/release"))
-                (swap! state assoc :base first-tip)
+                ;; Only the live target moves. GitLab retains the previous diff version.
+                (swap! state assoc :base first-tip :diff-start base)
                 (check! "full")
                 ;; Replace the synthetic bare repo's ref with a sibling commit.
                 (let [other (git-in repo "commit-tree" (git-in repo "rev-parse" "HEAD^{tree}")

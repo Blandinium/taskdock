@@ -207,7 +207,9 @@
     (if-let [mr (:existing-mr facts)]
       (when-not (some #(= (assoc mr :sha %) actual) (cons expected alternatives))
         (if (policy/stage-review? facts)
-          (private-failure! "MR source, target or reviewer changed")
+          (private-failure! (if (not= (:diff-refs mr) (:diff-refs actual))
+                              "MR diff changed since planning"
+                              "MR source, target or reviewer changed"))
           (u/fail! u/exit-error "MR source, target or head changed")))
       (policy/check! (= expected (:base facts) (git/git (:repo facts) "rev-parse" "HEAD"))
                      "checkout HEAD changed"))
@@ -246,11 +248,11 @@
        (catch Exception _ (u/fail! u/exit-error "cannot read private findings.json"))))
 
 (defn- draft-result! [ws run-id {:keys [id existing-mr] :as facts} ready context]
-  (let [{:keys [ref target-sha]} existing-mr
+  (let [{:keys [ref]} existing-mr
         raw (read-findings (fs/path (store/scratch-dir run-id id) "findings.json"))
         host (plan/host-adapter! ws)
         pinned (live-check facts "cannot verify the pinned review diff"
-                           #((:mr-diff host) ref {:target-sha target-sha}))
+                           #((:mr-diff host) ref (select-keys existing-mr [:target-sha :diff-refs])))
         stage? (policy/stage-review? facts)
         doc (if stage?
               (findings/validate-review (:sha ready) pinned raw context)
@@ -363,7 +365,7 @@
           (store/swap-save! run-atom save-lock update-in path assoc :stage :pending))
         (throw e)))))
 
-(defn- private-plan! [host {:keys [ref sha reviewer-id target-sha]} entries]
+(defn- private-plan! [host {:keys [ref sha reviewer-id target-sha diff-refs]} entries]
   ;; Only send actionable text and coordinates. Never forward the assessment,
   ;; suggested verdict, prior concerns or any worker-selected destination.
   (let [comments (mapv (fn [{:keys [file side line text]}]
@@ -375,7 +377,9 @@
       (let [pins ((:line-plan host) ref sha comments)]
         (policy/check! (and (= sha (:sha pins)) (= (count comments) (count (:comments pins)))
                             (or (= :github (:kind host))
-                                (= target-sha (get-in pins [:diff-refs :start_sha]))))
+                                (if diff-refs
+                                  (= diff-refs (:diff-refs pins))
+                                  (= target-sha (get-in pins [:diff-refs :start_sha])))))
                        "stale inline positions")
         (assoc pins :op :stage-review :ref ref :reviewer-id reviewer-id))
       (catch Exception _ (private-failure! "cannot verify private inline positions or text")))))

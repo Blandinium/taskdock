@@ -424,7 +424,7 @@
            :same-project? (and (= "opened" (:state mr)) (some? (:source_project_id mr))
                                (= (:source_project_id mr) (:target_project_id mr)))
            :sha (or (:sha mr) (get-in mr [:diff_refs :head_sha]))
-           :target-sha (get-in mr [:diff_refs :start_sha])
+           :diff-refs (select-keys (:diff_refs mr) [:base_sha :start_sha :head_sha])
            :text (:description mr)
            :source (:source_branch mr)
            :target (:target_branch mr)
@@ -1014,9 +1014,10 @@
           (u/fail! u/exit-conflict "the merge request head changed while reading the diff; retry"))
         result)
       (let [{:keys [files diff-refs]} (stable-diff c path mr sha)]
-        ;; start_sha is the target tip used for this diff, base_sha the merge base.
-        (when (and (:target-sha opts) (not= (:target-sha opts) (:start_sha diff-refs)))
-          (u/fail! u/exit-conflict "merge request diff does not match the pinned target"))
+        (when (if (:diff-refs opts)
+                (not= (:diff-refs opts) diff-refs)
+                (and (:target-sha opts) (not= (:target-sha opts) (:start_sha diff-refs))))
+          (u/fail! u/exit-conflict "merge request diff changed since planning"))
         (diff/result c sha nil files (or (:overflow mr) (diff/incomplete? (:changes_count mr) files)) opts)))))
 
 (defn- authored-mr
@@ -1121,7 +1122,8 @@
   (let [{:keys [id] :as viewer} (http/json! c {:path "/user"})]
     (when-not id
       (u/fail! u/exit-error "GitLab did not identify the authenticated user"))
-    (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
+    (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id}
+                        {:require-list? include-requests?})]
       ;; The interactive list doesn't compare request IDs across runs. Keep
       ;; its fast path for MRs without human notes.
       (core/open-mrs #(review-mr c (if include-requests? (assoc viewer :include-requests? true) {:id id}) %)
@@ -1137,6 +1139,11 @@
         parse #(resolve-ref cfg search %)
         read-ref (fn [ref f] (fetch (parse ref) ref f))]
     {:kind :gitlab
+     ;; A diff version keeps its start_sha when the target advances.
+     :review-target-sha (fn [project branch]
+                          (get-in (http/json! @c {:path (str "/projects/" (http/enc project)
+                                                             "/repository/branches/" (http/enc branch))})
+                                  [:commit :id]))
      :parse-ref (partial parse-ref cfg)
      :review-activity (fn [ref]
                         (read-ref ref (fn [path]

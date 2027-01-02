@@ -13,6 +13,8 @@
   `(:review-candidates a)` includes reviewer ID, head, request and activity
   fingerprints in metadata for imports. `(:review-activity a) ref` refreshes
   a single request with human discussions in private :threads metadata.
+  GitLab's `(:review-target-sha a) project branch` reads the current target tip
+  separately from the diff version. GitHub returns :target-sha in :mr-fields.
   `(:pending-review? a) ref reviewer-id` checks the token
   owner's private drafts across all revisions without exposing their text.
   In both lists an MR whose details cannot be read has :error and none of those keys.

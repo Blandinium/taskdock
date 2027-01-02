@@ -3344,7 +3344,7 @@
               _ (git-in repo "commit" "-qam" "Update example")
               _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
               head (git-in repo "rev-parse" "HEAD")
-              attempt (atom :stale-target)
+              attempt (atom :move-target)
               patch "@@ -1 +1 @@\n-init\n+changed"
               requests (atom [])
               handler (fn [{:keys [uri method]}]
@@ -3377,6 +3377,7 @@
               (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
                             worker/run
                             (fn [{:keys [scratch grants]} prompt]
+                              (compare-and-set! attempt :move-target :stale-target)
                               (let [path (fs/file scratch "findings.json")]
                                 (is (empty? grants))
                                 (is (not (fs/exists? path)))
@@ -3623,7 +3624,12 @@
                   (is (= "inconclusive" (:review-status (by-id "T5"))))
                   (is (str/includes? (slurp (get-in (by-id "T5") [:findings :path])) "Private rationale."))
                   (doseq [id ["T6" "T7" "T8"]]
-                    (is (str/includes? (:failure (by-id id)) "pinned branches")))
+                    ;; GitLab changed only the diff version. The Git branch stayed put.
+                    (if (and (not github?) (= "T7" id))
+                      (do (is (= "MR diff changed since planning" (:failure (by-id id))))
+                          (is (= "stale" (:result (some #(when (= id (:item %)) %)
+                                                        (get-in data [:summary :reviews :results]))))))
+                      (is (str/includes? (:failure (by-id id)) "pinned branches"))))
                   (is (= "uncertain" (:review-status (by-id "T9"))))
                   (is (= (if github? 42 [101])
                          (get-in (newest root) [:items :T9 :publication :partial-receipt

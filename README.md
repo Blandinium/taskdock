@@ -3207,6 +3207,10 @@ Each candidate needs a same-project MR and exactly one registered checkout
 under `:resources :git-repos-under` whose origin fetch and push URLs match the
 host and full project path. Forks, missing revisions and missing or ambiguous
 checkouts are skipped. The runner verifies live heads again before review.
+On GitLab the importer reads the target branch directly. The runner tracks
+the diff version separately because its starting commit can lag behind the
+branch tip. Imported items pin the source revision and reject `commit,push`
+grants. Use `--review-only --existing-mr` to review them even with conflicts.
 
 Each new item has one MR in `Related`, a `Checkout`, no unanswered questions
 and no grants. Its `Review` fields record the host, reviewer, full repository

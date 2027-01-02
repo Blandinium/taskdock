@@ -104,7 +104,7 @@
       (#{:preserved :skipped} status) status
       (or (#{"review activity changed, import reviews again" "already reviewed, no fresh activity"
              "MR source, target or reviewer changed" "MR source, target or head changed"
-             "stale inline positions" "review does not match pinned SHA"} failure)
+             "MR diff changed since planning" "stale inline positions" "review does not match pinned SHA"} failure)
           (and reviewed-sha (some #(and % (not= reviewed-sha %)) [pinned ready]))) :stale
       (or (= :inconclusive status) (= "INCONCLUSIVE" (:verdict findings))
           (and (= 2 (:version findings)) (not (and (:complete findings) (:certain findings))))) :incomplete

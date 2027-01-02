@@ -695,7 +695,9 @@
                         (and changes? requested?) (assoc :review-requested true))]
           ;; Submitting a review clears the request, so one that is open after a review
           ;; is a re-request: the reviewer must act even when nothing else is new.
-          (assoc (review/summary state (if (and requested? latest) (not-empty reasons) reasons))
+          ;; An earlier conversation note can establish a cutoff even before
+          ;; the first formal review. It does not satisfy a direct request.
+          (assoc (review/summary state (if requested? (not-empty reasons) reasons))
                  :activity (review/activity-digest login threads)
                  :threads (when context?
                             (into (filterv (comp seq :notes) threads)
