@@ -73,7 +73,7 @@
     (str "Plan useful live tests from the change and suspected regressions. Only the runner can build "
          "and run them in disposable isolation. Server: " (or (first test-resources) "unmapped")
          ". Allowed scenarios: " (json/generate-string test-checks)
-         ". Follow operator limits. Write only " (fs/path scratch "test-plan.json")
+         ". Follow operator limits. Write the plan only to " (fs/path scratch "test-plan.json")
          " as one JSON object with checks, a list of distinct allowed names. If none are useful, "
          "give an empty array and reason, one of " (json/generate-string skip-reasons)
          ". Select useful checks even if unmapped. No commands, arguments or other fields. "

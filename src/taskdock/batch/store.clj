@@ -720,7 +720,7 @@
   leaks into report or runs JSON."
   [item-facts]
   (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
-    (cond-> (dissoc item-facts :history :review-url)
+    (cond-> (dissoc item-facts :history :review-url :pending-follow-ups)
       (:reviews item-facts) (update :reviews #(mapv sanitize-item-for-report %))
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.
@@ -1139,6 +1139,12 @@
                        (outcome-table item-summaries (:shared-publication summary))
                        ["" "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
+                       (for [source order
+                             {:keys [id title question]} (get-in data [:items source :follow-ups])]
+                         (str source "  follow-up  " id "  " title "  " (or question "ready")))
+                       (for [source order
+                             :let [n (get-in data [:items source :rejected-follow-ups])] :when n]
+                         (str source "  rejected follow-ups.json  " n))
                        [""]
                        ;; The 80-column table can cut off the second gate in a choice.
                        (when-not full?

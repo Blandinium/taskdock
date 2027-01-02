@@ -170,24 +170,32 @@
   "Read UTF-8 text from regular file p without following symbolic links.
   Returns nil when p does not exist (even as a dangling symlink). Throws ex-info with
   `:fsx/not-regular-file true` (and `:fsx/symlink?`) if p is a symbolic link, directory, or
-  other non-regular file, or IOException if p is swapped for a symlink while opening."
-  [p]
-  (let [p (fs/path p)]
-    (when-let [attrs (read-nofollow-attrs p)]
-      (check-regular-nofollow! attrs)
-      (try
-        (with-open [in (try
-                         (Files/newInputStream p (into-array OpenOption [StandardOpenOption/READ
-                                                                         LinkOption/NOFOLLOW_LINKS]))
-                         (catch UnsupportedOperationException _
+  other non-regular file, or IOException if p is swapped for a symlink while opening.
+  With a byte limit, reject oversized or malformed UTF-8 input."
+  ([p] (read-regular-text-nofollow p nil))
+  ([p limit]
+   (let [p (fs/path p)]
+     (when-let [attrs (read-nofollow-attrs p)]
+       (check-regular-nofollow! attrs)
+       (try
+         (with-open [in (try
+                          (Files/newInputStream p (into-array OpenOption [StandardOpenOption/READ
+                                                                          LinkOption/NOFOLLOW_LINKS]))
+                          (catch UnsupportedOperationException _
                            ;; Windows NIO does not support NOFOLLOW_LINKS on newInputStream;
                            ;; re-verify link attributes right before opening.
-                           (if-let [recheck (read-nofollow-attrs p)]
-                             (do (check-regular-nofollow! recheck)
-                                 (Files/newInputStream p (into-array OpenOption [StandardOpenOption/READ])))
-                             (throw (NoSuchFileException. (str p))))))]
-          (String. (.readAllBytes in) StandardCharsets/UTF_8))
-        (catch NoSuchFileException _ nil)))))
+                            (if-let [recheck (read-nofollow-attrs p)]
+                              (do (check-regular-nofollow! recheck)
+                                  (Files/newInputStream p (into-array OpenOption [StandardOpenOption/READ])))
+                              (throw (NoSuchFileException. (str p))))))]
+           (if limit
+            ;; Check the actual read, even if the file grows after the stat.
+             (let [data (.readNBytes in (int (inc limit)))]
+               (when (> (alength data) limit)
+                 (throw (ex-info "file too large" {})))
+               (str (.decode (.newDecoder StandardCharsets/UTF_8) (java.nio.ByteBuffer/wrap data))))
+             (String. (.readAllBytes in) StandardCharsets/UTF_8)))
+         (catch NoSuchFileException _ nil))))))
 
 (defn list-files
   "Regular files directly in dir (no temp files), sorted by name. Empty if dir is missing.

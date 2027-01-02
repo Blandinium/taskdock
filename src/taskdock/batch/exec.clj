@@ -6,6 +6,7 @@
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.string :as str]
+            [taskdock.batch.follow-ups :as follow-ups]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
@@ -144,6 +145,7 @@
          " for build logs, message drafts and temporary scripts, including test scripts. "
          (when (not= :no-repo mode) "Never put these files in the checkout. ")
          "Keep them out of Git.\n"
+         (follow-ups/instructions scratch)
          (if (= :no-repo mode)
            (str "The user chose unattended repo-free execution in an isolated scratch directory (not a Git checkout). No questions. "
                 (worker-grants-prompt item-facts)
@@ -407,7 +409,7 @@
         (assoc-in [:items id :execution :worker-exited?] true)
         (cond-> exhausted? (bquota/record-exhaustion pool agent id provider-error)))))
 
-(defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt pool]
+(defn- invoke-worker! [ws run-atom save-lock {:keys [item by] :as worker-ctx} prompt pool]
   ;; Only the adapter's allowlisted facts and runner-generated failure may reach history.
   ;; Process exceptions themselves can contain the prompt or other private data.
   (let [{:keys [answer failure provider-error]}
@@ -419,6 +421,7 @@
         reply (parse-worker-reply answer (:no-repo? worker-ctx))
         saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error pool reply)
         attempt (peek (get-in saved [:items item :history]))]
+    (follow-ups/collect! ws run-atom save-lock item)
     (when failure
       (when (= item (get-in saved [:quota-pause :item]))
         (u/warn! (bstore/describe-quota-pause (:id saved) (:quota-pause saved))))
@@ -573,6 +576,8 @@
                                 (bstore/update-item-attempt id (assoc settings :kind :worker
                                                                       :worker-started (u/epoch-ms) :last-event-ms nil))
                                 (assoc-in [:items id :execution :stage] :worker-started)
+                                (assoc-in [:items id :pending-follow-ups]
+                                          (follow-ups/source-mrs ws it (get-in r [:items id])))
                                 (assoc-in [:items id :execution :worker-exited?] false)
                                 (assoc-in [:items id :execution :worker-proc] nil)
                                 (assoc-in [:items id :execution :writes-log-offset] log-offset)
@@ -620,7 +625,7 @@
                         "Use it for all repository reads, Git commands and any permitted builds or tests. "))
                  "These instructions do not grant any additional permissions.\n" p)
             p)
-        reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
+        reply (invoke-worker! ws run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)
         _ (when members (policy/check! (= before (:sha reply)) "wrong review group reply"))
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
@@ -1126,6 +1131,7 @@
         saved-post-link (:post-link-digest pub)
         current (check-owner! ws cur-facts)
         cur-digest (policy/work-digest current)]
+    (follow-ups/link-mr! ws cur-facts ref)
     (cond
       (and (some? saved-post-link) (= cur-digest saved-post-link))
       ;; Linking already succeeded before a crash; advance ready digest & stage.

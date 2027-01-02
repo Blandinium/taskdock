@@ -49,6 +49,7 @@
                    (cmd/id-list ws (u/split-lists (:items opts)))
                    (mapv :id (deps/run-order
                               (filter #(and (= :open (:state %))
+                                            (not (policy/follow-up-blocker ws %))
                                             (not (deps/deferred? % now))
                                             (not (deps/skip-reason % fl (cmd/versions-cfg ws)))) all)
                               lookup)))]
@@ -58,7 +59,7 @@
         (policy/check! (= :open (:state it)) (str id " is not open in this workspace")))
       (policy/check-questions! items)
       (reduce (fn [earlier {:keys [id] :as it}]
-                (policy/check-ready! it)
+                (policy/check-ready! ws it)
                 (config/check-resources! ws (:resources it))
                 (doseq [wait (deps/unmet-waits it lookup)]
                   (policy/check! (earlier (:id wait)) (str id " needs " (:id wait) " earlier in the batch")))

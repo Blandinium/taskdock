@@ -2545,7 +2545,7 @@ from the config.
 | `:done-at` | `:commit` | when code work counts as done, as `AGENTS.md` tells interactive agents and as `agent run` enforces when deciding whether to close as `done` or leave `blocked`: `:commit`, `:push`, `:mr-open`, `:mr-merged` or `:manual` (the item's "Done when" line decides). |
 | `:fairness` | `:fifo` | `:fifo`: lock waiters are served first come, first served. `:none`: whoever finds the lock free first takes it. |
 | `:notify-cmd` | `nil` | a command `ask` and `await-approval` run, with the message as the last argument: `["notify-send" "taskdock"]`. |
-| `:agent` | `{}` | optional [external skills](#external-skills-for-unattended-workers) for `agent run`. |
+| `:agent` | `{}` | optional [external skills](#external-skills-for-unattended-workers) and [follow-up settings](#worker-follow-ups) for `agent run`. |
 | `:agents` | see below | per-agent settings for `AGENTS.md` and `agent spawn`. |
 
 **`:resources`.** Resource names are case-insensitive. Workspaces that share a locks folder
@@ -4003,6 +4003,79 @@ removes the directory when the item finishes or is skipped.
   Review the affected path and the CLI's permission rules before retrying. A taskdock
   grant does not answer a CLI prompt. Failure reports omit tool arguments, suggested
   allow rules and raw diagnostics.
+
+#### Worker follow-ups
+
+Keep each session focused on one goal. Finish the investigation, related live
+tests within your permissions and verification together. A regression caused by
+the current change belongs in this session. A missing prerequisite that prevents
+completion still blocks the original item. Split off independent fixes,
+automation, documentation or skill improvements and unrelated old bugs, even
+when you could finish them in a minute.
+
+Interactive agents use `taskdock add` within workspace permissions. Unattended
+workers, including private reviewers, can only propose. They may write one
+optional `follow-ups.json` in the scratch directory named in the worker prompt.
+For a group, use the group's directory. For example, a worker that finds an
+older export bug while checking a new filter could write
+
+```json
+{
+  "proposals": [
+    {
+      "title": "Keep the CSV header on empty exports",
+      "prompt": "In the example app, update the CSV exporter so clients can parse an empty result. Add a regression test using the empty list fixture.",
+      "reason": "The reader uses the first row to identify columns.",
+      "location": "src/export.clj",
+      "evidence": "The early return on line 42 skips the header on the base branch too.",
+      "reproduction": "Call export with an empty list and inspect the first row.",
+      "acceptance": "An empty list yields the header and a newline. Populated exports stay unchanged.",
+      "ready": true
+    }
+  ]
+}
+```
+
+For a decision, replace `"ready": true` with a question such as
+`"question": "Which clients need the old empty response?"`. Give a fresh session
+enough detail to reproduce and verify the issue without the transcript. Omit
+credentials, private paths and private review content. Use a relative path
+with forward slashes or a component name for `location`.
+
+The runner accepts one regular UTF-8 file of at most 32 KiB and up to five
+proposals per worker invocation. All seven strings above are required and
+nonblank. Only the prompt may span lines. Limits are 160 characters for title,
+4000 for prompt, 240 for location, 1000 each for evidence and reproduction,
+and 500 each for reason, acceptance and question. A malformed or excess entry,
+duplicate JSON key, extra field (including grants), unsafe path or detected
+credential rejects the whole file. The report counts rejections without quoting
+the input. Secret detection is heuristic. Review proposals before enabling
+unattended pickup.
+
+After worker exit, even on `BLOCKED`, the runner creates open items locally.
+It adds the source ID and available MR refs to `Related`, the check to
+`Done when` and any question to `Needs from the user`. No grants, checkout or
+resource locks carry over. The batch keeps its original selection. No proposal
+is sent to a ticket system or Git host. `agent report` lists new IDs, titles and
+questions or readiness. In JSON see each source under `items`, in `follow-ups`
+and `rejected-follow-ups`. Keep titles and locations stable and specific.
+The workspace matches that pair ignoring case and repeated whitespace, even
+across retries, concurrent runs and repeat reviews. Keep the reservation files
+under `ids/.follow-ups/` with the workspace, including after closing an item.
+
+By default, follow-ups are for interactive pickup. In the workspace's
+`config.edn`, supply extra field defaults and optionally enable later batches
+with `:allow-unattended true`. Normal field validation and required fields apply.
+
+```clojure
+{:agent {:follow-ups {:fields {"Area" "triage"}
+                      :allow-unattended false}}}
+```
+
+`--where` skips ineligible follow-ups. Explicit `--items` refuses them, including
+in a draft. Resume rechecks the setting. Even with pickup enabled, decision
+items require both a recorded answer (`taskdock answer T2 --text "..."`) and
+clearing the question (`taskdock edit T2 --needs ""`).
 
 #### External skills for unattended workers
 

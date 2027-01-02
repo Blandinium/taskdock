@@ -62,6 +62,9 @@
   :ready. Publication then goes from :pending through optional :review-posting to :verified.
 
   Per-item fact map and state transitions:
+    :pending-follow-ups [source-mr-ref ...] from launch until scratch consumption
+    :follow-ups [{:id :source :title :ready :question} ...] created by this run
+    :rejected-follow-ups count of invalid files
     :execution   {:stage :pending -> :acquired -> :worker-started -> :verified
                   :by session-id :worker-proc {:pid :start :host :pid-ns} :worker-exited? bool
                   :writes-log-offset int :first-writes-log-offset int
@@ -280,12 +283,26 @@
                               (str (needs-message it) "\n  - "
                                    (str/replace (:needs it) "\n" "\n  - ")))))))
 
+(defn follow-up-blocker
+  "Apply live opt-in to queue proposals, including explicit IDs and resumed runs.
+  Decision items also require an answer even if someone just cleared Needs."
+  [ws {:keys [id doc needs] :as it}]
+  (when-let [kind (item/field doc "Follow-up")]
+    (cond
+      needs (needs-message it)
+      (not (true? (get-in ws [:config :agent :follow-ups :allow-unattended])))
+      (str id " requires :agent :follow-ups :allow-unattended true")
+      (and (not= "ready" kind)
+           (not-any? #(not (str/blank? (:text %))) (:answers (item/content doc))))
+      (str id " requires an answer (taskdock answer " id " --text \"...\")"))))
+
 (defn check-ready!
   "Refuse deferred items and open questions. An answer can be older than the question,
   so only the user can clear it."
-  [{:keys [id needs not-before] :as it}]
+  [ws {:keys [id needs not-before] :as it}]
   (check! (not (deps/deferred? it (u/now))) (str id " is not ready: not before " not-before))
-  (check! (not needs) (needs-message it)))
+  (check! (not needs) (needs-message it))
+  (when-let [reason (follow-up-blocker ws it)] (check! false reason)))
 
 ;; ------------------------------------------------------------- shared-branch & execution predicates
 
@@ -1108,6 +1125,10 @@
                          {:type :needs-from-user
                           :message (needs-message live-item)})
 
+            (:follow-up-blocker dctx)
+            (fail-result :follow-up-disabled u/exit-error
+                         {:type :follow-up-disabled :message (:follow-up-blocker dctx)})
+
             ;; Git branch error.
             (:error git-state)
             (fail-result :git-state u/exit-error
@@ -1200,7 +1221,7 @@
            :detail string-or-nil :warning string-or-nil :recover? bool
            :side-effect-retry? bool :audit-entries [...]}"
   [{:keys [item-facts items shared-branches live-item live-items unmet-waits now
-           git-state live-work-digest resume-opts active? liveness-env audit-state]}]
+           git-state live-work-digest resume-opts active? liveness-env audit-state follow-up-blocker]}]
   (if active?
     {:status :running :reason nil :action nil :obligations [] :exit nil}
     (let [id (:id item-facts)
@@ -1227,6 +1248,7 @@
                 :execution execution :live-item live-item :live-state live-state :live-digest live-digest
                 :ready ready :ready-ok? (ready-verified? item-facts) :behind-branch? behind-branch?
                 :unmet-waits unmet-waits :now now :git-state git-state :audit-state audit-state
+                :follow-up-blocker follow-up-blocker
                 :liveness-env liveness-env :recover? recover? :retry? retry? :skip? skip?}]
       (or (when (and (not (run-finished-stages comp-stage))
                      (not= :completing comp-stage))

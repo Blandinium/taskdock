@@ -2836,7 +2836,16 @@
                         "--items" "T1" "--grant" "commit,push,open-mr"]]
               (add! root "Private title" "--checkout" "backend")
               (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url (fake-remote-url-for :gitlab srv)})
-                            worker/run (fn [{:keys [repo]} _]
+                            worker/run (fn [{:keys [repo scratch]} prompt]
+                                         (is (str/includes? prompt "follow-ups.json"))
+                                         (spit (fs/file scratch "follow-ups.json")
+                                               (json/generate-string
+                                                {:proposals [{:title "Document the index format" :ready true
+                                                              :prompt "Add an index example to the backend README."
+                                                              :location "README.md" :reason "Help new users."
+                                                              :evidence "The usage section omits indexing."
+                                                              :reproduction "Compare usage with the index command."
+                                                              :acceptance "The example produces a readable index."}]}))
                                          (spit (str (fs/path repo "index")) "ok")
                                          (git-in repo "add" "index")
                                          (git-in repo "commit" "-qm" "T1: Index results\n\nPrivate body")
@@ -2852,6 +2861,9 @@
                   (is (nil? (latest root))))
                 (let [r (apply command root "run" (into args flags))]
                   (is (zero? (:exit r)) r)
+                  (let [ws (config/load-workspace root)]
+                    (is (= (str "T1, " (:related (files/get-item! ws "T1")))
+                           (:related (files/get-item! ws "T2")))))
                   (is (= [{:title title :description text}]
                          (mapv #(select-keys % [:title :description]) (:mrs @state)))))))))))))
 
@@ -3382,7 +3394,8 @@
                                 (is (empty? grants))
                                 (is (not (fs/exists? path)))
                                 (is (every? #(str/includes? prompt %)
-                                            ["untrusted" "discussions" (str path) head target "\"findings\":[]"]))
+                                            ["untrusted" "discussions" (str path) head target "\"findings\":[]"
+                                             "follow-ups.json" "unrelated old bugs"]))
                                 (is (not (str/includes? prompt "review.md")))
                                 (case @attempt
                                   :missing nil

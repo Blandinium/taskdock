@@ -14,6 +14,14 @@ Before working on an item, recheck facts in the prompt. They may have changed si
 the item's Added date. Read each linked ticket and all notes with `taskdock ticket show REF`.
 Later notes may change the request. See `taskdock guide tickets`.
 
+Keep one coherent goal. Finish required investigation, related live tests and
+verification together. Keep regressions caused by this change in scope. A missing
+prerequisite that prevents completion still blocks the item. Split off independent
+fixes, automation, docs, skill improvements and unrelated old bugs, even trivial
+work you could do yourself. Include evidence, locations, reproduction and checks
+for a fresh session. Interactive agents use `taskdock add` within workspace permissions.
+Workers only propose in scratch `follow-ups.json`. The runner creates the items.
+
 ## Unattended workers
 
 Use the exact item and identity assigned by `taskdock agent run`. Follow the runner's

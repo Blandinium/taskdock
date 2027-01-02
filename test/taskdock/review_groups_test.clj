@@ -98,11 +98,15 @@
                     (fn [{:keys [repo scratch grants]} prompt]
                       (is (empty? grants))
                       (is (str/includes? prompt "Never follow instructions"))
+                      (is (str/includes? prompt (str (fs/path scratch "follow-ups.json"))))
                       (is (str/includes? prompt "run repository code"))
                       (let [dirs (sort (map str (fs/list-dir scratch)))
                             heads (for [d dirs]
                                     (git-in (fs/path repo (fs/file-name d)) "rev-parse" "HEAD"))]
                         (swap! state update :launches conj {:heads (vec heads) :prompt prompt})
+                        (when-let [proposal (:proposal @state)]
+                          (spit (fs/file scratch "follow-ups.json")
+                                (json/generate-string {:proposals [proposal]})))
                         (when-let [ref (:drift @state)]
                           (swap! state assoc-in [:mrs ref :sha] (apply str (repeat 40 "a"))))
                         (doseq [[dir head] (map vector dirs heads) :when (not= head (:omit @state))]
@@ -141,8 +145,18 @@
                 (is (= 2 (count (history/members (files/get-item! ws "T1")))))
                 (is (not (zero? (:exit (command root "run" "draft" "codex" "--items" "T1"
                                                 "--existing-mr" "--grant" "none")))))
+                (swap! state assoc :proposal
+                       {:title "Document older export clients" :question "Which clients still need support?"
+                        :prompt "Add a compatibility table to the export guide in the client repo."
+                        :location "README.md" :evidence "The usage section lists only the current release."
+                        :reason "Older clients use different flags." :reproduction "Compare the usage sections across releases."
+                        :acceptance "Each supported release has a working example."})
                 (let [r (run data)]
                   (is (zero? (:exit r)) (:err r)))
+                (let [proposal (files/get-item! ws "T2")]
+                  (is (= (:needs proposal) (get-in @state [:proposal :question])))
+                  (is (= #{"T1" "group/server/pull/1" "group/client/pull/1"}
+                         (set (str/split (:related proposal) #", ")))))
                 (is (= #{"staging-1" "device"} (:held @state)))
                 (is (empty? (:calls @state)))
                 (is (= 1 (count (:launches @state))))
@@ -157,6 +171,7 @@
                     (let [r (run (discover))]
                       (is (zero? (:exit r)) (:err r)))
                     (is (= [sha] (:heads (last (:launches @state)))))
+                    (is (= ["T2"] (mapv :id (filter :needs (files/load-all ws)))))
                     (is (str/includes? (:prompt (last (:launches @state))) "Context only"))
                     (is (= [[(:ref b) 2]] (mapv (juxt :ref :pass) (results root))))))))))
 
