@@ -531,9 +531,10 @@
       :desc "preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again"
       :run batch/resume-draft :spec {:existing-mr (b "require a saved existing-MR run")} :read-only-fs true}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
-      :usage "agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]..."
+      :usage "agent resume RUN [--existing-mr] [--report-only | [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...]"
       :desc "continue a stopped, waiting or failed batch from its saved progress. Resolve decisions before resuming. Workers that need a decision fail without prompting. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
       :spec {:existing-mr (b "require a saved existing-MR run and continue its pinned revisions")
+             :report-only (b "rebuild private Markdown and JSON review reports offline from a finalized checkpoint, without workers or publication")
              :agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent or pool)")
              :reasoning (:reasoning batch-spec)
              :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")

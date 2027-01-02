@@ -71,7 +71,7 @@
   (let [dir (fs/absolutize (fs/path (folder) run-id (str item-id "-" (random-uuid))))
         path (fs/path dir "findings.json")]
     (create-private-dir! dir)
-    (fsx/atomic-write! path text)
+    (fsx/atomic-write! path text {:private? true})
     (str path)))
 
 (defn cleanup-ticket-note-draft!
@@ -104,12 +104,17 @@
 
 ;; ------------------------------------------------------------- checkpoint I/O
 
+(defn checkpoint!
+  "Persist a checkpoint without advancing the time of its facts. Report
+  recovery only changes the local report marker, even for historical runs."
+  [run]
+  (fsx/atomic-write! (path (:id run) ".edn") (pr-str run) {:private? true})
+  run)
+
 (defn save!
   "Stamp :updated and atomically write run to <runs>/<id>.edn, returning the written map."
   [run]
-  (let [run (assoc run :updated (u/epoch-ms))]
-    (fsx/atomic-write! (path (:id run) ".edn") (pr-str run))
-    run))
+  (checkpoint! (assoc run :updated (u/epoch-ms))))
 
 (defn swap-save!
   "Persist the next run state atomically inside save-lock and update run-atom only after
@@ -203,7 +208,10 @@
 (defn append-item-attempt
   "Append one attempt entry to item id's :history vector."
   [run id entry]
-  (update-in run [:items id :history] (fnil conj []) entry))
+  (update-in run [:items id :history] (fnil conj [])
+             (cond-> entry
+               (get-in run [:items id :existing-mr])
+               (assoc :attempt-id (str (random-uuid))))))
 
 (defn interrupt-running-attempts
   "Mark any dangling :running attempts in memory as :interrupted."
@@ -861,14 +869,22 @@
     (str/join "," (for [[k n] (sort-by (comp name key) counts)] (str (name k) "=" n)))
     "-"))
 
-(defn- review-line [{:keys [item host ref url status outcome reviewed-sha findings inline-findings
+(defn report-paths
+  "Show both private paths, including how to recover a torn pair offline."
+  [{:keys [id review-report]}]
+  (when-let [{:keys [json markdown state snapshot-id]} review-report]
+    (str "Review report  " (name state) "  " snapshot-id
+         "\nMarkdown  " markdown "\nJSON  " json
+         (when (= :pending state) (str "\nRebuild with taskdock agent resume " id " --report-only")))))
+
+(defn- review-line [{:keys [item host ref url status outcome reviewed-sha findings inline-findings pass
                             private-drafts no-findings verdict action-counts reason http-status path]}]
   ;; The compact item table truncates long refs. Always print the complete
   ;; target here, including when a worker never started or a link is absent.
   (str/join "  " (remove nil? [item host ref (name status)
                                (when (and (#{:failed :interrupted :blocked} outcome) (not= outcome status))
                                  (str "item=" (name outcome)))
-                               reason http-status url
+                               reason http-status url (when pass (str "pass=" pass))
                                (when reviewed-sha (str "reviewed  " reviewed-sha))
                                (when verdict (str "advisory=" verdict))
                                (when findings (str "findings=" findings))
@@ -925,7 +941,7 @@
         commits (summarize-run-commits status item-summaries)
         slowest (slowest-workers rows)
         reviews (reviews/summary run item-summaries)]
-    (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy])
+    (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy :review-report])
            {:parallel (or (:parallel run) 1)
             :worktrees (boolean (:worktrees run))
             :worktree-dir (:worktree-dir run)
@@ -1093,6 +1109,7 @@
                         (format-commits-line item-summaries commits)
                         (format-slowest-line slowest-workers full?)]
                        (review-lines (:reviews summary))
+                       (when-let [paths (report-paths data)] [paths])
                        (agent-lines (:agents summary))
                        [""
                         "Outcomes:"]
@@ -1250,7 +1267,7 @@
   [run]
   (let [{:keys [id status target counts quota-pause] :as summary} (summary-fields run)]
     (if-not (:shared-mr run)
-      (format-run-summary summary)
+      (str (format-run-summary summary) (when-let [paths (report-paths run)] (str "\n" paths)))
       ;; Use the report's per-item results and distinct verified commit ranges.
       ;; Worker retries and attempts to finish publication can repeat the same SHA.
       (let [{:keys [item-summaries outcomes shared-publication]} (build-item-summaries run status)
@@ -1314,7 +1331,7 @@
   [run]
   (let [summary (summary-fields run)]
     (-> (select-keys run [:workspace :agent :agent-strategy :agent-limits :quota-reserve :reasoning :strategy :worktree-dir
-                          :order :started :updated :shared-branches])
+                          :order :started :updated :shared-branches :review-report])
         (merge summary)
         (assoc :parallel (or (:parallel run) 1)
                :worktrees (boolean (:worktrees run))

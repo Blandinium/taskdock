@@ -3552,6 +3552,22 @@
                       receipt (get-in (latest root) [:items :T1 :publication :draft-receipt])]
                   (is (zero? (:exit r)) r)
                   (is (= ["staged" "no-drafts" "no-drafts"] (mapv :review-status summaries)))
+                  (let [{:keys [json markdown snapshot-id]} (:review-report data)
+                        doc (json/parse-string (slurp json) true)
+                        row (first (:results doc))
+                        attempt (first (:attempts row))
+                        archived (get-in (config/read-edn-file (bstore/path id ".edn")) [:items "T1" :history 0 :review])
+                        identity-fields (juxt :host :repo :number :url :ref :reviewer-id :reviewed-sha :reviewed-at)]
+                    (is (= (identity-fields archived) (identity-fields row)))
+                    (is (every? #(str/includes? (:out r) %) [json markdown]))
+                    (is (= snapshot-id (:snapshot-id doc)))
+                    (is (= 1 (:pass row)))
+                    (is (= (:attempt-id row) (:attempt-id attempt)))
+                    (is (string? (:attempt-id row)))
+                    (is (= "Private rationale." (get-in attempt [:assessment :rationale])))
+                    (is (= [101 102] (get-in row [:verified-receipt (if github? :comment-ids :draft-ids)])))
+                    (is (every? #(str/includes? (slurp markdown) %) [snapshot-id "Private fix." "Private evidence."]))
+                    (is (not (str/includes? (str doc (slurp markdown)) "Private reply."))))
                   (let [{:keys [totals results]} (get-in data [:summary :reviews])]
                     (is (= [3 6 1 2 1 0] ((juxt :reviews :findings :staged :private-drafts :no-findings :posted) totals)))
                     (is (= [4 0 2] (mapv :findings results)))
@@ -3582,6 +3598,12 @@
                       sent (count (writes))]
                   (is (not (zero? (:exit r))))
                   (is (= existing (@state 4)))
+                  (let [{:keys [json markdown]} (:review-report data)
+                        doc (json/parse-string (slurp json) true)]
+                    (is (= (:totals (get-in data [:summary :reviews])) (:totals doc)))
+                    (is (str/includes? (slurp markdown) "pending review preserved"))
+                    (is (= "INCONCLUSIVE" (get-in doc [:results 1 :attempts 0 :assessment :verdict])))
+                    (is (nil? (get-in doc [:results 1 :pass]))))
                   (let [{:keys [totals results]} (get-in data [:summary :reviews])]
                     (is (= [7 1 2 0 1 5] ((juxt :reviews :staged :private-drafts :no-findings :preserved :failed) totals)))
                     (is (= ["preserved" "inconclusive" "failed" "failed" "failed" "uncertain" "staged"]
@@ -3757,6 +3779,10 @@
                   (let [requests (count @(:requests srv))
                         totals (get-in (report root id) [:summary :reviews :totals])]
                     (is (= [5 5 10 20 0] ((juxt :reviews :staged :private-drafts :findings :failed) totals)))
+                    (let [doc (json/parse-string (slurp (get-in (saved) [:review-report :json])) true)]
+                      (is (= totals (:totals doc)))
+                      (is (every? #(= 1 (:pass %)) (:results doc)))
+                      (is (every? #(next (:attempts %)) (:results doc))))
                     (is (= requests (count @(:requests srv)))))
                   (is (= (update-vals items ready) (update-vals (:items (saved)) ready)))
                   (is (= original (slurp path)))

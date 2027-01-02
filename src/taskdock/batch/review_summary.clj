@@ -41,6 +41,14 @@
      :host (refs/authority info) :instance (refs/instance info) :reviewer-id reviewer-id
      :ref ref :repo repo :number number :url (refs/safe-url info ref url)}))
 
+(defn review-target
+  "Canonical account and browser destination from immutable plan facts.
+  Older plans may have no browser URL. Never use the local checkout path."
+  [{:keys [existing-mr review-url]}]
+  (let [{:keys [host repo ref reviewer-id]} existing-mr
+        number (some->> ref (re-find #"[!#]([1-9]\d*)$") second parse-long)]
+    (target host reviewer-id repo number review-url)))
+
 (defn- guidance [status outcome]
   (case status
     :uncertain "Inspect the host and writes.log before any retry or skip. Preview recovery with agent resume draft."
@@ -52,11 +60,9 @@
     (when (#{:failed :interrupted} outcome)
       "Inspect the failure and preview recovery with agent resume draft before retrying.")))
 
-(defn- execution-row [{:keys [existing-mr execution review-url]}
+(defn- execution-row [{:keys [execution review-pass previous-review] :as it}
                       {:keys [item outcome failure reviewed-sha review-status findings]}]
-  (let [{:keys [host repo ref reviewer-id]} existing-mr
-        number (some->> ref (re-find #"[!#]([1-9]\d*)$") second parse-long)
-        status (cond
+  (let [status (cond
                  (= "pending review preserved" failure) :preserved
                  (= :skipped outcome) :skipped
                  :else (or review-status outcome))
@@ -66,7 +72,9 @@
         n (if (= 2 version) (when counts (reduce + 0 (vals counts))) count)
         clean? (and (= 0 n) (#{:local :no-drafts} status)
                     (or (not= 2 version) (and complete certain (= "APPROVE" verdict))))]
-    (merge (target host reviewer-id repo number review-url)
+    (merge (review-target it)
+           (when review-pass {:pass review-pass})
+           (when previous-review {:previous-review previous-review})
            {:item item :outcome outcome :status status
             :reviewed-sha reviewed-sha :reviewed-at (get-in execution [:ready :reviewed-at])
             :findings n :inline-findings count :no-findings (boolean clean?)

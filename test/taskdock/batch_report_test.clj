@@ -9,12 +9,14 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.review-report :as reports]
             [taskdock.batch.store :as bstore]
             [taskdock.batch-test-util :as fixture :refer [bare-origin! command failing-origin! git git-in
                                                           init-bare-and-clone! latest newest
                                                           ready ready-in report setup! start]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.fsx :as fsx]
             [taskdock.hooks :as hooks]
             [taskdock.http :as http]
             [taskdock.test-util :as tu :refer [add!]]
@@ -142,6 +144,82 @@
         (is (= ["group/app!7" nil] ((juxt :ref :url) row)))
         (is (contains? row :url))
         (is (not (str/includes? (str data) "private-value")))))))
+
+(deftest private-review-report-recovery
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          link #(str "https://example.com:8443/code/" % "/-/merge_requests/7")
+          sha (apply str (repeat 40 "a"))
+          text (json/generate-string
+                {:version 2 :reviewed-sha sha :scope "Whole change"
+                 :change-summary "Bearer private-value" :rationale "Guard missing\n![image](https://example.com) <img>"
+                 :thread-actions [{:thread-id 1 :action "Keep open" :evidence "Still reachable."}]
+                 :findings [{:text "Check input" :evidence "password=private-value"}]})
+          _ (bstore/reset-scratch-dir! id "T1")
+          path (bstore/save-findings! id "T1" text)
+          _ (bstore/cleanup-scratch-dir! id "T1")
+          findings {:path path :count 1 :digest (u/text-digest text)}
+          run (atom {:id id :workspace root :status :running :agent "codex" :strategy :existing-mr
+                     :instructions "private-value" :order ["T1" "T2" "T3"]
+                     :items {"T1" (assoc (review-item "T1" "one/sub/app" (link "one/sub/app") :done)
+                                         :execution {:stage :verified :ready {:reviewed-sha sha :findings findings
+                                                                              :summary "private-value"}}
+                                         :completion {:stage :done})
+                             "T2" (assoc (review-item "T2" "two/sub/app" (link "two/sub/app") :failed)
+                                         :history [{:outcome :failed :failure "cannot verify review activity"
+                                                    :transcript "private-value"}]
+                                         :publication {:partial-receipt {:draft-ids [4] :body "private-value"}})
+                             "T3" (review-item "T3" "legacy/app" nil :skipped)}})
+          write! fsx/atomic-write!
+          rebuild #(command root "resume" id "--report-only" "-q")
+          unexpected (fn [& _] (is false "offline reconstruction only"))]
+      (with-redefs [hooks/invoke! unexpected http/request! unexpected worker/run unexpected]
+        (let [saved (binding [*err* (java.io.StringWriter.)]
+                      (reports/finalize! run (Object.) #(assoc % :status :failed)))
+              {:keys [json markdown snapshot-id]} (:review-report saved)
+              first-md (slurp markdown)
+              data (json/parse-string (slurp json) true)
+              out (:out (command root "report" id "-q"))]
+          (is (= [1 id snapshot-id (:updated saved) "failed"]
+                 ((juxt :version :run-id :snapshot-id :as-of :status) data)))
+          (is (= [3 1 1 0] ((juxt :reviews :skipped :failed :private-drafts) (:totals data))))
+          (is (= [4] (get-in data [:results 1 :partial-receipt :draft-ids])))
+          (is (every? #(str/includes? out %) [json markdown snapshot-id]))
+          (is (not (str/includes? (str first-md data) "private-value")))
+          (is (every? #(str/includes? first-md %) [snapshot-id "Still reachable." "Check input"
+                                                   "cannot verify review activity" "\\!\\[image\\]" "\\<img\\>"]))
+          (when-not (tu/windows?)
+            (is (= ["rw-------" "rw-------" "rwx------"]
+                   (mapv #(fs/posix->str (fs/posix-file-permissions %)) [json markdown (fs/parent json)]))))
+          (testing "a torn pair is visible and read-only reports never repair it"
+            (let [r (with-redefs [fsx/atomic-write! (fn [p content & opts]
+                                                      (if (= (str p) markdown)
+                                                        (throw (ex-info "private-value" {}))
+                                                        (apply write! p content opts)))]
+                      (rebuild))]
+              (is (not (zero? (:exit r))))
+              (is (str/includes? (:err r) "--report-only"))
+              (is (not (str/includes? (:err r) "private-value"))))
+            (let [torn (:snapshot-id (json/parse-string (slurp json) true))
+                  before (slurp (str (bstore/path id ".edn")))]
+              (is (not= snapshot-id torn))
+              (is (= ["pending" torn] ((juxt :state :snapshot-id) (:review-report (report root id)))))
+              (is (= first-md (slurp markdown)))
+              (is (= before (slurp (str (bstore/path id ".edn")))))))
+          (testing "one offline resume recovers both same-number targets, including after scratch cleanup"
+            (is (zero? (:exit (rebuild))))
+            (let [saved-again (config/read-edn-file (bstore/path id ".edn"))
+                  doc (json/parse-string (slurp json) true)
+                  md (slurp markdown)]
+              (is (= (dissoc saved :review-report) (dissoc saved-again :review-report)))
+              (is (= (dissoc data :snapshot-id) (dissoc doc :snapshot-id)))
+              (is (= [:ready (:snapshot-id doc)] ((juxt :state :snapshot-id) (:review-report saved-again))))
+              (is (= [(link "one/sub/app") (link "two/sub/app") nil] (mapv :url (:results doc))))
+              (is (every? #(str/includes? md %) [(:snapshot-id doc) (link "one/sub/app") (link "two/sub/app")])))
+            (spit path "changed")
+            (is (zero? (:exit (rebuild))))
+            (is (str/includes? (slurp markdown) "Evidence unavailable"))))))))
 
 (deftest interrupted-checkout-live-changes
   (when (fs/which "git")

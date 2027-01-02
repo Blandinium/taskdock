@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [taskdock.batch.git :as git]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.review-summary :as summary]
             [taskdock.batch.store :as store]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -81,6 +82,40 @@
                   :let [result (or (completing-success ws facts) (saved-success facts))]
                   :when result]
               result))))
+
+(defn with-previous-reviews
+  "Freeze the previous completed pass when starting a run. Re-rendering a
+  historical report must never pick up later reviews. Unlike import baselines,
+  this history also covers reviews without imported activity metadata."
+  [{:keys [workspace items] :as run}]
+  (if-not (some :existing-mr (vals items))
+    run
+    (let [successes
+          (for [file (fsx/list-files (store/folder) ".edn")
+                :let [prior (config/read-edn-file file)]
+                :when (and (= workspace (:workspace prior)) (map? (:items prior)))
+                [id {:keys [review-success review-pass execution] :as it}] (:items prior)
+                ;; A manual closure, skip or failed staging is not a pass.
+                :when (and (:existing-mr it) (or review-pass review-success))
+                :let [ready (:ready execution)
+                      target (summary/review-target it)]
+                :when (:key target)]
+            (merge target {:run-id (:id prior) :item id :attempt-id (:attempt-id ready)
+                           :reviewed-sha (or (get-in review-success [:snapshot :sha]) (:reviewed-sha ready))
+                           :reviewed-at (or (:at review-success) (:reviewed-at ready))
+                           :pass review-pass}))
+          ;; Legacy successes have no pass number. Count a run only once
+          ;; per canonical key, regardless of retries or duplicate selections.
+          previous (into {} (for [[key rows] (group-by :key successes)
+                                  :let [latest (last (sort-by (juxt :reviewed-at :run-id) rows))]]
+                              [key (-> latest (dissoc :key)
+                                       (update :pass #(or % (count (set (map :run-id rows))))))]))]
+      (assoc run :items
+             (update-vals items
+                          (fn [it]
+                            (if-let [row (and (:existing-mr it) (previous (:key (summary/review-target it))))]
+                              (assoc it :previous-review row)
+                              it)))))))
 
 (defn skip-reason
   "A known baseline can reveal a new target or reply even when the host still

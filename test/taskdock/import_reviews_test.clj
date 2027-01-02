@@ -475,6 +475,16 @@
                   (swap! state assoc :request 2 :race false)
                   (let [r (command root "resume" id)]
                     (is (zero? (:exit r)) r))
+                  (let [{:keys [json markdown]} (:review-report (report root id))
+                        row (first (:results (json/parse-string (slurp json) true)))
+                        prior (get-in row [:previous-review :run-id])
+                        first-report (get-in (report root prior) [:review-report :json])]
+                    (is (= 2 (:pass row)))
+                    (is (= 1 (get-in row [:previous-review :pass])))
+                    (is (str/includes? (slurp markdown) (str "../" prior "/review-report.md")))
+                    (is (= "group/app" (get-in row [:previous-review :repo])))
+                    (is (= 1 (get-in (json/parse-string (slurp first-report) true) [:results 0 :pass])))
+                    (is (= 2 @launches)))
                   (is (= "already-reviewed" (:reason (first-row))))
                   (swap! state assoc :reply 2)
                   (is (= "created" (:action (first-row)))))))

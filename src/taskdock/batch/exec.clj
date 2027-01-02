@@ -1363,6 +1363,9 @@
                                                                         (when (#{:done :blocked} stage) stage))}
                                                  explicit-skip? (assoc :explicit-skip? true))))
                            success (assoc-in [:items id :review-success] success)
+                           (and (= :done stage) (:existing-mr facts)
+                                (policy/ready-verified? facts) (= :verified (get-in facts [:publication :stage])))
+                           (assoc-in [:items id :review-pass] (inc (get-in facts [:previous-review :pass] 0)))
                            (and (= :shared-branch mode) (some? sha))
                            (-> (assoc-in [:shared-branches repo :head] sha)
                                (assoc-in [:shared-branches repo :upstream] upstream)))))))

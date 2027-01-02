@@ -24,6 +24,7 @@
                        :title str :text str} (optional, title and text are shared MR overrides)
      :ticket-tracker  {:adapter kw :base-url str} (optional)
      :import-results  optional mr import-reviews result rows or {:results [...]}, for reports only
+     :review-report   optional {:state :pending | :ready :snapshot-id uuid-string :json path :markdown path}
      :order           [item-id ...]
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
@@ -42,6 +43,9 @@
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
   with a separate :review-url for display and :publish-review? outside worker grants.
   A local :draft-review? saves {:path :count :digest} in :execution :ready :findings.
+  MR attempts have an :attempt-id. A validated :review on the attempt keeps the
+  findings reference and revision even across retries. The item freezes its
+  :previous-review at run start and records :review-pass on successful completion.
   Private staging also pins :reviewer-id, saves assessment counts, advisory verdict
   and thread decisions without prose, and records :draft-intent
   at :review-staging. :draft-state marks each POST :sending until a refusal

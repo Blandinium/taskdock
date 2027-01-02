@@ -9,6 +9,7 @@
             [taskdock.batch.plan :as plan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.review-history :as history]
+            [taskdock.batch.review-summary :as summary]
             [taskdock.batch.store :as store]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -314,17 +315,28 @@
               ;; Only the verified merge itself was created by this run.
               ready (cond-> (assoc result :reviewed-sha tip :reviewed-at (u/epoch-ms)
                                    :commit-shas (if merge-sha [merge-sha] []))
+                      (:existing-mr facts)
+                      (assoc :attempt-id (:attempt-id (peek (get-in @run-atom [:items id :history]))))
                       context (assoc :discussion-digest (u/text-digest (pr-str (:discussions context)))
                                      :baseline-at (get-in activity [:baseline :at])))
               ready (if (:draft-review? facts)
                       (draft-result! (:workspace (check-live! ws facts owner! tip)) (:id @run-atom) facts ready context)
                       ready)
-              digest (when (:publish-review? facts) (u/text-digest (review-text (:id @run-atom) id tip)))]
+              digest (when (:publish-review? facts) (u/text-digest (review-text (:id @run-atom) id tip)))
+              inconclusive? (= "INCONCLUSIVE" (get-in ready [:findings :verdict]))]
+          ;; Save the digest-bound evidence on its originating attempt before
+          ;; even the last activity check. A stale assessment is not :ready,
+          ;; and a retry replaces :ready and removes the worker's scratch.
+          (when (:existing-mr facts)
+            (let [review (merge (dissoc (summary/review-target facts) :key)
+                                (history/snapshot (:existing-mr facts))
+                                (select-keys ready [:reviewed-sha :reviewed-at :baseline-at :findings]))]
+              (store/swap-save! run-atom save-lock store/update-item-attempt id
+                                (cond-> {:review review}
+                                  inconclusive? (assoc :assessment (:findings ready) :sha tip)))))
           ;; Preserve the local reasons and let a later attempt review afresh.
           ;; Inconclusive evidence is never a verified zero-finding result.
-          (when (= "INCONCLUSIVE" (get-in ready [:findings :verdict]))
-            (store/swap-save! run-atom save-lock store/update-item-attempt id
-                              {:assessment (:findings ready) :sha tip})
+          (when inconclusive?
             (private-failure! "inconclusive assessment, inspect the private findings"))
           ;; Reject stale evidence before making it resumable. Publication
           ;; still checks again on resume and at the actual write boundary.

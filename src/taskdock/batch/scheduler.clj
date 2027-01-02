@@ -22,6 +22,7 @@
             [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.reconcile :as reconcile]
+            [taskdock.batch.review-report :as reports]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.deps :as deps]
@@ -660,7 +661,7 @@
           safe (str first-id ": " (or reason (reconcile/safe-obligation-reason
                                               (get-in derived [first-id :obligations 0])))
                     (when worker-reason (str ". " hint)))]
-      (bstore/swap-save! run-atom save-lock
+      (reports/finalize! run-atom save-lock
                          #(-> % (assoc :status :failed :failure safe) (dissoc :pid)))
       (when (:shared-mr run)
         (u/warn! (bstore/describe-run @run-atom)))
@@ -701,12 +702,12 @@
         {:keys [status exit]} (policy/derive-terminal-status (:order run) derived stop-requested?)]
     (case status
       (:done :paused)
-      (let [final (bstore/swap-save! run-atom save-lock
+      (let [final (reports/finalize! run-atom save-lock
                                      #(-> % (assoc :status status) (dissoc :pid :failure)))]
         {:text (bstore/describe-run final) :data (bstore/run-summary final)})
 
       :waiting
-      (let [final (bstore/swap-save! run-atom save-lock
+      (let [final (reports/finalize! run-atom save-lock
                                      #(-> % (assoc :status :waiting) (dissoc :pid :failure)))]
         (doseq [item-id (:order final)
                 :let [d (get derived item-id)]
@@ -1118,7 +1119,7 @@
       (let [reason (or (::policy/safe-reason (ex-data e))
                        (when (u/exit-code e) (ex-message e))
                        "scheduler error")]
-        (bstore/swap-save! run-atom save-lock
+        (reports/finalize! run-atom save-lock
                            #(-> % (assoc :status :failed :failure reason) (dissoc :pid))))
       (catch Throwable _ nil))))
 
@@ -1144,7 +1145,7 @@
           run-atom (atom (bstore/save! (-> refreshed
                                            bstore/interrupt-running-attempts
                                            ;; Only a new exhaustion on this invocation stops dispatch.
-                                           (dissoc :failure :lock-waits :quota-pause :quota-failures)
+                                           (dissoc :failure :lock-waits :quota-pause :quota-failures :review-report)
                                            (assoc :status :running :pid (u/pid)))))
           completion-q (LinkedBlockingQueue.)
           active-atom (atom {})

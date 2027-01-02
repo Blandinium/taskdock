@@ -2427,7 +2427,7 @@ taskdock agent resume draft RUN [--existing-mr] [-q] [--json]
 Continue a stopped, waiting or failed batch from its saved progress. Resolve decisions before resuming. Workers that need a decision fail without prompting. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
-taskdock agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
+taskdock agent resume RUN [--existing-mr] [--report-only | [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...]
 ```
 
 | Flag | What it does |
@@ -2437,6 +2437,7 @@ taskdock agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [-
 | `--existing-mr` | require a saved existing-MR run and continue its pinned revisions |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
+| `--report-only` | rebuild private Markdown and JSON review reports offline from a finalized checkpoint, without workers or publication |
 | `--retry-item` | item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable |
 | `--skip-item` | item ids or ranges to drop from this run without changing workspace state; comma list; repeatable |
 
@@ -3967,7 +3968,8 @@ general comment.
 The runner checks the host diff against the pinned source and target. It keeps
 a validated copy under the run's private state directory after scratch cleanup.
 `agent report` shows the count and file path. The comments stay out of the item,
-checkpoint and report. Without `--draft-review`, local summaries and public
+EDN checkpoint and terminal output. The private reports below include them.
+Without `--draft-review`, local summaries and public
 `review.md` reviews work as before.
 
 #### Private advisory reviews (version 2)
@@ -4158,6 +4160,35 @@ in the host UI. The runner never edits, submits or discards private drafts.
 taskdock agent report RUN
 taskdock agent report RUN --json
 ```
+
+When an existing MR run finishes, pauses, waits or fails, the runner saves
+two private files under `<state-dir>/runs/<run-id>/`. Resuming the run updates
+that pair. Earlier runs keep their own reports.
+
+- Open `review-report.md` for the findings, rationale, thread recommendations,
+  staging receipts and failed attempts. Follow **Previous review** to the last
+  successful pass for that workspace, host installation, reviewer and full MR
+  reference. Retries and skips do not advance the pass number.
+- Use `review-report.json` (version 1) for automation. It contains the review
+  summary described below, plus `run-id`, `snapshot-id` and the attempts for
+  each result. A worker's `attempt-id` connects the reviewed revision to the
+  validated `assessment` even when another attempt finished staging it.
+
+`agent report` shows both paths. In its JSON output, check `review-report.state`
+for `ready` and compare `review-report.snapshot-id` with both files. Each file
+is replaced atomically. An interruption between writes can leave a `pending`
+pair with different snapshot IDs. Rebuild both files offline, even for a
+completed or failed run, with this command.
+
+```sh
+taskdock agent resume RUN --report-only -q
+```
+
+This only rebuilds the reports and updates their checkpoint marker. It preserves
+the original checkpoint time and starts no workers or host requests. Keep the
+private findings files alongside the checkpoint. Missing or changed evidence
+is marked unavailable. The verified draft counts remain as recorded. Treat
+both reports as private because they may quote source code or review evidence.
 
 The **MR reviews** section shows each full target reference, browser link,
 reviewed SHA when available and outcome. For example, `group/app!7` and

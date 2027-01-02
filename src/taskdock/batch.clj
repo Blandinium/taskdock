@@ -16,6 +16,8 @@
             [taskdock.batch.policy :as policy]
             [taskdock.batch.preview :as preview]
             [taskdock.batch.reconcile :as recovery]
+            [taskdock.batch.review-history :as history]
+            [taskdock.batch.review-report :as reports]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -85,7 +87,8 @@
                              :started now
                              :updated now
                              :items items-with-worktrees
-                             :shared-branches checked-branches)))
+                             :shared-branches checked-branches)
+                      history/with-previous-reviews))
     (scheduler/execute! ctx id)))
 
 (defn- resume-run [ctx]
@@ -102,4 +105,11 @@
 (defn resume
   "Continue a paused, waiting, failed or interrupted run from its saved checkpoint."
   [ctx]
-  (scheduler/execute! ctx (:id (resume-run ctx))))
+  (let [id (:id (resume-run ctx))
+        opts (:opts ctx)]
+    (if (:report-only opts)
+      (do
+        (policy/check! (not-any? opts [:agent :reasoning :recover-worktree :retry-item :skip-item :accept-commit])
+                       "--report-only cannot be combined with worker or recovery options")
+        (reports/regenerate! ctx id))
+      (scheduler/execute! ctx id))))

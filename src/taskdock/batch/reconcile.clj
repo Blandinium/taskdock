@@ -10,6 +10,7 @@
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.review :as review]
+            [taskdock.batch.review-report :as reports]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -333,7 +334,7 @@
         (bstore/remove-empty-run-scratch-dir! id)
         ;; The last item save and the terminal run save can be separated by a crash.
         (when (and (not= :done (:status run)) (bstore/all-finished? @run-atom))
-          (bstore/swap-save! run-atom save-lock
+          (reports/finalize! run-atom save-lock
                              #(-> % (assoc :status :done) (dissoc :pid :failure :quota-pause :lock-waits))))
         ;; Our own lock would make an interrupted run appear active in this response.
         (let [result (cond-> @run-atom (= :running (:status @run-atom)) (assoc :status :interrupted))]
