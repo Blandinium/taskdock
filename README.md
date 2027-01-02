@@ -3183,6 +3183,13 @@ The first import follows `mrs --reviewing`. It includes `requested`, `re-check`
 and `changes-requested` with fresh activity. Approved requests are skipped.
 Unknown review states also produce a warning.
 
+If the host reports only new commits since your last note and there is no
+local review, the importer needs evidence of the earlier change to skip it.
+On GitLab it can use the unique diff version in effect at that note when
+the version history reaches the current head and the discussion history
+confirms the same target and no new activity. A commit count or a reviewed
+head alone is insufficient.
+
 On later nights the importer checks the last successful review in this
 workspace's local run checkpoints, including reviews with zero findings.
 It matches the host installation, authenticated reviewer ID, full target
@@ -3190,11 +3197,20 @@ repository path and MR or PR number. For example, if `app` is an alias for
 `group/app`, `app!7` and `group/app!7` share a history. `other/app!7` has
 its own history even if both requests point at the same commit.
 
-An unchanged review gives `already-reviewed`. A new head, a change to the
-target branch or its tip, a reply, a thread resolution or a renewed request
-can make the review eligible again, even while the host says it is waiting
-on the author. A failed or skipped attempt leaves the previous baseline
-intact. Keep the run checkpoints for this history. For incremental advisory
+An unchanged review gives `already-reviewed`. When the target advances or
+the author merges it into the source, the importer compares each head with
+its own merge base against the target at that time. The nightly report shows
+`target-only` if the change is the same. The comparison uses local Git
+history and checks paths, file modes, binary contents and text changes
+including whitespace and surrounding lines. Missing or ambiguous history
+leaves the review eligible. Discovery never fetches missing commits.
+
+A changed diff, including a conflict resolution or a follow-up edit, needs
+review. So does switching target branches, a reply, a thread resolution or
+a renewed request, even while the host says it is waiting on the author.
+Once a review starts, both pinned revisions must still match exactly.
+A failed or skipped attempt leaves the last reviewed revisions intact.
+Keep the run checkpoints for this history. For incremental advisory
 reviews, keep the validated private findings files shown by `agent report`
 as well. Worker scratch files are unnecessary.
 

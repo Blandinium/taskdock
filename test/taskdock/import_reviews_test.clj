@@ -476,6 +476,98 @@
                  (nightly/run-job (concat ["--workspace" "demo"] args))))]
     {:out (str out) :err (str err) :exit code}))
 
+(defn- edit! [repo file text]
+  (spit (fs/file repo file) text)
+  (git-in repo "add" file)
+  (git-in repo "commit" "-qm" "Edit example")
+  (git-in repo "rev-parse" "HEAD"))
+
+(deftest target-merge-shifts-a-hunk
+  (let [repo (init-bare-and-clone! (tu/temp-dir) (fs/path (tu/temp-dir) "app"))
+        lines (apply str (map #(str % "\n") (range 10)))
+        base (edit! repo "README.md" lines)
+        tip (edit! repo "README.md" (str "target\n" lines))
+        _ (git-in repo "checkout" "-qb" "topic" base)
+        old (edit! repo "README.md" (str lines "source\n"))
+        pins {:target "main" :target-sha base :sha old :activity "quiet"}
+        reason #(history/discovery-skip-reason repo {:snapshot pins} (assoc pins :sha % :target-sha tip))]
+    (git-in repo "merge" "-q" "--no-edit" tip)
+    (is (= :target-only (reason (git-in repo "rev-parse" "HEAD"))))
+    (is (nil? (reason (edit! repo "README.md" (str "target\n" lines "source \n")))))))
+
+(deftest target-only-discovery
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "app"))
+          base (git-in repo "rev-parse" "HEAD")
+          tip (edit! repo "other" "target\n")
+          _ (git-in repo "checkout" "-qb" "topic" base)
+          _ (edit! repo "README.md" "source\n")
+          old (edit! repo "data" "\u0000one")
+          original {:sha old :target-sha base :target "main" :activity "quiet" :request nil}
+          baseline {:snapshot original}
+          current (assoc original :target-sha tip)
+          skip #(history/discovery-skip-reason repo baseline %)]
+      (is (= :target-only (skip current)))
+      (is (nil? (skip (assoc current :target "release"))))
+      (is (nil? (skip (assoc current :request "new"))))
+      (is (nil? (skip (assoc current :activity "reply"))))
+      (is (nil? (history/discovery-skip-reason repo (assoc-in baseline [:snapshot :sha] head) current)))
+      (is (nil? (history/discovery-skip-reason repo (assoc-in baseline [:snapshot :target-sha] target) current)))
+      (git-in repo "merge" "-q" "--no-edit" tip)
+      (let [merged (git-in repo "rev-parse" "HEAD")
+            row (assoc current :sha merged :review-state :re-check :review-reasons {:new-commits 1})]
+        (is (= :target-only (skip row)))
+        (is (nil? (history/discovery-skip-reason repo nil row)) "counts alone prove nothing")
+        (testing "a host version must identify the diff at the last note and reach the current head"
+          (let [versions [{:created_at "2026-12-01T09:00:00Z" :head_commit_sha old :start_commit_sha base}
+                          {:created_at after :head_commit_sha merged :start_commit_sha tip}]
+                state (atom {:reviewer 7 :sha merged :base tip :versions versions :drafts []})
+                handler (fn [{:keys [uri] :as req}]
+                          (cond
+                            (str/ends-with? uri "/versions") [200 (:versions @state)]
+                            (str/ends-with? uri "/commits") [200 [{:committed_date after}]]
+                            (str/ends-with? uri "/discussions")
+                            [200 (into [{:id "note" :notes [{:id 1 :author {:id 7} :created_at before}]}]
+                                       (:extra @state))]
+                            :else (nightly-host state req)))]
+            (tu/with-fake-server [srv handler]
+              (git-in repo "remote" "set-url" "origin" (str (:url srv) "/group/app.git"))
+              (let [root (tu/make-ws {:name "demo" :config {:resources {:git-repos-under [parent]}
+                                                            :git-host {:adapter :gitlab :base-url (:url srv)}}})
+                    preview #(get-in (run-import root "draft") [:data :results 0])]
+                (is (= "target-only" (:reason (preview))))
+                (let [result (night)]
+                  (is (zero? (:exit result)) (str result))
+                  (is (str/includes? (:out result) "target-only")))
+                (doseq [history [[] (take 1 versions) (assoc-in versions [0 :created_at] before)
+                                 (assoc-in versions [0 :head_commit_sha] head)]]
+                  (swap! state assoc :versions history)
+                  (is (= "create" (:action (preview)))))
+                (swap! state assoc :versions versions)
+                (doseq [note [{:system true :body "changed target branch from main to release"}
+                              {:system true :body "requested review from @alice"}
+                              {:author {:id 8}}]]
+                  (swap! state assoc :extra [{:id "event" :notes [(assoc note :id 2 :created_at after)]}])
+                  (is (= "create" (:action (preview)))))))))
+        (testing "a merge followed by changes to binary bytes, modes or paths needs review"
+          (is (nil? (skip (assoc row :sha (edit! repo "data" "\u0000two")))))
+          (git-in repo "checkout" merged "--" "data")
+          (git-in repo "update-index" "--chmod=+x" "data")
+          (git-in repo "commit" "-qm" "Change mode")
+          (is (nil? (skip (assoc row :sha (git-in repo "rev-parse" "HEAD")))))
+          (git-in repo "checkout" merged "--" "data")
+          (git-in repo "mv" "data" "renamed")
+          (git-in repo "commit" "-qm" "Rename")
+          (is (nil? (skip (assoc row :sha (git-in repo "rev-parse" "HEAD")))))))
+      (testing "a conflict resolution changes the source diff"
+        (git-in repo "checkout" "-q" "--detach" tip)
+        (let [conflict (edit! repo "README.md" "target\n")]
+          (git-in repo "checkout" "-q" "--detach" old)
+          (is (= 1 (:exit (p/sh {:dir repo} "git" "merge" "--no-edit" conflict))))
+          (let [resolved (edit! repo "README.md" "combined\n")]
+            (is (nil? (skip (assoc current :sha resolved :target-sha conflict))))))))))
+
 (deftest gitlab-request-after-own-comment
   (tu/with-isolated-config
     (let [state (atom {:sha head :base target :reviewer 7 :request 2 :drafts []})
@@ -615,6 +707,9 @@
     (let [parent (tu/temp-dir)
           repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "one"))
           base (git-in repo "rev-parse" "HEAD")
+          _ (git-in repo "checkout" "-q" "--detach")
+          tip (edit! repo "other" "target\n")
+          _ (git-in repo "checkout" "-q" "main")
           _ (spit (fs/file repo "README.md") "changed\n")
           _ (git-in repo "commit" "-qam" "Update example")
           _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
@@ -644,6 +739,9 @@
                         (fn [{:keys [scratch]} _]
                           (swap! launches inc)
                           (when (:race @state) (swap! state assoc :drafts edited))
+                          (when (:move-target @state)
+                            (git-in repo "push" "-q" "origin" (str tip ":refs/heads/main"))
+                            (swap! state assoc :base tip))
                           (spit (fs/file scratch "findings.json")
                                 (json/generate-string {:version 2 :reviewed-sha sha :findings [] :prior-concerns []
                                                        :scope "Whole change" :change-summary "Edit file"
@@ -690,7 +788,16 @@
                 (store/save! checkpoint))
               (swap! state dissoc :request)
               (is (= "already-reviewed" (:reason (first-row))) "withdrawal is not new work")
-              (swap! state assoc :request 1))
+              (let [prior (history/baselines ws)]
+                (swap! state assoc :base tip)
+                (is (= "target-only" (:reason (first-row))) "waiting on the author")
+                (git-in repo "checkout" "-q" "--detach" sha)
+                (git-in repo "merge" "-q" "--no-edit" tip)
+                (swap! state assoc :sha (git-in repo "rev-parse" "HEAD"))
+                (git-in repo "checkout" "-q" "main")
+                (is (= "target-only" (:reason (first-row))))
+                (is (= prior (history/baselines ws))))
+              (swap! state assoc :request 1 :base base :sha sha))
             (testing "a pending review survives a push, a hand edit and repeated imports"
               (swap! state assoc :sha head :drafts edited)
               (is (= "pending-review" (:reason (first-row))))
@@ -701,7 +808,7 @@
               (is (= "created" (:action (first-row))))
               (swap! state assoc :sha sha)
               (is (= "already-reviewed" (:reason (first-row)))))
-            (testing "target, replies, renewed requests and reviewer are independent of head"
+            (testing "missing target history, retargeting, replies and renewed requests still need review"
               (doseq [[k v] [[:base target] [:target "release"] [:reply 2] [:request 2]]]
                 (let [old (get @state k)]
                   (swap! state assoc k v)
@@ -745,6 +852,15 @@
                   (is (= "already-reviewed" (:reason (first-row))))
                   (swap! state assoc :reply 2)
                   (is (= "created" (:action (first-row)))))))
+            (testing "an equivalent target move during review still invalidates the pins"
+              (swap! state assoc :reply nil :request 3 :move-target true)
+              (let [prior (history/baselines ws)
+                    result (run (:id (first-row)))]
+                (is (= 3 @launches))
+                (is (not (zero? (:exit result))))
+                (is (str/includes? (str (report root (:id (newest root))))
+                                   "cannot confirm the open MR, reviewer and pinned branches"))
+                (is (= prior (history/baselines ws)))))
             (is (every? #(= :get (:method %)) @(:requests srv)))))))))
 
 (deftest incremental-review-workers
@@ -858,8 +974,8 @@
                 ;; Only the live target moves. GitLab retains the previous diff version.
                 (swap! state assoc :base first-tip :diff-start base)
                 (check! "full")
-                ;; Replace the synthetic bare repo's ref with a sibling commit.
-                (let [other (git-in repo "commit-tree" (git-in repo "rev-parse" "HEAD^{tree}")
+                ;; Replace the synthetic bare repo's ref with a different change.
+                (let [other (git-in repo "commit-tree" (git-in repo "rev-parse" (str base "^{tree}"))
                                     "-p" first-tip "-m" "Replacement")]
                   (git-in repo "push" "-q" "origin" (str other ":refs/heads/replacement"))
                   (git-in remote "update-ref" "refs/heads/topic" other)

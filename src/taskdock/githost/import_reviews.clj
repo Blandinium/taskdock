@@ -27,7 +27,7 @@
                                        (catch clojure.lang.ExceptionInfo _ nil)))]
                  (let [folder (str/lower-case (str (fs/file-name dir)))
                        preferred? (= folder (last (str/split project #"/")))]
-                   (update index project (fnil conj (sorted-set)) [(if preferred? 0 1) checkout]))
+                   (update index project (fnil conj (sorted-set)) [(if preferred? 0 1) checkout dir]))
                  index))
              {} (config/repo-dirs ws)))
 
@@ -79,8 +79,11 @@
         (not (and repo (pos-int? number))) (skip row :unsupported-repository)
         (and (:url mr) (not (:url row))) (skip row :invalid-url)
         :else
-        (if-let [matches (seq (map second (get @origins (str/lower-case repo))))]
-          (assoc row :checkout (first matches) :matching-checkouts (set matches) :review-key key)
+        (if-let [matches (seq (get @origins (str/lower-case repo)))]
+          (cond-> (assoc row :checkout (second (first matches)) :review-key key
+                         :matching-checkouts (into {} (map #(subvec % 1)) matches))
+            (and (:previous-revision (meta mr)) (not (contains? @baselines key)))
+            (assoc :previous-revision (:previous-revision (meta mr))))
           (skip row :no-checkout))))))
 
 (defn- revision [adapter info {:keys [ref reviewer-id listed-sha] :as row}]
@@ -104,7 +107,11 @@
       (or (not (pos-int? reviewer-id)) (not (:activity row))) (skip row :api-error)
       (and listed-sha (not= listed-sha sha)) (skip row :revision-changed)
       ((:pending-review? adapter) ref reviewer-id) (skip row :pending-review)
-      :else (assoc row :url link :sha sha :target-sha @tip :target (:target mr)))))
+      ;; Resolve optional host history before taking the item write lock.
+      ;; If that evidence is unavailable, keep the request eligible.
+      :else (cond-> (assoc row :url link :sha sha :target-sha @tip :target (:target mr))
+              (:previous-revision row)
+              (update :previous-revision #(try (force %) (catch Exception _ nil)))))))
 
 (defn- unique-candidates [rows]
   ;; Changes during pagination can put the same request on two pages. Both
@@ -170,7 +177,8 @@
   (if (:reason row)
     row
     (let [[it & more] (existing review-key)
-          reason (history/skip-reason (baselines review-key) row)]
+          repo (matching-checkouts (if it (:checkout it) (:checkout row)))
+          reason (history/discovery-skip-reason repo (baselines review-key) row)]
       (cond
         reason (skip row reason)
         more (skip row :multiple-review-items)
@@ -259,6 +267,7 @@
                       draft? (select-reviews ws adapter rows observed true)
                       :else (files/with-item-write ws "import-reviews" 30000
                               #(select-reviews ws adapter rows observed false)))
-            response (report (mapv #(dissoc % :review-key :listed-sha :target :matching-checkouts) results) draft?)]
+            response (report (mapv #(dissoc % :review-key :listed-sha :target :matching-checkouts :previous-revision)
+                                   results) draft?)]
         (when job (notify/discovery! ctx job response))
         response))))

@@ -117,19 +117,79 @@
                               (assoc it :previous-review row)
                               it)))))))
 
+(defn- same-activity? [previous {:keys [activity request]}]
+  ;; Submitting drafts or withdrawing a request can remove the request.
+  ;; Only a new incoming request is a reason to do the same work again.
+  (and (= activity (:activity previous))
+       (or (nil? request) (= request (:request previous)))))
+
 (defn skip-reason
-  "A known baseline can reveal a new target or reply even when the host still
-  says the reviewer is waiting. A first review needs a live request or reason."
+  "Check exact reviewed pins and first-review eligibility. Keep this check
+  independent of what Git history happens to be available during a run."
   [baseline {:keys [review-state review-reasons] :as row}]
   (cond
-    ;; Submitting drafts or withdrawing a request can remove the request.
-    ;; Only a new incoming request is a reason to do the same work again.
-    (and baseline (= (dissoc (:snapshot baseline) :request) (dissoc (snapshot row) :request))
-         (or (nil? (:request row)) (= (:request row) (get-in baseline [:snapshot :request]))))
+    (and baseline (same-activity? (:snapshot baseline) row)
+         (= (:target row) (get-in baseline [:snapshot :target]))
+         (= (:sha row) (get-in baseline [:snapshot :sha]))
+         (= (:target-sha row) (get-in baseline [:snapshot :target-sha])))
     :already-reviewed
     baseline nil
     (= :waiting-on-author review-state) :waiting-on-author
     (and (= :changes-requested review-state) (empty? review-reasons)) :no-fresh-activity))
+
+(defn- full-sha? [sha]
+  (boolean (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str sha))))
+
+(defn- local-output [repo & args]
+  (let [{:keys [exit out err]} (git/git-sh repo nil ["--no-replace-objects" "-c" "core.quotePath=true"] args)]
+    (when (and (zero? exit) (str/blank? err)) out)))
+
+(defn- merge-base [repo {:keys [sha target-sha]}]
+  ;; Multiple merge bases are ambiguous. Never let Git pick one arbitrarily.
+  (when (every? full-sha? [sha target-sha])
+    (let [base (some-> (local-output repo "merge-base" "--all" target-sha sha) str/trim)]
+      (when (full-sha? base) base))))
+
+(defn- change [repo base sha]
+  ;; Disjoint target edits in the same file can shift a hunk and change
+  ;; both blob IDs. Ignore text index IDs and hunk headers. Keep paths,
+  ;; modes, context, whitespace and the full index IDs for binary changes.
+  (when-let [patch (local-output repo "diff" "--no-color" "--no-ext-diff" "--no-textconv"
+                                 "--no-renames" "--full-index" "--unified=3" "--ignore-submodules=none"
+                                 "--submodule=short" base sha "--")]
+    ;; Lossy decoding could make two different patches look identical.
+    (when-not (str/includes? patch "\uFFFD")
+      (-> patch
+          (str/replace #"\nindex [0-9a-f]+\.\.[0-9a-f]+(?=(?: [0-7]+)?\n--- )" "\nindex")
+          (str/replace #"\n@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@[^\n]*" "\n@@")))))
+
+(defn- same-change? [repo previous row]
+  ;; A missing revision or an incomplete history cannot justify a skip.
+  (try
+    (git/with-local-reads
+      #(when (= "false" (some-> (local-output repo "rev-parse" "--is-shallow-repository") str/trim))
+         (let [a (merge-base repo previous) b (merge-base repo row)]
+           (when (and a b)
+             (if (= a b)
+               ;; With the same base only identical trees can be equivalent.
+               (some? (local-output repo "diff" "--quiet" "--no-ext-diff" "--no-textconv"
+                                    "--ignore-submodules=none" (:sha previous) (:sha row) "--"))
+               (when-let [old (change repo a (:sha previous))]
+                 (= old (change repo b (:sha row)))))))))
+    (catch Exception _ false)))
+
+(defn discovery-skip-reason
+  "Only discovery can skip equivalent changes. A host revision can stand in
+  for a missing checkpoint only when commits are the sole activity."
+  [repo baseline {:keys [previous-revision review-reasons request target] :as row}]
+  (or (skip-reason baseline row)
+      (let [previous (if baseline (:snapshot baseline) previous-revision)]
+        (when (and repo previous (not (str/blank? target)) (= target (:target previous))
+                   (if baseline
+                     (same-activity? previous row)
+                     (and (nil? request) (= #{:new-commits} (set (keys review-reasons)))))
+                   (same-change? repo previous row))
+          :target-only))))
 
 (defn pin-review!
   "Bind the imported snapshot to the live account and both branches.
@@ -183,7 +243,7 @@
   (let [old (:sha previous)]
     (cond
       (or (not= target (:target previous)) (not= target-sha (:target-sha previous))
-          (not (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str old)))) "full"
+          (not (full-sha? old))) "full"
       (= old sha) "discussion"
       ;; Never fetch a missing baseline. Even a fast forward can merge the
       ;; target and change which lines belong to the MR.
