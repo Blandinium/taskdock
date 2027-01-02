@@ -50,6 +50,38 @@
         number (some->> ref (re-find #"(?:[!#]|/pull/)([1-9]\d*)$") second parse-long)]
     (target host reviewer-id repo number review-url)))
 
+(defn import-rows
+  "Keep only report fields from a real JSON import. Match selected rows to
+  the independently planned requests before saving anything in a checkpoint."
+  [order items {:keys [draft selected-ids results]}]
+  (let [info (get-in items [(first order) :existing-mr :host])
+        selected (remove #(= "skip" (:action %)) results)
+        invalid "review import does not match the planned reviews"]
+    (policy/check! (and (false? draft) (vector? results) (every? map? results)
+                        (= order selected-ids (mapv :id selected))) invalid)
+    (mapv
+     (fn [{:keys [id action reason host instance reviewer-id repo number url http-status] :as row}]
+       ;; Do not take a web root, arbitrary text, paths or instructions from
+       ;; the file. Handle a failed list request with only a host and status.
+       (policy/check! (and (= host (refs/authority info))
+                           (or (nil? instance) (= instance (refs/instance info)))
+                           (or (nil? reviewer-id) (pos-int? reviewer-id))
+                           (or (nil? number) (pos-int? number))
+                           (or (nil? repo) (and (string? repo) (re-matches #"[\w.-]+(?:/[\w.-]+)+" repo)))) invalid)
+       (let [t (target info reviewer-id repo number url)]
+         (if (= "skip" action)
+           (policy/check! (and (string? reason) (re-matches #"[a-z][a-z-]{0,63}" reason)) invalid)
+           (let [pins (:existing-mr (items id))]
+             (policy/check! (and (#{"created" "reused"} action) (:review-key pins)
+                                 (= instance (:instance t)) (= (:ref row) (:ref t))
+                                 (= (:key t) (:review-key pins))
+                                 (= (select-keys pins [:sha :target-sha]) (select-keys row [:sha :target-sha]))) invalid)))
+         (details/redacted
+          (cond-> (assoc (dissoc t :key) :action action)
+            (= "skip" action) (assoc :reason reason)
+            (and (integer? http-status) (<= 100 http-status 599)) (assoc :http-status http-status)))))
+     results)))
+
 (defn- guidance [status outcome]
   (case status
     :uncertain "Inspect the host and writes.log before any retry or skip. Preview recovery with agent resume draft."
@@ -160,11 +192,12 @@
 
 (defn- discovery-row [{:keys [reason http-status] :as row}]
   (let [reason (name reason)
-        status (case reason "pending-review" :preserved "api-error" :failed :skipped)]
+        status (case reason "pending-review" :preserved ("api-error" "plan-error") :failed :skipped)]
     (merge (import-target row)
            {:status status :result status :reason reason
-            :guidance (if (= :failed status)
-                        "Check host access and preview discovery with mr import-reviews draft."
+            :guidance (case reason
+                        "plan-error" "Check the item and preview it with agent run draft."
+                        "api-error" "Check host access and preview discovery with mr import-reviews draft."
                         (guidance status nil))}
            (when http-status {:http-status http-status}))))
 

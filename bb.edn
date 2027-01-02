@@ -6,27 +6,27 @@
  :pods {clj-kondo/clj-kondo {:version "2026.12.07"}}
  :tasks
  {test {:doc "Run all unit, concurrency and fake-server tests (localhost only)"
-        :extra-paths ["test" "it"]
+        :extra-paths ["test" "it" "examples"]
         :requires ([babashka.classpath :as cp]
                    [taskdock.worker :as worker])
         ;; An empty batch clears the caller's workspace and session for tests and their children.
         :task (apply shell {:env (worker/build-env {})}
                      "bb" "--classpath" (cp/get-classpath) "--main" "taskdock.test-runner"
                      *command-line-args*)}
-  lint {:doc "Lint src and test with clj-kondo (a pod, downloaded on first use)"
+  lint {:doc "Lint src, test and examples with clj-kondo (a pod, downloaded on first use)"
         :requires ([pod.borkdude.clj-kondo :as kondo])
         ;; Exit codes as the clj-kondo CLI: 2 for warnings, 3 for errors.
-        :task (let [{:keys [summary] :as r} (kondo/run! {:lint ["src" "test"]})]
+        :task (let [{:keys [summary] :as r} (kondo/run! {:lint ["src" "test" "examples"]})]
                 (kondo/print! r)
                 (cond (pos? (:error summary)) (throw (ex-info "lint: errors" {:babashka/exit 3}))
                       (pos? (:warning summary)) (throw (ex-info "lint: warnings" {:babashka/exit 2}))))}
-  fmt {:doc "Reformat src, test, it and bb.edn with cljfmt (downloaded on first use)"
+  fmt {:doc "Reformat src, test, it, examples and bb.edn with cljfmt (downloaded on first use)"
        ;; Added to the classpath only while this task runs, so taskdock never depends on it.
        ;; cljfmt's babashka build has no `check`, so this task only fixes.
        :requires ([babashka.deps :as deps])
        :task (do (deps/add-deps '{:deps {dev.weavejester/cljfmt {:mvn/version "0.13.1"}}})
                  (require 'cljfmt.main)
-                 ((resolve 'cljfmt.main/-main) "fix" "src" "test" "it" "bb.edn"))}
+                 ((resolve 'cljfmt.main/-main) "fix" "src" "test" "it" "examples" "bb.edn"))}
   it {:doc "Live adapter test in a container: bb it redmine|gitlab [--record] [--keep]"
       :extra-paths ["it"]
       :task (let [[adapter & more] *command-line-args*

@@ -89,7 +89,15 @@
                              :items items-with-worktrees
                              :shared-branches checked-branches)
                       history/with-previous-reviews))
-    (scheduler/execute! ctx id)))
+    (try
+      (scheduler/execute! ctx id)
+      (catch clojure.lang.ExceptionInfo e
+        ;; Failed batches normally exit via fail! without stdout. A job
+        ;; still needs its exact checkpoint to report independent successes.
+        (if (and (:import-results planned) (get-in ctx [:opts :json]) (u/exit-code e))
+          (do (u/warn! (str "taskdock: " (ex-message e)))
+              {:exit (u/exit-code e) :data {:id id}})
+          (throw e))))))
 
 (defn- resume-run [ctx]
   (let [run (bstore/load-run ctx)]

@@ -3,12 +3,14 @@
   grant and gate checks, multi-checkout / :no-repo resolution, effective lock derivation,
   branch-per-item naming and base validation, and git-host MR config validation."
   (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.set :as set]
             [clojure.string :as str]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.review-history :as history]
+            [taskdock.batch.review-summary :as reviews]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -922,6 +924,9 @@
         has-any-mr-opt? (or has-target-opt? mr-draft? has-reviewer-opt? has-assignee-opt?)]
     (policy/check! (and (integer? parallel) (<= 1 parallel 20))
                    "--parallel must be an integer from 1 to 20")
+    (when (:review-import-file opts)
+      (policy/check! (and existing? review? (:draft-review opts))
+                     "--review-import-file requires --review-only --existing-mr --draft-review"))
     (doseq [flag [:mr-title :mr-text :mr-text-file] :when (contains? opts flag)]
       (policy/check! (:shared-mr opts) (str "--" (name flag) " requires --shared-mr")))
     (policy/check! (not (and (:mr-text opts) (:mr-text-file opts)))
@@ -1089,6 +1094,15 @@
     (policy/check! text (str "cannot read --" (name flag) " as a UTF-8 file: " file))
     (policy/check! (not (str/blank? text)) (str "--" (name flag) " is blank"))
     text))
+
+(defn- read-review-import! [ctx order items]
+  (let [raw (if (= "-" (cmd/opt! ctx :review-import-file))
+              (slurp *in*)
+              (read-run-file! ctx :review-import-file))
+        ;; Parser diagnostics can quote arbitrary parts of the input.
+        data (try (json/parse-string raw true) (catch Exception _ nil))]
+    (policy/check! (map? data) "expected mr import-reviews JSON in --review-import-file")
+    (reviews/import-rows order items data)))
 
 (defn- shared-mr-inputs! [ws {:keys [opts] :as ctx}]
   (let [title (when (:mr-title opts) (cmd/opt! ctx :mr-title))
@@ -1259,6 +1273,7 @@
                 (seq (:agent-limits settings)) (assoc :agent-limits (:agent-limits settings))
                 shared? (assoc :shared-mr true)
                 instructions (assoc :instructions instructions)
+                (:review-import-file opts) (assoc :import-results (read-review-import! ctx order items))
                 branch-prefix (assoc :branch-prefix branch-prefix)
                 any-open-mr? (assoc :mr-options (cond-> {:draft? mr-draft?}
                                                   shared? (merge (shared-mr-inputs! ws ctx))

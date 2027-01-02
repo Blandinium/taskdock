@@ -2,9 +2,11 @@
   "Review discovery through the CLI against synthetic GitLab and GitHub
   servers. Local repositories have origin URLs but never contact a remote."
   (:require [babashka.fs :as fs]
+            [babashka.process :as p]
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [nightly-reviews :as nightly]
             [taskdock.batch.findings :as findings]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
@@ -386,6 +388,14 @@
       (str/ends-with? path "/merge_requests/1") [200 (mr (if (str/includes? path "group/app") 1 2))]
       :else [404 {}])))
 
+(defn- night [& args]
+  (let [out (java.io.StringWriter.)
+        err (java.io.StringWriter.)
+        code (binding [*out* out *err* err]
+               (with-in-str ""
+                 (nightly/run-job (concat ["--workspace" "demo"] args))))]
+    {:out (str out) :err (str err) :exit code}))
+
 (deftest nightly-completion
   (tu/with-isolated-config
     (let [parent (tu/temp-dir)
@@ -440,10 +450,29 @@
                                                            :rationale "Private rationale" :complete true :certain true}))
                               (str "READY " sha " [tests=not-run] Private reply."))))]
             (is (zero? (:exit (run-import root "draft"))))
-            (is (= ["T1" "T2"] (get-in (import! "night-1") [:data :selected-ids])))
-            (is (zero? (:exit (apply command root "run" "draft" args))))
+            (let [data (:data (import! "night-1"))
+                  path (str (fs/path config/*cwd* "import.json"))
+                  preview #(apply command root "run" "draft" "--review-import-file" path "--json" args)]
+              (is (= ["T1" "T2"] (:selected-ids data)))
+              (spit path (json/generate-string (assoc-in data [:results 0 :extra] "Private input.")))
+              (let [r (preview)]
+                (is (zero? (:exit r)) (str r))
+                (is (not (str/includes? (:out r) "Private input."))))
+              (doseq [invalid [(assoc data :draft true)
+                               (assoc data :selected-ids ["T1"])
+                               (assoc-in data [:results 0 :repo] "other/app")
+                               (assoc-in data [:results 0 :sha] base)]]
+                (spit path (json/generate-string invalid))
+                (is (= 1 (:exit (preview)))))
+              (spit path "Private input.")
+              (let [r (preview)]
+                (is (= 1 (:exit r)))
+                (is (not (str/includes? (:err r) "Private input.")))))
             (is (nil? (events)))
-            (is (= 1 (:exit (apply command root "run" args))))
+            (let [partial (night "--job-id" "night-1" "--parallel" "2")]
+              (is (= 1 (:exit partial)))
+              (is (str/includes? (:out partial) "MR reviews  total=2  failed=1  reviewed=1") (str partial))
+              (is (not (str/includes? (:out partial) "Private transcript."))))
             (let [id (:id (newest root))
                   paths (select-keys (:review-report (report root id)) [:json :markdown])
                   partial {:event "review-completed" :run id :workspace "demo" :status "failed"
@@ -453,6 +482,14 @@
                   clean (assoc partial :status "done" :no-findings 2 :outcome-counts {:reviewed 2}
                                :verdict-counts {:APPROVE 2})]
               (is (= [partial] (events)))
+              (testing "a restart never launches over an interrupted review"
+                (let [path (store/path id ".edn")
+                      run (config/read-edn-file path)]
+                  (store/checkpoint! (assoc run :status :running))
+                  (let [restart (night "--job-id" "night-1")]
+                    (is (= 1 (:exit restart)))
+                    (is (str/includes? (:err restart) (str id " is interrupted")) (str restart)))
+                  (store/checkpoint! run)))
               (resume-draft root id "-q")
               (is (zero? (:exit (command root "resume" id "--report-only" "-q"))))
               (report root id)
@@ -462,9 +499,12 @@
               (let [r (command root "resume" id)]
                 (is (zero? (:exit r)) r))
               (is (= [partial clean] (events)))
-              (is (= [] (get-in (import! "night-1") [:data :selected-ids])))
+              (let [repeat-night (night "--job-id" "night-1")]
+                (is (zero? (:exit repeat-night)) (str repeat-night))
+                (is (str/includes? (:out repeat-night) "already-reviewed"))
+                (is (= id (:id (newest root)))))
               (is (= [partial clean] (events)))
-              (is (zero? (:exit (import! "night-2"))))
+              (is (zero? (:exit (night "--job-id" "night-2"))))
               (is (= [partial clean {:event "review-completed" :workspace "demo" :job "night-2"
                                      :status "no-eligible-work" :reviews 0 :no-findings 0
                                      :outcome-counts {} :verdict-counts {}
@@ -908,3 +948,160 @@
                                (and (= "/code/api/graphql" (:uri %))
                                     (str/starts-with? (get-in % [:json :query]) "query(")))
                           @(:requests srv))))))))))
+
+(deftest nightly-empty-error-and-overlap
+  (tu/with-isolated-config
+    (let [started (promise)
+          release (promise)
+          state (atom {:empty true})
+          handler (fn [req]
+                    (when (and (str/ends-with? (:uri req) "/merge_requests")
+                               (not (realized? started)))
+                      (deliver started true)
+                      (deref release 10000 nil))
+                    (gitlab state req))]
+      (tu/with-fake-server [srv handler]
+        (let [root (tu/make-ws {:name "demo" :config {:git-host {:adapter :gitlab
+                                                                 :base-url (str (:url srv) "/tools/git")}}})
+              ;; Run the example from another directory with EOF on stdin,
+              ;; just as a scheduler would. Use a second process for the lock.
+              launch #(p/process ["bb" "--classpath" (str (fs/path tu/repo-root "src"))
+                                  (str (fs/path tu/repo-root "examples" "nightly_reviews.clj"))
+                                  "--workspace" "demo"]
+                                 {:in "" :dir config/*cwd* :extra-env (tu/env) :out :string :err :string})
+              first-job (launch)]
+          (try
+            (is (deref started 10000 false))
+            (let [other (night "--job-id" "another-night")]
+              (is (= 1 (:exit other)))
+              (is (str/includes? (:err other) "already active") (str other)))
+            (finally (deliver release true)))
+          (let [r (tu/result first-job)]
+            (is (zero? (:exit r)) (str r))
+            (is (str/includes? (:out r) "selected=0 eligible=0") (str r)))
+          (swap! state assoc :failed true)
+          (let [r (night)]
+            (is (= 1 (:exit r)))
+            (is (str/includes? (:out r) "api-error") (str r)))
+          (is (nil? (newest root)))
+          (is (every? #(= :get (:method %)) @(:requests srv))))))))
+
+(defn- review-worker [state {:keys [scratch agent grants]} prompt]
+  (let [{:keys [request sha]} @state
+        app? (str/includes? prompt "group/app!1")
+        context (json/parse-string (slurp (fs/file scratch "review-context.json")) true)
+        blocker {:id "input" :text "Validate input first." :evidence "No guard before use."
+                 :file "README.md" :side "new" :line 1 :severity "blocking"}]
+    (is (= "claude" agent))
+    (is (empty? grants))
+    (is (str/includes? prompt "Check empty inputs."))
+    (is (= (if (and app? (> request 1)) ["input"] [])
+           (mapv :id (:prior-concerns context))))
+    (spit (fs/file scratch "findings.json")
+          (json/generate-string
+           {:version 2 :reviewed-sha sha :complete true :certain true :scope "Full change"
+            :change-summary "Check input" :rationale "Checked the calling code."
+            :findings (if (and app? (= request 1)) [blocker] [])
+            :prior-concerns (if (and app? (= request 2)) [blocker] [])
+            :reassessed (mapv #(hash-map :id % :evidence "Rechecked the guard.") (:required context))}))
+    (str "READY " sha " [tests=not-run] Checked.")))
+
+(defn- check-night [root base pass {:keys [out exit] :as result}]
+  (let [{:keys [id review-report parallel]} (newest root)
+        doc (json/parse-string (slurp (:json review-report)) true)
+        md (slurp (:markdown review-report))
+        rows (into {} (map (juxt :ref identity)) (:results doc))
+        app (rows "group/app!1")]
+    (is (zero? exit) result)
+    (is (= 2 parallel (count rows)))
+    (is (= id (:run-id doc)))
+    (doseq [repo ["group/app" "other/app"]
+            :let [ref (str repo "!1")
+                  url (str base "/" repo "/-/merge_requests/1")
+                  row (rows ref)]]
+      (is (str/includes? out (str ref "  " url "  ")))
+      (is (str/includes? md (str "[" ref "](" url ")")))
+      (is (= [ref url pass] ((juxt :label :url :pass) row)))
+      (when (> pass 1)
+        (is (= [ref (dec pass)] ((juxt :ref :pass) (:previous-review row))))))
+    (is (every? #(str/includes? out %) [(:json review-report) (:markdown review-report)]))
+    (is (= "APPROVE" (:verdict (rows "other/app!1"))))
+    (is (= (if (= pass 3) "APPROVE" "REQUEST CHANGES") (:verdict app)))
+    (is (= (if (= pass 1) 1 0) (:private-drafts app)))
+    (when (= pass 2)
+      (is (str/includes? out "No new remarks. 1 concern remains."))
+      (is (= [0 1] (mapv #(get-in app [% :blocking]) [:new-counts :outstanding-counts]))))
+    (is (= (if (= pass 3) 2 1) (get-in doc [:totals :no-findings])))))
+
+(deftest nightly-private-reviews
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          remote (tu/temp-dir)
+          repo (init-bare-and-clone! remote (fs/path parent "one"))
+          base (git-in repo "rev-parse" "HEAD")
+          _ (spit (fs/file repo "README.md") "changed\n")
+          _ (git-in repo "commit" "-qam" "Update example")
+          _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+          _ (clone-remote! remote (fs/path parent "two"))
+          instructions (str (fs/path config/*cwd* "review instructions.txt"))
+          _ (spit instructions "Check empty inputs.")
+          state (atom {:sha (git-in repo "rev-parse" "HEAD") :base base :reviewer 7 :drafts [] :request 1})
+          handler (fn [{:keys [method uri json] :as req}]
+                    (cond
+                      (= :post method)
+                      (let [draft (assoc json :author_id 7 :id 42)]
+                        (swap! state update :drafts conj draft)
+                        [201 draft])
+
+                      (str/ends-with? uri "/group%2Fapp/merge_requests/1")
+                      (case (:failure @state)
+                        "api-error" [503 {}]
+                        "plan-error" (assoc-in (nightly-host state req) [1 :source_branch] "missing")
+                        (nightly-host state req))
+
+                      :else (nightly-host state req)))]
+      (tu/with-fake-server [srv handler]
+        (let [root (tu/make-ws {:name "demo" :config {:resources {:git-repos-under [parent]}
+                                                      :gates {:grantable [:mr-review-draft]}
+                                                      :git-host {:adapter :gitlab :base-url (:url srv)
+                                                                 :project-aliases {"app" "group/app"}}}})
+              job #(night "--agent" "claude" "--parallel" "2" "--instructions-file" instructions)]
+          ;; Both synthetic projects use identical Git tips and MR numbers.
+          ;; Only the host identity differs. Git itself stays entirely local.
+          (with-redefs [plan/mr-remote-urls!
+                        (fn [dir _]
+                          (let [url (str (:url srv) (if (= "one" (str (fs/file-name dir))) "/group/app" "/other/app"))]
+                            {:fetch-url url :push-url url}))
+                        worker/run (partial review-worker state)]
+            (testing "failed plans create no empty batch, the next job reuses the items"
+              (let [bad (night "--instructions-file" (str instructions ".missing"))]
+                (is (= 1 (:exit bad)))
+                (is (str/includes? (:out bad) "plan-error"))
+                (is (nil? (newest root)))))
+            (check-night root (:url srv) 1 (job))
+            (let [unchanged (job)]
+              (is (zero? (:exit unchanged)) unchanged)
+              (is (str/includes? (:out unchanged) "pending-review"))
+              (is (str/includes? (:out unchanged) "already-reviewed")))
+            ;; The reviewer finished with the drafts and received a renewed
+            ;; request each time. No submission endpoint exists in the fake.
+            (doseq [pass [2 3]]
+              (swap! state assoc :request pass :drafts [])
+              (check-night root (:url srv) pass (job)))
+            (testing "one failed lookup or plan leaves the independent review in both reports"
+              (doseq [reason ["api-error" "plan-error"]]
+                (swap! state #(-> % (update :request inc) (assoc :failure reason)))
+                (let [r (job)
+                      {:keys [id review-report]} (newest root)
+                      doc (json/parse-string (slurp (:json review-report)) true)
+                      skipped (get-in doc [:discovery :results 0])
+                      rows (:import-results (config/read-edn-file (store/path id ".edn")))]
+                  (is (= 1 (:exit r)) (str r))
+                  (is (= ["other/app!1"] (mapv :ref (:results doc))))
+                  (is (= ["group/app!1" reason] ((juxt :ref :reason) skipped)))
+                  (is (str/includes? (:out r) reason))
+                  (is (str/includes? (slurp (:markdown review-report)) reason))
+                  (is (seq rows))
+                  (is (not-any? #(some % [:path :request :review-reasons :activity :checkout]) rows)))))
+            (is (= [[:post "/api/v4/projects/group%2Fapp/merge_requests/1/draft_notes"]]
+                   (mapv (juxt :method :uri) (remove #(= :get (:method %)) @(:requests srv)))))))))))

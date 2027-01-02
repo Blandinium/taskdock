@@ -2309,7 +2309,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report questions in Needs from the user in selection order. Warn about explicit requests for user decisions in prompts without recorded answers.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -2336,6 +2336,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-import-file` | with --draft-review, include discovery skips and errors from mr import-reviews --json in reports (- for stdin). Must match selected items |
 | `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
@@ -2350,7 +2351,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If a worker needs a decision, save the safe summary and fail without prompting. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2377,6 +2378,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-import-file` | with --draft-review, include discovery skips and errors from mr import-reviews --json in reports (- for stdin). Must match selected items |
 | `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
@@ -3219,8 +3221,8 @@ IDs for existing items. Each entry in `results` includes `action` (`create` or
 including on skips. Selected rows include `checkout`, `sha` and `target-sha`.
 No matches gives empty lists and exit 0. An API failure gives `api-error`
 and exit 1. Independent successful rows are still imported and reported.
-For a nightly job, use [`--notify-empty JOB-ID`](#notifications-for-review-completion)
-to announce a successful search with no eligible work.
+See [Nightly private reviews](#nightly-private-reviews) for a runnable job
+with optional [completion notifications](#notifications-for-review-completion).
 
 #### Opening and editing merge requests
 
@@ -4162,6 +4164,74 @@ A verified review follows the live `:done-at` policy without waiting for
 submission. [Review and submit drafts yourself](#staging-a-private-review)
 in the host UI. The runner never edits, submits or discards private drafts.
 
+#### Nightly private reviews
+
+[examples/nightly_reviews.clj](examples/nightly_reviews.clj) runs once.
+Cron or another scheduler chooses when. The job discovers requests for one
+registered workspace, queues them and grants only `mr-review-draft` to the
+runner. **Only you submit the review.**
+
+1. Configure [`:git-host`](#git-hosts) for the account you will use in the
+   browser. Point `:token-file` at a private file readable by the scheduled
+   user. GitLab needs `api` access and the account assigned as a reviewer.
+   On GitHub grant the account access to the repositories and Pull requests
+   write permission for pending reviews. Check the requested reviews with
+   `taskdock mr import-reviews draft --workspace demo --json`.
+2. Register one matching clone per project under `:resources :git-repos-under`.
+   Check that Git can read origin and the chosen agent can run unattended
+   under the scheduler's account. Add `:mr-review-draft` to the workspace's
+   `:gates :grantable`. Keep the state directory and logs private.
+3. Run this from the taskdock checkout. Replace `demo` with the workspace
+   name. The agent defaults to `codex` and parallelism to 1 (range 1–20).
+   Omit the optional instructions file or supply a nonempty UTF-8 file,
+   for example one asking reviewers to check migration rollback safety.
+
+```sh
+bb examples/nightly_reviews.clj --workspace demo --agent codex --parallel 2 --instructions-file ~/review.md
+```
+
+For example, to run at 02:15 local time with a checkout at `/opt/taskdock`,
+adapt this crontab entry. Set `PATH` for Babashka, Git and the agent.
+Create the private log directory first. The job needs no terminal or stdin.
+
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=""
+15 2 * * * umask 077 && bb --classpath /opt/taskdock/src /opt/taskdock/examples/nightly_reviews.clj --workspace demo --agent codex --parallel 2 --instructions-file "$HOME/review.md" >>"$HOME/private/reviews.log" 2>&1
+```
+
+The script calls the checkout's CLI in process. It reads `mr import-reviews --json`
+even on partial failure, checks each selected ID with `agent run draft --json`
+and runs one private batch with the eligible IDs. The runner checks the
+combined plan again. To pass discovery results in your own job, give
+`agent run` or its draft `--review-import-file F` with the JSON from the
+actual import (`-` reads stdin). The selected IDs in order, requests, reviewer
+and revisions must match. Only report fields survive in the checkpoint.
+With this flag and `--json`, a failed worker still returns the run `id`.
+
+The job prints the [morning report](#reading-the-morning-review-report)
+after independent reviews finish. A discovery, plan or worker error gives
+a nonzero exit even when other reviews succeed. With no eligible IDs it
+prints totals and skip reasons and creates no batch. An empty successful
+search exits 0. Check the log for failures even if the runner reported
+success for every item it received.
+
+Use the same machine and state directory for each invocation. A workspace
+lock rejects overlaps and releases on process exit. Rerun an interrupted
+import to reuse open items. An unfinished private run stops the next job
+before discovery. Check `taskdock agent runs --workspace demo`, then
+`taskdock agent report RUN --workspace demo`. Let active workers finish.
+For an interrupted or failed run, inspect any host drafts and preview
+`taskdock agent resume draft RUN --workspace demo` before using
+`taskdock agent resume RUN --workspace demo`. Preserve the checkpoints and
+findings for later passes. The job never resumes or resubmits work itself.
+
+For optional [notifications](#notifications-for-review-completion), configure
+`:review-completed-cmd`. The job passes `--notify-empty` with a local-date
+ID like `night-2026-12-01`. Use `--job-id ID` to distinguish multiple jobs
+on one date or to reuse the original ID after midnight. Only the runner
+sends events for actual batches.
+
 #### Reading the morning review report
 
 ```sh
@@ -4183,12 +4253,20 @@ group/subgroup/api!42  https://example.com/group/subgroup/api/-/merge_requests/4
   New  blocking=0  minor=0  suggestion=0  Outstanding  blocking=1  minor=0  suggestion=0
   Suggested thread actions  Keep open=1  Resolve=1  Fixed threads awaiting manual resolution=1
   Next  Check the remaining concerns against the current head before responding.
+other/api!42  https://example.com/other/api/-/merge_requests/42  T2  reviewer=9  reviewed  no-drafts
+  pass=2  reviewed  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  advisory=APPROVE  Complete and certain with no remaining concerns.
+  No remarks  findings=0  inline=0  verified-private-drafts=0
 ```
 
 **No remarks** means the assessment is clean. **No new remarks** means
 earlier concerns remain. Check the reviewed SHA before acting on any verdict.
-Verify each suggested fix and resolve the thread manually. Taskdock leaves
-these threads open. Use `--full` for the change summary, findings, supporting
+Here the first project still needs changes. The other project's request
+with the same number is clean. Neither verdict changes the host review.
+For COMMENT, check the nonblocking suggestions. For INCONCLUSIVE, inspect
+the missing evidence before deciding. Follow each full link as the reviewer,
+verify suggested fixes, reply or resolve manually and leave outstanding
+threads open. [Edit, delete and submit drafts](#staging-a-private-review)
+in the host UI. Use `--full` for the change summary, findings, supporting
 evidence and individual thread recommendations. Treat both `--full` and
 `--json` output as private.
 
@@ -4428,22 +4506,12 @@ stay silent.
 
 For a nightly job, give each scheduled occurrence a stable, nonsecret ID
 such as `night-2026-12-01`. Use 1–128 ASCII letters, digits, dots, underscores
-or hyphens, starting with a letter or digit. Reuse it on restart. This
-Babashka example takes that ID as its only argument and runs in the workspace.
-
-```clojure
-(require '[babashka.process :as p] '[cheshire.core :as json] '[clojure.string :as str])
-(let [job (first *command-line-args*)
-      result (p/shell {:out :string} "taskdock" "mr" "import-reviews" "--notify-empty" job "--json")
-      ids (:selected-ids (json/parse-string (:out result) true))]
-  (when (seq ids)
-    (p/shell "taskdock" "agent" "run" "codex" "--items" (str/join "," ids)
-             "--review-only" "--existing-mr" "--draft-review" "--grant" "none")))
-```
+or hyphens, starting with a letter or digit. Reuse it on restart with
+[`--job-id ID` in the nightly example](#nightly-private-reviews).
 
 Only a successful empty import sends `status: no-eligible-work`, with
 `job`, zero reviews, empty counts and `taskdock mr import-reviews draft --json`
-for inspection. There is no run or report path. An API error stops this example.
+for inspection. There is no run or report path. API errors never send an empty event.
 Once the import selects work, only the runner sends completion events, even
 if repeating discovery for that job later finds nothing. Resume an existing
 run by its run ID.
