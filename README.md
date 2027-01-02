@@ -862,6 +862,43 @@ On GitLab, clear any existing draft notes on that MR first.
 Older GitLab versions publish all drafts for the account on that MR, so avoid adding drafts in
 another session while submitting the review.
 
+#### Staging a private review
+
+Use the same `comments.json` to leave private inline comments for a person to finish in
+the host UI. Both `mr draft stage-review` and `mr draft review` are read-only previews.
+`mr stage-review` creates private drafts. `mr review` submits a public review.
+For unattended reviews, see [Private advisory reviews](#private-advisory-reviews-version-2).
+
+```sh
+taskdock mr draft stage-review REF --comments-file comments.json
+taskdock mr stage-review REF --comments-file comments.json --sha REVIEWED_SHA --draft-hash HASH --approved "Stage these comments privately"
+```
+
+Check the account, lines, code and text in the preview. Use its head SHA and draft hash
+after approval. To grant staging for an item, include `:mr-review-draft` in the workspace's
+`:gates :grantable` and grant it on a claimed item naming the MR. Then use `--item ID`
+in place of `--approved`. The hash is optional with a grant and checked whenever supplied.
+The `mr-comment` grant cannot stage private drafts. The `mr-review-draft` grant cannot
+publish comments, request changes, approve a review or act on threads.
+
+Staging accepts only a nonempty array of new inline comments. Keep overall summaries,
+advisory verdicts, replies and thread actions out of the file. Taskdock checks the pins
+against the live diff and stops if the account already has drafts on this MR. On GitLab
+the account must be an assigned reviewer. Taskdock verifies the private comments against
+the account, revision, text and positions. If verification fails or only some drafts were
+created, check the host before retrying. Taskdock leaves the drafts in place and records
+the reviewed SHA and known IDs in `writes.log`.
+
+Sign in as the **same host account** shown in the preview. The local `--by` ID does
+not determine who can see the drafts.
+
+- On GitHub, open **Files changed** on the pull request. Use each pending comment's
+  menu to edit or delete it. Open **Review changes**, choose **Comment** and select
+  **Submit review** when ready to publish.
+- On GitLab, open **Changes** on the merge request. Edit or delete each draft comment
+  from its menu. Open **Your review**, check the remaining comments and submit the
+  review when ready to publish.
+
 ### Blocks
 
 `blocks/` holds shared prompt text, such as "run the tests before you finish".
@@ -1313,6 +1350,26 @@ taskdock mrs [--reviewing [--hide-approved]] [--all-workspaces]
 
 ### Merge requests
 
+#### `mr import-reviews draft`
+
+Preview live review candidates, matching checkouts and skips without writing items or cache.
+
+```text
+taskdock mr import-reviews draft [--json]
+```
+
+#### `mr import-reviews`
+
+Create or reuse open items for reviews needing your feedback. Use --json for selected IDs and skip reasons.
+
+```text
+taskdock mr import-reviews [--notify-empty JOB-ID] [--json]
+```
+
+| Flag | What it does |
+|---|---|
+| `--notify-empty` | use :review-completed-cmd once for this job if discovery succeeds with no eligible work. Reuse the job ID on restart |
+
 #### `mr find`
 
 Find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails.
@@ -1511,6 +1568,20 @@ taskdock mr draft resolve REF THREAD... [--unresolve] [--item ID]
 | `--item` | item whose grants the draft checks |
 | `--unresolve` | reopen all selected threads |
 
+#### `mr draft stage-review`
+
+Show a draft to stage private inline comments for the authenticated account without submitting a review (mr-review-draft).
+
+```text
+taskdock mr draft stage-review REF --comments-file F [--sha SHA] [--item ID]
+```
+
+| Flag | What it does |
+|---|---|
+| `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
+| `--item` | item whose grants the draft checks |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to stage private comments |
+
 #### `mr draft review`
 
 Show a draft to submit a merge request review; GitHub requires overall text, GitLab allows line comments or --request-changes alone.
@@ -1691,6 +1762,22 @@ taskdock mr resolve REF THREAD... [--unresolve] [--item ID] [--draft-hash HASH] 
 | `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
 | `--item` | item for grants and audit |
 | `--unresolve` | reopen all selected threads |
+
+#### `mr stage-review`
+
+Stage private inline comments for the authenticated account without submitting a review (mr-review-draft); checks the gates first.
+
+```text
+taskdock mr stage-review REF --comments-file F --sha SHA [--item ID] [--draft-hash HASH] [--approved WORDS]
+```
+
+| Flag | What it does |
+|---|---|
+| `--approved` | the user's approval in their words |
+| `--comments-file` | JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin |
+| `--draft-hash` | hash from the draft the user saw, required with --approved unless grants cover every gate; the write refuses when the change differs |
+| `--item` | item for grants and audit |
+| `--sha` | reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to stage private comments |
 
 #### `mr review`
 
@@ -2183,6 +2270,14 @@ Copy a taskdock root into this workspace; copy only blocks/*.md and list skipped
 taskdock import DIR
 ```
 
+#### `guide`
+
+Print instructions for tickets, mrs or agents using workspace settings (defaults outside a workspace).
+
+```text
+taskdock guide TOPIC
+```
+
 #### `agent docs`
 
 Lines for that agent's global instructions.
@@ -2219,10 +2314,10 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 
 #### `agent run draft`
 
-Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order.
+Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report questions in Needs from the user in selection order. Warn about explicit requests for user decisions in prompts without recorded answers.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -2235,16 +2330,21 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
+| `--draft-review` | with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review |
 | `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
+| `--mr-text` | description for --shared-mr (default lists all commit subjects) |
+| `--mr-text-file` | UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume |
+| `--mr-title` | single-line title for --shared-mr (default uses the batch's commit subjects) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-import-file` | with --draft-review, include discovery skips and errors from mr import-reviews --json in reports (- for stdin). Must match selected items |
 | `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
@@ -2256,10 +2356,10 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 
 #### `agent run`
 
-Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
+Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If a worker needs a decision, save the safe summary and fail without prompting. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2272,16 +2372,21 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--branch-per-item` | create and work on a dedicated Git branch per repo item |
 | `--branch-prefix` | prefix for generated branch names (requires --branch-per-item) |
 | `--checkout` | override checkout per item: IDS=REPO or IDS=none (e.g. T1-T3=backend-other, T4=none); repeatable |
+| `--draft-review` | with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review |
 | `--existing-mr` | review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings |
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
+| `--mr-text` | description for --shared-mr (default lists all commit subjects) |
+| `--mr-text-file` | UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume |
+| `--mr-title` | single-line title for --shared-mr (default uses the batch's commit subjects) |
 | `--no-mr` | never open a merge request (already the default) |
 | `--no-repo` | run all selected items without a Git repository, in private per-attempt scratch directories |
 | `--parallel` | maximum active workers (1-20, default 1) |
 | `--quota-reserve` | only dispatch above this remaining percentage (0-100). A positive reserve excludes unknown quota |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
+| `--review-import-file` | with --draft-review, include discovery skips and errors from mr import-reviews --json in reports (- for stdin). Must match selected items |
 | `--review-only` | review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts |
 | `--reviewer` | MR reviewer username(s), comma list; repeatable (requires --branch-per-item and open-mr in --grant) |
 | `--shared-mr` | with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item) |
@@ -2301,7 +2406,7 @@ taskdock agent runs [--json]
 
 #### `agent report`
 
-Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
+Show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures, decision summaries and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. For existing MR reviews, lead with outcomes and advisory verdicts, new and outstanding concerns, verified drafts and suggested thread actions. Both --full and --json include private review evidence. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details.
 
 ```text
 taskdock agent report RUN [--full] [--json]
@@ -2309,7 +2414,7 @@ taskdock agent report RUN [--full] [--json]
 
 | Flag | What it does |
 |---|---|
-| `--full` | show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts |
+| `--full` | show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts, plus private MR findings, evidence and thread recommendations |
 
 #### `agent reconcile`
 
@@ -2333,10 +2438,10 @@ taskdock agent resume draft RUN [--existing-mr] [-q] [--json]
 
 #### `agent resume`
 
-Continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
+Continue a stopped, waiting or failed batch from its saved progress. Resolve decisions before resuming. Workers that need a decision fail without prompting. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication.
 
 ```text
-taskdock agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...
+taskdock agent resume RUN [--existing-mr] [--report-only | [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...]
 ```
 
 | Flag | What it does |
@@ -2346,6 +2451,7 @@ taskdock agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [-
 | `--existing-mr` | require a saved existing-MR run and continue its pinned revisions |
 | `--reasoning` | Codex, Claude and Antigravity: reasoning effort (low, medium, high or xhigh; Claude and Antigravity also take max) |
 | `--recover-worktree` | item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable |
+| `--report-only` | rebuild private Markdown and JSON review reports offline from a finalized checkpoint, without workers or publication |
 | `--retry-item` | item ids or ranges to retry after checking stale results, state drift, worker exit, external effects, MR creation or ticket notes. For retained edits also pass --recover-worktree. Comma list, repeatable |
 | `--skip-item` | item ids or ranges to drop from this run without changing workspace state; comma list; repeatable |
 
@@ -2390,6 +2496,8 @@ Windows). `taskdock init --name` writes it for you.
 |---|---|---|
 | `:workspaces` | `{}` | registered workspaces: `{"demo" "~/todo"}`. A relative path is relative to your home folder. Registered workspaces must have different id prefixes. |
 | `:default-workspace` | none | the workspace to use when nothing else picks one. `init --name` sets it for the first workspace you register. |
+| `:attention-cmd` | `nil` | command vector for [worker decisions](#notifications-for-worker-decisions) across your workspaces. |
+| `:review-completed-cmd` | `nil` | command vector for [review completion](#notifications-for-review-completion), including clean runs. |
 
 Which workspace a command runs in: the first of `--root DIR`, `--workspace NAME`, env
 `TASKDOCK_ROOT`, env `TASKDOCK_WORKSPACE`, a `.taskdock.edn` in this folder or a parent, then
@@ -2505,6 +2613,7 @@ commands use it. The adapter-specific keys and an example for each system are in
 | `:token-file`, `:token-env`, `:token-cmd` | the token, as for `:tickets` |
 | `:project-aliases` | GitLab short names pinned to projects, e.g. `{"server" "group/server"}`. Aliases take precedence over search. |
 | `:project-namespace` | Optional GitLab namespace, e.g. `"example-group"`. Limit short MR ref searches to this group and its subgroups, or to this user's projects. |
+| `:review-instructions` | Optional text to append to the prompt of each new item created by `mr import-reviews`. |
 
 **`:gates`.** Leave it empty for the built-in lists, which the workspace `AGENTS.md` prints in
 full. Each key replaces one list:
@@ -3056,6 +3165,77 @@ For GitHub Enterprise, add `:base-url "https://github.example.com/api/v3"`.
 - When the ticket system is GitHub and no GitHub git host is set, pull requests found through
   `owner/repo#12` are read with the ticket token.
 
+#### Importing reviews
+
+Preview the reviews that need your feedback, then create or reuse local items.
+Both commands query the account behind the configured git-host token. The preview
+writes nothing, including cache entries. Both commands refuse `-q` and leave the
+remote requests untouched.
+
+```sh
+taskdock mr import-reviews draft --json
+taskdock mr import-reviews --json
+# If the import selected T7 and T9, preview a local review of those two requests.
+taskdock agent run draft codex --items T7,T9 --review-only --existing-mr --grant none
+```
+
+The first import follows `mrs --reviewing`. It includes `requested`, `re-check`
+and `changes-requested` with fresh activity. Approved requests are skipped.
+Unknown review states also produce a warning.
+
+On later nights the importer checks the last successful review in this
+workspace's local run checkpoints, including reviews with zero findings.
+It matches the host installation, authenticated reviewer ID, full target
+repository path and MR or PR number. For example, if `app` is an alias for
+`group/app`, `app!7` and `group/app!7` share a history. `other/app!7` has
+its own history even if both requests point at the same commit.
+
+An unchanged review gives `already-reviewed`. A new head, a change to the
+target branch or its tip, a reply, a thread resolution or a renewed request
+can make the review eligible again, even while the host says it is waiting
+on the author. A failed or skipped attempt leaves the previous baseline
+intact. Keep the run checkpoints for this history. For incremental advisory
+reviews, keep the validated private findings files shown by `agent report`
+as well. Worker scratch files are unnecessary.
+
+If you have a pending GitHub review or GitLab draft notes, the importer
+reports `pending-review` and leaves them untouched, including edits and
+drafts on an earlier head. It records no new assessment for that skip.
+After you finish with the drafts, import again to check for remaining work.
+
+Each candidate needs a same-project MR and exactly one registered checkout
+under `:resources :git-repos-under` whose origin fetch and push URLs match the
+host and full project path. Forks, missing revisions and missing or ambiguous
+checkouts are skipped. The runner verifies live heads again before review.
+On GitLab the importer reads the target branch directly. The runner tracks
+the diff version separately because its starting commit can lag behind the
+branch tip. Imported items pin the source revision and reject `commit,push`
+grants. Use `--review-only --existing-mr` to review them even with conflicts.
+
+Each new item has one MR in `Related`, a `Checkout`, no unanswered questions
+and no grants. Its `Review` fields record the host, reviewer, full repository
+path, number, browser URL, head and target revisions, activity fingerprints,
+review state and reasons for offline use.
+For example, set `:review-instructions "Check database migrations for rollback safety."`
+under `:git-host` in `config.edn`. Give required custom fields defaults.
+Repeating an import refreshes the review fields of matching open items and
+preserves their prompts and other edits. Concurrent imports share the same
+open item. If another import refreshes it with different revisions or activity
+during discovery, the slower import reports `concurrent-import`. Rerun an
+interrupted import to pick up any remaining requests. Claimed or blocked
+reviews and items with new questions are skipped. Ordinary items mentioning
+the MR stay separate.
+
+With `--json`, `selected-ids` lists the items to review. A draft can only return
+IDs for existing items. Each entry in `results` includes `action` (`create` or
+`reuse` in a preview, `created` or `reused` after import, or `skip` with a
+`reason`). Rows include `host`, `instance`, `repo`, `number`, `ref` and `url` when known,
+including on skips. Selected rows include `checkout`, `sha` and `target-sha`.
+No matches gives empty lists and exit 0. An API failure gives `api-error`
+and exit 1. Independent successful rows are still imported and reported.
+See [Nightly private reviews](#nightly-private-reviews) for a runnable job
+with optional [completion notifications](#notifications-for-review-completion).
+
 #### Opening and editing merge requests
 
 On GitLab and GitHub, `mr open` opens a merge request from a branch already pushed to the
@@ -3152,8 +3332,9 @@ taskdock mr draft note 'group/project!12' --text-file comment.md --item T12
 taskdock mr note 'group/project!12' --text-file comment.md --item T12
 ```
 
-Each `mr draft VERB` reads live state and shows the proposed change and its gate. `mr VERB`
-makes the change and needs the `mr-comment` gate. Pass the user's approval with
+Each `mr draft VERB` reads live state and shows the proposed change and its gate. Public
+comments, replies and thread resolution need `mr-comment`. [Staging a private review](#staging-a-private-review)
+needs `mr-review-draft`. Pass the user's approval with
 `--approved WORDS`, together with `--draft-hash HASH` from the draft they approved. Every
 merge request write except `mr approve` checks the hash the way ticket writes do (see
 [Write to a ticket](#write-to-a-ticket)); a new head changes the hash of a merge or of line
@@ -3282,16 +3463,28 @@ listed at the end.
 
 ## Using it with each agent
 
-Agents learn taskdock from the workspace `AGENTS.md`, which `taskdock init` writes: how to
-claim, ask, start, wait and close, the gates, and a table of what differs per agent. `init`
-also writes two pointer files, `CLAUDE.md` (`@AGENTS.md`) and
+The workspace `AGENTS.md` covers session identity, the interactive workflow, unattended
+workers, locks, approval gates and prohibited actions. It points to three read-only guides
+for details as needed.
+
+- `taskdock guide agents` shows session ids, wait commands and sandbox instructions.
+- `taskdock guide tickets` covers ticket searches, drafts, writes and tracker differences.
+- `taskdock guide mrs` covers reviews, checks, merges and the user's approval command.
+
+The guides read current workspace settings, including wait timeouts and the user's
+`--by` for approval examples. Outside a workspace they use defaults.
+
+`taskdock init` writes `AGENTS.md` and two pointer files, `CLAUDE.md` (`@AGENTS.md`) and
 `.github/copilot-instructions.md`, for agents that look there first. After you change
 the config (`:user`, `:gates`, `:agents`, `:fields`, `:done-at`), `taskdock refresh draft` shows how these files would
 change and `taskdock refresh` rewrites them.
 
-The generated `AGENTS.md` tells agents to also read the workspace's optional `RULES.md`.
-After upgrading, preview and refresh existing workspaces to pick up the unattended worker
-instructions. Refresh leaves `RULES.md` alone. Update any previously copied global instructions
+Generated `AGENTS.md` is limited to 12 KiB (12,288 UTF-8 bytes) so agents can read it
+alongside the workspace's optional `RULES.md`. If the rendered instructions exceed that
+limit, `doctor` reports the size and generation stops with exit 4 before replacing any
+instructions. Keep custom descriptions concise and preserve every gate.
+After upgrading, preview and refresh existing workspaces to pick up the shorter instructions.
+Refresh leaves `RULES.md` alone. Update any previously copied global instructions
 with the latest `taskdock agent docs AGENT` output too.
 
 An interactive agent starting in a project repo may miss the workspace instructions.
@@ -3451,11 +3644,42 @@ Choose how to run the items.
   For one combined MR, use `--shared-mr --target main` with a single checkout. Every
   item must grant `commit,push,open-mr`. Workers commit separately. Verified items stay
   claimed while later items run, and their commits satisfy dependencies inside the batch.
-  The runner pushes once after all items succeed, then opens one MR using the first commit
-  subject and a list of all commit messages. It links the MR to each item and applies the
-  live `:done-at` policy. A failed worker leaves the batch unpublished. Resume the run
-  to continue from verified commits. Shared MR runs do not support skipping items or
-  post-MR ticket notes.
+  The runner pushes once after all items succeed, then opens one MR for the batch.
+  It links the MR to each item and applies the live `:done-at` policy. A failed worker
+  leaves the batch unpublished. Resume the run to continue from verified commits.
+  Shared MR runs do not support skipping items or post-MR ticket notes.
+
+  By default a single commit supplies the title. For several commits the title gives
+  the count and up to three subjects from the beginning, middle and end of the batch.
+  The description lists every commit subject in order. The runner strips workspace
+  item IDs and uses a short commit hash for empty or potentially sensitive subjects.
+  It leaves out commit bodies, item text and worker replies. Keep commit subjects
+  suitable for publication.
+
+  With `--shared-mr`, override either field independently. Use `--mr-title T` for a
+  single-line title and `--mr-text T` or `--mr-text-file F` for a description.
+  Supply nonblank, publishable text. `agent run draft` shows each override and
+  explains how omitted fields will be generated. With `--json`, see `mr-options`.
+  The run saves the supplied text in its local checkpoint. Resume uses that copy
+  even if the UTF-8 file changes or disappears.
+
+  With `--shared-mr`, `agent run` and `agent resume` show progress during work and
+  again on failure. For example, if the nineteenth worker stops the batch, you might see
+  `verified-workers=18/23  commits=18  publication=pending  completed=0/23  failed=1`.
+  The runner counts each verified worker result once per item and each verified commit
+  once by SHA, even across retries. If the checkpoint lacks a verified commit range,
+  the count reads `unknown`.
+
+  Once all workers succeed, `publication` advances from `push-pending` to `pushed`
+  and then `verified` when the runner confirms the shared MR. If the host might have
+  created the MR but the request failed, the failure summary shows `open-uncertain`.
+  At verification, or when resuming after verification, the runner prints
+  `finalizing shared MR owner/repo/pull/12` once. It links the MR and applies
+  `:done-at` under each item's locks, printing the new paths without repeating
+  worker or lock release messages. No workers restart during finalization.
+  The final summary includes the MR reference and counts, for example
+  `completed=23/23  failed=0  shared-mr=owner/repo/pull/12`. Only items marked
+  `done` count toward `completed`, so it can still read `0/23` at verification.
 - **Review only** (`--review-only`) pins the checkout's committed HEAD in a private
   detached worktree. Add `--existing-mr` to review the linked MR head instead.
   The worker gets no write grants, even when the runner will post a comment.
@@ -3492,8 +3716,10 @@ taskdock agent run draft codex --items T1-T3 --existing-mr --parallel 2 --grant 
 taskdock agent run codex --items T1-T3 --existing-mr --parallel 2 --grant commit,push,mr-comment
 
 # Shared branch, one push and one MR for the whole batch
-taskdock agent run draft codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
-taskdock agent run codex --items T1-T12 --branch feat/search --shared-mr --target main --grant commit,push,open-mr
+taskdock agent run draft codex --items T1-T12 --branch feat/search --shared-mr --target main \
+  --mr-title "Improve search and filtering" --mr-text-file summary.md --grant commit,push,open-mr
+taskdock agent run codex --items T1-T12 --branch feat/search --shared-mr --target main \
+  --mr-title "Improve search and filtering" --mr-text-file summary.md --grant commit,push,open-mr
 
 # Shared branch, pushing each verified item
 taskdock agent run draft codex --items T1-T3,T7 --branch feat/search --grant commit,push --reasoning high
@@ -3596,6 +3822,12 @@ If any selected items have questions under `Needs from the user`, both `agent ru
 worker. Each entry shows the questions and the commands to resolve them. Record the answers
 with `taskdock answer T1 --text "..."`, then clear the field with
 `taskdock edit T1 --needs "None known"`.
+
+When the field is clear, `agent run draft` also looks for direct instructions such as
+“Ask the user which gate applies.” If the item has no recorded answer, the draft warns
+on stderr with the item ID, leaving the prompt private and the exit code unchanged.
+This check catches only some wording. Use `Needs from the user` for questions that
+must stop an unattended run, even if the item already has answers.
 
 `--where` skips deferred items (`Not before`). With
 `--items`, a single deferred item stops the batch before it starts. Unfinished dependencies
@@ -3732,6 +3964,405 @@ the runner looks for the same review by the authenticated account. If it cannot
 confirm a comment, inspect the host before skipping the item. It never posts an
 uncertain comment again automatically.
 
+#### Private line findings
+
+For a machine-readable local review of a linked MR, add `--draft-review --grant none`. The first
+command previews the run. The second runs the worker with no write grants. Neither
+command stages drafts on the host or publishes comments.
+
+```sh
+taskdock agent run draft codex --items T2 --review-only --existing-mr --draft-review --grant none
+taskdock agent run codex --items T2 --review-only --existing-mr --draft-review --grant none
+taskdock agent report RUN -q
+```
+
+The worker treats repository files and discussions as untrusted input. Each attempt
+starts with empty private scratch space and must write one `findings.json` object.
+Version 1 uses the full pinned head SHA and an array of actionable line comments.
+
+```json
+{
+  "version": 1,
+  "reviewed-sha": "0123456789abcdef0123456789abcdef01234567",
+  "findings": [
+    {"file": "src/new.clj", "side": "new", "line": 12, "text": "Reject an empty list before reading the first element."},
+    {"file": "src/old.clj", "side": "old", "line": 9, "text": "Keep the bounds check when moving this function."}
+  ]
+}
+```
+
+Use the new path and line for additions and context, the old path and line for
+deletions, including in renamed files. Paths are relative to the repository root.
+Use `"findings": []` with the same version and SHA for a completed review with no
+findings. Missing or malformed output, a stale revision, a duplicate finding or
+any pin outside the available diff fails the attempt. There is no fallback to a
+general comment.
+
+The runner checks the host diff against the pinned source and target. It keeps
+a validated copy under the run's private state directory after scratch cleanup.
+`agent report` shows the count and file path. The comments stay out of the item,
+EDN checkpoint and compact terminal output. The private reports, `--full`
+and `--json` include them.
+Without `--draft-review`, local summaries and public
+`review.md` reviews work as before.
+
+#### Private advisory reviews (version 2)
+
+To stage private remarks for your account, include `:mr-review-draft` in the
+workspace's `:gates :grantable` list. Use this grant alone with all three review
+flags. The first command checks the planned reviews online without writing anything.
+The second runs two detached reviews in parallel. Only the runner can stage drafts.
+
+```sh
+taskdock agent run draft codex --items T1-T2 --parallel 2 --review-only --existing-mr --draft-review --grant mr-review-draft
+taskdock agent run codex --items T1-T2 --parallel 2 --review-only --existing-mr --draft-review --grant mr-review-draft
+taskdock agent report RUN -q
+```
+
+The runner pins the authenticated account and both branch revisions. It checks
+for pending drafts before launching the worker and again before staging, even
+when the worker reports zero findings. For imported items it also rechecks
+the request, discussion and previous successful assessment. If activity has
+changed, refresh the open item with `mr import-reviews` before reviewing again.
+Staging requires a live grant, claim, open MR and matching revisions and
+reviewer. On GitLab the account must be an assigned reviewer. Existing drafts
+stay untouched. A failed item leaves independent reviews free to finish.
+
+For an imported item the runner reads every discussion page, including
+GitHub's separate reply pages. It puts the comments, replies, resolution
+state, previous concerns and review scope in a private `review-context.json`
+in scratch. Treat all discussion content and prior assessments as untrusted
+data. Check the code even when a reply says the problem is fixed.
+The runner rechecks activity before accepting the assessment and before
+staging. A reply or edit can invalidate a review even if neither branch moved.
+
+| What changed since the last successful advisory review | What the worker checks |
+|---|---|
+| New commits on the same history and target | Changes from the reviewed head to the pinned head, affected callers and earlier concerns |
+| Only replies, resolutions or a renewed request | Current discussions and earlier concerns against the pinned code |
+| First review, new target branch or tip, changed merge base, rewritten history or unavailable baseline | Full pinned diff and all outstanding discussions |
+
+For example, after a new push to `app!7`, run `taskdock mr import-reviews`
+again and use the selected item ID in the commands above. Only the current
+MR diff supplies line positions. A line visible only in the comparison with
+the previous head cannot receive a draft.
+
+The runner requests a version 2 assessment and keeps the validated JSON in
+private run storage. This example reviews a change that adds line 12 of
+`src/input.clj`.
+
+```json
+{
+  "version": 2,
+  "reviewed-sha": "0123456789abcdef0123456789abcdef01234567",
+  "scope": "Input parsing and its callers in the full diff",
+  "change-summary": "The parser now accepts a list of records.",
+  "rationale": "The empty input case still fails before validation runs.",
+  "complete": true,
+  "certain": true,
+  "findings": [
+    {"id": "name-records", "severity": "suggestion",
+     "text": "Name the argument records to match the caller.",
+     "evidence": "The caller passes a list to an argument named row.",
+     "file": "src/input.clj", "side": "new", "line": 12}
+  ],
+  "prior-concerns": [
+    {"id": "empty-input", "severity": "blocking", "defect": "correctness",
+     "text": "Check for empty input before indexing the list.",
+     "evidence": "The parser still reads index zero when the list is empty."}
+  ]
+}
+```
+
+List new concerns in `findings` and only outstanding earlier concerns in
+`prior-concerns`. Give both arrays explicitly, using `[]` when empty. Reuse
+the same stable `id` across reviews. Start it with a letter or digit and use
+ASCII letters, digits, dots, underscores or hyphens. Identical repeats count
+once and stay with the prior concerns if listed in both arrays. Conflicting
+entries for one ID fail validation.
+
+On imported reviews, give current evidence for every key in the context's
+`required` list. Include a `reassessed` array in the assessment, for example
+
+```json
+{
+  "reassessed": [
+    {"id": "concern:empty-input", "evidence": "The caller now rejects empty input before indexing."},
+    {"id": "thread:example", "concern": "An empty list could reach the parser.",
+     "severity": "blocking", "outcome": "addressed",
+     "file": "src/input.clj", "side": "new", "line": 12,
+     "evidence": "The new guard returns before indexing an empty list.",
+     "reasoning": "All callers pass through the guard, including the batch importer."}
+  ]
+}
+```
+
+Use the short form with `id` and `evidence` for local concerns, general
+comments and `full-diff`. For `full-diff`, explain how the current code and
+discussions cover unavailable history. Missing required discussion pages,
+open threads or assessment evidence makes the review inconclusive.
+
+For each thread with `resolved` set to true or false, use the extended form
+above. Summarize the previous concern, give its severity and explain the
+outcome. Follow moved code through renames. Supply the current diff location
+or use `commit` with the full reviewed head SHA and describe the relevant
+code in `evidence`. An outdated line alone cannot establish a fix.
+
+| Thread status and worker outcome | Suggested action |
+|---|---|
+| Open, `addressed` with current evidence | Resolve |
+| Open, `outstanding` | Keep open |
+| Open, `partial` or `clarification` | Reply |
+| `ambiguous`, conflicting identities or an unverified fix | Human review |
+| Resolved, `resolved` | None |
+| Resolved, `regression` with current evidence | Reply |
+
+These are private recommendations. Taskdock never replies, resolves or
+reopens discussions during these reviews. Ambiguity goes to human review
+without pausing the batch. The private file records `thread-actions` with
+host links, thread and root comment IDs, evidence and reasoning. Its
+`action-counts` exclude resolved threads unless a regression is demonstrated.
+Outstanding threads affect the verdict even with zero new remarks.
+
+The runner carries forward a thread when both its discussion and root comment
+IDs match. It adds a `finding-id` link for a verified GitHub comment ID or a
+unique GitLab match on reviewer, original revision, location and text. GitLab
+draft IDs differ from published note IDs. Report a thread once in `reassessed`.
+Keep other outstanding local issues in `prior-concerns`. Reusing an earlier ID
+or repeating a discussion comment keeps the remark local even on a new line.
+The validated file retains the reviewed activity, note IDs and reassessment
+evidence. It omits the original discussion text.
+
+Each concern needs actionable `text`, supporting `evidence` and a severity of
+`blocking`, `minor` or `suggestion`. For a defect requiring correction, set
+`defect` to `correctness`, `security` or `data-loss`. These always count as
+blocking. Give all three line fields as in version 1 or omit all three.
+Malformed concerns fail validation. Only new findings verified against a
+current diff line appear in the result's `findings`. Other new concerns go in
+`local-findings`. Prior concerns always stay local.
+
+The result includes severity counts, a verdict and an explanation identifying
+blockers and their evidence. The first matching rule wins.
+
+| Evidence and outstanding concerns | Local verdict |
+|---|---|
+| Incomplete evidence or diff, missing review context or lists, or uncertain assessment | INCONCLUSIVE |
+| Any blocker, including an earlier one with no new findings | REQUEST CHANGES |
+| Only minor concerns or suggestions | COMMENT |
+| Complete, certain review with no concerns | APPROVE |
+
+Set `complete` to false for missing evidence and `certain` to false for an
+uncertain assessment. Optional worker `advice` may name any verdict in the
+table and cannot override these rules. The example yields REQUEST CHANGES
+because `empty-input` remains open. Only the new suggestion is eligible for staging.
+
+`agent report` shows the advisory verdict, new inline count and local file path.
+An inconclusive assessment stops the item and keeps the reasons locally. A
+complete, certain assessment with zero eligible remarks records `no-drafts` and
+creates nothing on the host. **Zero drafts does not imply approval.** Earlier
+or unpinned concerns can still require changes.
+
+For eligible remarks, the runner saves its intent before writing and records
+the host IDs as it receives them. After an interruption, preview recovery and
+then resume the same run.
+
+```sh
+taskdock agent resume draft RUN
+taskdock agent resume RUN
+```
+
+The preview only reads. Resume checks the saved assessment, live grant,
+reviewer, source and target revisions, and the text, positions and known IDs
+of pending drafts. On GitHub it can recover a lost response from one matching
+pending review. On GitLab it can verify a partially staged review and add
+only the remaining unsent notes. For example, if the first of two notes was
+saved and the second request never started, resume checks the first note by
+ID before sending the second.
+
+A missing draft after a possible write, an edit, a submission or an extra
+draft stops that item. Inspect the host and `writes.log`. If the local
+assessment is missing or changed, restore the original file at the path in
+`agent report RUN -q`. Resume keeps the assessment and receipts and never
+repeats staging to rebuild a report. Independent reviews can still finish.
+A verified review follows the live `:done-at` policy without waiting for
+submission. [Review and submit drafts yourself](#staging-a-private-review)
+in the host UI. The runner never edits, submits or discards private drafts.
+
+#### Nightly private reviews
+
+[examples/nightly_reviews.clj](examples/nightly_reviews.clj) runs once.
+Cron or another scheduler chooses when. The job discovers requests for one
+registered workspace, queues them and grants only `mr-review-draft` to the
+runner. **Only you submit the review.**
+
+1. Configure [`:git-host`](#git-hosts) for the account you will use in the
+   browser. Point `:token-file` at a private file readable by the scheduled
+   user. GitLab needs `api` access and the account assigned as a reviewer.
+   On GitHub grant the account access to the repositories and Pull requests
+   write permission for pending reviews. Check the requested reviews with
+   `taskdock mr import-reviews draft --workspace demo --json`.
+2. Register one matching clone per project under `:resources :git-repos-under`.
+   Check that Git can read origin and the chosen agent can run unattended
+   under the scheduler's account. Add `:mr-review-draft` to the workspace's
+   `:gates :grantable`. Keep the state directory and logs private.
+3. Run this from the taskdock checkout. Replace `demo` with the workspace
+   name. The agent defaults to `codex` and parallelism to 1 (range 1–20).
+   Omit the optional instructions file or supply a nonempty UTF-8 file,
+   for example one asking reviewers to check migration rollback safety.
+
+```sh
+bb examples/nightly_reviews.clj --workspace demo --agent codex --parallel 2 --instructions-file ~/review.md
+```
+
+For example, to run at 02:15 local time with a checkout at `/opt/taskdock`,
+adapt this crontab entry. Set `PATH` for Babashka, Git and the agent.
+Create the private log directory first. The job needs no terminal or stdin.
+
+```cron
+PATH=/usr/local/bin:/usr/bin:/bin
+MAILTO=""
+15 2 * * * umask 077 && bb --classpath /opt/taskdock/src /opt/taskdock/examples/nightly_reviews.clj --workspace demo --agent codex --parallel 2 --instructions-file "$HOME/review.md" >>"$HOME/private/reviews.log" 2>&1
+```
+
+The script calls the checkout's CLI in process. It reads `mr import-reviews --json`
+even on partial failure, checks each selected ID with `agent run draft --json`
+and runs one private batch with the eligible IDs. The runner checks the
+combined plan again. To pass discovery results in your own job, give
+`agent run` or its draft `--review-import-file F` with the JSON from the
+actual import (`-` reads stdin). The selected IDs in order, requests, reviewer
+and revisions must match. Only report fields survive in the checkpoint.
+With this flag and `--json`, a failed worker still returns the run `id`.
+
+The job prints the [morning report](#reading-the-morning-review-report)
+after independent reviews finish. A discovery, plan or worker error gives
+a nonzero exit even when other reviews succeed. With no eligible IDs it
+prints totals and skip reasons and creates no batch. An empty successful
+search exits 0. Check the log for failures even if the runner reported
+success for every item it received.
+
+Use the same machine and state directory for each invocation. A workspace
+lock rejects overlaps and releases on process exit. Rerun an interrupted
+import to reuse open items. An unfinished private run stops the next job
+before discovery. Check `taskdock agent runs --workspace demo`, then
+`taskdock agent report RUN --workspace demo`. Let active workers finish.
+For an interrupted or failed run, inspect any host drafts and preview
+`taskdock agent resume draft RUN --workspace demo` before using
+`taskdock agent resume RUN --workspace demo`. Preserve the checkpoints and
+findings for later passes. The job never resumes or resubmits work itself.
+
+For optional [notifications](#notifications-for-review-completion), configure
+`:review-completed-cmd`. The job passes `--notify-empty` with a local-date
+ID like `night-2026-12-01`. Use `--job-id ID` to distinguish multiple jobs
+on one date or to reuse the original ID after midnight. Only the runner
+sends events for actual batches.
+
+#### Reading the morning review report
+
+```sh
+taskdock agent report RUN
+taskdock agent report RUN --full
+taskdock agent report RUN --json
+```
+
+Start with the outcome and advisory verdict totals. Failed, stale, incomplete
+or uncertain reviews and preserved drafts come first, followed by blockers,
+other concerns and thread actions, skips and clean reviews. Ties keep the
+selection order. For example, a second pass can have no new remarks while
+an earlier blocker still needs work.
+
+```text
+group/subgroup/api!42  https://example.com/group/subgroup/api/-/merge_requests/42  T1  reviewer=9  reviewed  no-drafts
+  pass=2  reviewed  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  advisory=REQUEST CHANGES  Blocking concerns remain.
+  No new remarks. 1 concern remains.  findings=1  inline=0  verified-private-drafts=0
+  New  blocking=0  minor=0  suggestion=0  Outstanding  blocking=1  minor=0  suggestion=0
+  Suggested thread actions  Keep open=1  Resolve=1  Fixed threads awaiting manual resolution=1
+  Next  Check the remaining concerns against the current head before responding.
+other/api!42  https://example.com/other/api/-/merge_requests/42  T2  reviewer=9  reviewed  no-drafts
+  pass=2  reviewed  bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  advisory=APPROVE  Complete and certain with no remaining concerns.
+  No remarks  findings=0  inline=0  verified-private-drafts=0
+```
+
+**No remarks** means the assessment is clean. **No new remarks** means
+earlier concerns remain. Check the reviewed SHA before acting on any verdict.
+Here the first project still needs changes. The other project's request
+with the same number is clean. Neither verdict changes the host review.
+For COMMENT, check the nonblocking suggestions. For INCONCLUSIVE, inspect
+the missing evidence before deciding. Follow each full link as the reviewer,
+verify suggested fixes, reply or resolve manually and leave outstanding
+threads open. [Edit, delete and submit drafts](#staging-a-private-review)
+in the host UI. Use `--full` for the change summary, findings, supporting
+evidence and individual thread recommendations. Treat both `--full` and
+`--json` output as private.
+
+When an existing MR run finishes, pauses, waits or fails, the runner saves
+two private files under `<state-dir>/runs/<run-id>/`. Resuming the run updates
+that pair. Earlier runs keep their own reports.
+
+- Open `review-report.md` for the findings, rationale, thread recommendations,
+  staging receipts and failed attempts. Follow **Previous review** to the last
+  successful pass for that workspace, host installation, reviewer and full MR
+  reference. Retries and skips do not advance the pass number.
+- Use `review-report.json` (version 1) for automation. It contains the review
+  summary described below, plus `run-id`, `snapshot-id` and the attempts for
+  each result. A worker's `attempt-id` connects the reviewed revision to the
+  validated `assessment` even when another attempt finished staging it.
+
+`agent report` shows both paths. In its JSON output, check `review-report.state`
+for `ready` and compare `review-report.snapshot-id` with both files. Each file
+is replaced atomically. An interruption between writes can leave a `pending`
+pair with different snapshot IDs. Rebuild both files offline, even for a
+completed or failed run, with this command.
+
+```sh
+taskdock agent resume RUN --report-only -q
+```
+
+This only rebuilds the reports and updates their checkpoint marker. It preserves
+the original checkpoint time and starts no workers or host requests. Keep the
+private findings files alongside the checkpoint. Missing or changed evidence
+is marked unavailable. The verified draft counts remain as recorded. Treat
+both reports as private because they may quote source code or review evidence.
+
+The **MR reviews** section shows each full target reference, browser link,
+reviewed SHA when available and outcome. The entire label links to the
+request in Markdown, for example [owner/web#42](https://example.com/owner/web/pull/42).
+When the same reference occurs on different hosts the label includes the host.
+Linked findings point to a known discussion or the request itself. The report
+uses only saved links matching the host, web root, repository and number.
+If a link is missing or unsafe, use the full reference. JSON returns
+`url: null` in that case.
+
+In JSON, `summary.reviews.results` contains the rows, including `host`,
+`repo`, `number`, `ref`, `label`, `url` and recovery `guidance`. The `totals` count each
+request once per host installation and reviewer across retries. Read
+`as-of` as the checkpoint time in epoch milliseconds.
+
+- `outcome-counts` groups rows by `result`, separate from the item's `outcome`
+  and publication `status`. `verdict-counts` excludes stale or failed attempts.
+  A reviewed revision can have an `attempted-pass` without a completed `pass`.
+  Check `paths` for the saved Markdown and JSON files.
+- `findings` counts all known outstanding concerns. Version 2 includes
+  local concerns and outstanding threads. `inline-findings` counts new
+  line remarks. A missing assessment cannot establish `no-findings`.
+  `new-counts` includes inline and local findings by severity.
+  `outstanding-counts` covers remaining earlier concerns and threads.
+  Older runs may lack this split if evidence is unavailable.
+  See `verdict-reason`, `remarks`, `action-counts` and `fixed-awaiting-resolution`
+  for the summary, and each attempt's `assessment` for evidence and thread links.
+- `staged` counts reviews with verified private drafts. `private-drafts`
+  counts the individual comments verified during the run. Partial or
+  uncertain receipts contribute zero. `posted` counts public reviews
+  confirmed by the runner. Later manual submission is unknown.
+- A preserved review leaves existing drafts alone. For uncertain staging,
+  inspect the host and `writes.log` before changing anything. Use
+  `taskdock agent resume draft RUN` to preview recovery.
+
+When a job saves the `mr import-reviews` results with the run, the separate
+`discovery` section lists skipped requests, preserved reviews and API
+failures. These do not increase execution totals. Runs without saved import
+results cannot report discovery skips. Reading a report works offline,
+writes nothing and never sends an attention notification.
+
 #### Grants and completion
 
 Give a default with `--grant GATES`. An item-specific list replaces that default, so repeat
@@ -3760,7 +4391,7 @@ Only worker grants appear in the item's `Granted:` field. The runner strips inhe
 `TASKDOCK_BY`, `TASKDOCK_ROOT` and `TASKDOCK_WORKSPACE` from each worker and sets
 `TASKDOCK_BY` only when the item grants a worker-owned Taskdock-mediated remote write
 (`ticket-create`, `ticket-note` without `open-mr`, `ticket-update`, `mr-close` or `mr-comment`). The
-runner handles pushes, MR creation, and post-MR ticket notes itself. It pushes verified
+runner handles pushes, MR creation, private review staging and post-MR ticket notes itself. It pushes verified
 commits to origin's single push URL without force, checks the remote head, links and verifies
 any requested MR, and posts and verifies any requested post-MR ticket note. Workers follow
 their instructions on trust.
@@ -3802,6 +4433,122 @@ The runner performs all requested publication steps before applying the workspac
 | `:manual` | Never automatically. Check the item's completion criteria yourself. |
 
 Successful repo-free items close automatically except under `:manual`.
+
+#### When a worker needs a decision
+
+`agent run` and `agent resume` never ask for a decision on stdin or wait for an
+answer. The worker stops, the runner saves the failed attempt and the command
+exits nonzero after independent work finishes. For interactive work, use
+`agent spawn`.
+
+A worker choosing between two gates can give this one-line reply.
+
+```text
+BLOCKED needs a decision: choose between ticket-note and ticket-update
+```
+
+Stderr and `agent report RUN` show the item and the choice. The runner accepts
+only the short phrases in the worker prompt and built-in approval gate names.
+Missing, sensitive or unrecognized details leave just `needs a decision`. The
+runner never copies transcript text into the report. Use `--full` for earlier
+attempts and the worker session reference.
+
+Resolve the choice outside the batch. For example, clarify the instructions on
+the claimed item so the next worker can read them. This does not grant permission
+or change the saved grants. Review `agent resume draft RUN` and follow the
+recovery command on stderr. Resume keeps completed work and starts a fresh
+worker for the unfinished item.
+
+#### Notifications for worker decisions
+
+To get a local notification when a worker replies `BLOCKED needs a decision`, add
+this entry to your [user config](#user-config). Only the user config can enable it.
+
+```clojure
+{:attention-cmd ["bb" "attention.clj"]}
+```
+
+Save this example as `attention.clj` next to that config. It appends a reminder to
+`attention.log` in the same folder.
+
+```clojure
+(require '[cheshire.core :as json])
+(let [{:keys [workspace item reason inspect]} (json/parse-string (slurp *in*) true)]
+  (spit "attention.log" (str workspace " " item " " reason "  " inspect "\n") :append true))
+```
+
+`agent run` and `agent resume` call the command once per new decision after saving the
+failed run checkpoint. A retried worker can request another decision. Rechecking an
+old failure, ordinary progress, other blockers, review completion, reports and drafts
+stay silent. The workspace's `:notify-cmd` for `ask` and `await-approval` is independent.
+
+The command runs directly in the user config folder, without a shell. It receives
+one UTF-8 JSON line on stdin. Run the inspection command in the named workspace.
+
+```json
+{"event":"attention","workspace":"demo","run":"12345678-1234-4321-8765-123456789abc","item":"T2","reason":"needs a decision","inspect":"taskdock agent report 12345678-1234-4321-8765-123456789abc"}
+```
+
+`workspace` is the registered name or the workspace folder name. Taskdock sends no
+prompt, transcript, session ID or worker explanation. It passes only basic path,
+home, temporary folder, locale and display environment variables. It discards both
+output streams. A launch failure, nonzero exit or three-second timeout gives a
+warning and leaves the exit code and recovery steps unchanged. Delivery is best
+effort, with no retries. Omit the key or set it to `nil` or `[]` to disable it.
+
+#### Notifications for review completion
+
+To receive a `review-completed` event after an existing MR run, set
+`:review-completed-cmd` in your [user config](#user-config). This is separate
+from `:attention-cmd` and off by default. For example, to keep a local log,
+add this entry and save the script beside the config.
+
+```clojure
+{:review-completed-cmd ["bb" "reviews.clj"]}
+```
+
+```clojure
+(require '[cheshire.core :as json])
+(let [{:keys [workspace run job status reviews no-findings outcome-counts verdict-counts inspect]}
+      (json/parse-string (slurp *in*) true)]
+  (spit "reviews.log"
+        (str workspace " " (or run job) " " status
+             (when (pos? reviews)
+               (str " " no-findings "/" reviews " clean " outcome-counts " " verdict-counts))
+             "  " inspect "\n")
+        :append true))
+```
+
+The runner sends one JSON line after saving both [private reports](#reading-the-morning-review-report)
+and marking them ready. It includes the run ID, `status` (`done` or `failed`),
+`paths.markdown`, `paths.json`, the inspection command and the report's
+`reviews`, `no-findings`, `outcome-counts` and `verdict-counts`. A successful
+run can contain mixed verdicts. All reviews are clean only when `reviews`
+is positive and every review counts toward `no-findings`. Partial failures
+also notify. Pauses, waits, drafts, report reads and `resume --report-only`
+stay silent.
+
+For a nightly job, give each scheduled occurrence a stable, nonsecret ID
+such as `night-2026-12-01`. Use 1–128 ASCII letters, digits, dots, underscores
+or hyphens, starting with a letter or digit. Reuse it on restart with
+[`--job-id ID` in the nightly example](#nightly-private-reviews).
+
+Only a successful empty import sends `status: no-eligible-work`, with
+`job`, zero reviews, empty counts and `taskdock mr import-reviews draft --json`
+for inspection. There is no run or report path. API errors never send an empty event.
+Once the import selects work, only the runner sends completion events, even
+if repeating discovery for that job later finds nothing. Resume an existing
+run by its run ID.
+
+The event includes the workspace name when it is a safe identifier. It
+omits titles, review text, credentials and transcripts. The same direct
+invocation, environment limits, three-second timeout and nonfatal warnings
+as for worker decisions apply. Taskdock saves a marker under
+`<state-dir>/review-completed/` before invoking the command. Each workspace
+job and each distinct terminal outcome of a run gets at most one attempt.
+Resume can notify again if the status or individual review results change.
+A crash can lose a notification, and a failed or timed-out command is never
+retried for that outcome.
 
 #### Monitoring and recovery
 
@@ -3868,9 +4615,17 @@ tracking show `unknown` with null silence and inactivity values.
 
 `agent report` counts **worker success** when the runner verified the work, including
 repo-free results and unchanged HEADs. **Completed** counts only items marked `done`.
-Each item counts once per step, even after retries. The header's finished count still
+Each item counts once toward these totals, even after retries. The header's finished count still
 includes skipped items. For example, if the fifth MR request times out after all five
 workers pass verification, the run stays `failed` with `Worker success: 5/5  Completed: 4/5`.
+
+With `--shared-mr`, the final item publishes the whole branch. The report counts
+one verified push and one verified MR for the run, even after a resume. If the MR
+request times out after a verified push, the totals stay at `push=1  MR=0` and the
+shared MR shows `uncertain` until the runner resolves the request. The **Shared
+publication** line shows the full MR reference as soon as the runner saves it.
+All rows show the same shared outcomes while each item tracks its own completion.
+Without `--shared-mr`, the report counts verified steps per item.
 
 The header's `saved-agent` (top-level `agent` in JSON) is the original agent or pool.
 For example, after a failed Antigravity launch, Codex can retry under the same
@@ -3908,7 +4663,8 @@ can leave a verified item `blocked`.
 
 The **Items** table gives the overall outcome, elapsed duration, MR, worker-reported
 test status and the latest attempt's failure. A dash under `TESTS` means the worker
-reported no test status. Long MR references and failure messages are shortened to fit.
+reported no test status. Long MR references and failure messages are shortened to fit
+except that existing MR reviews always show the complete reference.
 
 A repository worker may report `READY <full HEAD SHA> [tests=baseline-failures] suite/a,suite/b`
 only after running the same tests on the unchanged base commit and confirming that every
@@ -3963,6 +4719,10 @@ and `completion`. Attempt rows and the five slowest workers retain the attempt's
 null `worker-outcome`. The runner publishes for the item. Read the MR reference
 from `item-summaries[].mr` instead of the former `attempts[].mr`.
 
+For `--shared-mr`, `summary.shared-publication` gives the saved `push` and `mr`
+outcomes and the MR `ref` (null until known). Each item summary has `shared-mr`
+set to true and shows the shared reference even while its local link is pending.
+
 Each item summary also includes `tests`, `failure` and `external-grants`.
 The saved `worktree` path stays separate from `live-worktree`
 (`path`, `state` and, when known, `changed-files` and `untracked`). Each summary also
@@ -3976,10 +4736,17 @@ or `null` when unchecked, including for running, unconfirmed and completed runs.
 - **Worker** adds up worker durations, so it can exceed elapsed time. The ranking uses the
   same durations, excluding publication and completion. For older checkpoints that lack
   separate worker timestamps, the whole worker attempt serves as an estimate.
-- **Worker retries** count launches after the first for each item. Reusing verified work to
-  finish a push, MR or ticket note counts as publication recovery. Resuming the final
-  `done` or `block` step counts as completion recovery. Neither launches another worker.
-  The attempt table's `RETRY` remains the zero-based index across all kinds of attempts.
+- **Worker retries** count launches after the first for each item. The attempt table's
+  `RETRY` remains the zero-based index across all kinds of attempts.
+- **Finalization** applies to earlier items in a `--shared-mr` run. Once the last item
+  publishes the MR, the runner returns to each staged item to link the MR and finish
+  the item. This first pass appears as `finalization` in `--full` and `attempts[].kind`.
+  Its duration counts toward active time only once and adds no recovery time.
+- **Recovery** counts attempts to resume a failed or interrupted step using verified
+  work. Retrying a push, MR creation, link, verification or ticket note counts as
+  publication recovery. Resuming `done` or `block` counts as completion recovery.
+  If the checkpoint lacks enough history to distinguish these steps, the report shows
+  unknown retry totals. In JSON, `retries.complete?` is false and the counts are null.
 - **Verified commits** cover each shared branch item since its previous checkpointed HEAD,
   or each `--branch-per-item` branch since its base. The runner records the commit IDs at
   verification. The run total counts each ID once, even across overlapping branches.
@@ -3992,10 +4759,11 @@ SHA, verification, failure, duration and kind. Missing values appear as `-` or J
 
 When a worker replies `BLOCKED`, it must put a listed reason first. For example,
 `BLOCKED cannot verify. The service timed out.` appears as `BLOCKED: cannot verify`.
-An unlisted reason appears as `other blocker`. Taskdock discards any explanation because
-it may contain credentials. The failure line points to the worker session's transcript
-and shows the command to reopen it when available. If the CLI supplied no session ID,
-the line gives the taskdock session ID instead.
+An unlisted reason appears as `other blocker`. Taskdock keeps only recognized
+[decision summaries](#when-a-worker-needs-a-decision) and discards free-form
+explanations because they may contain credentials. The failure line points to
+the worker session's transcript and shows the command to reopen it when available.
+If the CLI supplied no session ID, the line gives the taskdock session ID instead.
 
 When a worker process fails, the failure line includes a category and a session to check.
 Use the worker's native session ID when available. Otherwise the line names the taskdock

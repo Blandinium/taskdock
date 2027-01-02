@@ -446,7 +446,7 @@
         head (get @state :head merge-head)
         refs {:base_sha (get @state :base "base") :start_sha "start" :head_sha head}]
     (case [method suffix]
-      [:get ""] [200 {:sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"
+      [:get ""] [200 {:state "opened" :sha head :diff_refs refs :web_url "https://example.com/group/project/-/merge_requests/12"
                       :reviewers (get @state :reviewers [gitlab-viewer])}]
       [:get "/diffs"] [200 [{:old_path (get @state :old-path "old.clj") :new_path "new.clj" :diff line-patch}]]
       [:post "/discussions"] (let [note (assoc json :id 101 :author {:id 1})]
@@ -478,7 +478,7 @@
                                                  pending))))
           [204 ""])
       (cond
-        (= uri "/api/v4/user") [200 gitlab-viewer]
+        (= uri "/api/v4/user") [200 (get @state :viewer gitlab-viewer)]
         (and (= uri "/api/graphql") (str/includes? (:query json "") "__type")) [200 {:data {:__type nil}}]
         :else [404 {}]))))
 
@@ -487,7 +487,7 @@
   state changes the review's comments as read back."
   [state {:keys [uri method json query]}]
   (case [method (str/replace uri "/api/v3/repos/owner/repo/pulls" "")]
-    [:get "/12"] [200 {:head {:sha (get @state :head merge-head)} :html_url "https://example.com/owner/repo/pull/12"}]
+    [:get "/12"] [200 {:state "open" :head {:sha (get @state :head merge-head)} :html_url "https://example.com/owner/repo/pull/12"}]
     [:get "/12/files"] [200 [{:previous_filename "old.clj" :filename "new.clj" :patch line-patch}]]
     [:post "/12/comments"] (do (swap! state assoc :single (assoc json :id 101)) [201 {:id 101}])
     [:get "/comments/101"] [200 (cond-> (:single @state) (:misplace? @state) (assoc :side "LEFT"))]
@@ -1868,6 +1868,157 @@
   (case adapter
     :gitlab (if (= uri "/api/graphql") (gitlab-reviews state req) (gitlab-inline-server state req))
     :github (github-inline-server state req)))
+
+(defn- private-review-server
+  "For GitHub, keep a pending review separate from submitted reviews. GitLab's
+  inline fake already models drafts and publication as distinct steps."
+  [adapter state {:keys [uri method json] :as req}]
+  (let [viewer (get @state :viewer {:id 1 :login "alice"})
+        path "/api/v3/repos/owner/repo/pulls/12/reviews"]
+    (condp = [method uri]
+      [:get "/api/v3/user"] [200 viewer]
+      [:get path] [200 (:pending @state)]
+      [:post path] (let [review {:id 42 :user viewer :state "PENDING" :commit_id (:commit_id json)}]
+                     (swap! state assoc :pending [review] :pins (:comments json))
+                     [200 review])
+      [:get (str path "/42")] [200 (first (:pending @state))]
+      [:get (str path "/42/comments")]
+      [200 (mapv #(assoc %1 :id %2 :pull_request_review_id 42 :user viewer
+                         :commit_id (if (:misplace? @state) "other" merge-head))
+                 (:pins @state) (iterate inc 101))]
+      (inline-review-server adapter state req))))
+
+(deftest read-only-review-previews
+  (tu/with-isolated-config
+    (let [state (atom {:pending []})]
+      (tu/with-fake-server [srv (partial gitlab-inline-server state)]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :gitlab :base-url (:url srv)}
+                                         :locks-dir "new-locks" :gates {:forbidden [:mr-review-draft]}}})
+              cli #(with-in-str (json/generate-string [{:file "new.clj" :line 51 :text "Check input"}])
+                     (apply run-cli "--root" root "--by" "agent" "mr" (concat %& ["--comments-file" "-" "--json"])))
+              public (as-json (cli "draft" "review" "group/project!12"))
+              private (as-json (cli "draft" "stage-review" "group/project!12"))]
+          (is (= "mr-comment" (get-in public [:gates 0 :gate])))
+          (is (true? (get-in private [:gates 0 :forbidden])))
+          (is (not (fs/exists? (session/session-path "agent"))))
+          (is (not (fs/exists? (fs/path root "new-locks"))))
+          (is (str/includes? (:err (cli "stage-review" "group/project!12" "--sha" merge-head
+                                        "--approved" "stage privately" "--draft-hash" (:draft-hash private)))
+                             "missing or forbidden gates: mr-review-draft"))
+          (is (every? #(= :get (:method %)) @(:requests srv)))
+          (is (not (fs/exists? (fs/path root "writes.log")))))))))
+
+(deftest stage-private-review
+  (doseq [[adapter ref] [[:gitlab "group/project!12"] [:github "owner/repo/pull/12"]]]
+    (testing (name adapter)
+      (tu/with-isolated-config
+        (let [state (atom {:pending [] :supported true})
+              lab? (= adapter :gitlab)]
+          (tu/with-fake-server [srv (partial private-review-server adapter state)]
+            (let [cfg {:adapter adapter :base-url (str (:url srv) (when-not lab? "/api/v3"))}
+                  root (tu/make-ws {:config {:git-host cfg :gates {:grantable [:mr-comment :mr-review-draft]}}})
+                  cli #(apply run-cli "--root" root "--by" "agent" %&)
+                  item (tu/add! root (str "Review " ref))
+                  public (tu/add! root (str "Post to " ref))
+                  other (tu/add! root "Review unrelated changes")
+                  file (str (fs/path root "comments.json"))
+                  comments [{:file "old.clj" :old_line 10 :body "Private fallback"}
+                            {:file "new.clj" :line 51 :text "Private addition"}]
+                  save! #(spit file (json/generate-string %))
+                  draft #(apply cli "mr" "draft" "stage-review" ref "--comments-file" file %&)
+                  stage #(apply cli "mr" "stage-review" ref "--comments-file" file "--sha" merge-head %&)
+                  posts #(filterv remote-write? @(:requests srv))
+                  audit #(writes/read-audit-since {:root root})]
+              (save! comments)
+              (doseq [[id gate] [[item "mr-review-draft"] [public "mr-comment"] [other "mr-review-draft"]]]
+                (is (zero? (:exit (cli "claim" id))))
+                (is (zero? (:exit (cli "grant" id gate "--note" "granted")))))
+              (let [preview (draft "--item" item)
+                    data (as-json (draft "--item" item "--json"))
+                    hash (:draft-hash data)
+                    approved #(stage "--approved" "stage privately" "--draft-hash" hash)]
+                (is (= hash (tu/draft-hash (:out preview))))
+                (is (str/includes? (:out preview) "Private inline drafts for alice (account 1)"))
+                (is (str/ends-with? (:out preview) (str "To stage privately, use --sha " merge-head)))
+                (is (= ["old" "added"] (mapv :code (get-in data [:changes 0 :comments]))))
+                (is (= [{:gate "mr-review-draft" :basis "grant" :granted true :forbidden false}] (:gates data)))
+                (is (nil? (get-in data [:changes 0 :event])))
+                (testing "a public preview stays read-only and its approval cannot be reused"
+                  (let [review (cli "mr" "draft" "review" ref "--comments-file" file "--text" "Summary")]
+                    (is (zero? (:exit review)))
+                    (is (= 3 (:exit (stage "--item" item "--draft-hash" (tu/draft-hash (:out review)))))))
+                  (is (every? #(= :get (:method %)) @(:requests srv))))
+                (testing "neither grant substitutes for the other"
+                  (doseq [id [public other]]
+                    (is (str/includes? (:err (stage "--item" id)) "missing or forbidden gates: mr-review-draft")))
+                  (doseq [mode ["--comment" "--request-changes"]]
+                    (is (str/includes? (:err (cli "mr" "review" ref mode "--text" "Summary"
+                                                  "--comments-file" file "--sha" merge-head "--item" item))
+                                       "missing or forbidden gates: mr-comment")))
+                  (is (= 1 (:exit (cli "mr" "approve" ref "--sha" merge-head "--item" item))))
+                  (is (str/includes? (:err (stage "--approved" "stage privately")) "--draft-hash")))
+                (testing "only a complete batch of new inline comments can be staged"
+                  (is (= 1 (:exit (cli "mr" "stage-review" ref "--comments-file" file "--item" item))))
+                  (is (= 1 (:exit (cli "mr" "stage-review" ref "--sha" merge-head "--item" item))))
+                  (doseq [flag ["--comment" "--request-changes" "--thread" "--resolve" "--approve"]]
+                    (is (= 1 (:exit (stage "--item" item flag))) flag))
+                  (doseq [bad [[] (assoc-in comments [1 :line] 99) (assoc-in comments [1 :text] " ")
+                               (assoc-in comments [1 :verdict] "APPROVE")
+                               (assoc-in comments [1 :thread] "reply")
+                               (assoc-in comments [1 :resolve] true)]]
+                    (save! bad)
+                    (is (= 1 (:exit (stage "--item" item)))))
+                  (spit file (str (json/generate-string comments) " {}"))
+                  (is (= 1 (:exit (stage "--item" item)))))
+                (testing "approval binds the comments, reviewer and revision"
+                  (save! (assoc-in comments [1 :text] "Changed"))
+                  (is (= 3 (:exit (approved))))
+                  (save! comments)
+                  (swap! state assoc :viewer {:id 2})
+                  (is (= 3 (:exit (approved))))
+                  (swap! state dissoc :viewer)
+                  (swap! state assoc :head (str "f" (subs merge-head 1)))
+                  (is (= 3 (:exit (stage "--item" item))))
+                  ;; A new head may even share the entire supplied prefix.
+                  (swap! state assoc :head sha256-head)
+                  (is (= 3 (:exit (approved))))
+                  (swap! state dissoc :head)
+                  (when lab?
+                    (swap! state assoc :base "moved")
+                    (is (= 3 (:exit (approved))))
+                    (swap! state dissoc :base)))
+                (is (empty? (posts)))
+                (is (empty? (audit)))
+                (let [result (as-json (if lab? (stage "--item" item "--json")
+                                          (stage "--approved" "stage privately" "--draft-hash" hash "--json")))
+                      ids (if lab? {:draft-ids [40 41]} {:review-id 42 :comment-ids [101 102]})
+                      entry (first (audit))]
+                  (is (= (merge ids {:sha merge-head :reviewer-id 1 :op "stage-review"})
+                         (dissoc result :ref :diff-refs)))
+                  (is (= "mr-review-draft" (:gate entry)))
+                  (is (= (if lab? "grant" "approval") (:basis entry)))
+                  (is (= ids (select-keys (:change entry) (keys ids))))
+                  (is (= merge-head (get-in entry [:change :sha])))
+                  (is (not (str/includes? (pr-str entry) "Private")))
+                  (is (= (if lab? 2 1) (count (posts))))
+                  (doseq [{:keys [method uri json]} (posts)]
+                    (is (= :post method))
+                    (is (str/ends-with? uri (if lab? "/draft_notes" "/reviews")))
+                    (is (= (if lab? #{:note :position} #{:commit_id :comments}) (set (keys json))))))
+                (testing "existing drafts stop the preview and write without cleanup"
+                  (let [before (posts)]
+                    (is (= 3 (:exit (draft))))
+                    (is (= 3 (:exit (approved))))
+                    (is (= before (posts)))
+                    (is (= 1 (count (audit))))))
+                (testing "a partial or unverified write preserves known IDs without logging comment text"
+                  (swap! state assoc :pending [] :misplace? true :fail-stage? true)
+                  (is (= 4 (:exit (approved))))
+                  (let [change (:change (second (audit)))]
+                    (is (:unconfirmed change))
+                    (is (if lab? (= [40] (:draft-ids change)) (= 42 (:review-id change))))
+                    (is (not (str/includes? (pr-str change) "Private"))))
+                  (is (= 1 (count (:pending @state)))))))))))))
 
 (deftest gitlab-request-changes-requires-assigned-reviewer
   (tu/with-isolated-config

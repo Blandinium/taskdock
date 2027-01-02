@@ -19,8 +19,12 @@
      :worktree-dir    canonical-dir-or-nil
      :no-mr           boolean
      :branch-prefix   string-or-nil
-     :mr-options      {:draft? bool :target str :reviewers [...] :assignees [...]} (optional)
+     :shared-mr       true for one combined MR (optional)
+     :mr-options      {:draft? bool :target str :reviewers [...] :assignees [...]
+                       :title str :text str} (optional, title and text are shared MR overrides)
      :ticket-tracker  {:adapter kw :base-url str} (optional)
+     :import-results  optional mr import-reviews result rows or {:results [...]}, for reports only
+     :review-report   optional {:state :pending | :ready :snapshot-id uuid-string :json path :markdown path}
      :order           [item-id ...]
      :status          :new | :running | :done | :paused | :waiting | :failed
      :pid             runner-pid (only while :running)
@@ -37,7 +41,16 @@
   :review-only pins local HEAD in :base. Both local and existing MR reviews record
   :reviewed-sha in :execution :ready separately from any new :commit-shas.
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
-  and :publish-review? separately from worker grants. Conflict resolution saves an
+  with a separate :review-url for display and :publish-review? outside worker grants.
+  A local :draft-review? saves {:path :count :digest} in :execution :ready :findings.
+  MR attempts have an :attempt-id. A validated :review on the attempt keeps the
+  findings reference and revision even across retries. The item freezes its
+  :previous-review at run start and records :review-pass on successful completion.
+  Private staging also pins :reviewer-id, saves assessment counts, advisory verdict
+  and thread decisions without prose, and records :draft-intent
+  at :review-staging. :draft-state marks each POST :sending until a refusal
+  or a receipt. :partial-receipt and :receipt-history survive reconciliation
+  and the final verified :draft-receipt. Conflict resolution saves an
   :execution :merge before :publication :push-intent. Only a verified review becomes
   :ready. Publication then goes from :pending through optional :review-posting to :verified.
 
@@ -63,12 +76,13 @@
                    :publication-error {:operation :category :http-status :outcome :next-action} (optional)} ...]
 
   Gate and side-effect categories for unattended workers:
-  - Runner-owned gates (:push, :open-mr, plus :ticket-note when combined with :open-mr):
+  - Runner-owned gates (:push, :open-mr, :mr-review-draft, plus :ticket-note when combined with :open-mr):
     exercised exclusively by the runner; never written to Granted: on the item.
   - Local-only worker gate (:commit): observable in Git; auto-retriable when working tree is clean.
-  - Audited remote-write gates (gates/taskdock-write-gates: :mr-comment, :ticket-create,
-    :ticket-note, :ticket-update): exercised by workers via Taskdock CLI commands that append to
-    writes.log; interrupted attempts require explicit --retry-item ID after inspecting writes.log.
+  - Workers exercise audited remote-write gates (gates/taskdock-write-gates) via Taskdock
+    commands that append to writes.log. These include :mr-close, :mr-comment,
+    :ticket-create, :ticket-note and :ticket-update. Interrupted attempts require explicit
+    --retry-item ID after inspecting writes.log.
   - Unobservable external gates (everything else, including custom workspace gates): interrupted
     attempts require explicit --retry-item ID after verifying external state."
   (:require [clojure.set :as set]
@@ -151,6 +165,32 @@
        (= :worker-started (:stage execution))
        (:base-sha execution)
        (str/starts-with? (or (:failure (last (filter #(= :worker (:kind %)) history))) "") "BLOCKED:")))
+
+(def ^:private decision-choices
+  ["choose the approval gate" "clarify the scope" "choose the target branch"
+   "clarify acceptance criteria" "resolve conflicting instructions"])
+
+(def decision-prompt
+  "Shared reply format for decisions in ordinary and review workers."
+  (str "If a decision is needed, stop without asking or waiting. Reply on one line "
+       "BLOCKED needs a decision: <summary>. Use exactly one summary: "
+       (str/join ", " decision-choices) ", confirm the GATE gate, or choose between GATE and GATE. "
+       "Use only built-in approval gate names, e.g. BLOCKED needs a decision: choose between ticket-note and ticket-update\n"
+       "If none fits or details are sensitive, reply only BLOCKED needs a decision. "
+       "Never include private details, credentials or transcript text. "))
+
+(def ^:private approval-gates (set (map (comp name :id) gates/approval)))
+
+(defn decision-summary
+  "Accept only complete, bounded replies from the prompt vocabulary. A partial
+  match or an arbitrary workspace gate name could expose private text."
+  [answer]
+  (when-let [[_ summary] (re-matches #"BLOCKED needs a decision: (.{1,80})" answer)]
+    (or (some #(when (= summary %) %) decision-choices)
+        (when-let [[_ gate] (re-matches #"confirm the ([a-z-]+) gate" summary)]
+          (when (approval-gates gate) summary))
+        (when-let [[_ a b] (re-matches #"choose between ([a-z-]+) and ([a-z-]+)" summary)]
+          (when (and (not= a b) (approval-gates a) (approval-gates b)) summary)))))
 
 (defn test-outcome
   "Parse the optional [tests=passed|failed|not-run|baseline-failures] marker from a worker's READY summary.
@@ -324,9 +364,43 @@
           :done
           :blocked)))))
 
+(defn stage-review?
+  "Whether the runner has permission to stage private inline remarks for this review."
+  [{:keys [draft-review? grants]}]
+  (and draft-review? (contains? grants :mr-review-draft)))
+
+(defn staging-intent
+  "Bind the private write to one account, MR, diff and validated assessment."
+  [{:keys [existing-mr execution]}]
+  (merge (select-keys existing-mr [:ref :sha :target-sha :reviewer-id])
+         (select-keys (:findings (:ready execution)) [:count :digest])))
+
+(defn- staged-review-verified?
+  [{:keys [existing-mr execution publication] :as facts}]
+  (let [{:keys [sha findings]} (:ready execution)
+        {:keys [draft-intent draft-receipt]} publication
+        n (:count findings)
+        github? (= :github (get-in existing-mr [:host :kind]))
+        ids (if github? (:comment-ids draft-receipt) (:draft-ids draft-receipt))
+        pins (select-keys existing-mr [:ref :sha :reviewer-id])]
+    (and (= :verified (:stage publication))
+         (= sha (:sha pins) (get-in publication [:mr :sha]))
+         (= (:ref pins) (get-in publication [:mr :ref]))
+         (= 2 (:version findings)) (:complete findings) (:certain findings) (:digest findings)
+         (if (= 0 n)
+           (and (nil? draft-intent) (nil? draft-receipt))
+           (and (= pins (select-keys draft-receipt (keys pins)))
+                (= draft-intent (staging-intent facts))
+                (if github? (pos-int? (:review-id draft-receipt))
+                    (= (:target-sha existing-mr) (get-in draft-receipt [:diff-refs :start_sha])))
+                (pos-int? n) (= n (count ids) (count (set ids))) (every? pos-int? ids))))))
+
 (defn check-review-receipt!
-  "Require a verified comment on the reviewed revision before completing a public review."
-  [{:keys [publish-review? publication execution]}]
+  "Require verified publication or a complete assessment with zero eligible drafts.
+  Run the same checks after an interrupted completion."
+  [{:keys [publish-review? publication execution] :as facts}]
+  (when (stage-review? facts)
+    (check! (staged-review-verified? facts) "private review staging unverified"))
   (when publish-review?
     (check! (and (= :verified (:stage publication)) (:review-id publication)
                  (= (get-in execution [:ready :sha]) (get-in publication [:mr :sha])))
@@ -341,7 +415,9 @@
     (cond
       (= :no-repo mode) summary
       (#{:review-only :existing-mr} mode) (str "Reviewed " sha (when mr-ref (str " " mr-ref))
-                                               (if (:publish-review? item-facts) " (posted) " " (local) ") summary)
+                                               (cond (:publish-review? item-facts) " (posted) "
+                                                     (get-in item-facts [:publication :draft-receipt]) " (staged privately) "
+                                                     :else " (local) ") summary)
       mr-ref (str sha " " mr-ref " " summary)
       :else (str sha " " summary))))
 
@@ -547,7 +623,7 @@
 
 (def runner-owned-gates
   "Gates exercised exclusively by the batch runner, never written to Granted: on the item."
-  #{:push :open-mr})
+  #{:push :open-mr :mr-review-draft})
 
 (def repo-only-gates
   "Gates that apply only to repository items (:shared-branch or :own-branch) and are refused
@@ -602,8 +678,10 @@
                           (not= :note-verified pub-stage))]
     (cond
       (= mode :existing-mr)
-      (when (and (:publish-review? item-facts) (not= :verified pub-stage))
-        (if (= :review-posting pub-stage) :verify-review :post-review))
+      (when (not= :verified pub-stage)
+        (cond
+          (stage-review? item-facts) (if (= :review-staging pub-stage) :reconcile-review :stage-review)
+          (:publish-review? item-facts) (if (= :review-posting pub-stage) :verify-review :post-review)))
       (verified-shared-mr? item-facts cursor) (when (= :opened pub-stage) :link-mr)
       push-needed? :push
       mr-needed? (case pub-stage
@@ -623,7 +701,7 @@
 
 (defn worker-grants
   "The subset of an item's resolved grants that the worker itself may exercise.
-  Runner-owned gates (:push, :open-mr, and :ticket-note when combined with :open-mr)
+  Runner-owned gates (:push, :open-mr, :mr-review-draft and :ticket-note when combined with :open-mr)
   are never written to Granted: on the item."
   [grants]
   (let [g (set grants)]
@@ -841,6 +919,15 @@
                               (some? post-link-digest)
                               (= post-link-digest live-digest))]
     (cond
+      ;; Only the original verified assessment may enter private recovery.
+      ;; Let normal scheduling reacquire locks before inspecting host drafts.
+      (and (or (= :review-staging pub-stage) (:draft-intent publication) (:draft-receipt publication))
+           (not (and (stage-review? item-facts) ready-ok? (= :in-progress live-state)
+                     (= (:draft-intent publication) (staging-intent item-facts)))))
+      (fail-result :manual-reconciliation u/exit-manual
+                   {:type :manual-reconciliation
+                    :message (str id " has an uncertain private review. Inspect the host and writes.log before skipping.")})
+
       ;; In-flight MR creation with uncertain outcome: always reconcile read-only first,
       ;; never auto-create or discard :ready.
       (= :opening pub-stage)

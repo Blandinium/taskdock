@@ -9,7 +9,8 @@
             [taskdock.githost.review :as review]
             [taskdock.http :as http]
             [taskdock.tickets.gitlab :as tg]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (def ^:private full-project #"[\w.-]+(?:/[\w.-]+)+")
 
@@ -423,6 +424,7 @@
            :same-project? (and (= "opened" (:state mr)) (some? (:source_project_id mr))
                                (= (:source_project_id mr) (:target_project_id mr)))
            :sha (or (:sha mr) (get-in mr [:diff_refs :head_sha]))
+           :diff-refs (select-keys (:diff_refs mr) [:base_sha :start_sha :head_sha])
            :text (:description mr)
            :source (:source_branch mr)
            :target (:target_branch mr)
@@ -565,16 +567,15 @@
       (u/fail! u/exit-error "GitLab's diff refs are not ready for the current head; retry shortly"))
     refs))
 
-(defn- current-diff-refs [c path sha]
-  (diff-refs! (http/json! c {:path path :omit-error-detail? true}) sha))
-
 (defn- check-diff-refs!
-  "Reject a changed diff even when the head SHA stayed the same."
+  "Return the current MR, rejecting a changed diff even when the head SHA stayed the same."
   [c path {:keys [sha diff-refs]}]
   ;; A moved target branch changes base_sha and start_sha, and with them the line numbers,
   ;; without a push to the MR's own branch.
-  (when-not (= diff-refs (current-diff-refs c path sha))
-    (u/fail! u/exit-conflict "the merge request diff changed; review the new diff before commenting")))
+  (let [mr (http/json! c {:path path :omit-error-detail? true})]
+    (when-not (= diff-refs (diff-refs! mr sha))
+      (u/fail! u/exit-conflict "the merge request diff changed; review the new diff before commenting"))
+    mr))
 
 (defn- diff-file [{:keys [old_path new_path a_mode b_mode collapsed too_large diff new_file deleted_file]}]
   {:old-path old_path :new-path new_path
@@ -662,21 +663,116 @@
              (str (ex-message e) ". Review was not submitted; check pending drafts before retrying"
                   (when (seq remaining) (str " (cleanup failed for " (str/join ", " remaining) ")"))))))
 
-(defn- stage-review!
+(defn- inline-notes [{:keys [comments diff-refs]}]
+  (mapv #(hash-map :body (:text %) :position (position diff-refs %)) comments))
+
+(defn- create-draft! [c draft-path {:keys [body position]}]
+  (http/json! c {:method :post :path draft-path
+                 :body (cond-> {:note body} position (assoc :position position))
+                 :omit-error-detail? true}))
+
+(defn- matches-draft? [note draft]
+  (= (note-signature note) (note-signature (assoc draft :body (:note draft)))))
+
+(defn- pending-drafts [c path reviewer-id]
+  ;; The list belongs to the token owner. An empty list under a different account
+  ;; says nothing about the intended reviewer's drafts.
+  (when-not (= reviewer-id (:id (http/json! c {:path "/user" :omit-error-detail? true})))
+    (u/fail! u/exit-conflict "GitLab did not confirm the authenticated reviewer"))
+  (tg/paged c (str path "/draft_notes") {} {:omit-error-detail? true :require-list? true}))
+
+(defn- check-private-drafts!
+  "Require exactly the drafts created so far, including their original contents and pins."
+  [c path {:keys [ref reviewer-id] :as plan} notes known sending?]
+  (let [pending (pending-drafts c path reviewer-id)
+        by-id (into {} (map (juxt :id identity)) pending)
+        ;; At most one response can be lost. An absent note could have
+        ;; been submitted or removed, so never retry that position.
+        draft-ids (if sending? (conj known (first (remove (set known) (keys by-id)))) known)
+        mr (check-diff-refs! c path plan)]
+    (when-not (and (= "opened" (:state mr))
+                   (core/same-host? ref (tg/web-url c (:web_url mr)))
+                   (some #(= reviewer-id (:id %)) (:reviewers mr)))
+      (u/fail! u/exit-conflict "GitLab did not confirm the open MR and its assigned reviewer"))
+    ;; GitLab may reorder drafts across pages. Check by ID, even for identical comments.
+    (when-not (and (<= (count draft-ids) (count notes))
+                   (= (count pending) (count by-id) (count draft-ids) (count (set draft-ids)))
+                   (every? pos-int? draft-ids)
+                   (every? (fn [[id note]]
+                             (let [draft (by-id id)]
+                               (and (= reviewer-id (:author_id draft))
+                                    (matches-draft? note draft))))
+                           (map vector draft-ids notes)))
+      (u/fail! u/exit-conflict (if (seq draft-ids)
+                                 "GitLab's pending draft notes changed"
+                                 "GitLab has pending draft notes on this MR")))
+    draft-ids))
+
+(defn- stage-inline-review!
+  "Leave private drafts for the assigned reviewer. Only the public review path may
+  publish or clean up. Preserve every known ID for reconciliation after a partial write."
+  [c cfg {:keys [ref reviewer-id comments text draft-ids checkpoint!] :as plan}]
+  (let [{:keys [error] :as parsed} (parse-ref cfg ref)
+        path (mr-path parsed)
+        notes (inline-notes plan)
+        ids (volatile! (or draft-ids []))
+        ;; A configured alias may point elsewhere by the time a caller reconciles.
+        evidence (assoc (select-keys plan [:sha :diff-refs :reviewer-id]) :ref (ref-key cfg ref))
+        check! #(check-private-drafts! c path plan notes @ids false)
+        authorize! http/*before-write*]
+    (when error (u/fail! u/exit-error error))
+    (when-not (and (pos-int? reviewer-id) (seq comments) (nil? text))
+      (u/fail! u/exit-error "private review needs a reviewer ID and only inline comments"))
+    ;; Validate the entire batch before leaving even one draft behind.
+    (doseq [{:keys [body position]} notes]
+      (when-not (and (string? body) (not (str/blank? body))
+                     (not (str/blank? (:old_path position))) (not (str/blank? (:new_path position)))
+                     (some pos-int? [(:old_line position) (:new_line position)]))
+        (u/fail! u/exit-error "private review needs nonblank text and resolved diff positions"))
+      (tg/validate-text body))
+    (try
+      ;; Run the same preflight on HTTP retries. Keep the caller's gate check last.
+      (binding [http/*before-write* (fn []
+                                      (check!)
+                                      (when authorize! (authorize!))
+                                      (when checkpoint! (checkpoint! :sending nil)))]
+        (doseq [note (drop (count @ids) notes)]
+          (let [{:keys [id author_id] :as draft}
+                (try (create-draft! c (str path "/draft_notes") note)
+                     (catch Exception e
+                       ;; A rejection applies only to this note. Earlier
+                       ;; receipts still need to survive the outer failure.
+                       (when (and checkpoint! (writes/write-refused? e))
+                         (checkpoint! :refused nil))
+                       (throw e)))]
+            (when-not (and (pos-int? id) (not (some #{id} @ids)))
+              (u/fail! u/exit-error "GitLab did not return a unique draft note ID"))
+            (vswap! ids conj id)
+            (when checkpoint! (checkpoint! :accepted (assoc evidence :draft-ids @ids)))
+            (when-not (and (= reviewer-id author_id) (matches-draft? note draft))
+              (u/fail! u/exit-error "GitLab did not confirm the draft note, reviewer and position")))))
+      ;; Each preflight reads back the preceding writes. Verify the last one too.
+      (check!)
+      (assoc evidence :draft-ids @ids)
+      (catch Exception e
+        (when (and (empty? @ids) (:http/refused? (ex-data e)))
+          (throw e))
+        (u/fail! u/exit-manual
+                 (str "Check private GitLab drafts before retrying."
+                      (when (u/exit-code e) (str " " (ex-message e))))
+                 {:receipt (assoc evidence :draft-ids @ids) :http/outcome-unknown? true})))))
+
+(defn- stage-for-publication!
   "Stage and check only this command's drafts; delete known drafts if staging fails."
   [c draft-path notes check!]
   (let [created (volatile! [])]
     (try
-      (doseq [{:keys [body position] :as note} notes]
-        (let [draft (http/json! c {:method :post :path draft-path
-                                   :body (cond-> {:note body} position (assoc :position position))
-                                   :omit-error-detail? true})]
+      (doseq [note notes]
+        (let [draft (create-draft! c draft-path note)]
           ;; Record the draft before checking it, so a draft that fails the check is still
           ;; deleted below.
           (when (:id draft) (vswap! created conj draft))
-          (when-not (and (:id draft) (:author_id draft)
-                         (= (note-signature note)
-                            (note-signature (assoc draft :body (:note draft)))))
+          (when-not (and (:id draft) (:author_id draft) (matches-draft? note draft))
             (u/fail! u/exit-error "GitLab did not confirm the draft note and its position"))))
       (check! (set (map :id @created)))
       @created
@@ -687,13 +783,13 @@
 
 (defn- publish-inline-review!
   "Publish the staged comments and any overall text in one GitLab review."
-  [c path {:keys [comments diff-refs text] :as plan}]
+  [c path {:keys [text] :as plan}]
   (let [draft-path (str path "/draft_notes")
         pending #(tg/paged c draft-path {} {:omit-error-detail? true})
         ;; The ids of the notes already there, so verify-inline can tell the notes this review
         ;; adds from older ones.
         before (into #{} (map :id) (discussion-notes c path))
-        notes (cond-> (mapv #(hash-map :body (:text %) :position (position diff-refs %)) comments)
+        notes (cond-> (inline-notes plan)
                 (some? text) (conj {:body text}))]
     (check-diff-refs! c path plan)
     ;; Older GitLab releases ignore ids and publish all drafts for the current user.
@@ -701,11 +797,11 @@
       (u/fail! u/exit-error "GitLab has pending draft notes on this MR; submit or remove them first"))
     ;; After staging, the pending drafts must be exactly ours: anything else (another session
     ;; with the same token) would be published with them on older releases.
-    (let [drafts (stage-review! c draft-path notes
-                                (fn [ids]
-                                  (check-diff-refs! c path plan)
-                                  (when-not (= ids (set (map :id (pending))))
-                                    (u/fail! u/exit-conflict "GitLab's pending draft notes changed"))))
+    (let [drafts (stage-for-publication! c draft-path notes
+                                         (fn [ids]
+                                           (check-diff-refs! c path plan)
+                                           (when-not (= ids (set (map :id (pending))))
+                                             (u/fail! u/exit-conflict "GitLab's pending draft notes changed"))))
           ids (mapv :id drafts)]
       (try
         (http/json! c {:method :post :path (str draft-path "/bulk_publish")
@@ -862,13 +958,14 @@
 
 (defn- review-discussion
   "Keep plain notes for the cutoff too. System events neither start nor answer a thread."
-  [{:keys [notes]}]
+  [{:keys [id notes]}]
   (let [notes (remove :system notes)
         resolvable (filter :resolvable notes)
         root (first resolvable)]
     ;; No :sha, even for line comments: GitLab moves their position to the latest diff, so
     ;; its head can be newer than the one the author saw. See version-at.
-    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)}) notes)
+    {:id id :notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)
+                                  :id (:id n) :updated (:updated_at n)}) notes)
      :resolved (and root (every? :resolved resolvable))
      :resolved-by (get-in root [:resolved_by :id])
      :resolved-at (:resolved_at root)}))
@@ -916,7 +1013,11 @@
                      (select-keys after [:sha :target_branch :diff_refs]))
           (u/fail! u/exit-conflict "the merge request head changed while reading the diff; retry"))
         result)
-      (let [files (:files (stable-diff c path mr sha))]
+      (let [{:keys [files diff-refs]} (stable-diff c path mr sha)]
+        (when (if (:diff-refs opts)
+                (not= (:diff-refs opts) diff-refs)
+                (and (:target-sha opts) (not= (:target-sha opts) (:start_sha diff-refs))))
+          (u/fail! u/exit-conflict "merge request diff changed since planning"))
         (diff/result c sha nil files (or (:overflow mr) (diff/incomplete? (:changes_count mr) files)) opts)))))
 
 (defn- authored-mr
@@ -957,30 +1058,76 @@
                            state (keyword (str/replace state "_" "-"))
                            (or (nil? id) assigned?) :unknown))))
 
+(defn- request-events [username rows]
+  ;; Re-requesting an already assigned reviewer may leave the reviewer state
+  ;; unchanged. System notes have stable IDs even on MRs with zero user notes.
+  (for [{:keys [system body id created_at]} (mapcat :notes rows)
+        :when (and system (string? body)
+                   (re-find #"(?i)^(?:re-?)?requested (?:a )?(?:new )?review from " body)
+                   (some #{(str "@" username)} (re-seq #"@[\w.-]+" body)))]
+    [id created_at]))
+
+(defn- review-thread [c head {:keys [notes] :as row}]
+  (when-not (and (sequential? notes) (seq notes) (every? map? notes))
+    (u/fail! u/exit-error "missing discussion notes"))
+  (when-let [human (seq (remove :system notes))]
+    (when (or (and (:position (first human)) (not (boolean? (:resolvable (first human)))))
+              (some #(and (:resolvable %) (not (boolean? (:resolved %)))) human))
+      (u/fail! u/exit-error "missing discussion resolution"))
+    (let [scrub #(when (string? %) (http/scrub c %))
+          root (first human)
+          position (:position root)
+          original (or (:original_position root) position)]
+      ;; GitLab may relocate a note onto a later diff. Keep the original
+      ;; coordinates separately for linking a submitted private finding.
+      (assoc (thread (assoc row :notes (map #(update % :body scrub) human)))
+             :author-id (get-in root [:author :id])
+             :original (select-keys original [:head_sha :old_path :new_path :old_line :new_line])
+             :outdated (when position (not= head (:head_sha position)))))))
+
 (defn- review-mr
   "A fresh request can reset the reviewer state even when we already left notes."
-  [c id {:keys [project_id iid] :as mr}]
+  [c {:keys [id username context? include-requests?]} {:keys [project_id iid] :as mr}]
   (let [path (mr-path {:project project_id :num iid})
-        state (case (reviewer-state c path id true)
+        reviewer (some #(when (= id (get-in % [:user :id])) %) (reviewer-rows c path))
+        state (case (or (:state reviewer) (reviewer-state c path id false))
                 ("unreviewed" "review_started") :requested
                 ("reviewed" "unapproved") :waiting-on-author
                 "requested_changes" :changes-requested
                 "approved" :approved
                 :unknown)
+        rows (when (and (not= :approved state) (or context? username (not= 0 (:user_notes_count mr))))
+               (tg/paged c (str path "/discussions") {} {:require-list? true}))
+        threads (map review-discussion rows)
         reasons (when-not (= :approved state)
-                  (review/reasons id (discussions c path mr)
+                  (review/reasons id threads
                                   nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
                                             (tg/paged c (str path "/commits") {}))))]
-    (merge (->mr mr c) (review/summary state reasons))))
+    ;; An earlier comment can leave empty activity counts even after a new
+    ;; request. Imports compare request fingerprints to suppress repeats.
+    (vary-meta (merge (->mr mr c) (review/summary state (if (and include-requests? (= :requested state))
+                                                          (not-empty reasons) reasons)))
+               assoc :reviewer-id id
+               :activity (review/activity-digest id threads)
+               ;; Use the very pages that produced the fingerprint. A second
+               ;; read could give the worker replies outside this snapshot.
+               :threads (when context? (into [] (keep (partial review-thread c (:sha mr))) rows))
+               :request (when (= :requested state)
+                          (u/text-digest (pr-str [(:created_at reviewer) (:requested_at reviewer)
+                                                  (sort-by pr-str (request-events username rows))]))))))
 
 (defn- my-review-mrs
   "List open MRs assigned for review to the authenticated user."
-  [c]
-  (let [id (:id (http/json! c {:path "/user"}))]
+  [c include-requests?]
+  (let [{:keys [id] :as viewer} (http/json! c {:path "/user"})]
     (when-not id
       (u/fail! u/exit-error "GitLab did not identify the authenticated user"))
-    (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
-      (core/open-mrs #(review-mr c id %) #(->mr % c) mrs))))
+    (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id}
+                        {:require-list? include-requests?})]
+      ;; The interactive list doesn't compare request IDs across runs. Keep
+      ;; its fast path for MRs without human notes.
+      (core/open-mrs #(review-mr c (if include-requests? (assoc viewer :include-requests? true) {:id id}) %)
+                     #(->mr % c) mrs))))
 
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -992,7 +1139,20 @@
         parse #(resolve-ref cfg search %)
         read-ref (fn [ref f] (fetch (parse ref) ref f))]
     {:kind :gitlab
+     ;; A diff version keeps its start_sha when the target advances.
+     :review-target-sha (fn [project branch]
+                          (get-in (http/json! @c {:path (str "/projects/" (http/enc project)
+                                                             "/repository/branches/" (http/enc branch))})
+                                  [:commit :id]))
      :parse-ref (partial parse-ref cfg)
+     :review-activity (fn [ref]
+                        (read-ref ref (fn [path]
+                                        (let [mr (http/json! @c {:path path})]
+                                          (when (some #(= (:id @viewer) (:id %)) (:reviewers mr))
+                                            (review-mr @c (assoc @viewer :context? true :include-requests? true) mr))))))
+     :pending-review? (fn [ref id]
+                        (binding [http/*recorder* nil]
+                          (boolean (seq (pending-drafts @c (mr-path (parse-ref cfg ref)) id)))))
      :validate-text tg/validate-text
      :normalize-text normalize-text
      :refs (fn [text] (core/refs cfg text))
@@ -1001,6 +1161,19 @@
      :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}) @c)))
      :mr-diff (fn [ref opts] (read-ref ref #(mr-diff @c % opts)))
      :line-plan (fn [ref sha comments] (read-ref ref #(line-plan @c % sha comments)))
+     ;; Even a preview can encounter the user's existing private notes.
+     :check-inline-review! (fn [plan]
+                             (binding [http/*recorder* nil]
+                               (check-private-drafts! @c (mr-path (parse-ref cfg (:ref plan))) plan [] [] false)))
+     :reconcile-inline-review!
+     (fn [{:keys [ref] :as plan} known sending?]
+       (binding [http/*recorder* nil]
+         (let [ids (check-private-drafts! @c (mr-path (parse-ref cfg ref)) plan
+                                          (inline-notes plan) (or (:draft-ids known) []) sending?)]
+           (assoc (select-keys plan [:sha :diff-refs :reviewer-id])
+                  :ref (ref-key cfg ref) :draft-ids ids))))
+     :stage-inline-review! (fn [plan]
+                             (binding [http/*recorder* nil] (stage-inline-review! @c cfg plan)))
      :verify-inline (fn [{:keys [ref] :as plan} receipt]
                       (verify-inline @c (mr-path (parse-ref cfg ref)) plan receipt))
      :verify-thread (fn [{:keys [ref text]} receipt]
@@ -1057,4 +1230,5 @@
                                    {:id (:id note) :text (:body note)})))
      :my-open-mrs (fn [] (core/open-mrs #(authored-mr @c %) #(->mr % @c)
                                         (tg/paged @c "/merge_requests" {"scope" "created_by_me" "state" "opened"})))
-     :my-review-mrs (fn [] (my-review-mrs @c))}))
+     :my-review-mrs (fn [] (my-review-mrs @c false))
+     :review-candidates (fn [] (my-review-mrs @c true))}))

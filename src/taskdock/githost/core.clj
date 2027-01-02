@@ -10,6 +10,13 @@
   adding :review-state (:requested, :approved, :changes-requested, :waiting-on-author,
   :re-check or :unknown) and :review-reasons when :re-check or :changes-requested
   needs attention.
+  `(:review-candidates a)` includes reviewer ID, head, request and activity
+  fingerprints in metadata for imports. `(:review-activity a) ref` refreshes
+  a single request with human discussions in private :threads metadata.
+  GitLab's `(:review-target-sha a) project branch` reads the current target tip
+  separately from the diff version. GitHub returns :target-sha in :mr-fields.
+  `(:pending-review? a) ref reviewer-id` checks the token
+  owner's private drafts across all revisions without exposing their text.
   In both lists an MR whose details cannot be read has :error and none of those keys.
   `(:mr-find a) repo source state search` returns a vector of {:ref :state :title :target}
   matching the source branch and/or title and description search, with :all for any state.
@@ -34,6 +41,18 @@
   `:lookup-user` takes a username and returns `{:username :id}` or nil if unknown.
   On GitLab, `(:viewer a)` returns the token owner's :id and :username for comparison
   with the :reviewers in the metadata of :mr-info.
+  `(:check-inline-review! a)` checks the account, revision and absence of private
+  drafts for a preview. The write repeats these checks immediately before sending.
+  `(:stage-inline-review! a)` takes an authorized :line-plan result
+  with :ref and :reviewer-id added. It leaves the notes private and returns canonical :ref,
+  :sha and :reviewer-id. GitHub adds :review-id and :comment-ids, GitLab adds :diff-refs
+  and :draft-ids. Both return IDs in comment order on success. After a partial or uncertain
+  write, :receipt in the exception data carries the known IDs for reconciliation.
+  A missing ID does not rule out a successful POST. Batch plans may include
+  :checkpoint! (state, receipt) around each POST and verified GitLab :draft-ids
+  to continue after. `(:reconcile-inline-review! a) plan known sending?` reads
+  the private drafts and verifies the recorded IDs and pins. Only an in-flight
+  request can account for one additional GitLab draft.
   `:open-target` resolves a repository and base branch and reports any duplicate.
   `:find-open-candidates` takes `(repo source target)` and lists all same-project MRs across
   all states matching those exact branches, normalized with `:ref`, `:url`, `:state`,

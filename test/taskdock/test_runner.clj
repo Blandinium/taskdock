@@ -14,11 +14,13 @@
     taskdock.quota-test
     taskdock.preflight-test
     taskdock.worker-test
+    taskdock.hooks-test
     taskdock.batch-test
     taskdock.batch-report-test
     taskdock.batch-recovery-test
     taskdock.batch-scheduler-test
     taskdock.batch-branch-mr-test
+    taskdock.findings-test
     taskdock.batch-ticket-note-test
     taskdock.phase2-test
     taskdock.adapters-test
@@ -29,7 +31,10 @@
     taskdock.redmine-write-test
     taskdock.ticket-read-test
     taskdock.views-test
+    taskdock.import-reviews-test
     taskdock.mr-test
+    taskdock.github-drafts-test
+    taskdock.gitlab-drafts-test
     taskdock.smoke-test
     taskdock.concurrency-test])
 

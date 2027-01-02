@@ -8,6 +8,21 @@
   ;; In particular, GitLab commit dates can carry a different offset than note dates.
   (when date (java.time.Instant/parse date)))
 
+(defn activity-digest
+  "Fingerprint replies and resolutions without retaining prose.
+  Counts alone miss a replaced reply. Ignore page order and the reviewer's own
+  comments so submitting yesterday's drafts doesn't itself request another review."
+  [me threads]
+  ;; Imported workers assess outstanding discussions even before the
+  ;; reviewer joins them. Only replies count, never a newly submitted root.
+  (let [events (for [{:keys [id notes resolved resolved-by resolved-at]} threads
+                     :let [replies (remove #(= me (:author %)) (rest notes))]]
+                 [(seq (sort-by pr-str (map (juxt :id :date :updated) replies)))
+                  ;; GitHub has no resolution timestamp. Moving the same
+                  ;; resolver between two threads is still fresh activity.
+                  (when resolved [id resolved-by resolved-at])])]
+    (u/text-digest (pr-str (sort-by pr-str (filter #(some some? %) events))))))
+
 (defn- last-activity [me threads submitted]
   (let [mine (for [n (mapcat :notes threads) :when (= me (:author n))] (instant (:date n)))]
     (last (sort (keep identity (cons submitted mine))))))

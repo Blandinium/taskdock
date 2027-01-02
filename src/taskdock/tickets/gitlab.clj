@@ -49,12 +49,28 @@
 
 (defn paged
   "Every element of a GitLab list endpoint, following X-Next-Page. Accepts extra request options.
-  With :max-pages, stop there; the metadata then says :truncated? when there was more."
-  [c path params & [{:keys [max-pages] :as opts}]]
+  With :max-pages, stop there; the metadata then says :truncated? when there was more.
+  Use :require-list? when an empty list authorizes a write. Null or a missing page must fail."
+  [c path params & [{:keys [max-pages require-list?] :as opts}]]
   (loop [page 1 acc []]
-    (let [r (http/request! c (assoc (dissoc opts :max-pages) :path path :query (merge params {"per_page" 100 "page" page})))
+    (let [r (http/request! c (assoc (dissoc opts :max-pages :require-list?)
+                                    :path path :query (merge params {"per_page" 100 "page" page})))
+          _ (when (and require-list? (not (sequential? (:body r))))
+              (u/fail! u/exit-error "GitLab did not return a list"))
           acc (into acc (:body r))
-          nxt (some-> (get-in r [:headers "x-next-page"]) str/trim not-empty parse-long)]
+          header #(some-> (get-in r [:headers %]) str/trim not-empty)
+          next-page (header "x-next-page")
+          nxt (some-> next-page parse-long)
+          total (some-> (header "x-total-pages") parse-long)]
+      ;; A skipped page or a broken continuation can hide a reply or a
+      ;; pending draft. Never follow a cycle, even for display-only reads.
+      (when (or (and nxt (<= nxt page))
+                (and require-list?
+                     (or (and next-page (not= nxt (inc page)))
+                         (and (header "x-page") (not= page (parse-long (header "x-page"))))
+                         (and total (< page total) (nil? nxt))
+                         (and (or next-page (> page 1)) (empty? (:body r))))))
+        (u/fail! u/exit-error "incomplete GitLab page"))
       (cond
         (nil? nxt) acc
         (= page max-pages) (with-meta acc {:truncated? true})

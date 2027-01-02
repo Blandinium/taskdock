@@ -7,6 +7,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.reconcile :as reconcile]
+            [taskdock.batch.review :as review]
             [taskdock.batch.scheduler :as scheduler]
             [taskdock.batch.store :as bstore]
             [taskdock.githost.write :as mr-write]))
@@ -26,6 +27,7 @@
    :draft-missing "Write a nonblank ticket-note.md in the item's scratch directory before resuming."
    :draft-unreadable "Restore ticket-note.md as a readable regular file in the item's scratch directory."
    :draft-changed "Restore the original ticket-note.md for verification. The note was already posted."
+   :private-review "Check the original assessment, private drafts and writes.log before resuming."
    :no-match "Check the host for delayed creation. Retry only the MR open and only if no MR was created."
    :mr-conflict "Resolve conflicting MRs manually before resuming."
    :remote-changed "Check the remote branch against the saved push and local HEAD."
@@ -203,7 +205,13 @@
                (mr-state offline? host item-facts closed? live-item)))
         decision (or (:decision req) d)
         [kind proposed] (proposal input decision mr remote)
-        draft-error (when check? (note-blocker run-id item-facts proposed))
+        draft-error (when check?
+                      (if (and (policy/stage-review? item-facts) (policy/ready-verified? item-facts)
+                               (= :in-progress (:state live-item)) (= :match (:status mr)))
+                        (try (review/inspect-private! ws item-facts)
+                             nil
+                             (catch Exception _ :private-review))
+                        (note-blocker run-id item-facts proposed)))
         later-blocker (after-reconciliation input (:action decision) mr)
         no-match? (and opening? (= :none (:status mr)))
         unknowns (cond-> (filterv #{:uncertain-side-effects :uncertain-liveness} risks)
@@ -303,7 +311,7 @@
   "Show proposed actions in checkpoint order. Only suggest a resume after its
   required reads succeed. A subsequent resume always starts with its own probes."
   [{:keys [ws opts] :as ctx} run]
-  (let [{:keys [id status item-summaries]} (bstore/report-data run)
+  (let [{:keys [id status item-summaries]} (bstore/preview-data run)
         offline? (boolean (:q opts))
         unavailable? (#{:running :unknown :done} status)
         host (delay (bplan/host-adapter! ws))

@@ -13,7 +13,8 @@
             [taskdock.githost.review :as review]
             [taskdock.http :as http]
             [taskdock.tickets.github :as tg]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (defn parse-ref
   "A PR ref -> {:repo \"owner/repo\" :num 123}, or {:error why}."
@@ -97,11 +98,21 @@
 
 (defn- collect-pages
   "Collect a GraphQL connection, resuming after each returned end cursor."
-  [initial more]
-  (loop [{:keys [nodes pageInfo]} initial acc []]
+  [initial more & [strict?]]
+  (loop [{:keys [nodes pageInfo]} initial acc [] seen #{}]
+    ;; A missing connection must never look like an empty review history.
+    (when (and strict? (not (and (vector? nodes) (every? map? nodes)
+                                 (or (empty? seen) (seq nodes))
+                                 (boolean? (:hasNextPage pageInfo))
+                                 (or (not (:hasNextPage pageInfo))
+                                     (and (seq nodes) (string? (:endCursor pageInfo))
+                                          (not (str/blank? (:endCursor pageInfo))))))))
+      (u/fail! u/exit-error "incomplete GitHub review page"))
     (let [acc (into acc nodes)]
       (if (:hasNextPage pageInfo)
-        (recur (more (:endCursor pageInfo)) acc)
+        (let [cursor (:endCursor pageInfo)]
+          (when (contains? seen cursor) (u/fail! u/exit-error "repeated GitHub page cursor"))
+          (recur (more cursor) acc (conj seen cursor)))
         acc))))
 
 (defn- pr-row
@@ -237,12 +248,12 @@
 (defn- requested-states [requests]
   (into {} (keep #(when-let [username (requested-name %)] [username :unreviewed])) requests))
 
-(defn- pr-pages [c parsed pr]
+(defn- pr-pages [c parsed pr & [strict?]]
   (fn [connection selection]
     (collect-pages (connection pr)
                    #(or (connection (pr-page c parsed selection %))
                         (u/fail! u/exit-error "GitHub did not return the next page of PR data"
-                                 {:github/graphql-error true})))))
+                                 {:github/graphql-error true})) strict?)))
 
 (defn- latest-states [pages request-fields]
   ;; A fresh request calls for another review even if the reviewer already submitted one.
@@ -329,10 +340,10 @@
 
 (defn- thread-comments
   "Fetch additional comments only for threads that have more pages."
-  [c {:keys [id comments]} fields]
+  [c {:keys [id comments]} fields & [strict?]]
   (let [query (str "query($id:ID!,$after:String) { node(id:$id) { ... on PullRequestReviewThread {
                       comments(first:100,after:$after) {" fields "} } } }")]
-    (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]))))
+    (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]) strict?)))
 
 (defn- review-thread
   "Normalize one review thread for `mr threads`."
@@ -576,7 +587,7 @@
 (defn- review-user
   "Identify the account making the requests."
   [c]
-  (let [user (http/json! c {:path "/user"})]
+  (let [user (http/json! c {:path "/user" :omit-error-detail? true})]
     (when-not (:id user)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user"))
     user))
@@ -591,25 +602,30 @@
   [c parsed]
   (user-reviews c parsed (:id (review-user c))))
 
-(def ^:private activity-comments
-  "nodes { author { login } createdAt publishedAt state } pageInfo { hasNextPage endCursor }")
+(defn- activity-comments [context?]
+  (str "nodes { id author { login } createdAt publishedAt updatedAt state "
+       (when context? "body databaseId url originalCommit { oid }") " } pageInfo { hasNextPage endCursor }"))
 
-;; Read the first page of each connection together, without bodies or patches. A
+;; Only a single batch review needs bodies. Keep list queries lightweight. A
 ;; continuation query uses just one selection so cursors never cross connections.
-(def ^:private activity-fields
-  {:reviewRequests "reviewRequests(first:100,after:$after) {
-                      nodes { requestedReviewer { ... on User { login } } }
+(defn- activity-selection [context?]
+  (let [body (when context? "id body ")]
+    {:reviewRequests "reviewRequests(first:100,after:$after) {
+                      nodes { id requestedReviewer { ... on User { login } } }
                       pageInfo { hasNextPage endCursor } }"
-   :reviews "reviews(first:100,after:$after) {
-               nodes { author { login } submittedAt state commit { oid } }
-               pageInfo { hasNextPage endCursor } }"
-   :comments "comments(first:100,after:$after) {
-                nodes { author { login } createdAt } pageInfo { hasNextPage endCursor } }"
-   :reviewThreads (str "reviewThreads(first:50,after:$after) {
-                         nodes { id isResolved resolvedBy { login } comments(first:20) {"
-                       activity-comments "} } pageInfo { hasNextPage endCursor } }")
-   :commits "commits(first:100,after:$after) {
-               nodes { commit { committedDate } } pageInfo { hasNextPage endCursor } }"})
+     :reviews (str "reviews(first:100,after:$after) {
+               nodes { " body "author { login } submittedAt state commit { oid } }
+               pageInfo { hasNextPage endCursor } }")
+     :comments (str "comments(first:100,after:$after) {
+                nodes { " body "author { login } createdAt } pageInfo { hasNextPage endCursor } }")
+     :reviewThreads (str "reviewThreads(first:50,after:$after) {
+                         nodes { id isResolved " (when context? "isOutdated path line originalLine diffSide ")
+                         "resolvedBy { login } comments(first:20) {"
+                         (activity-comments context?) "} } pageInfo { hasNextPage endCursor } }")
+     :commits "commits(first:100,after:$after) {
+               nodes { commit { committedDate } } pageInfo { hasNextPage endCursor } }"}))
+
+(def ^:private activity-fields (activity-selection false))
 
 (defn- brief
   "Fetch status and individual reviews together, without bodies or team permissions."
@@ -623,13 +639,29 @@
                              (get (latest-states (pr-pages c parsed pr) requests) login)
                              :unknown)))))
 
+(defn- comment-id [note]
+  ;; The GraphQL ID identifies the note across passes. Its REST ID connects
+  ;; it to staging receipts and browser links. Some IDs outgrow databaseId's
+  ;; integer range. Extract just the number, never reuse the supplied URL.
+  (or (:databaseId note)
+      (some->> (:url note) (re-find #"#discussion_r([0-9]+)$") second parse-long)))
+
 (defn- review-discussion
   "Use publication time for comments drafted before a review was submitted."
-  [c thread]
-  {:resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
-   :notes (for [n (thread-comments c thread activity-comments)
-                :when (not= "PENDING" (:state n))]
-            {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))})})
+  [c thread context?]
+  (let [comments (thread-comments c thread (activity-comments context?) context?)]
+    ;; A pending-only thread can disappear when the reviewer discards a draft.
+    ;; An absent comment page or missing resolution is never an empty history.
+    (when (and context? (or (empty? comments) (not (boolean? (:isResolved thread)))))
+      (u/fail! u/exit-error "incomplete GitHub review thread"))
+    {:id (:id thread) :file (:path thread) :line (:line thread)
+     :original-line (:originalLine thread) :side (:diffSide thread) :outdated (:isOutdated thread)
+     :resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
+     :notes (vec (for [n comments
+                       :when (not= "PENDING" (:state n))]
+                   {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))
+                    :id (:id n) :database-id (comment-id n) :original-sha (get-in n [:originalCommit :oid])
+                    :updated (:updatedAt n) :text (some->> (:body n) (http/scrub c))}))}))
 
 (defn- conversation [comments]
   (for [n comments]
@@ -637,21 +669,24 @@
 
 (defn- review-activity
   "Only submitted reviews count. A later comment leaves the last decision in effect."
-  [c login head pages]
-  (let [mine (->> (pages :reviews)
+  [c login head pages context?]
+  (let [reviews (pages :reviews)
+        mine (->> reviews
                   (filter #(and (:submittedAt %) (= login (get-in % [:author :login]))))
                   (sort-by :submittedAt))
         latest (last mine)
         decision (last (remove #(= "COMMENTED" (:state %)) mine))
-        requested? (some #(= login (get-in % [:requestedReviewer :login])) (pages :reviewRequests))]
+        request (some #(when (= login (get-in % [:requestedReviewer :login])) %) (pages :reviewRequests))
+        requested? (some? request)]
     (when (or requested? latest)
       (if (and (= "APPROVED" (:state decision)) (not requested?))
         {:review-state :approved}
         (let [changes? (= "CHANGES_REQUESTED" (:state decision))
               state (if changes? :changes-requested :requested)
-              threads (map #(review-discussion c %) (pages :reviewThreads))
+              threads (map #(review-discussion c % context?) (pages :reviewThreads))
               ;; Conversation comments set the cutoff but have no thread replies.
-              plain (conversation (pages :comments))
+              comments (pages :comments)
+              plain (conversation comments)
               reasons (review/reasons login (concat threads plain)
                                       {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
                                       #(map (comp :committedDate :commit) (pages :commits)))
@@ -660,7 +695,19 @@
                         (and changes? requested?) (assoc :review-requested true))]
           ;; Submitting a review clears the request, so one that is open after a review
           ;; is a re-request: the reviewer must act even when nothing else is new.
-          (review/summary state (if (and requested? latest) (not-empty reasons) reasons)))))))
+          ;; An earlier conversation note can establish a cutoff even before
+          ;; the first formal review. It does not satisfy a direct request.
+          (assoc (review/summary state (if requested? (not-empty reasons) reasons))
+                 :activity (review/activity-digest login threads)
+                 :threads (when context?
+                            (into (filterv (comp seq :notes) threads)
+                                  (for [n (concat comments (filter :submittedAt reviews))
+                                        :when (or (:createdAt n) (not (str/blank? (:body n))))]
+                                    {:id (:id n) :resolved nil
+                                     :notes [{:id (:id n) :author (get-in n [:author :login])
+                                              :date (or (:createdAt n) (:submittedAt n))
+                                              :text (some->> (:body n) (http/scrub c))}]})))
+                 :request (when request (u/text-digest (pr-str [(:id request) (:submittedAt latest)])))))))))
 
 (defn- open-pr [ref pr]
   {:ref ref :state :opened :merged-at nil :title (:title pr) :url (:url pr)
@@ -668,14 +715,16 @@
 
 (defn- review-mr
   "Check current PR state because GitHub's search index can lag behind a review or close."
-  [c login ref]
+  [c login ref context?]
   (let [parsed (parse-ref ref)
+        activity-fields (activity-selection context?)
         fields (str "state title url isDraft updatedAt headRefOid " (str/join " " (vals activity-fields)))
         pr (pr-page c parsed fields nil)
-        pages (pr-pages c parsed pr)]
+        pages (pr-pages c parsed pr context?)]
     (when (= "OPEN" (:state pr))
-      (when-let [activity (review-activity c login (:headRefOid pr) #(pages % (activity-fields %)))]
-        (merge (open-pr ref pr) activity)))))
+      (when-let [activity (review-activity c login (:headRefOid pr) #(pages % (activity-fields %)) context?)]
+        (with-meta (merge (open-pr ref pr) (dissoc activity :activity :request :threads))
+          (assoc (select-keys activity [:activity :request :threads]) :sha (:headRefOid pr)))))))
 
 (def ^:private summary-fields
   "reviews(first:100,after:$after) {
@@ -706,7 +755,7 @@
             summaries (for [r reviews :when (not (str/blank? (:body r)))]
                         {:notes [{:author (get-in r [:author :login]) :date (:submittedAt r)}]})
             plain (conversation (pages :comments (:comments activity-fields)))
-            threads (map #(review-discussion c %) (pages :reviewThreads (:reviewThreads activity-fields)))]
+            threads (map #(review-discussion c % false) (pages :reviewThreads (:reviewThreads activity-fields)))]
         (merge (open-pr ref pr)
                (review/author-summary me (reviewer-list (dissoc states me))
                                       (concat threads plain summaries) (pr-status pr))
@@ -717,9 +766,13 @@
 
 (defn- search-prs
   "The PRs that any of the searches finds, once each, as rows with what the search knows."
-  [c & queries]
+  [c require-complete? & queries]
   (let [rows (for [q queries
-                   hit (tg/search-issues c q)
+                   ;; Check each query before combining hits loses pagination metadata.
+                   :let [hits (tg/search-issues c q {:require-complete? require-complete?})]
+                   hit (if (and require-complete? (:truncated? (meta hits)))
+                         (u/fail! u/exit-error "GitHub truncated the review search")
+                         hits)
                    :let [{:keys [id title url updated]} (tg/->ticket hit)]]
                {:ref id :state :opened :merged-at nil :title title :url url
                 :draft (boolean (:draft hit)) :updated updated})]
@@ -742,16 +795,16 @@
 
 (defn- my-open-mrs [c]
   (core/open-mrs #(authored-pr-with-rights c (:ref %)) identity
-                 (search-prs c "is:pr is:open author:@me")))
+                 (search-prs c false "is:pr is:open author:@me")))
 
 (defn- my-review-mrs
   "Find both direct review requests and PRs already reviewed by the authenticated account."
-  [c]
-  (let [{:keys [login]} (review-user c)]
+  [c require-complete?]
+  (let [{:keys [login id]} (review-user c)]
     (when (str/blank? login)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
-    (core/open-mrs #(review-mr c login (:ref %)) identity
-                   (search-prs c "is:pr is:open user-review-requested:@me"
+    (core/open-mrs #(some-> (review-mr c login (:ref %) false) (vary-meta assoc :reviewer-id id)) identity
+                   (search-prs c require-complete? "is:pr is:open user-review-requested:@me"
                                (str "is:pr is:open reviewed-by:" login)))))
 
 (defn- own-approvals
@@ -814,6 +867,8 @@
 
 (defn- mr-diff [c {:keys [repo num] :as parsed} opts]
   (when-let [pr (rest-pull c parsed)]
+    (when (and (:target-sha opts) (not= (:target-sha opts) (get-in pr [:base :sha])))
+      (u/fail! u/exit-conflict "pull request diff does not match the pinned target"))
     (let [sha (or (get-in pr [:head :sha]) (u/fail! u/exit-error "GitHub did not return the head SHA"))
           since (if (:since-review opts) (review-head c parsed) (:since opts))
           ;; GitHub compares from the merge base. Only an ancestor makes that
@@ -836,7 +891,8 @@
   (let [files (tg/paged c (str (pull-path repo num) "/files"))]
     ;; Check the head after the paged read, so a push during the read is caught.
     (check-head! c parsed sha)
-    {:comments (diff/resolve-lines
+    {:sha sha
+     :comments (diff/resolve-lines
                 (map diff-file files)
                 comments (partial http/visible-text c))}))
 
@@ -858,6 +914,12 @@
                                   :body (assoc (first comments) :commit_id sha)
                                   :omit-error-detail? true}) [:id]))))
 
+(defn- inline-signature [note]
+  ;; A later push can move a comment. Compare the line at the reviewed commit.
+  (assoc (select-keys note [:path :side])
+         :line (or (:original_line note) (:line note))
+         :body (some-> (:body note) (str/replace #"\r\n?" "\n"))))
+
 (defn- verify-inline
   "Compare the submitted pins, using original coordinates if a push moved the diff."
   [c {:keys [repo num]} {:keys [op sha comments]} id]
@@ -868,17 +930,157 @@
                    (filterv #(= id (:pull_request_review_id %))
                             (tg/paged c (str (pull-path repo num) "/comments")))
                    [(http/json! c {:path (str (pull-path repo nil) "/comments/" id)
-                                   :omit-error-detail? true})])
-          signature (fn [comment] (update comment :body #(some-> % (str/replace #"\r\n?" "\n"))))]
+                                   :omit-error-detail? true})])]
       ;; When a later push moves a comment, GitHub updates commit_id and line but keeps what
       ;; was posted in original_commit_id and original_line, so compare those when present.
       ;; Counting with frequencies means two identical comments need two matches.
       (and (every? #(= sha (or (:original_commit_id %) (:commit_id %))) actual)
            (or (= :review op) (= id (:id (first actual))))
-           (= (frequencies (map (comp signature inline-body) comments))
-              (frequencies (map #(signature (assoc (select-keys % [:path :side :body])
-                                                   :line (or (:original_line %) (:line %))))
-                                actual)))))))
+           (= (frequencies (map (comp inline-signature inline-body) comments))
+              (frequencies (map inline-signature actual)))))))
+
+(defn- review-rows
+  "An absent or malformed page cannot prove that the reviewer has no pending work.
+  Save comment IDs page by page in case a later request fails."
+  [c path & [receipt]]
+  (tg/paged c path {}
+            (fn [page]
+              (when-not (and (sequential? page) (every? map? page))
+                (u/fail! u/exit-conflict "GitHub did not return a review collection"))
+              (when receipt
+                (vswap! receipt update :comment-ids into (filter pos-int? (map :id page))))
+              page)))
+
+(defn- check-private-head! [c parsed {:keys [ref sha]}]
+  (let [pr (rest-pull c parsed)]
+    (when-not (and (= "open" (:state pr)) (= sha (get-in pr [:head :sha]))
+                   (core/same-host? (str/trim ref) (:html_url pr)))
+      (u/fail! u/exit-conflict "GitHub did not confirm the open pull request at the reviewed head"))))
+
+(defn- pending-reviews [c parsed reviewer-id]
+  (when-not (= reviewer-id (:id (review-user c)))
+    (u/fail! u/exit-conflict "GitHub did not confirm the authenticated reviewer"))
+  ;; A pending review belongs to the account and PR, even across pushes.
+  (filterv (fn [{:keys [state user]}]
+             (when (or (not (string? state)) (str/blank? state)
+                       (and (= "PENDING" state) (not (pos-int? (:id user)))))
+               (u/fail! u/exit-conflict "GitHub did not identify the review state or pending reviewer"))
+             (and (= "PENDING" state) (= reviewer-id (:id user))))
+           (review-rows c (review-path parsed))))
+
+(defn- pending-review? [c parsed reviewer-id]
+  (boolean (seq (pending-reviews c parsed reviewer-id))))
+
+(defn- check-private-review! [c parsed {:keys [reviewer-id] :as plan}]
+  (when (pending-review? c parsed reviewer-id)
+    (u/fail! u/exit-conflict "You already have a pending GitHub review on this pull request"))
+  (check-private-head! c parsed plan))
+
+(defn- confirm-pending! [{:keys [review-id sha reviewer-id]} review]
+  (when-not (and (pos-int? review-id) (= review-id (:id review))
+                 (= reviewer-id (get-in review [:user :id]))
+                 (= "PENDING" (:state review)) (nil? (:submitted_at review))
+                 (or (nil? (:body review)) (= "" (:body review)))
+                 (= sha (:commit_id review)))
+    (u/fail! u/exit-manual "GitHub did not confirm the pending review, reviewer and commit")))
+
+(defn- pending-comment
+  "The review collection can omit line and side. Read that exact comment by ID
+  instead of assuming pending comments appear in the PR's public conversation."
+  [c {:keys [repo]} {:keys [reviewer-id sha review-id]} {:keys [id] :as row}]
+  (let [note (if (and (:side row) (or (:original_line row) (:line row)))
+               row
+               (http/json! c {:path (str (pull-path repo nil) "/comments/" id)
+                              :omit-error-detail? true}))]
+    (when-not (and (= id (:id note)) (= reviewer-id (get-in note [:user :id]))
+                   (= review-id (:pull_request_review_id note))
+                   (= sha (or (:original_commit_id note) (:commit_id note))))
+      (u/fail! u/exit-manual "GitHub did not confirm the comment owner, review and commit"))
+    note))
+
+(defn- pending-ids
+  "Match pins in plan order. Consume each ID once, even for identical comments
+  returned in a different order across pages."
+  [expected notes]
+  (let [by-pin (group-by inline-signature (sort-by :id notes))]
+    (loop [[pin & more] (map inline-signature expected) remaining by-pin ids []]
+      (if pin
+        (if-let [note (first (get remaining pin))]
+          (recur more (update remaining pin next) (conj ids (:id note)))
+          (u/fail! u/exit-manual "GitHub did not confirm the pending comment text and positions"))
+        ids))))
+
+(defn- verify-pending! [c parsed plan receipt]
+  (let [pins (mapv inline-body (:comments plan))
+        review-url (str (review-path parsed) "/" (:review-id @receipt))
+        rows (review-rows c (str review-url "/comments") receipt)]
+    (when-not (= (count pins) (count rows) (count (set (:comment-ids @receipt))))
+      (u/fail! u/exit-manual "GitHub did not return one unique ID per comment"))
+    (let [notes (mapv #(pending-comment c parsed @receipt %) rows)]
+      (vswap! receipt assoc :comment-ids (pending-ids pins notes)))
+    ;; Check for a concurrent push or submission during the paged reads.
+    (confirm-pending! @receipt (http/json! c {:path review-url :omit-error-detail? true}))
+    (check-private-head! c parsed plan)
+    @receipt))
+
+(defn- reconcile-inline-review! [c {:keys [ref sha reviewer-id] :as plan} known]
+  ;; A lost create response can leave no ID at all. Require a unique pending
+  ;; review and every pin, even when some pages were already read successfully.
+  (let [parsed (parse-ref ref)
+        [review & others] (pending-reviews c parsed reviewer-id)
+        receipt (volatile! {:ref (ref-key ref) :sha sha :reviewer-id reviewer-id
+                            :review-id (or (:review-id known) (:id review)) :comment-ids []})]
+    (when others (u/fail! u/exit-manual "Ambiguous pending GitHub reviews"))
+    (confirm-pending! @receipt review)
+    (let [actual (verify-pending! c parsed plan receipt)
+          ids (:comment-ids known)]
+      ;; Partial page IDs are in server order, unlike the final receipt.
+      (when-not (and (= (count ids) (count (set ids))) (every? (set (:comment-ids actual)) ids))
+        (u/fail! u/exit-manual "GitHub pending comment IDs changed"))
+      actual)))
+
+(defn- stage-inline-review!
+  "Create a single private review. Keep the pinned revision and known IDs on
+  uncertainty. Never retry a possibly accepted POST or alter an existing review."
+  [c {:keys [ref sha reviewer-id comments text event checkpoint!] :as plan}]
+  (let [{:keys [error] :as parsed} (parse-ref ref)
+        path (review-path parsed)
+        pins (mapv inline-body comments)
+        receipt (volatile! {:ref (ref-key ref) :sha sha :reviewer-id reviewer-id
+                            :review-id nil :comment-ids []})
+        authorize! http/*before-write*]
+    (when error (u/fail! u/exit-error error))
+    (when-not (and (pos-int? reviewer-id) (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str sha))
+                   (nil? text) (nil? event) (seq pins)
+                   (every? (fn [{:keys [body path line]}]
+                             (and (string? body) (not (str/blank? body))
+                                  (string? path) (not (str/blank? path)) (pos-int? line))) pins))
+      (u/fail! u/exit-error "private review needs a reviewer ID, full SHA and only resolved inline comments"))
+    (try
+      ;; Omit event entirely. GitHub interprets even COMMENT as immediate submission.
+      ;; Recheck on a 429 retry too, with the caller's live gate check last.
+      (let [review (binding [http/*before-write* (fn []
+                                                   (check-private-review! c parsed plan)
+                                                   (when authorize! (authorize!))
+                                                   (when checkpoint! (checkpoint! :sending nil)))]
+                     (http/json! c {:method :post :path path :omit-error-detail? true
+                                    :body {:commit_id sha :comments pins}}))]
+        (when (pos-int? (:id review))
+          (vswap! receipt assoc :review-id (:id review))
+          (when checkpoint! (checkpoint! :accepted @receipt)))
+        (confirm-pending! @receipt review))
+      (verify-pending! c parsed plan receipt)
+      (catch Exception e
+        ;; A rejected position is final. A 404 during read-back says nothing
+        ;; about whether the earlier create succeeded.
+        (when (or (:http/refused? (ex-data e))
+                  (and (nil? (:review-id @receipt)) (writes/write-refused? e)))
+          (throw e))
+        (u/fail! u/exit-manual
+                 (str "Check the pending GitHub review before retrying."
+                      (when (and (u/exit-code e) (nil? (http/status-of e)))
+                        (str " " (ex-message e))))
+                 {:receipt @receipt :http/outcome-unknown? true})))))
 
 (defn- confirm-no-checks!
   "Check the base repository for suites on the PR head, even for a fork PR."
@@ -987,11 +1189,27 @@
     {:kind :github
      :parse-ref parse-ref
      :viewer (fn [] {:id (:id @viewer) :username (:login @viewer)})
+     :review-activity (fn [ref]
+                        ;; This read-only GraphQL query uses POST even inside
+                        ;; a write preflight. Never recurse into that preflight.
+                        ;; The raw response can include unsubmitted drafts.
+                        (binding [http/*before-write* nil http/*recorder* nil]
+                          (review-mr @c (:login @viewer) ref true)))
+     :pending-review? (fn [ref id]
+                        (binding [http/*recorder* nil] (pending-review? @c (parse-ref ref) id)))
      :refs (fn [text] (core/refs cfg text))
      :ref-key ref-key
      :mr-info (fn [ref] (fetch ref #(some-> (rest-pull @c %) ->mr)))
      :mr-diff (fn [ref opts] (fetch ref #(mr-diff @c % opts)))
      :line-plan (fn [ref sha comments] (fetch ref #(line-plan @c % sha comments)))
+     :check-inline-review! (fn [plan]
+                             (binding [http/*recorder* nil]
+                               (check-private-review! @c (parse-ref (:ref plan)) plan)))
+     :reconcile-inline-review! (fn [plan known _sending?]
+                                 (binding [http/*recorder* nil] (reconcile-inline-review! @c plan known)))
+     :stage-inline-review! (fn [plan]
+                             ;; Pending review responses contain private comment text.
+                             (binding [http/*recorder* nil] (stage-inline-review! @c plan)))
      :verify-inline (fn [{:keys [ref] :as plan} {:keys [id]}]
                       (verify-inline @c (parse-ref ref) plan id))
      :mr-fields (fn [ref]
@@ -1000,6 +1218,7 @@
                                        :same-project? (and (= "open" (:state pr)) (some? (get-in pr [:head :repo :full_name]))
                                                            (= (get-in pr [:head :repo :full_name]) (get-in pr [:base :repo :full_name])))
                                        :sha (get-in pr [:head :sha])
+                                       :target-sha (get-in pr [:base :sha])
                                        :source (get-in pr [:head :ref])
                                        :target (get-in pr [:base :ref])
                                        :assignees (mapv :login (:assignees pr))
@@ -1058,4 +1277,5 @@
                                        (= (str/replace text #"\r\n?" "\n")
                                           (some-> (:body review) (str/replace #"\r\n?" "\n"))))))))))
      :my-open-mrs (fn [] (my-open-mrs @c))
-     :my-review-mrs (fn [] (my-review-mrs @c))}))
+     :my-review-mrs (fn [] (my-review-mrs @c false))
+     :review-candidates (fn [] (my-review-mrs @c true))}))

@@ -9,6 +9,8 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.review :as review]
+            [taskdock.batch.review-report :as reports]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -332,7 +334,7 @@
         (bstore/remove-empty-run-scratch-dir! id)
         ;; The last item save and the terminal run save can be separated by a crash.
         (when (and (not= :done (:status run)) (bstore/all-finished? @run-atom))
-          (bstore/swap-save! run-atom save-lock
+          (reports/finalize! ctx run-atom save-lock
                              #(-> % (assoc :status :done) (dissoc :pid :failure :quota-pause :lock-waits))))
         ;; Our own lock would make an interrupted run appear active in this response.
         (let [result (cond-> @run-atom (= :running (:status @run-atom)) (assoc :status :interrupted))]
@@ -597,9 +599,13 @@
         (do
           (policy/check! (= sha (bgit/head {:repo worktree :branch "" :workspace (:workspace run)}))
                          "detached HEAD changed while completing")
-          (policy/check! (= (assoc (:existing-mr item-facts) :sha sha)
-                            (bplan/existing-mr! ws item-facts pre-live))
-                         "MR changed while completing"))
+          ;; Before the move a human may have edited or submitted drafts.
+          ;; After it, only local metadata and cleanup are left.
+          (if (policy/stage-review? item-facts)
+            (review/check-completing! ws item-facts bexec/check-owner!)
+            (policy/check! (= (assoc (:existing-mr item-facts) :sha sha)
+                              (bplan/existing-mr! ws item-facts pre-live))
+                           "MR changed while completing")))
 
         :own-branch
         (do
@@ -639,7 +645,7 @@
                                                (policy/blocked-reason-text done-at item-facts))]
                                 (cmd/block (assoc ctx :by by :args [id] :opts {:reason reason})
                                            (partial bexec/check-result! ready))))]
-                      (u/warn! (:text r)))
+                      (bexec/report-completion! item-facts r))
                     target-state)
 
                   :state-2-rewrite
@@ -657,6 +663,7 @@
                                                :verb "block"
                                                :check (partial bexec/check-result! ready)
                                                :update (cmd/block-update reason)})))
+                    (when (:shared-mr run) (u/warn! (:path live)))
                     target-state)
 
                   :state-3-cleanup

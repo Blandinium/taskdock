@@ -4,6 +4,7 @@
   commits, crash-safe runner-owned MR publication (:opening -> :opened -> :linked -> :verified),
   and completion transitions."
   (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
@@ -12,10 +13,12 @@
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.store :as bstore]
             [taskdock.batch.review :as review]
+            [taskdock.batch.review-history :as history]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
             [taskdock.githost.write :as mr-write]
+            [taskdock.ids :as ids]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.store.files :as files]
@@ -152,7 +155,7 @@
                 (worker-grants-prompt item-facts)
                 "Do not include taskdock item IDs in commit messages or MR text. "
                 (if (:shared-mr item-facts)
-                  "Make a separate commit for this item. Its subject and body will appear in the combined MR. "
+                  "Make a separate commit for this item. Write a public subject suitable for the combined MR summary. "
                   (when (contains? grants :open-mr)
                     "Make one clean commit whose subject and body will be used as the merge request title and description. "))
                 (when (policy/post-mr-ticket-note? grants)
@@ -183,7 +186,8 @@
                 "[tests=passed] is wrong in this case. For any new, different or unconfirmed failure reply BLOCKED tests failed. "))
          (when (= :no-repo mode) "If any test failed reply BLOCKED tests failed. ")
          "If blocked reply BLOCKED <reason>. Put the reason first, before any explanation. "
-         "Choose one exact reason from this list (" (str/join ", " blockers) "). Never include credentials.\n"
+         "Choose one exact reason from this list (" (str/join ", " blockers) "). "
+         policy/decision-prompt "\n"
          (when (and cursor-head (not= cursor-head current-head))
            (str "Review every commit and diff in " cursor-head ".." current-head " against this item. "
                 "Reply BLOCKED if any change is unrelated or you cannot verify it. "
@@ -323,8 +327,11 @@
             (when (= root (bgit/canonicalize-existing-prefix p)) n))
           (config/registry (:user-config ctx)))))
 
-(defn- stop-worker! [reason recovery]
-  (u/fail! u/exit-error reason {::policy/failure (str reason ". " recovery)}))
+(defn- stop-worker! [reason recovery & [blocker]]
+  ;; Keep the parsed category separate from the transcript hint. Only a
+  ;; fresh worker reply can raise an attention event, never saved prose.
+  (u/fail! u/exit-error reason (cond-> {::policy/failure (str reason ". " recovery)}
+                                 blocker (assoc ::blocker blocker))))
 
 (defn- transcript-hint [{:keys [agent session by]}]
   (if session
@@ -451,7 +458,13 @@
                         (= :failed tests) "tests failed"
                         (re-find #"^BLOCKED ." (or answer ""))
                         (or (second (re-find blocker-pattern answer)) "other blocker"))]
-      (stop-worker! (str "BLOCKED: " reason) (transcript-hint attempt)))
+      (let [decision? (= reason "needs a decision")
+            summary (when decision? (policy/decision-summary answer))]
+        ;; Keep the category independent of any detail for attention notifications.
+        (stop-worker! (str "BLOCKED: " reason (when summary (str " (" summary ")")))
+                      (str (when decision? "Resolve the decision outside the batch before resuming. ")
+                           (transcript-hint attempt))
+                      reason)))
     (when (or (= :malformed tests) (and no-repo? (= :baseline-failures tests)))
       (stop-worker! "malformed worker reply" "Check the READY or BLOCKED reply format"))
     (if no-repo?
@@ -518,12 +531,16 @@
   "Launch the worker and verify its reply against the checkout and item."
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
-           phase update-before-launch]}]
+           phase review-context update-before-launch]}]
   ;; A verified result can drift between scheduling and acquisition. Never
   ;; turn a publication-only dispatch into an unadmitted worker launch.
   (policy/check! (:worker-dispatch? ctx) (str id " changed since verification. Review before retrying."))
   (let [settings (:worker-settings ctx)
         scratch (if no-repo? work-dir (bstore/reset-scratch-dir! (:id @run-atom) id))
+        ;; Scratch is reset on retry. Never embed host prose in the prompt,
+        ;; command line, checkpoint or the worker's environment.
+        _ (when review-context
+            (fsx/atomic-write! (fs/path scratch "review-context.json") (json/generate-string review-context)))
         log-offset (writes/audit-offset ws)
         updated (bstore/swap-save!
                  run-atom save-lock
@@ -567,7 +584,7 @@
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
         p (if phase
-            (str (review/prompt updated updated-item worker-ctx phase before
+            (str (review/prompt updated updated-item (assoc worker-ctx :review-context review-context) phase before
                                 (workspace-instructions (:workspace updated) (:agent worker-ctx)))
                  (item/render (:doc it)))
             (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
@@ -789,9 +806,9 @@
     (:review-only :existing-mr)
     (let [{:keys [worktree base mode]} (get-in @run-atom [:items id])
           target {:repo worktree :branch "" :mode mode :workspace (:workspace @run-atom)}
-          launch! (fn [phase head]
+          launch! (fn [phase head review-context]
                     (launch-and-verify! ctx run-atom save-lock id it
-                                        {:phase phase :work-dir worktree :target target
+                                        {:phase phase :review-context review-context :work-dir worktree :target target
                                          :base-sha base :before head
                                          :found (found-changes! (get-in @run-atom [:items id]) target recover?)}))]
       (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?))
@@ -830,6 +847,36 @@
                                     (str "- " subject))))]
         {:title (if (seq first-subj) first-subj fallback)
          :text (when (seq body-text) body-text)}))))
+
+(defn- shared-subject [id-pattern record]
+  (let [[sha subject] (str/split record #" " 2)
+        clean (-> (or subject "") (str/replace id-pattern "") (str/replace #"\s+" " ") str/trim)]
+    ;; Never fall back to private item titles. Use a public revision when
+    ;; the subject is empty or looks like a path, URL or credential.
+    (if (or (str/blank? clean)
+            (re-find #"(?i)://|(?:^|\s)(?:~?/|[a-z]:\\)|\S@\S" clean)
+            (re-find #"(?i)(?:token|secret|password|api[-_]?key)\s*[:=]|bearer\s+" clean))
+      (str "Commit " (subs sha 0 12))
+      clean)))
+
+(defn- shared-title [subjects]
+  (let [n (count subjects)]
+    (if (= n 1)
+      (u/truncate (first subjects) 100)
+      ;; Sample across the range even when the first subject is very long.
+      (let [sample (if (<= n 3) subjects [(first subjects) (subjects (quot n 2)) (last subjects)])]
+        (str n " changes — " (str/join " · " (map #(u/truncate % (quot 78 (count sample))) sample)))))))
+
+(defn- shared-mr-text [repo base-sha sha {:keys [order mr-options]}]
+  ;; Only read public commit subjects from this run's pinned range. Include
+  ;; the hash so even an empty subject has a record and a safe fallback.
+  (let [raw (bgit/run-git repo nil nil "log" "--reverse" "-z" "--format=%H %s" (str base-sha ".." sha))
+        id (str "\\b" (ids/id-prefix (first order)) "\\d+\\b")
+        id-pattern (re-pattern (str "(?i)(?:\\[" id "\\]|\\(" id "\\)|" id ")(?:\\s*[:–—-])?"))
+        subjects (mapv #(shared-subject id-pattern %) (bgit/nul-split raw))]
+    (policy/check! (seq subjects) "no commits found between base and HEAD for MR content")
+    {:title (or (:title mr-options) (shared-title subjects))
+     :text (or (:text mr-options) (str/join "\n" (map #(str "- " %) subjects)))}))
 
 (defn runner-mr-check-gates
   "Custom check-gates callback for runner-owned MR creation via :approval basis.
@@ -973,10 +1020,11 @@
         live-it (check-owner! ws item-facts)
         _ (check-result! ready live-it)
         host (pubdiag/attempt! :plan-mr #(force host-delay))
-        mr-base (if (:shared-mr item-facts)
-                  (get-in @run-atom [:shared-branches (:repo item-facts) :initial-head])
-                  base-sha)
-        {:keys [title text]} (extract-mr-text work-dir mr-base sha (:title item-facts))
+        {:keys [title text]} (if (:shared-mr item-facts)
+                               (let [run @run-atom
+                                     initial (get-in run [:shared-branches (:repo item-facts) :initial-head])]
+                                 (shared-mr-text work-dir initial sha run))
+                               (extract-mr-text work-dir base-sha sha (:title item-facts)))
         request (cond-> {:repo (:repo mr-config)
                          :source branch
                          :target (:target mr-config)
@@ -1303,8 +1351,8 @@
   [run-atom save-lock id {:keys [stage target-state explicit-skip? sha upstream outcome]}]
   (bstore/swap-save! run-atom save-lock
                      (fn [r]
-                       (let [repo (get-in r [:items id :repo])
-                             mode (get-in r [:items id :mode])]
+                       (let [{:keys [repo mode] :as facts} (get-in r [:items id])
+                             success (when (= stage :done) (history/success facts))]
                          (cond-> (-> r
                                      (share-publication id)
                                      (bstore/update-item-attempt id {:outcome outcome :ended (u/epoch-ms)})
@@ -1314,6 +1362,10 @@
                                                                         target-state
                                                                         (when (#{:done :blocked} stage) stage))}
                                                  explicit-skip? (assoc :explicit-skip? true))))
+                           success (assoc-in [:items id :review-success] success)
+                           (and (= :done stage) (:existing-mr facts)
+                                (policy/ready-verified? facts) (= :verified (get-in facts [:publication :stage])))
+                           (assoc-in [:items id :review-pass] (inc (get-in facts [:previous-review :pass] 0)))
                            (and (= :shared-branch mode) (some? sha))
                            (-> (assoc-in [:shared-branches repo :head] sha)
                                (assoc-in [:shared-branches repo :upstream] upstream)))))))
@@ -1365,14 +1417,26 @@
   "Only the final item pushes or creates. Recheck permissions after a slow push."
   [{:keys [ws] :as ctx} run-atom save-lock id target]
   (let [it (get-in @run-atom [:items id])
+        stage (get-in it [:publication :stage])
         sha (get-in it [:execution :ready :sha])]
+    ;; No new claim announces these transitions. Show the final worker's
+    ;; verification before the push and the MR receipt before closing items.
+    (u/warn! (bstore/describe-run @run-atom))
     (check-shared-publication! ws @run-atom)
-    (when (policy/pushed-or-beyond-stages (get-in it [:publication :stage]))
+    (when (policy/pushed-or-beyond-stages stage)
       (policy/check! (= sha (bgit/remote target)) "remote HEAD changed after push"))
     (publish-git! run-atom save-lock id)
+    (when (= :pending stage)
+      (u/warn! (bstore/describe-run @run-atom)))
     (let [live (config/load-workspace (:root ws))]
       (check-shared-publication! live @run-atom)
-      (publish-mr! (assoc ctx :ws live) run-atom save-lock id))))
+      (publish-mr! (assoc ctx :ws live) run-atom save-lock id)
+      (u/warn! (bstore/describe-run @run-atom)))))
+
+(defn report-completion!
+  "Keep each new path during shared MR finalization without repeating routine lock releases."
+  [item-facts {:keys [text data]}]
+  (u/warn! (if (:shared-mr item-facts) (:path data) text)))
 
 (defn- complete-published-item!
   "Apply the live completion policy after publication and record the transition before moving."
@@ -1401,13 +1465,13 @@
         ;; Recheck under the item write lock in case an edit raced the push.
         (let [r (cmd/done (assoc ctx :by owner :args [id] :opts {:result result-text})
                           (partial check-result! published-ready))]
-          (u/warn! (:text r))))
+          (report-completion! published-item r)))
       (let [reason-text (policy/blocked-reason-text done-at published-item)]
         (bstore/swap-save! run-atom save-lock assoc-in [:items id :completion]
                            (assoc completion :reason reason-text))
         (let [r (cmd/block (assoc ctx :by owner :args [id] :opts {:reason reason-text})
                            (partial check-result! published-ready))]
-          (u/warn! (:text r)))))
+          (report-completion! published-item r))))
     (finish-completion-cleanup! ctx run-atom save-lock id target-state)))
 
 (defn run-acquired-item!

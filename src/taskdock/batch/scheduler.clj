@@ -22,10 +22,12 @@
             [taskdock.batch.publication :as pubdiag]
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.reconcile :as reconcile]
+            [taskdock.batch.review-report :as reports]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.deps :as deps]
             [taskdock.fsx :as fsx]
+            [taskdock.hooks :as hooks]
             [taskdock.item :as item]
             [taskdock.lock :as lock]
             [taskdock.queue :as queue]
@@ -211,7 +213,10 @@
                                                    bad-marker?
                                                    (-> (assoc-in [:items id :execution :stage] :worker-started)
                                                        (update-in [:items id :execution :ready] dissoc :work-digest)))))
-                _ (u/warn! (bstore/describe-run current-run) id owner)
+                ;; Shared publication and closure reuse verified work under the
+                ;; original owner's locks. Only announce actual worker attempts.
+                _ (when (or (:worker-dispatch? ctx) (not (:shared-mr run)))
+                    (u/warn! (bstore/describe-run current-run) id owner))
                 c (assoc ctx :by owner :args [id] :opts {})
                 _ (if (= :open (:state cur))
                     (let [res (cmd/claim c)]
@@ -538,6 +543,8 @@
          error (::pubdiag/error (ex-data e))
          now (u/epoch-ms)
          fields (cond-> {:outcome :failed :ended now :failure reason}
+                  (::policy/inconclusive (ex-data e))
+                  (assoc :assessment {:verdict "INCONCLUSIVE" :complete false :certain false})
                   error (assoc :publication-error error))]
      (apply-failure-isolation! ctx saved item-facts)
      (bstore/swap-save! run-atom save-lock
@@ -654,8 +661,20 @@
           safe (str first-id ": " (or reason (reconcile/safe-obligation-reason
                                               (get-in derived [first-id :obligations 0])))
                     (when worker-reason (str ". " hint)))]
-      (bstore/swap-save! run-atom save-lock
+      (reports/finalize! ctx run-atom save-lock
                          #(-> % (assoc :status :failed :failure safe) (dissoc :pid)))
+      (when (:shared-mr run)
+        (u/warn! (bstore/describe-run @run-atom)))
+      ;; The failed checkpoint is durable and save-lock is free. Only this
+      ;; invocation's worker failures count, including parallel siblings.
+      ;; Rechecking a saved blocker on resume must never replay the hook.
+      (doseq [fid failed-ids
+              :let [blocker (::bexec/blocker (ex-data (get-in failed-in-pass [fid :exception])))]
+              :when (= "needs a decision" blocker)]
+        (hooks/invoke! (:user-config ctx) :attention-cmd
+                       {:event "attention" :workspace (get-in ctx [:ws :name])
+                        :run (:id run) :item fid :reason blocker
+                        :inspect (str "taskdock agent report " (:id run))}))
       (doseq [fid (:order run)
               :let [r (requirements fid)]
               :when r]
@@ -683,12 +702,12 @@
         {:keys [status exit]} (policy/derive-terminal-status (:order run) derived stop-requested?)]
     (case status
       (:done :paused)
-      (let [final (bstore/swap-save! run-atom save-lock
+      (let [final (reports/finalize! ctx run-atom save-lock
                                      #(-> % (assoc :status status) (dissoc :pid :failure)))]
         {:text (bstore/describe-run final) :data (bstore/run-summary final)})
 
       :waiting
-      (let [final (bstore/swap-save! run-atom save-lock
+      (let [final (reports/finalize! ctx run-atom save-lock
                                      #(-> % (assoc :status :waiting) (dissoc :pid :failure)))]
         (doseq [item-id (:order final)
                 :let [d (get derived item-id)]
@@ -1078,7 +1097,7 @@
 (defn- drain-active-on-error!
   "Wait for all background worker futures before releasing <run-id>.lock, clean up empty run
   folders, and ensure a :running checkpoint is marked :failed on unexpected scheduler errors."
-  [id run-atom save-lock ^LinkedBlockingQueue completion-q active-atom waiters-atom ^Throwable e]
+  [ctx id run-atom save-lock ^LinkedBlockingQueue completion-q active-atom waiters-atom ^Throwable e]
   (dequeue-all-waiters! waiters-atom)
   (loop []
     (let [[act _] (drain-completions! completion-q @active-atom {})]
@@ -1100,7 +1119,7 @@
       (let [reason (or (::policy/safe-reason (ex-data e))
                        (when (u/exit-code e) (ex-message e))
                        "scheduler error")]
-        (bstore/swap-save! run-atom save-lock
+        (reports/finalize! ctx run-atom save-lock
                            #(-> % (assoc :status :failed :failure reason) (dissoc :pid))))
       (catch Throwable _ nil))))
 
@@ -1126,7 +1145,7 @@
           run-atom (atom (bstore/save! (-> refreshed
                                            bstore/interrupt-running-attempts
                                            ;; Only a new exhaustion on this invocation stops dispatch.
-                                           (dissoc :failure :lock-waits :quota-pause :quota-failures)
+                                           (dissoc :failure :lock-waits :quota-pause :quota-failures :review-report)
                                            (assoc :status :running :pid (u/pid)))))
           completion-q (LinkedBlockingQueue.)
           active-atom (atom {})
@@ -1141,6 +1160,11 @@
       (.addShutdownHook (Runtime/getRuntime) hook)
       (try
         (bgit/warn-resume-targets! refreshed resume-opts)
+        ;; A resume after verification bypasses publish-shared-mr!, including
+        ;; when the first action is recovery of an interrupted item move.
+        (when (and (:shared-mr loaded)
+                   (= :verified (get-in loaded [:items (last (:order loaded)) :publication :stage])))
+          (u/warn! (bstore/describe-run @run-atom)))
         (loop [validate-resume? (not= :new (:status loaded))
                ro resume-opts
                active {}
@@ -1205,7 +1229,7 @@
                   :else
                   (finalize-run! ctx run-atom save-lock id derived failed-in-pass (boolean (:quota-pause run))))))))
         (catch Throwable e
-          (drain-active-on-error! id run-atom save-lock completion-q active-atom waiters-atom e)
+          (drain-active-on-error! ctx id run-atom save-lock completion-q active-atom waiters-atom e)
           (throw e))
         (finally
           (dequeue-all-waiters! waiters-atom)

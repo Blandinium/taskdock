@@ -9,12 +9,16 @@
             [clojure.test :refer [deftest is testing]]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
+            [taskdock.batch.review-report :as reports]
             [taskdock.batch.store :as bstore]
             [taskdock.batch-test-util :as fixture :refer [bare-origin! command failing-origin! git git-in
                                                           init-bare-and-clone! latest newest
                                                           ready ready-in report setup! start]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.fsx :as fsx]
+            [taskdock.hooks :as hooks]
+            [taskdock.http :as http]
             [taskdock.test-util :as tu :refer [add!]]
             [taskdock.util :as u]
             [taskdock.worker :as worker]))
@@ -34,6 +38,391 @@
         path (fs/path dir (str id ".edn"))]
     (spit (str path) (pr-str (assoc run :id id)))
     id))
+
+(defn- review-item [id repo url outcome]
+  {:id id :mode :existing-mr :review-url url
+   :existing-mr {:ref (str repo "!7") :repo repo :reviewer-id 9
+                 :host {:kind :gitlab :host "example.com" :port "8443" :path-prefix "/code"}}
+   :completion {:stage (if (= :skipped outcome) :skipped :pending)}
+   :history [{:outcome outcome :kind :check}]})
+
+(deftest offline-review-summary
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          link #(str "https://example.com:8443/code/" % "/-/merge_requests/7")
+          skip (fn [repo reason]
+                 {:host "example.com:8443" :instance "gitlab/code" :reviewer-id 9
+                  :repo repo :number 7 :ref (str repo "!7") :url (link repo)
+                  :action "skip" :reason reason})
+          imports [(assoc (skip "one/sub/app" nil) :action "reused" :id "T1")
+                   (skip "one/sub/app" "duplicate") (skip "TWO/sub/app" "already-reviewed")
+                   (skip "three/sub/app" "pending-review") (skip "three/sub/app" "pending-review")
+                   (skip "four/sub/app" "no-checkout")
+                   (assoc (skip "four/sub/app" "no-checkout") :reviewer-id 10)
+                   (assoc (skip "five/sub/app" "api-error") :http-status 503
+                          :url (str (link "five/sub/app") "?token=private-value"))
+                   {:action "skip" :host "example.com" :reason "api-error"}]
+          id (write-checkpoint!
+              {:workspace root :agent "codex" :status :failed :updated 1000
+               :order ["T1" "T2" "T3" "T4"]
+               :items {"T1" (review-item "T1" "one/sub/app" nil :skipped)
+                       "T2" (review-item "T2" "two/sub/app" (link "two/sub/app") :failed)
+                       "T3" (review-item "T3" "TWO/sub/app" nil :failed)
+                       "T4" (review-item "T4" "six/sub/app" nil :skipped)}
+               :import-results {:selected-ids ["T1"] :results imports}})
+          file (bstore/path id ".edn")
+          before (slurp (str file))
+          unexpected (fn [& _] (is false "offline reports cannot write, notify or call a host"))]
+      (with-redefs [hooks/invoke! unexpected http/request! unexpected bstore/save! unexpected]
+        (let [data (report root id)
+              {:keys [results totals discovery as-of manual-submission]} (get-in data [:summary :reviews])]
+          (is (= [1000 "unknown"] [as-of manual-submission]))
+          (is (= [3 2 1 0] ((juxt :reviews :skipped :failed :private-drafts) totals)))
+          (is (= [["example.com:8443" "TWO/sub/app" 7 "TWO/sub/app!7" (link "two/sub/app")]
+                  ["example.com:8443" "one/sub/app" 7 "one/sub/app!7" (link "one/sub/app")]
+                  ["example.com:8443" "six/sub/app" 7 "six/sub/app!7" nil]]
+                 (mapv (juxt :host :repo :number :ref :url) results)))
+          (is (= [2 1 2] ((juxt :skipped :preserved :failed) discovery)))
+          (is (= ["three/sub/app!7" "five/sub/app!7" nil "four/sub/app!7" "four/sub/app!7"]
+                 (mapv :ref (:results discovery))))
+          (is (nil? (get-in discovery [:results 1 :url])))
+          (is (= (link "four/sub/app") (get-in discovery [:results 3 :url])))
+          (is (not (str/includes? (str data) "private-value")))
+          (doseq [opts [[] ["--full"]]]
+            (let [{:keys [exit out]} (apply command root "report" id opts)]
+              (is (zero? exit))
+              (is (every? #(str/includes? out %) ["one/sub/app!7" "TWO/sub/app!7" "six/sub/app!7"
+                                                  (str "one/sub/app!7  " (link "one/sub/app"))
+                                                  (str "four/sub/app!7  " (link "four/sub/app"))
+                                                  (link "two/sub/app")
+                                                  "three/sub/app!7" "pending-review" "five/sub/app!7"
+                                                  "Review discovery" "manual submission is unknown"]))
+              (is (not (str/includes? out "private-value"))))))
+        (is (= before (slurp (str file)))))
+      (is (zero? (:exit (command root "resume" id "--report-only" "-q"))))
+      (let [md (slurp (get-in (report root id) [:review-report :markdown]))]
+        (doseq [repo ["one/sub/app" "four/sub/app"]]
+          (is (str/includes? md (str "[" repo "!7](" (link repo) ")"))))
+        (is (not (str/includes? md "private-value")))))))
+
+(deftest review-receipts-by-project
+  (let [sha (apply str (repeat 40 "a"))
+        target (apply str (repeat 40 "b"))
+        staged (fn [id repo]
+                 (let [url (str "https://example.com:8443/code/" repo "/-/merge_requests/7")
+                       it (-> (review-item id repo url :done)
+                              (update :existing-mr assoc :sha sha :target-sha target)
+                              (assoc :draft-review? true :grants #{:mr-review-draft}
+                                     :execution {:stage :verified
+                                                 :ready {:sha sha :reviewed-sha sha :summary "Checked" :work-digest "checked"
+                                                         :findings {:count 2 :digest "saved" :complete true :certain true
+                                                                    :version 2 :verdict "REQUEST CHANGES"
+                                                                    :counts {"minor" 2 "blocking" 1}
+                                                                    :action-counts {"Keep open" 1}}}}))
+                       mr (select-keys (:existing-mr it) [:ref :sha])]
+                   (assoc it :publication {:stage :verified :mr mr :draft-intent (policy/staging-intent it)
+                                           :draft-receipt (assoc mr :reviewer-id 9 :diff-refs {:start_sha target}
+                                                                 :draft-ids [1 2])})))
+        run {:status :done :order ["T1" "T2"]
+             :items {"T1" (staged "T1" "group/app") "T2" (staged "T2" "other/app")}}
+        reviews #(get-in (bstore/report-data %) [:summary :reviews])
+        {:keys [results totals]} (reviews run)]
+    (is (= ["group/app!7" "other/app!7"] (mapv :ref results)))
+    (is (= 2 (count (set (map :url results)))))
+    (is (= [2 6 2 4 {"Keep open" 2}] ((juxt :reviews :findings :staged :private-drafts :action-counts) totals)))
+    (testing "a verified stage label cannot make an incomplete or mismatched receipt count"
+      (doseq [change [{:draft-ids [1]} {:draft-ids [1 1]} {:ref "other/app!7"} {:sha target}]]
+        (let [report (reviews (update-in run [:items "T1" :publication :draft-receipt] merge change))]
+          (is (= [:uncertain :staged] (mapv :status (:results report))))
+          (is (= 2 (get-in report [:totals :private-drafts]))))))))
+
+(deftest unsafe-review-links
+  (let [path "/code/group/app/-/merge_requests/7"
+        origin "https://example.com:8443"]
+    (doseq [url [(str "https://alice:private-value@example.com:8443" path)
+                 (str origin path "?access_token=private-value") (str origin path "#private-value")
+                 (str origin "/code/group/app/-/merge_requests/8")
+                 (str origin "/code/other/app/-/merge_requests/7")
+                 (str origin "/code/%67roup/app/-/merge_requests/7")
+                 (str "https://other.example.com:8443" path) (str "https://example.com" path)
+                 (str "file://example.com:8443" path) "invalid URL" nil]]
+      (let [data (bstore/report-data {:status :failed :order ["T1"]
+                                      :items {"T1" (review-item "T1" "group/app" url :failed)}})
+            row (get-in data [:summary :reviews :results 0])]
+        (is (= ["group/app!7" nil] ((juxt :ref :url) row)))
+        (is (contains? row :url))
+        (is (not (str/includes? (str data) "private-value")))))))
+
+(deftest private-review-report-recovery
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          link #(str "https://example.com:8443/code/" % "/-/merge_requests/7")
+          sha (apply str (repeat 40 "a"))
+          text (json/generate-string
+                {:version 2 :reviewed-sha sha :scope "Whole change"
+                 :change-summary "Bearer private-value" :rationale "Guard missing\n![image](https://example.com) <img>"
+                 :thread-actions [{:thread-id 1 :action "Keep open" :evidence "Still reachable."}]
+                 :findings [{:text "Check input" :evidence "password=private-value"}]})
+          _ (bstore/reset-scratch-dir! id "T1")
+          path (bstore/save-findings! id "T1" text)
+          _ (bstore/cleanup-scratch-dir! id "T1")
+          findings {:path path :count 1 :digest (u/text-digest text)}
+          run (atom {:id id :workspace root :status :running :agent "codex" :strategy :existing-mr
+                     :instructions "private-value" :order ["T1" "T2" "T3"]
+                     :items {"T1" (assoc (review-item "T1" "one/sub/app" (link "one/sub/app") :done)
+                                         :execution {:stage :verified :ready {:reviewed-sha sha :findings findings
+                                                                              :summary "private-value"}}
+                                         :completion {:stage :done})
+                             "T2" (assoc (review-item "T2" "two/sub/app" (link "two/sub/app") :failed)
+                                         :history [{:outcome :failed :failure "cannot verify review activity"
+                                                    :transcript "private-value"}]
+                                         :publication {:partial-receipt {:draft-ids [4] :body "private-value"}})
+                             "T3" (review-item "T3" "legacy/app" nil :skipped)}})
+          write! fsx/atomic-write!
+          rebuild #(command root "resume" id "--report-only" "-q")
+          unexpected (fn [& _] (is false "offline reconstruction only"))]
+      (with-redefs [hooks/invoke! unexpected http/request! unexpected worker/run unexpected]
+        (let [saved (binding [*err* (java.io.StringWriter.)]
+                      (reports/finalize! {} run (Object.) #(assoc % :status :failed)))
+              {:keys [json markdown snapshot-id]} (:review-report saved)
+              first-md (slurp markdown)
+              data (json/parse-string (slurp json) true)
+              out (:out (command root "report" id "-q"))]
+          (is (= [1 id snapshot-id (:updated saved) "failed"]
+                 ((juxt :version :run-id :snapshot-id :as-of :status) data)))
+          (is (= [3 1 1 0] ((juxt :reviews :skipped :failed :private-drafts) (:totals data))))
+          (is (= [4] (get-in data [:results 0 :partial-receipt :draft-ids])))
+          (is (every? #(str/includes? out %) [json markdown snapshot-id]))
+          (is (not (str/includes? (str first-md data) "private-value")))
+          (is (every? #(str/includes? first-md %) [snapshot-id "Still reachable." "Check input"
+                                                   "cannot verify review activity" "\\!\\[image\\]" "\\<img\\>"]))
+          (when-not (tu/windows?)
+            (is (= ["rw-------" "rw-------" "rwx------"]
+                   (mapv #(fs/posix->str (fs/posix-file-permissions %)) [json markdown (fs/parent json)]))))
+          (testing "a torn pair is visible and read-only reports never repair it"
+            (let [r (with-redefs [fsx/atomic-write! (fn [p content & opts]
+                                                      (if (= (str p) markdown)
+                                                        (throw (ex-info "private-value" {}))
+                                                        (apply write! p content opts)))]
+                      (rebuild))]
+              (is (not (zero? (:exit r))))
+              (is (str/includes? (:err r) "--report-only"))
+              (is (not (str/includes? (:err r) "private-value"))))
+            (let [torn (:snapshot-id (json/parse-string (slurp json) true))
+                  before (slurp (str (bstore/path id ".edn")))]
+              (is (not= snapshot-id torn))
+              (is (= ["pending" torn] ((juxt :state :snapshot-id) (:review-report (report root id)))))
+              (is (= first-md (slurp markdown)))
+              (is (= before (slurp (str (bstore/path id ".edn")))))))
+          (testing "one offline resume recovers both same-number targets, including after scratch cleanup"
+            (is (zero? (:exit (rebuild))))
+            (let [saved-again (config/read-edn-file (bstore/path id ".edn"))
+                  doc (json/parse-string (slurp json) true)
+                  md (slurp markdown)]
+              (is (= (dissoc saved :review-report) (dissoc saved-again :review-report)))
+              (is (= (dissoc data :snapshot-id) (dissoc doc :snapshot-id)))
+              (is (= [:ready (:snapshot-id doc)] ((juxt :state :snapshot-id) (:review-report saved-again))))
+              (is (= [(link "two/sub/app") (link "one/sub/app") nil] (mapv :url (:results doc))))
+              (is (every? #(str/includes? md %) [(:snapshot-id doc) (link "one/sub/app") (link "two/sub/app")])))
+            (spit path "changed")
+            (is (zero? (:exit (rebuild))))
+            (is (str/includes? (slurp markdown) "Evidence unavailable"))))))))
+
+(defn- reviewed-item [run-id id repo pass verdict assessment]
+  (fs/create-dirs (fs/path (bstore/folder) run-id))
+  (let [url (str "https://example.com:8443/code/" repo "/-/merge_requests/7")
+        sha (apply str (repeat 40 "a"))
+        doc (merge {:version 2 :reviewed-sha sha :verdict verdict :complete true :certain true
+                    :scope "Whole change" :change-summary "Check input before parsing."
+                    :rationale "Checked the caller." :findings [] :local-findings [] :prior-concerns []}
+                   assessment)
+        raw (json/generate-string doc)
+        findings (merge (select-keys doc [:version :verdict :complete :certain :counts :action-counts])
+                        {:path (bstore/save-findings! run-id id raw) :digest (u/text-digest raw)
+                         :count (count (:findings doc)) :local-count (count (:local-findings doc))
+                         :prior-count (count (:prior-concerns doc))})
+        ready {:attempt-id "worker" :sha sha :reviewed-sha sha :reviewed-at 1000 :findings findings}]
+    (cond-> (assoc (review-item id repo url :done)
+                   :review-pass pass :execution {:stage :verified :ready ready}
+                   :completion {:stage :done}
+                   :history [{:attempt-id "worker" :kind :worker :review ready :outcome :done}])
+      (> pass 1) (assoc :previous-review {:pass (dec pass) :run-id (str (random-uuid))}))))
+
+(defn- save-dashboard! [root id items]
+  (let [run {:workspace root :id id :agent "codex" :strategy :existing-mr
+             :order (mapv :id items) :items (into {} (map (juxt :id identity)) items)}]
+    (:review-report (reports/finalize! {} (atom run) (Object.) #(assoc % :status :done)))))
+
+(deftest review-completion-delivery
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {:name "demo"})
+          id (str (random-uuid))
+          items [(reviewed-item id "T1" "group/clean" 1 "APPROVE" {:counts {}})
+                 (reviewed-item id "T2" "group/api" 1 "REQUEST CHANGES" {:counts {"blocking" 1}})
+                 (reviewed-item id "T3" "group/web" 1 "COMMENT" {:counts {"minor" 1}})]
+          run {:workspace root :id id :agent "codex" :strategy :existing-mr
+               :order (mapv :id items) :items (into {} (map (juxt :id identity)) items)}
+          log (str (fs/path (config/user-config-dir) "events"))
+          hook ["bb" "-e" "(spit \"events\" (slurp *in*) :append true)"]
+          finish (fn [cfg status]
+                   (reports/finalize! {:user-config cfg :ws {:name "demo"}} (atom run) (Object.)
+                                      #(assoc % :status status)))
+          enabled {:review-completed-cmd hook}
+          write! fsx/atomic-write!]
+      (doseq [cfg [{:attention-cmd hook} {:review-completed-cmd []}]]
+        (finish cfg :done))
+      (doseq [status [:paused :waiting]]
+        (finish enabled status))
+      (is (not (fs/exists? log)))
+      (testing "a torn report never consumes a delivery attempt"
+        (with-redefs [fsx/atomic-write! (fn [p content & opts]
+                                          (if (= "review-report.md" (str (fs/file-name p)))
+                                            (throw (ex-info "private error" {}))
+                                            (apply write! p content opts)))]
+          (is (thrown-with-msg? Exception #"Could not save both" (finish enabled :done))))
+        (is (not (fs/exists? log))))
+      (testing "a marker failure leaves the completed report usable and sends nothing"
+        (let [err (java.io.StringWriter.)]
+          (binding [*err* err]
+            (with-redefs [fsx/create-exclusive! (fn [& _] (throw (ex-info "private error" {})))]
+              (is (= :ready (get-in (finish enabled :done) [:review-report :state])))))
+          (is (= "warning: review-completed-cmd failed" (str/trim (str err))))
+          (is (not (fs/exists? log)))))
+      (let [saved (finish enabled :done)
+            event (json/parse-string (slurp log) true)]
+        (is (= {:event "review-completed" :run id :workspace "demo" :status "done"
+                :reviews 3 :no-findings 1 :outcome-counts {:reviewed 3}
+                :verdict-counts {:APPROVE 1 :COMMENT 1 (keyword "REQUEST CHANGES") 1}
+                :paths (select-keys (:review-report saved) [:json :markdown])
+                :inspect (str "taskdock agent report " id)}
+               event))))))
+
+(deftest morning-dashboard
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          host "https://example.com:8443/code/"
+          link #(str host % "/-/merge_requests/7")
+          repo "group/subgroup/api"
+          other "https://other.example.com/group/subgroup/api/-/merge_requests/7"
+          github "https://github.example.com/owner/web/pull/7"
+          fixed (str (link repo) "#note_31")
+          clean (reviewed-item id "T1" "group/clean" 1 "APPROVE" {:counts {}})
+          prior (reviewed-item id "T2" repo 2 "REQUEST CHANGES"
+                               {:counts {"blocking" 1} :action-counts {"Keep open" 1 "Resolve" 1}
+                                :thread-actions [{:thread-id "open" :finding-id "guard" :action "Keep open"
+                                                  :url (str (link repo) "#note_30") :severity "blocking"
+                                                  :concern "Check empty inputs." :evidence "Still reachable."}
+                                                 {:thread-id "fixed" :action "Resolve" :url fixed
+                                                  :evidence "Guard added." :reasoning "The guard runs first."}]})
+          comment (-> (reviewed-item id "T3" "owner/web" 1 "COMMENT"
+                                     {:counts {"minor" 1 "suggestion" 1}
+                                      :local-findings [{:id "note" :text "Name the guard." :severity "suggestion"}]
+                                      :findings [{:id "pin" :text "Label the error." :severity "minor"
+                                                  :file "app.clj" :side "new" :line 1 :evidence "Empty label."}]})
+                      (assoc :review-url github)
+                      (assoc-in [:existing-mr :host] {:host "github.example.com" :kind :github})
+                      (assoc-in [:existing-mr :ref] "owner/web#7"))
+          failure (-> (review-item "T4" repo other :failed)
+                      (assoc-in [:existing-mr :host] {:host "other.example.com" :kind :gitlab})
+                      (assoc :history [{:kind :worker :outcome :failed :failure "cannot verify existing private drafts"}
+                                       {:kind :check :outcome :failed :failure "completion failed"}]))
+          preserved (assoc-in (review-item "T5" "group/pending" (link "group/pending") :failed)
+                              [:history 0 :failure] "pending review preserved")
+          unsafe (review-item "T6" "group/skipped" (link "other/repo") :skipped)
+          {:keys [markdown json] :as paths} (save-dashboard! root id [clean prior comment failure preserved unsafe])
+          md (slurp markdown)
+          doc (json/parse-string (slurp json) true)
+          unexpected (fn [& _] (is false "reports are read-only and offline"))]
+      (with-redefs [fsx/atomic-write! unexpected fsx/create-exclusive! unexpected
+                    http/request! unexpected worker/run unexpected hooks/invoke! unexpected]
+        (let [data (report root id)
+              reviews (get-in data [:summary :reviews])
+              text (:out (command root "report" id "-q"))
+              full (:out (command root "report" id "--full" "-q"))
+              results (:results reviews)
+              [failed kept blocker advice skip approved] results]
+          (is (= (update reviews :results #(mapv (fn [r] (dissoc r :path)) %))
+                 (select-keys doc (keys reviews))))
+          (is (= (select-keys paths [:markdown :json]) (:paths reviews)))
+          (is (= ["failed" "preserved" "reviewed" "reviewed" "skipped" "reviewed"] (mapv :result results)))
+          (is (= ["T4" "T5" "T2" "T3" "T6" "T1"] (mapv :item results)))
+          (is (= ["completion failed" 2] [(:reason failed) (count (:attempts failed))]))
+          (is (= [0 nil nil] ((juxt :private-drafts :remarks :verdict) kept)))
+          (is (= [2 "REQUEST CHANGES" 0 1 1] [(:pass blocker) (:verdict blocker) (:private-drafts blocker)
+                                              (get-in blocker [:outstanding-counts :blocking])
+                                              (:fixed-awaiting-resolution blocker)]))
+          (is (= {:blocking 0 :minor 1 :suggestion 1} (:new-counts advice)))
+          (is (= [1 "No remarks"] ((juxt :pass :remarks) approved)))
+          (is (= "No new remarks. 1 concern remains." (:remarks blocker)))
+          (is (= [nil "group/skipped!7"] ((juxt :url :label) skip)))
+          (is (not (str/includes? (str md text full reviews) (link "other/repo"))))
+          (is (= ["MR reviews  total=6  failed=1  preserved=1  reviewed=3  skipped=1"
+                  "Advisory verdicts  APPROVE=1  COMMENT=1  REQUEST CHANGES=1"]
+                 (-> text (str/replace #"  as of .*" "") str/split-lines (subvec 0 2))))
+          (doseq [[row label url] [[failed "other.example.com/group/subgroup/api!7" other]
+                                   [kept "group/pending!7" (link "group/pending")]
+                                   [blocker "example.com:8443/code/group/subgroup/api!7" (link repo)]
+                                   [advice "owner/web#7" github]
+                                   [approved "group/clean!7" (link "group/clean")]]]
+            (is (= [label url] ((juxt :label :url) row)))
+            (is (str/includes? md (str "## [" label "](" url ")")))
+            (is (str/includes? md (str "\n\n[" label "](" url ")")))
+            (doseq [out [text full]]
+              (is (str/includes? out (str label "  " url))))
+            (is (str/includes? full (str "Review details  " label "  " url))))
+          (is (str/includes? md "## group/skipped!7"))
+          (is (str/includes? md (str "[thread-actions](" fixed ")")))
+          (is (str/includes? md (str "[findings](" github ")")))
+          (is (= github (get-in advice [:attempts 0 :assessment :findings 0 :url])))
+          (is (= fixed (get-in blocker [:attempts 0 :assessment :thread-actions 1 :url])))
+          (doseq [out [text full md]]
+            (is (every? #(str/includes? out %) ["No new remarks" "No remarks" "Fixed threads awaiting manual resolution=1"
+                                                "Outstanding  blocking=1" "New  blocking=0  minor=1  suggestion=1"
+                                                "agent resume draft" "Check the existing private review"])))
+          (doseq [out [full md]]
+            (is (every? #(str/includes? out %) ["Check input before parsing." "Still reachable." "The guard runs first."
+                                                "Empty label." "Name the guard." fixed])))
+          (is (not (str/includes? text "Still reachable."))))))))
+
+(deftest historical-approval-is-not-current
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          item #(dissoc (reviewed-item id (str "T" %) (str "group/project" %) 1 "APPROVE" {:counts {}})
+                        :review-pass)
+          failed (-> (item 1)
+                     (assoc :completion {:stage :pending})
+                     (update :history conj {:kind :completion :outcome :failed :failure "completion failed"}))
+          stale (assoc-in (item 2) [:existing-mr :sha] (apply str (repeat 40 "b")))
+          incomplete (assoc-in (item 3) [:execution :ready :findings :complete] false)
+          {:keys [markdown json]} (save-dashboard! root id [failed stale incomplete])
+          {:keys [totals results]} (get-in (report root id) [:summary :reviews])]
+      (is (= ["failed" "stale" "incomplete"] (mapv :result results)))
+      (is (not-any? :remarks results))
+      (is (= [0 {}] ((juxt :no-findings :verdict-counts) totals)))
+      (is (= totals (:totals (json/parse-string (slurp json) true))))
+      (doseq [out [(slurp markdown) (:out (command root "report" id)) (:out (command root "report" id "--full"))]]
+        (is (not (re-find #"No remarks|advisory=APPROVE" out)))
+        (is (every? #(str/includes? out %) ["attempt-verdict=APPROVE" "agent resume draft"
+                                            "mr import-reviews draft" "incomplete or uncertain"]))))))
+
+(deftest clean-and-empty-dashboards
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})]
+      (doseq [n [0 2]]
+        (let [id (str (random-uuid))
+              items (mapv #(reviewed-item id (str "T" %) (str "group/project" %) 1 "APPROVE" {:counts {}})
+                          (range 1 (inc n)))
+              {:keys [markdown json]} (save-dashboard! root id items)
+              {:keys [totals results]} (get-in (report root id) [:summary :reviews])]
+          (is (= [n n 0] ((juxt :reviews :no-findings :private-drafts) totals)))
+          (is (= (vec (repeat n "No remarks")) (mapv :remarks results)))
+          (is (= totals (:totals (json/parse-string (slurp json) true))))
+          (doseq [out [(slurp markdown) (:out (command root "report" id)) (:out (command root "report" id "--full"))]]
+            (is (str/includes? out (str "MR reviews  total=" n)))
+            (is (= n (count (re-seq #"No remarks" out))))))))))
 
 (deftest interrupted-checkout-live-changes
   (when (fs/which "git")
@@ -215,6 +604,7 @@
       (is (= 1 (get-in data [:summary :counts :failed])))
       (is (= {:worker-success 5 :push-verified 5 :mr-verified 4 :ticket-note-verified 4 :completed 4}
              (get-in data [:summary :outcomes])))
+      (is (not (contains? (:summary data) :shared-publication)))
       (is (= {:worker "verified" :push "verified" :mr "uncertain" :ticket-note "pending" :completion "pending"}
              (:outcomes fifth)))
       (is (= "claude" (:executor fifth)))
@@ -222,9 +612,206 @@
              (:worker-outcome (last (get-in data [:summary :slowest-workers])))))
       (doseq [text [(:out (command root "report" id)) (:out (command root "report" id "--full"))]]
         (is (str/includes? text "Worker success: 5/5  Completed: 4/5"))
+        (is (str/includes? text "Verified: push=5  MR=4  ticket-note=4"))
         (is (re-find #"T5 +claude +verified +verified +uncertain +pending +pending" text))
         (is (not (str/includes? text "private"))))
       (is (= saved (slurp path))))))
+
+(defn- shared-mr-checkpoints []
+  (let [order (mapv #(str "T" %) (range 1 24))
+        verified (fn [id]
+                   {:id id :mode :shared-branch :repo "repo" :shared-mr true
+                    :grants #{:commit :push :open-mr}
+                    :execution {:stage :verified :base-sha "base"
+                                :ready {:sha id :commit-shas [id] :work-digest "digest" :summary "verified"}}
+                    :publication {:stage :pending}
+                    :completion {:stage (if (= id "T23") :pending :awaiting-mr)}
+                    :history [{:kind :worker :outcome :verified :sha id :verification "clean HEAD"}]})
+        failed {:kind :worker :outcome :failed :failure "BLOCKED: tests failed"}
+        run {:id "demo" :status :failed :shared-mr true :strategy :shared-branch
+             :shared-branches {"repo" {:branch "feature"}} :order order
+             :items (zipmap order (concat (map verified (take 18 order))
+                                          (for [id (drop 18 order)]
+                                            {:id id :mode :shared-branch :repo "repo" :shared-mr true
+                                             :execution {:stage :pending} :publication {:stage :pending}
+                                             :completion {:stage :pending}
+                                             :history (if (= id "T19") [failed failed] [])})))}
+        resumed (assoc run :status :running
+                       :items (update-in (zipmap order (map verified order))
+                                         ["T19" :history] #(into [failed failed] %)))
+        push-lost (-> resumed
+                      (assoc :status :failed)
+                      (update-in [:items "T23" :history] conj
+                                 {:kind :publication :outcome :failed
+                                  :publication-error {:operation :push :category :transport
+                                                      :outcome :unknown :next-action :check-remote}}))
+        opening (-> push-lost
+                    (assoc-in [:items "T23" :publication]
+                              {:stage :opening :pushed-sha "T23" :mr {:sha "T23" :fields {:title "private"}}})
+                    (update-in [:items "T23" :history] conj {:kind :publication :outcome :failed}))
+        receipt {:stage :verified :pushed-sha "T23" :mr {:sha "T23" :ref "alice/example-widgets/pull/42"}}
+        published (-> opening
+                      (assoc :status :running)
+                      (assoc-in [:items "T23" :publication] receipt)
+                      (update-in [:items "T23" :history] conj {:kind :publication :outcome :verified}))
+        closed (-> published
+                   (assoc :status :done)
+                   (update :items update-vals #(-> %
+                                                   (assoc :publication receipt)
+                                                   (assoc-in [:completion :stage] :done)
+                                                   (update :history conj {:kind :completion :outcome :done}))))]
+    {:run run :resumed resumed :push-lost push-lost :opening opening :published published :closed closed}))
+
+(deftest shared-mr-progress-across-resume
+  (let [{:keys [run resumed published closed]} (shared-mr-checkpoints)]
+    (with-redefs [bstore/visible-status :status]
+      (is (= "demo  failed  feature  verified-workers=18/23  commits=18  publication=pending  completed=0/23  failed=1"
+             (bstore/describe-run run)))
+      (is (str/includes? (bstore/describe-run resumed) "verified-workers=23/23  commits=23  publication=push-pending  completed=0/23"))
+      (is (str/includes? (bstore/describe-run published) "commits=23  publication=verified  completed=0/23"))
+      (is (str/includes? (bstore/describe-run closed) "verified-workers=23/23  commits=23  publication=verified  completed=23/23"))
+      (let [path [:items "T19" :execution :ready :commit-shas]]
+        (is (str/includes? (bstore/describe-run (assoc-in resumed path ["T18" "extra" "T19"])) "commits=24 "))
+        (is (str/includes? (bstore/describe-run (assoc-in resumed path nil)) "commits=unknown "))))))
+
+(deftest shared-mr-report-across-resume
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          {:keys [resumed push-lost opening published closed]} (shared-mr-checkpoints)
+          mr-ref "alice/example-widgets/pull/42"]
+      ;; The publisher can be interrupted before its receipt reaches the other items.
+      (doseq [[run push mr ref pushes mrs completed]
+              [[resumed "pending" "pending" nil 0 0 0]
+               [push-lost "uncertain" "pending" nil 0 0 0]
+               [opening "verified" "uncertain" nil 1 0 0]
+               [(assoc-in published [:items "T23" :publication :stage] :linked) "verified" "linked" mr-ref 1 0 0]
+               [published "verified" "verified" mr-ref 1 1 0]
+               [closed "verified" "verified" mr-ref 1 1 23]]]
+        (testing (str "push=" push " MR=" mr " with " completed " completed")
+          (let [id (write-checkpoint! (assoc run :workspace root :id (str (random-uuid))))
+                path (str (bstore/path id ".edn"))
+                saved (slurp path)
+                data (report root id)
+                rows (:item-summaries data)]
+            (is (= {:worker-success 23 :push-verified pushes :mr-verified mrs
+                    :ticket-note-verified 0 :completed completed}
+                   (get-in data [:summary :outcomes])))
+            (is (= {:push push :mr mr :ref ref} (get-in data [:summary :shared-publication])))
+            (is (= (:order run) (mapv :item rows)))
+            (is (every? #(and (:shared-mr %) (= ref (:mr %))
+                              (= [push mr "not-applicable"] ((juxt :push :mr :ticket-note) (:outcomes %)))) rows))
+            (is (not (str/includes? (str data) "private")))
+            (doseq [args [[] ["--full"]]]
+              (let [{:keys [exit out]} (apply command root "report" id args)]
+                (is (zero? exit))
+                (is (str/includes? out (str "Verified: push=" pushes "  MR=" mrs)))
+                (is (str/includes? out (str "Shared publication: push=" push "  MR=" mr (when ref (str "  " ref)))))
+                (is (re-find #"SHARED PUSH +SHARED MR" out))
+                (is (re-find (re-pattern (str "T1 +- +verified +" push " +" mr " +n/a")) out))
+                (is (not (str/includes? out "private")))))
+            (is (= saved (slurp path)))))))))
+
+(defn- shared-finalization-run []
+  ;; The publisher finishes in its worker attempt. Earlier workers stage their
+  ;; results, then the runner reacquires each claim to link the one shared MR.
+  (let [{:keys [closed]} (shared-mr-checkpoints)
+        history (fn [n id]
+                  (let [start (* n 100)
+                        link (+ 2300 (* n 10))
+                        publisher? (= id (last (:order closed)))]
+                    (cond-> []
+                      (= "T19" id)
+                      (conj {:kind :worker :agent "codex" :started (- start 40) :ended start
+                             :outcome :failed :failure "BLOCKED: tests failed"})
+                      true
+                      (conj {:kind :worker :agent "codex" :started start :ended (+ start 60)
+                             :outcome (if publisher? :done :verified) :sha id :verification "clean HEAD"})
+                      (not publisher?)
+                      (conj {:kind :publication :started link :ended (+ link 10)
+                             :outcome :done :sha id :verification "reused verified result"}))))]
+    (reduce-kv (fn [run n id] (assoc-in run [:items id :history] (history n id)))
+               (assoc closed :started 0 :updated 2520) (:order closed))))
+
+(deftest shared-finalization-is-not-a-retry
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (assoc (shared-finalization-run) :workspace root)]
+      (doseq [legacy? [false true]]
+        (let [checkpoint (if legacy?
+                           (update run :items update-vals
+                                   #(update % :history (fn [xs] (mapv (fn [x] (dissoc x :kind)) xs))))
+                           run)
+              id (write-checkpoint! (dissoc checkpoint :id))
+              data (report root id)
+              timing (get-in data [:summary :timing])
+              rows (:item-summaries data)
+              finals (filter #(= "finalization" (:kind %)) (:attempts data))]
+          (is (= {:worker-attempts 24 :worker-retries 1 :recovery-attempts 0
+                  :publication-recoveries 0 :completion-recoveries 0 :preflight-failures 0 :complete? true}
+                 (get-in data [:summary :retries])))
+          (is (= [24 1] ((juxt :attempts :retries) (first (get-in data [:summary :agents])))))
+          (is (= (butlast (:order run)) (map :item finals)))
+          (is (every? #(and (nil? (:worker-outcome %)) (nil? (:executor %))) finals))
+          (is (= ["T19"] (map :item (filter #(pos? (get-in % [:retries :worker-retries])) rows))))
+          (is (= #{0} (set (map #(get-in % [:retries :recovery-attempts]) rows))))
+          (is (= [1420 1640 nil] ((juxt :worker-ms :active-ms :recovery-ms) timing)))
+          (doseq [args [[] ["--full"]]]
+            (let [text (:out (apply command root "report" id args))]
+              (is (str/includes? text "Retries: worker=1  recovery=0 (publication=0, completion=0)"))
+              (when (seq args)
+                (is (= 22 (count (re-seq #"  finalization  -" text))))))))))))
+
+(deftest interrupted-shared-publication-and-completion
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (shared-finalization-run)
+          [worker link] (get-in run [:items "T1" :history])
+          publisher (first (get-in run [:items "T23" :history]))
+          interrupted #(-> % (assoc :outcome :interrupted) (dissoc :ended))
+          checkpoint (-> run
+                         (assoc :workspace root :id (str (random-uuid)))
+                         (assoc-in [:items "T23" :history]
+                                   [(interrupted publisher)
+                                    (assoc link :sha "T23" :started 2270 :ended 2290)])
+                         (assoc-in [:items "T1" :history]
+                                   [worker {:kind :check :outcome :failed :started 2290 :ended 2290}
+                                    (interrupted link)
+                                    (assoc link :outcome :failed :failure "completion failed")
+                                    {:kind :completion :verification "resumed completion"
+                                     :outcome :done :started 2520 :ended 2530}])
+                         (assoc :updated 2530))
+          id (write-checkpoint! checkpoint)
+          data (report root id)
+          text (:out (command root "report" id "--full"))
+          attempts (group-by :item (:attempts data))]
+      (is (= ["worker" "check" "finalization" "publication" "completion"]
+             (mapv :kind (attempts "T1"))))
+      (is (= ["worker" "publication"] (mapv :kind (attempts "T23"))))
+      (is (= [1 3 2 1] ((juxt :worker-retries :recovery-attempts :publication-recoveries
+                              :completion-recoveries) (get-in data [:summary :retries]))))
+      (is (= 40 (get-in data [:summary :timing :recovery-ms])))
+      (is (str/includes? text "Retries: worker=1  recovery=3 (publication=2, completion=1)  preflight-failures=1")))))
+
+(deftest incomplete-reuse-history
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (shared-finalization-run)
+          [_ link] (get-in run [:items "T1" :history])]
+      ;; A missing staged attempt or an interruption with no saved phase
+      ;; cannot establish what was being recovered from grants alone.
+      (doseq [[item history] [["T1" [link]]
+                              ["T23" [{:kind :worker :verification "clean HEAD" :outcome :interrupted}
+                                      {:verification "reused verified result" :outcome :done}]]]]
+        (let [id (write-checkpoint! (-> run
+                                        (assoc :workspace root :id (str (random-uuid)))
+                                        (assoc-in [:items item :history] history)))
+              data (report root id)
+              row (first (filter #(= item (:item %)) (:item-summaries data)))]
+          (is (= "unknown" (:kind (last (filter #(= item (:item %)) (:attempts data))))))
+          (doseq [retries [(:retries row) (get-in data [:summary :retries])]]
+            (is (false? (:complete? retries)))
+            (is (nil? (:recovery-attempts retries))))
+          (is (str/includes? (:out (command root "report" id)) "Retries: unknown (incomplete checkpoint)")))))))
 
 (deftest publication-progress-requires-verification
   (let [outcomes (fn [stage completion]

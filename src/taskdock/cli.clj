@@ -12,6 +12,7 @@
             [taskdock.batch :as batch]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
+            [taskdock.githost.import-reviews :as reviews]
             [taskdock.githost.read :as mr-read]
             [taskdock.githost.write :as mr-write]
             [taskdock.ids :as ids]
@@ -60,7 +61,12 @@
    :where (many "select matching open items (NAME=VALUE) in dependency order, ready items by priority (high, normal, low) then numeric ID; repeatable; skip deferred items")
    :branch (s "required current Git branch in the checkout")
    :shared-mr (b "with --branch and --target, push once and open one MR after all items succeed (grant commit,push,open-mr on every item)")
+   :mr-title (s "single-line title for --shared-mr (default uses the batch's commit subjects)")
+   :mr-text (s "description for --shared-mr (default lists all commit subjects)")
+   :mr-text-file (s "UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume")
    :review-only (b "review checkout HEAD with --grant none. Add --existing-mr to review the MR head and grant mr-comment to publish. Never resolve conflicts")
+   :review-import-file (s "with --draft-review, include discovery skips and errors from mr import-reviews --json in reports (- for stdin). Must match selected items")
+   :draft-review (b "with --review-only --existing-mr, save findings locally (--grant none) or let the runner stage new private inline comments (--grant mr-review-draft). Never submit a review")
    :existing-mr (b "review one linked open MR per item in a detached worktree. Grant commit,push for conflict resolution and mr-comment to publish findings")
    :branch-per-item (b "create and work on a dedicated Git branch per repo item")
    :branch-prefix (s "prefix for generated branch names (requires --branch-per-item)")
@@ -185,6 +191,9 @@
 (defn- mr-sha-spec [action]
   (s (str "reviewed head SHA from the draft (40 or 64 hex digits) or a prefix of at least 7 digits, either case, required to " action)))
 
+(def ^:private mr-comments-file
+  (s "JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin"))
+
 (def ^:private mr-verbs
   [{:verb "open" :max-args 0 :args (str "--repo R --source BRANCH [--target BRANCH] --title T [--text T | --text-file F] [--draft]" mr-people-args)
     :what "open a merge request"
@@ -217,13 +226,17 @@
    {:verb "resolve" :max-args :many :args "REF THREAD... [--unresolve]"
     :what "resolve or reopen one or more merge request threads"
     :spec {:unresolve (b "reopen all selected threads")}}
+   {:verb "stage-review" :max-args 1 :args "REF --comments-file F [--sha SHA]"
+    :write-args "REF --comments-file F --sha SHA"
+    :what "stage private inline comments for the authenticated account without submitting a review (mr-review-draft)"
+    :spec {:comments-file mr-comments-file :sha (mr-sha-spec "stage private comments")}}
    {:verb "review" :max-args 1 :args "REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F [--sha SHA]]"
     :write-args "REF [--comment | --request-changes] [--text T | --text-file F] [--thread | --comments-file F --sha SHA]"
     :what "submit a merge request review; GitHub requires overall text, GitLab allows line comments or --request-changes alone"
     :spec (merge ticket-text-spec {:comment (b "submit a comment (default with --comments-file, otherwise choose --comment or --request-changes)")
                                    :request-changes (b "request changes (on GitLab the token owner must be a reviewer)")
                                    :thread (b "post overall text as a resolvable GitLab thread in a review without line comments; GitHub overall text cannot be resolved")
-                                   :comments-file (s "JSON array of {file, line and/or old-line, text} objects (also accepts old_line and body), or - for stdin")
+                                   :comments-file mr-comments-file
                                    :sha (mr-sha-spec "post a review with line comments")})}
    {:verb "merge" :max-args 1 :args "REF [--sha SHA] [--no-checks] [--squash] [--delete-source-branch]"
     :write-args "REF --sha SHA [--no-checks] [--squash] [--delete-source-branch]"
@@ -242,7 +255,7 @@
 (def ^:private mr-write-commands
   (concat
    (for [{:keys [verb args what spec max-args]} mr-verbs]
-     {:cmd ["mr" "draft" verb] :max-args max-args :group "Merge request drafts"
+     {:cmd ["mr" "draft" verb] :max-args max-args :group "Merge request drafts" :read-only-fs true
       :usage (str "mr draft " verb " " args " [--item ID]")
       :desc (str "show a draft to " what)
       :run (partial mr-write/run-write (keyword verb) :draft)
@@ -381,6 +394,15 @@
       :spec {:reviewing (b "show first reviews, approvals, changes requested, reasons to re-check and requests waiting on the author")
              :hide-approved (b "omit merge requests you approved (only with --reviewing)")
              :all-workspaces (b "every registered workspace that has a git host: one block per git host")}}
+     {:cmd ["mr" "import-reviews" "draft"] :group "Merge requests" :read-only-fs true
+      :usage "mr import-reviews draft [--json]"
+      :desc "preview live review candidates, matching checkouts and skips without writing items or cache"
+      :run #(reviews/import-reviews % true) :spec {}}
+     {:cmd ["mr" "import-reviews"] :group "Merge requests"
+      :usage "mr import-reviews [--notify-empty JOB-ID] [--json]"
+      :desc "create or reuse open items for reviews needing your feedback. Use --json for selected IDs and skip reasons"
+      :run #(reviews/import-reviews % false)
+      :spec {:notify-empty (s "use :review-completed-cmd once for this job if discovery succeeds with no eligible work. Reuse the job ID on restart")}}
      {:cmd ["mr" "find"] :group "Merge requests"
       :usage "mr find [--search TEXT]... [--source BRANCH] [--repo R]... [--state opened|merged|closed|all]"
       :desc "find merge requests by text, exact source branch or both. Without either, give --repo to list up to 100 per repository with a warning if truncated. A 401 stops the host search and names the token source. Exit 1 if any repository fails"
@@ -476,6 +498,9 @@
      {:cmd ["import"] :max-args 1 :group "Workspace and agents" :usage "import DIR"
       :desc "copy a taskdock root into this workspace; copy only blocks/*.md and list skipped block files"
       :run admin/import-root :spec {}}
+     {:cmd ["guide"] :max-args 1 :group "Workspace and agents" :usage "guide TOPIC"
+      :desc "print instructions for tickets, mrs or agents using workspace settings (defaults outside a workspace)"
+      :run admin/guide :read-only-fs true :spec {}}
      {:cmd ["agent" "docs"] :max-args 1 :group "Workspace and agents" :usage "agent docs AGENT" :desc "lines for that agent's global instructions"
       :run (fn [ctx] {:text (agents/docs (cmd/arg! ctx 0 "AGENT") (:user-config ctx) (:ws ctx))}) :spec {}}
      {:cmd ["agent" "preflight"] :max-args 1 :group "Workspace and agents"
@@ -492,16 +517,16 @@
       :spec {:claude-status (s "Claude Code status line JSON file with rate_limits")
              :copilot-quota (s "GitHub Copilot SDK account.getQuota JSON file")}}
      {:cmd ["agent" "run" "draft"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]"
-      :desc "preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report all unanswered questions in selection order" :run batch/draft :spec batch-spec :read-only-fs true}
+      :usage "agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]"
+      :desc "preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report questions in Needs from the user in selection order. Warn about explicit requests for user decisions in prompts without recorded answers" :run batch/draft :spec batch-spec :read-only-fs true}
      {:cmd ["agent" "run"] :max-args 1 :group "Workspace and agents"
-      :usage "agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
-      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If Antigravity returns no final answer, report any confirmed tool denial and point to the session" :run batch/start :spec batch-spec}
+      :usage "agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] --grant SPEC... [--no-mr] [--reasoning LEVEL]"
+      :desc "run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If a worker needs a decision, save the safe summary and fail without prompting. If Antigravity returns no final answer, report any confirmed tool denial and point to the session" :run batch/start :spec batch-spec}
      {:cmd ["agent" "runs"] :group "Workspace and agents" :usage "agent runs [--json]"
       :desc "show local batches for this workspace. For running batches, show lock waits, each active item's phase, elapsed time and latest worker event. Flag 10 minutes of silence without stopping the worker. A running checkpoint shows unknown if the run lock cannot be checked" :run batch/runs :spec {} :read-only-fs true}
      {:cmd ["agent" "report"] :max-args 1 :group "Workspace and agents" :usage "agent report RUN [--full] [--json]"
-      :desc "show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. Include durations, MRs, worker-reported tests, failures and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details" :run batch/report :read-only-fs true
-      :spec {:full (b "show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts")}}
+      :desc "show saved agent, claim owners and workload by actual executor, including attempts, retries, outcomes, failure categories, active time and observed quota. Show worker success and completed item totals, plus each item's executor, worker, push, MR, ticket-note and completion outcomes from the checkpoint. With --shared-mr, count the verified push and MR once and show the shared MR reference. Include durations, MRs, worker-reported tests, failures, decision summaries and external grants. For publication failures, show the operation, cause, HTTP status when known, write outcome and safe next action. For existing MR reviews, lead with outcomes and advisory verdicts, new and outstanding concerns, verified drafts and suggested thread actions. Both --full and --json include private review evidence. Check local worktree paths, changed file counts including untracked files and applicable resume flags. Read-only and offline. Use --json for all details" :run batch/report :read-only-fs true
+      :spec {:full (b "show detailed item and attempt tables, including executors, claim owners, sessions, verification and publication failures from earlier attempts, plus private MR findings, evidence and thread recommendations")}}
      {:cmd ["agent" "reconcile"] :max-args 1 :group "Workspace and agents"
       :usage "agent reconcile RUN [--json]"
       :desc "record manually done or dropped items and release their sessions and scratch directories. Leave unfinished items alone. Runs offline without workers or publication"
@@ -511,9 +536,10 @@
       :desc "preview recovery without writes or workers. Show verified progress, worker reruns, publication steps, blockers and consent flags. Check remote branches and uncertain MR opens read-only. With -q remote facts stay unknown. Resume checks again"
       :run batch/resume-draft :spec {:existing-mr (b "require a saved existing-MR run")} :read-only-fs true}
      {:cmd ["agent" "resume"] :max-args 1 :group "Workspace and agents"
-      :usage "agent resume RUN [--existing-mr] [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]..."
-      :desc "continue a stopped, waiting or failed batch from its saved progress. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
+      :usage "agent resume RUN [--existing-mr] [--report-only | [--agent AGENT] [--reasoning LEVEL] [--recover-worktree IDS]... [--retry-item IDS]... [--skip-item IDS]... [--accept-commit ID=SHA]...]"
+      :desc "continue a stopped, waiting or failed batch from its saved progress. Resolve decisions before resuming. Workers that need a decision fail without prompting. Check all items before starting work and group required recovery flags in run order. With --branch-per-item, warn when targets differ from saved bases and check for merge conflicts before publication" :run batch/resume
       :spec {:existing-mr (b "require a saved existing-MR run and continue its pinned revisions")
+             :report-only (b "rebuild private Markdown and JSON review reports offline from a finalized checkpoint, without workers or publication")
              :agent (s "use this agent for fresh workers on this resume only (defaults to the saved agent or pool)")
              :reasoning (:reasoning batch-spec)
              :recover-worktree (many "item ids or ranges whose uncommitted changes a replacement worker may inspect and finish; comma list; repeatable")

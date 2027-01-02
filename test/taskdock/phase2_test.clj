@@ -766,8 +766,12 @@
         (is (str/includes? (:out r) "Also read RULES.md in that workspace if it exists."))
         (is (str/includes? (:out r) "--timeout 4m"))
         (is (str/includes? (:out r) "writable_roots = [\"~/.local/state/taskdock\"]")))
-      (is (str/includes? md "Codex CLI: In the workspace-write sandbox"))
-      (is (str/includes? md "Antigravity CLI: In the terminal sandbox"))
+      (is (str/includes? md "stop and tell the user. Never work around it."))
+      (let [guide (:out (run-cli "guide" "agents" "--root" root))]
+        (is (str/includes? guide "Codex CLI: In the workspace-write sandbox"))
+        (is (str/includes? guide "Antigravity CLI: In the terminal sandbox"))
+        (is (str/includes? guide "run_in_background"))
+        (is (str/includes? guide "background: true")))
       (let [r (run-cli "agent" "docs" "antigravity")]
         (is (zero? (:exit r)))
         (is (str/includes? (:out r) "~/.gemini/AGENTS.md"))

@@ -9,6 +9,8 @@
             [taskdock.batch.git :as bgit]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.review-render :as render]
+            [taskdock.batch.review-summary :as reviews]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -49,16 +51,29 @@
         (fs/delete-if-exists d)
         (fs/delete-tree d)))))
 
+(defn- create-private-dir! [d]
+  ;; Logs and drafts may be private even with a permissive umask. Windows
+  ;; inherits the state folder's ACL. Never reuse a directory created meanwhile.
+  (fs/create-dir d (if (u/windows?) {} {:posix-file-permissions "rwx------"})))
+
 (defn reset-scratch-dir!
   "Give a new worker an empty, private directory, including on retry."
   [run-id item-id]
   (let [d (scratch-dir run-id item-id)]
     (cleanup-scratch-dir! run-id item-id)
     (fsx/ensure-dir! (fs/parent d))
-    ;; Logs and drafts may be private even with a permissive umask. Windows
-    ;; inherits the state folder's ACL. Never reuse a directory created meanwhile.
-    (fs/create-dir d (if (u/windows?) {} {:posix-file-permissions "rwx------"}))
+    (create-private-dir! d)
     (str d)))
+
+(defn save-findings!
+  "Keep only the validated JSON after scratch cleanup. Give each attempt its
+  own private directory so an interrupted save cannot supply a retry's output."
+  [run-id item-id text]
+  (let [dir (fs/absolutize (fs/path (folder) run-id (str item-id "-" (random-uuid))))
+        path (fs/path dir "findings.json")]
+    (create-private-dir! dir)
+    (fsx/atomic-write! path text {:private? true})
+    (str path)))
 
 (defn cleanup-ticket-note-draft!
   "Remove the verified draft without following links. Leave the scratch folder for
@@ -90,12 +105,17 @@
 
 ;; ------------------------------------------------------------- checkpoint I/O
 
+(defn checkpoint!
+  "Persist a checkpoint without advancing the time of its facts. Report
+  recovery only changes the local report marker, even for historical runs."
+  [run]
+  (fsx/atomic-write! (path (:id run) ".edn") (pr-str run) {:private? true})
+  run)
+
 (defn save!
   "Stamp :updated and atomically write run to <runs>/<id>.edn, returning the written map."
   [run]
-  (let [run (assoc run :updated (u/epoch-ms))]
-    (fsx/atomic-write! (path (:id run) ".edn") (pr-str run))
-    run))
+  (checkpoint! (assoc run :updated (u/epoch-ms))))
 
 (defn swap-save!
   "Persist the next run state atomically inside save-lock and update run-atom only after
@@ -189,7 +209,10 @@
 (defn append-item-attempt
   "Append one attempt entry to item id's :history vector."
   [run id entry]
-  (update-in run [:items id :history] (fnil conj []) entry))
+  (update-in run [:items id :history] (fnil conj [])
+             (cond-> entry
+               (get-in run [:items id :existing-mr])
+               (assoc :attempt-id (str (random-uuid))))))
 
 (defn interrupt-running-attempts
   "Mark any dangling :running attempts in memory as :interrupted."
@@ -218,10 +241,15 @@
                          (rest sorted))]
       (reduce (fn [total [s e]] (+ total (- e s))) 0 merged))))
 
+(defn- publication-failure? [{:keys [publication-error failure]}]
+  (or publication-error
+      (and failure
+           (re-find #"(?i)git push failed|MR creation|MR linking|MR verification|MR reconciliation|MR not linked|ticket note"
+                    failure))))
+
 (defn- classify-attempt
-  "Classify one history entry as :worker, :accept, :publication, :completion, :check, :skip,
-  :pending, or :unknown. Uses explicit :kind when recorded; infers from structured fields
-  for older checkpoints."
+  "Read the recorded phase, inferring it for older checkpoints. A legacy :reuse
+  needs the preceding attempt to tell which step was outstanding."
   [item-facts attempt]
   (let [k (:kind attempt)
         outcome (:outcome attempt)
@@ -233,24 +261,15 @@
       (= :skipped outcome) :skip
       (= :unknown outcome) :unknown
       (= "resumed completion" ver) :completion
-      (= "reused verified result" ver)
-      (if (or (contains? (:grants item-facts) :push)
-              (contains? (:grants item-facts) :open-mr)
-              (policy/post-mr-ticket-note? (:grants item-facts))
-              (and fail (re-find #"(?i)push|MR|ticket note" fail)))
-        :publication
-        :completion)
-      (or (some? (:session attempt))
+      (= "reused verified result" ver) :reuse
+      (or (:worker-started attempt) (:worker-ended attempt) (some? (:session attempt))
           (and ver (or (str/starts-with? ver "clean HEAD")
                        (str/starts-with? ver "verified"))))
       :worker
       (and fail (re-find #"^(worker process failed:|BLOCKED:|malformed worker reply|verification failed:)" fail))
       :worker
       (= :interrupted outcome) :unknown
-      (and fail
-           (re-find #"(?i)git push failed|MR creation|MR linking|MR verification|MR reconciliation|MR not linked|ticket note"
-                    fail))
-      :publication
+      (publication-failure? attempt) :publication
       (= "completion failed" fail)
       :completion
       (and (#{:done :blocked} outcome) (some? (:started attempt)))
@@ -264,6 +283,31 @@
       :else
       :check)))
 
+(defn- reuse-kind [earlier-shared? previous attempt kind]
+  (cond
+    ;; Staging closes the earlier attempt with :verified. The first local
+    ;; link is scheduled even on a flawless run. If it fails, only the
+    ;; following attempt recovers that link or the completion step.
+    (and earlier-shared? (= :verified (:outcome previous))) :finalization
+    (not (#{:failed :interrupted} (:outcome previous))) :unknown
+    (not= :reuse kind) kind
+    ;; Grants alone cannot say whether publication had already succeeded.
+    (= "completion failed" (:failure previous)) :completion
+    (or (publication-failure? previous) (publication-failure? attempt)) :publication
+    :else :unknown))
+
+(defn- classified-history [run {:keys [id history] :as item-facts}]
+  (let [earlier-shared? (and (:shared-mr run) (not= id (last (:order run))))]
+    (reduce (fn [rows attempt]
+              (let [phase (classify-attempt item-facts attempt)
+                    kind (if (#{:publication :completion :reuse} phase)
+                           ;; A refused preflight never started the outstanding step.
+                           (let [previous (first (drop-while #(= :check (:kind %)) (rseq rows)))]
+                             (reuse-kind earlier-shared? previous attempt phase))
+                           phase)]
+                (conj rows (assoc attempt :kind kind))))
+            [] history)))
+
 (defn- worker-attempt-outcome [{:keys [verification outcome publication-error]}]
   ;; A worker attempt stays open through publication and completion. Only
   ;; the runner's verification belongs to that launch, even on a later failure.
@@ -274,12 +318,15 @@
     :else :unknown))
 
 (defn- attempt-rows [run item-facts]
-  (let [{:keys [id checkout branch worktree history]} item-facts
-        attempts (seq history)
-        known? (:started (first attempts))]
+  (let [{:keys [id checkout branch worktree]} item-facts
+        attempts (seq (classified-history run item-facts))
+        known? (:started (first attempts))
+        missing (if (or (#{:worker-started :verified} (get-in item-facts [:execution :stage]))
+                        (#{:done :blocked} (get-in item-facts [:completion :stage])))
+                  :unknown :pending)]
     (map-indexed
      (fn [n {:keys [agent reasoning by session started ended outcome sha verification failure] :as attempt}]
-       (let [kind (classify-attempt item-facts attempt)
+       (let [kind (:kind attempt)
              duration (attempt-duration-ms attempt)]
          {:item id
           :checkout checkout
@@ -312,9 +359,7 @@
           :failure failure
           :publication-error (:publication-error attempt)
           :provider-error (:provider-error attempt)}))
-     (or attempts [{:outcome (if (or (= :verified (get-in item-facts [:execution :stage]))
-                                     (#{:done :blocked} (get-in item-facts [:completion :stage])))
-                               :unknown :pending)}]))))
+     (or attempts [{:kind missing :outcome missing}]))))
 
 (defn- timestamp [ms]
   (when ms (str (java.time.Instant/ofEpochMilli ms))))
@@ -456,7 +501,7 @@
       :else :unknown)))
 
 (defn- publication-outcomes
-  [{:keys [mode grants execution publication completion]} {:keys [operation outcome]}]
+  [{:keys [mode grants execution publication completion]} {:keys [operation outcome]} shared-mr?]
   ;; Stage advances only after each preceding step has been verified. A retry
   ;; can retain a pushed SHA or MR ref while resetting the stage to pending.
   (let [stage (:stage publication)
@@ -479,10 +524,11 @@
              (#{:check-push :push :verify-push} operation) error
              :else (planned (contains? grants :push)))
      :mr (cond
-           (#{:no-repo :review-only :shared-branch} mode) :not-applicable
+           (or (#{:no-repo :review-only} mode)
+               (and (= :shared-branch mode) (not shared-mr?))) :not-applicable
            (policy/mr-verified-or-beyond-stages stage) :verified
            (#{:opened :linked} stage) stage
-           (#{:opening :review-posting} stage) :uncertain
+           (#{:opening :review-posting :review-staging} stage) :uncertain
            (= :open-failed stage) :failed
            (#{:plan-mr :create-mr :reconcile-mr} operation) error
            :else (planned (contains? grants :open-mr)))
@@ -495,20 +541,44 @@
                     (#{:plan-ticket-note :post-ticket-note :reconcile-ticket-note} operation) error
                     :else (planned (policy/post-mr-ticket-note? grants)))}))
 
-(defn- outcome-totals [summaries]
-  ;; Count items once, regardless of worker retries or reused verifications.
-  (let [total (fn [step result] (count (filter #(= result (get-in % [:outcomes step])) summaries)))]
-    {:worker-success (total :worker :verified)
-     :push-verified (total :push :verified)
-     :mr-verified (total :mr :verified)
-     :ticket-note-verified (total :ticket-note :verified)
-     :completed (total :completion :done)}))
+(defn- shared-publication [{:keys [shared-mr items order]}]
+  ;; Only the final item publishes the combined HEAD. Earlier items can have
+  ;; different worker SHAs and receive copies of the receipt later for linking.
+  (when shared-mr
+    (let [publisher (items (last order))
+          error (current-publication-error publisher (vec (:history publisher)))
+          {:keys [push mr]} (publication-outcomes publisher error true)]
+      {:push push :mr mr
+       :ref (when (#{:opened :linked :verified} mr)
+              (get-in publisher [:publication :mr :ref]))})))
+
+(defn- outcome-totals [summaries shared]
+  (let [items (map :outcomes summaries)
+        publications (if shared [shared] items)
+        total (fn [rows step result] (count (filter #(= result (step %)) rows)))]
+    {:worker-success (total items :worker :verified)
+     :push-verified (total publications :push :verified)
+     :mr-verified (total publications :mr :verified)
+     :ticket-note-verified (total items :ticket-note :verified)
+     :completed (total items :completion :done)}))
+
+(defn- short-failure [failure]
+  ;; Put the cause first so a long prefix or transcript hint doesn't crowd it out.
+  (when failure
+    (-> failure
+        (str/replace-first #"^(verification failed|worker process failed): " "")
+        (str/split #"\. (?:See the |Check |Inspect )" 2)
+        first)))
+
+(def ^:private decision-prefix "BLOCKED: needs a decision")
 
 (defn- build-item-summaries
   "Build per-item summaries and flat attempt rows in run :order, propagating shared-branch
   verified SHAs sequentially per checkout so repeated SHAs are never counted as new commits."
   [run status]
   (let [shared-branches (:shared-branches run)
+        shared (shared-publication run)
+        shared-outcomes (when shared {:push (:push shared) :mr (:mr shared) :ticket-note :not-applicable})
         {:keys [summaries rows]}
         (reduce (fn [{:keys [summaries rows shared-state]} id]
                   (let [it (get-in run [:items id])
@@ -528,17 +598,17 @@
                         next-shared (if shared?
                                       (assoc shared-state repo (:sha commits))
                                       shared-state)
-                        reviewed (get-in it [:execution :ready :reviewed-sha])
                         summary {:item id
                                  :mode (:mode it)
                                  :checkout (:checkout it)
                                  :branch (:branch it)
                                  :worktree (:worktree it)
-                                 :mr (get-in it [:publication :mr :ref])
+                                 :mr (if shared (:ref shared) (or (get-in it [:existing-mr :ref])
+                                                                  (get-in it [:publication :mr :ref])))
                                  :outcome outcome
                                  :executor (:executor worker)
                                  :claim-owner (or (:by worker) (get-in it [:execution :by]))
-                                 :outcomes (assoc (publication-outcomes it error)
+                                 :outcomes (assoc (or shared-outcomes (publication-outcomes it error false))
                                                   :worker (item-worker-outcome it worker tests)
                                                   :completion (or (get-in it [:completion :stage]) :unknown))
                                  :tests tests
@@ -551,19 +621,21 @@
                                  :retries retries
                                  :commits commits}]
                     {:summaries (conj summaries
-                                      (cond-> summary
-                                        reviewed
-                                        (assoc :reviewed-sha reviewed
-                                               :review-status (cond
-                                                                (not (:publish-review? it)) :local
-                                                                (get-in it [:publication :review-id]) :posted
-                                                                (= :review-posting (get-in it [:publication :stage])) :uncertain
-                                                                :else :pending))))
+                                      (cond-> (merge summary (reviews/item-fields it))
+                                        ;; A refused resume adds a check, but the worker's
+                                        ;; decision still applies until a retry or completion.
+                                        (and (= :failed outcome)
+                                             (= :worker-started (get-in it [:execution :stage]))
+                                             (str/starts-with? (or (:failure worker) "") decision-prefix))
+                                        (assoc :decision (short-failure (:failure worker)))
+                                        shared (assoc :shared-mr true)))
                      :rows (into rows item-rows)
                      :shared-state next-shared}))
                 {:summaries [] :rows [] :shared-state {}}
                 (:order run))]
-    {:item-summaries summaries :rows rows}))
+    {:item-summaries summaries :rows rows
+     :outcomes (outcome-totals summaries shared)
+     :shared-publication shared}))
 
 (def ^:private slowest-worker-limit 5)
 
@@ -634,7 +706,7 @@
   leaks into report or runs JSON."
   [item-facts]
   (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
-    (cond-> (dissoc item-facts :history)
+    (cond-> (dissoc item-facts :history :review-url)
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.
       (:provider-error (peek (:history item-facts)))
@@ -798,6 +870,14 @@
     (str/join "," (for [[k n] (sort-by (comp name key) counts)] (str (name k) "=" n)))
     "-"))
 
+(defn report-paths
+  "Show both private paths, including how to recover a torn pair offline."
+  [{:keys [id review-report]}]
+  (when-let [{:keys [json markdown state snapshot-id]} review-report]
+    (str "Review report  " (name state) "  " snapshot-id
+         "\nMarkdown  " markdown "\nJSON  " json
+         (when (= :pending state) (str "\nRebuild with taskdock agent resume " id " --report-only")))))
+
 (defn- agent-lines [agents]
   (when (seq agents)
     (concat ["" "Workers by executor:"]
@@ -816,19 +896,30 @@
                                      (when resets-at (str "  reset=" resets-at)))
                                 "unknown"))))))
 
+(defn preview-data
+  "Build only the checkpoint facts needed by resume draft. Do not load
+  private review evidence for an unrelated recovery preview."
+  [run]
+  (let [status (visible-status run)
+        run (if (= :interrupted status) (interrupt-running-attempts run) run)]
+    {:id (:id run) :status status
+     :item-summaries (:item-summaries (build-item-summaries run status))}))
+
 (defn report-data
   "Build the structured offline report map for a normalized run checkpoint."
   [run]
   (let [status (visible-status run)
         run (if (= :interrupted status) (interrupt-running-attempts run) run)
         counts (item-counts (assoc run :status status))
-        {:keys [item-summaries rows]} (build-item-summaries run status)
+        {:keys [item-summaries rows outcomes shared-publication]} (build-item-summaries run status)
         timing (summarize-timing rows (:started run) (:updated run)
                                  (and (= :done status) (every? #(get-in % [:timing :complete?]) item-summaries)))
         retries (summarize-run-retries item-summaries)
         commits (summarize-run-commits status item-summaries)
-        slowest (slowest-workers rows)]
-    (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy])
+        slowest (slowest-workers rows)
+        reviews (reviews/summary run item-summaries)
+        targets (into {} (map (juxt :item identity)) (:results reviews))]
+    (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy :review-report])
            {:parallel (or (:parallel run) 1)
             :worktrees (boolean (:worktrees run))
             :worktree-dir (:worktree-dir run)
@@ -839,18 +930,28 @@
             :order (:order run)
             :shared-branches (:shared-branches run)
             :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))
-            :summary {:counts counts
-                      :agents (agent-summaries rows)
-                      :outcomes (outcome-totals item-summaries)
-                      :timing timing
-                      :retries retries
-                      :commits commits
-                      :slowest-workers slowest}
-            :item-summaries item-summaries
+            :summary (cond-> {:counts counts
+                              :agents (agent-summaries rows)
+                              :outcomes outcomes
+                              :timing timing
+                              :retries retries
+                              :commits commits
+                              :slowest-workers slowest}
+                       reviews (assoc :reviews reviews)
+                       shared-publication (assoc :shared-publication shared-publication))
+            :item-summaries (mapv (fn [{:keys [item] :as s}]
+                                    (if-let [row (or (targets item)
+                                                     (when (:existing-mr (get-in run [:items item]))
+                                                       (reviews/review-target (get-in run [:items item]))))]
+                                      (assoc s :mr (:ref row) :review-label (or (:label row) (:ref row))
+                                             :review-url (:url row))
+                                      s))
+                                  item-summaries)
             :attempts rows})))
 
-(defn- outcome-table [summaries]
-  (let [header ["ITEM" "EXECUTOR" "WORKER" "PUSH" "MR" "TICKET-NOTE" "COMPLETION" "CLAIM-OWNER"]
+(defn- outcome-table [summaries shared?]
+  (let [header ["ITEM" "EXECUTOR" "WORKER" (if shared? "SHARED PUSH" "PUSH") (if shared? "SHARED MR" "MR")
+                "TICKET-NOTE" "COMPLETION" "CLAIM-OWNER"]
         label #(if (= :not-applicable %) "n/a" (name %))]
     (report/table
      (cons header
@@ -859,10 +960,13 @@
                          (map (comp label outcomes) [:worker :push :mr :ticket-note :completion])) (or claim-owner "-"))))
      "")))
 
+(defn- item-ref [{:keys [review-label review-url mr]}]
+  (if review-label (render/reference false {:label review-label :url review-url}) (or mr "-")))
+
 (defn- full-tables [{:keys [items item-summaries attempts]}]
   (let [has-worktrees? (boolean (some :worktree (vals items)))
         item-header "ITEM  MODE  OUTCOME  ELAPSED  ACTIVE  WORKER  WORKER-RETRIES  PUB-RECOVERIES  COMP-RECOVERIES  COMMITS  SHA  MR  TIMING"
-        item-lines (for [{:keys [item mode outcome timing retries commits mr]} item-summaries]
+        item-lines (for [{:keys [item mode outcome timing retries commits] :as row} item-summaries]
                      (str/join "  "
                                [item
                                 (if mode (name mode) "-")
@@ -875,7 +979,7 @@
                                 (if (:complete? retries) (str (:completion-recoveries retries)) "-")
                                 (format-item-commits-col commits)
                                 (or (:sha commits) "-")
-                                (or mr "-")
+                                (item-ref row)
                                 (if (:partial? timing) "partial" "complete")]))
         attempt-header (str "ITEM  CHECKOUT  BRANCH  " (when has-worktrees? "WORKTREE  ")
                             "RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
@@ -888,23 +992,23 @@
                           (str/join "  " (map #(or % "-") cols))))]
     (concat [item-header] item-lines ["" "Attempts:" attempt-header] attempt-lines)))
 
-(defn- short-failure [failure]
-  ;; Put the cause first so a long prefix or transcript hint doesn't crowd it out.
-  (when failure
-    (-> failure
-        (str/replace-first #"^(verification failed|worker process failed): " "")
-        (str/split #"\. (?:See the |Check |Inspect )" 2)
-        first)))
-
 (defn- short-table [item-summaries]
-  ;; Keep the number at the end of long MR refs. Limit the last column after
-  ;; padding so short refs leave more room for the reason.
-  (let [header ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"]
-        rows (for [{:keys [item outcome timing mr tests failure]} item-summaries]
-               [item (name outcome) (fmt-dur (:elapsed-ms timing))
-                (if (> (count mr) 24) (str "…" (subs mr (- (count mr) 23))) (or mr "-"))
-                (if tests (name tests) "-") (or (short-failure failure) "-")])]
-    (map #(u/truncate % 80) (report/table (cons header rows) ""))))
+  ;; Existing reviews need the complete target even in the compact table.
+  ;; Put it last so long links do not pad every other row.
+  (let [reviews? (some :review-label item-summaries)
+        header (if reviews? ["ITEM" "OUTCOME" "DURATION" "TESTS" "FAILURE" "MR"]
+                   ["ITEM" "OUTCOME" "DURATION" "MR" "TESTS" "FAILURE"])
+        rows (for [{:keys [item outcome timing mr tests failure] :as row} item-summaries
+                   :let [reason (if (str/starts-with? (or failure "") decision-prefix)
+                                  decision-prefix (or (short-failure failure) "-"))
+                         test-label (if tests (name tests) "-")]]
+               (into [item (name outcome) (fmt-dur (:elapsed-ms timing))]
+                     (if reviews?
+                       [test-label reason (item-ref row)]
+                       [(if (> (count mr) 24) (str "…" (subs mr (- (count mr) 23))) (or mr "-"))
+                        test-label reason])))
+        lines (report/table (cons header rows) "")]
+    (if reviews? lines (map #(u/truncate % 80) lines))))
 
 (defn- live-lines [summaries]
   ;; A shared checkout can be dirty for just one worker. Show its state once
@@ -986,28 +1090,38 @@
                          "  parallel=" parallel
                          "  " finished "/" total)]
      (str/join "\n"
-               (concat [title-line]
+               (concat (render/text-lines (:reviews summary) (report-paths data) full?)
+                       [title-line]
                        (when-let [hint (reconcile-hint data)] [hint])
                        (when-let [pause (:quota-pause data)] [(describe-quota-pause (:id data) pause)])
                        [(str "Worker success: " worker-success "/" total "  Completed: " completed "/" total)
-                        (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)
-                        (format-timing-line timing)
+                        (str "Verified: push=" push-verified "  MR=" mr-verified "  ticket-note=" ticket-note-verified)]
+                       (when-let [{:keys [push mr ref]} (:shared-publication summary)]
+                         [(str "Shared publication: push=" (name push) "  MR=" (name mr) (when ref (str "  " ref)))])
+                       [(format-timing-line timing)
                         (format-retries-line retries)
                         (format-commits-line item-summaries commits)
                         (format-slowest-line slowest-workers full?)]
                        (agent-lines (:agents summary))
                        [""
                         "Outcomes:"]
-                       (outcome-table item-summaries)
+                       (outcome-table item-summaries (:shared-publication summary))
                        ["" "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
                        [""]
+                       ;; The 80-column table can cut off the second gate in a choice.
+                       (when-not full?
+                         (for [{:keys [item decision]} item-summaries :when decision]
+                           (str item "  " decision)))
                        (for [{:keys [item retry publication-error]} (if full? (:attempts data) item-summaries)
                              :when publication-error]
                          (str item (when (some? retry) (str " retry=" retry)) "  "
                               (pubdiag/describe publication-error)))
-                       (for [{:keys [item reviewed-sha review-status]} item-summaries :when reviewed-sha]
-                         (str item "  reviewed  " reviewed-sha "  " (name review-status)))
+                       (for [{:keys [item mode reviewed-sha review-status findings]} item-summaries
+                             :when (and reviewed-sha (not= :existing-mr mode))]
+                         (str item "  reviewed  " reviewed-sha "  " (name review-status)
+                              (when-let [verdict (:verdict findings)] (str "  advisory=" verdict))
+                              (when (:path findings) (str "  findings=" (:count findings) "  " (:path findings)))))
                        (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
                          (str item "  baseline-failures  " (str/join ", " baseline-tests)))
                        (for [{:keys [item branch blocked-sha]} item-summaries :when blocked-sha]
@@ -1130,10 +1244,39 @@
          (when failure (str "  " failure))
          (when-let [hint (reconcile-hint summary)] (str "  " hint)))))
 
+(defn- shared-publication-phase [{:keys [order items]} status]
+  ;; Only the last item publishes. Earlier items can still be linking their
+  ;; copies of the receipt after the combined MR has been verified.
+  (let [publisher (items (last order))
+        stage (get-in publisher [:publication :stage])]
+    (case stage
+      :pending (if (policy/ready-verified? publisher) :push-pending :pending)
+      :opening (if (= :failed status) :open-uncertain :opening)
+      (or stage :unknown))))
+
 (defn describe-run
-  "Format a one-line summary of a run for progress output."
+  "Format live and terminal progress. A shared MR defers all closures until publication."
   [run]
-  (format-run-summary (summary-fields run)))
+  (let [{:keys [id status target counts quota-pause] :as summary} (summary-fields run)]
+    (if-not (:shared-mr run)
+      (str (format-run-summary summary) (when-let [paths (report-paths run)] (str "\n" paths)))
+      ;; Use the report's per-item results and distinct verified commit ranges.
+      ;; Worker retries and attempts to finish publication can repeat the same SHA.
+      (let [{:keys [item-summaries outcomes shared-publication]} (build-item-summaries run status)
+            {:keys [worker-success completed]} outcomes
+            {:keys [verified-items verified-commits]} (summarize-run-commits status item-summaries)
+            {:keys [total failed]} counts]
+        (str id "  " (name status) "  " target
+             "  verified-workers=" worker-success "/" total
+             "  commits=" (if (zero? verified-items) 0 (or verified-commits "unknown"))
+             "  publication=" (name (shared-publication-phase run status))
+             "  completed=" completed "/" total "  failed=" failed
+             (when-let [mr-ref (:ref shared-publication)]
+               (str (if (and (= :running status) (= :verified (:mr shared-publication)))
+                      "  finalizing shared MR "
+                      "  shared-mr=")
+                    mr-ref))
+             (when quota-pause (str "  " (describe-quota-pause id quota-pause))))))))
 
 (def ^:private inactivity-ms (* 10 60 1000))
 
@@ -1180,7 +1323,7 @@
   [run]
   (let [summary (summary-fields run)]
     (-> (select-keys run [:workspace :agent :agent-strategy :agent-limits :quota-reserve :reasoning :strategy :worktree-dir
-                          :order :started :updated :shared-branches])
+                          :order :started :updated :shared-branches :review-report])
         (merge summary)
         (assoc :parallel (or (:parallel run) 1)
                :worktrees (boolean (:worktrees run))

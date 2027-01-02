@@ -102,12 +102,16 @@
 (defn atomic-write!
   "Write content to p through a temp file in the same folder and an atomic rename.
   Readers see either the old file or the new one, never half of it. The temp file must be in
-  the same folder so the rename stays on one file system and is atomic."
-  [p ^String content]
+  the same folder so the rename stays on one file system and is atomic. With :private?
+  restrict the file before writing any bytes. Windows inherits the directory ACL."
+  [p ^String content & [{:keys [private?]}]]
   (let [p (fs/path p)
         dir (fs/parent p)
         tmp (fs/path dir (temp-name p))]
     (ensure-dir! dir)
+    ;; Create outside the cleanup handler so a collision never deletes another writer's file.
+    (when private?
+      (fs/create-file tmp (if (fs/windows?) {} {:posix-file-permissions "rw-------"})))
     (try
       (spit (str tmp) content :encoding "UTF-8")
       (with-retry (atomic-move* tmp p))
