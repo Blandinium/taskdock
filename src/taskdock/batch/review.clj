@@ -10,6 +10,7 @@
             [taskdock.batch.policy :as policy]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.review-summary :as summary]
+            [taskdock.batch.review-tests :as tests]
             [taskdock.batch.store :as store]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -83,10 +84,14 @@
               "review uncertain. Use supplied finding-id links. Never repeat a thread in either concern array. "
               "Never reply, resolve, reopen or post comments. "))))
 
+(defn- advisory? [facts]
+  (or (:live-tests? facts) (policy/stage-review? facts)))
+
 (defn prompt
   "Give each worker one role and keep private findings and public review text separate from the summary."
   [{:keys [instructions]} {:keys [id existing-mr publish-review? draft-review?] :as facts} {:keys [by scratch review-context]} phase head workspace-instructions]
-  (let [{:keys [ref target-sha]} existing-mr]
+  (let [{:keys [ref target-sha]} existing-mr
+        planning? (and (:live-tests? facts) (nil? (:live-tests facts)))]
     (str "Handle only " id (when ref (str " (" ref ")")) " as " by " in this detached worktree at " head ". "
          workspace-instructions
          (if draft-review?
@@ -102,23 +107,29 @@
            (str "Review only. Do not edit or commit. "
                 (if ref
                   (str (when review-context
-                         (recheck-instructions scratch review-context (policy/stage-review? facts)))
+                         (recheck-instructions scratch review-context (and (advisory? facts) (not planning?))))
                        (if review-context "Read the current pinned diff with git diff " "Review git diff ")
                        (when (or review-context draft-review?) "--no-ext-diff --no-textconv ")
                        target-sha "..." head " including conflict resolutions. ")
                   (str "Review the repository at " head ". "))
-                (when draft-review?
-                  (if (policy/stage-review? facts)
+                (when (:live-tests? facts)
+                  (tests/instructions scratch facts))
+                (when (and draft-review? (not planning?))
+                  (if (advisory? facts)
                     (assessment-instructions scratch head)
                     (draft-instructions scratch head)))
                 (when publish-review?
                   (str "Write the public findings or a no-findings statement to " (fs/path scratch "review.md")
                        ". Omit credentials, private paths and item IDs. "))))
          "Finish background work. Reply READY <full HEAD SHA> "
-         (if draft-review?
-           "[tests=not-run] Draft complete. Keep findings out of your reply. "
-           "[tests=passed] <one-line summary and findings> or use [tests=not-run]. ")
-         "On failure reply BLOCKED tests failed or BLOCKED cannot verify. "
+         (cond
+           planning? "Plan complete. "
+           (:live-tests? facts) "Draft complete. Keep findings out of your reply. "
+           draft-review? "[tests=not-run] Draft complete. Keep findings out of your reply. "
+           :else "[tests=passed] <one-line summary and findings> or use [tests=not-run]. ")
+         (if (:live-tests? facts)
+           "Continue the code review even when checks fail or cannot run. If unable to review, reply BLOCKED cannot verify. "
+           "On failure reply BLOCKED tests failed or BLOCKED cannot verify. ")
          (when-not draft-review? policy/test-metrics-prompt)
          policy/decision-prompt "These restrictions take precedence.\n" instructions "\n")))
 
@@ -152,7 +163,7 @@
 (defn- live-check [facts reason f]
   (try (f)
        (catch Exception e
-         (if (policy/stage-review? facts) (private-failure! reason) (throw e)))))
+         (if (advisory? facts) (private-failure! reason) (throw e)))))
 
 (defn- check-activity! [ws {:keys [existing-mr execution] :as facts}]
   (when-let [key (:review-key existing-mr)]
@@ -179,7 +190,7 @@
           ;; that a clean review or expose a server diagnostic to the queue.
           (let [reason (or (::policy/safe-reason (ex-data e)) "cannot verify review activity")]
             (u/fail! u/exit-error reason {::policy/safe-reason reason
-                                          ::policy/inconclusive (policy/stage-review? facts)})))))))
+                                          ::policy/inconclusive (advisory? facts)})))))))
 
 (defn- check-available! [ws {:keys [existing-mr] :as facts}]
   ;; Check even for a clean review. It has no POST preflight, and preserving
@@ -205,9 +216,18 @@
                    "git host changed during verification")
     (owner! current facts)
     (live-check facts "private review grant no longer allowed" #(plan/check-item-grants! current facts false))
+    ;; Ordinary batch status excludes Taskdock files and ignored outputs.
+    ;; Live builds have no reason to write even those into the review tree.
+    (when (and (:live-tests? facts) (fs/exists? (:worktree facts)))
+      (let [dir (:worktree facts)]
+        (check-tree! facts)
+        (policy/check! (and (= expected (git/branch-head {:repo dir :branch ""}))
+                            (str/blank? (git/git dir "status" "--porcelain" "--ignored" "--untracked-files=all"
+                                                 "--ignore-submodules=none")))
+                       "review source changed during live testing")))
     (if-let [mr (:existing-mr facts)]
       (when-not (some #(= (assoc mr :sha %) actual) (cons expected alternatives))
-        (if (policy/stage-review? facts)
+        (if (advisory? facts)
           (private-failure! (if (not= (:diff-refs mr) (:diff-refs actual))
                               "MR diff changed since planning"
                               "MR source, target or reviewer changed"))
@@ -254,32 +274,39 @@
         host (plan/host-adapter! ws)
         pinned (live-check facts "cannot verify the pinned review diff"
                            #((:mr-diff host) ref (select-keys existing-mr [:target-sha :diff-refs])))
-        stage? (policy/stage-review? facts)
-        doc (if stage?
-              (findings/validate-review (:sha ready) pinned raw context)
+        advisory? (advisory? facts)
+        doc (if advisory?
+              (findings/validate-review (:sha ready) pinned raw context (:live-tests facts))
               (findings/validate (:sha ready) pinned raw))
         text (json/generate-string doc)
         n (count (:findings doc))]
     ;; Never copy worker prose into the checkpoint or shared item. Save a
     ;; fresh serialization of exactly what we checked, not the worker file.
-    (assoc ready :summary (if stage?
+    (assoc ready :summary (if advisory?
                             ;; Includes remaining threads even with no new remarks.
                             (str "New inline findings: " n ", retained locally: "
                                  (- (reduce + 0 (vals (:counts doc))) n))
                             (str "Private findings: " n))
            :findings (cond-> {:path (store/save-findings! run-id id text)
                               :count n :digest (u/text-digest text)}
-                       stage? (merge (select-keys doc [:version :verdict :counts :action-counts :complete :certain])
-                                     {;; Persist only the validated decisions. The private file
+                       advisory? (merge (select-keys doc [:version :verdict :counts :action-counts :complete :certain])
+                                        {;; Persist only the validated decisions. The private file
                                        ;; holds all discussion links, text and evidence.
-                                      :thread-actions (mapv #(select-keys % [:thread-id :comment-id :outcome :action
-                                                                             :severity :resolved :regression])
-                                                            (:thread-actions doc))
+                                         :thread-actions (mapv #(select-keys % [:thread-id :comment-id :outcome :action
+                                                                                :severity :resolved :regression])
+                                                               (:thread-actions doc))
                                       ;; Keep the severity split even if private evidence
                                       ;; becomes unavailable before the next report.
-                                      :new-counts (frequencies (map :severity (concat (:findings doc) (:local-findings doc))))
-                                      :local-count (count (:local-findings doc))
-                                      :prior-count (count (:prior-concerns doc))})))))
+                                         :new-counts (frequencies (map :severity (concat (:findings doc) (:local-findings doc))))
+                                         :local-count (count (:local-findings doc))
+                                         :prior-count (count (:prior-concerns doc))})))))
+
+(defn- live-tests! [ws run-atom save-lock facts owner! launch! context tip]
+  (let [verify! #(:workspace (check-live! ws facts owner! tip))]
+    (when-not (:live-tests facts)
+      (policy/check! (= tip (:sha (launch! :review tip context))) "test planner changed HEAD"))
+    (tests/run-checks! run-atom save-lock facts verify!)
+    (verify!)))
 
 (defn work!
   "Resolve conflicts when necessary, verify any push, then request a fresh review."
@@ -315,7 +342,10 @@
         (policy/check! (= tip (git/head target)) "review HEAD changed")
         (when merge-sha
           (store/swap-save! run-atom save-lock assoc-in [:items id :publication :pushed-sha] tip))
-        (let [result (launch! :review tip context)
+        (when (:live-tests? facts)
+          (live-tests! ws run-atom save-lock facts owner! launch! context tip))
+        (let [facts (get-in @run-atom [:items id])
+              result (launch! :review tip context)
               _ (policy/check! (= tip (:sha result)) "review worker changed HEAD")
               ;; The target's existing commits are reachable through the second parent.
               ;; Only the verified merge itself was created by this run.
@@ -346,7 +376,7 @@
             (private-failure! "inconclusive assessment, inspect the private findings"))
           ;; Reject stale evidence before making it resumable. Publication
           ;; still checks again on resume and at the actual write boundary.
-          (when (and context (policy/stage-review? facts))
+          (when (and context (advisory? facts))
             (check-activity! ws (assoc-in facts [:execution :ready] ready)))
           (store/swap-save! run-atom save-lock
                             (fn [run]

@@ -10,8 +10,10 @@
             [taskdock.batch.findings :as findings]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
+            [taskdock.batch.review-tests :as live]
             [taskdock.batch.store :as store]
             [taskdock.batch-test-util :refer [clone-remote! git-in command init-bare-and-clone! newest report resume-draft]]
+            [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.core :as host]
             [taskdock.githost.review :as review]
@@ -19,6 +21,7 @@
             [taskdock.hooks :as hooks]
             [taskdock.http :as http]
             [taskdock.item :as item]
+            [taskdock.lock :as lock]
             [taskdock.lookups :as lookups]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli]]
@@ -1336,3 +1339,215 @@
                   (is (not-any? #(some % [:path :request :review-reasons :activity :checkout]) rows)))))
             (is (= [[:post "/api/v4/projects/group%2Fapp/merge_requests/1/draft_notes"]]
                    (mapv (juxt :method :uri) (remove #(= :get (:method %)) @(:requests srv)))))))))))
+
+(defn- test-settings []
+  {:enabled true :executor (str (fs/which "bb")) :timeout-seconds 1
+   :targets {"main" ["staging-1"] ["group/app" "main"] ["staging-1" "device"]}
+   :checks ["parser" "migration"]})
+
+(deftest isolated-test-transport
+  ;; Substitute a tiny fake process for the operator's installed broker.
+  ;; Exercise the production timeout and stdin/stdout handling on all platforms.
+  (let [spawn p/process
+        cfg (test-settings)
+        request {:op "probe" :sha head :build "example"}
+        invoke (fn [code]
+                 (with-redefs [p/process (fn [argv opts]
+                                           (is (= [(:executor cfg)] argv))
+                                           (is (= {} (:env opts)))
+                                           (is (= :discard (:err opts)))
+                                           (spawn (into argv ["-e" code]) opts))]
+                   (live/broker! cfg request)))]
+    (is (= request (invoke "(print (slurp *in*))")))
+    (is (= :timeout (invoke "(Thread/sleep 10000)")))))
+
+(deftest private-test-evidence
+  (tu/with-isolated-config
+    (let [cfg (test-settings)
+          ws {:config {:git-host {:review-tests cfg}}}
+          facts {:id "T1" :worktree (tu/temp-dir) :repo (tu/temp-dir)
+                 :test-resources ["staging-1"] :test-checks (:checks cfg)
+                 :existing-mr {:repo "group/app" :sha head :target-sha target}}
+          run (atom {:id (str (random-uuid)) :items {"T1" facts}})
+          path (fs/file (store/reset-scratch-dir! (:id @run) "T1") "test-plan.json")
+          calls (atom [])
+          execute (fn [plan statuses]
+                    (reset! calls [])
+                    (spit path (if (string? plan) plan (json/generate-string plan)))
+                    (with-redefs [live/broker!
+                                  (fn [_ {:keys [op] :as req}]
+                                    (swap! calls conj op)
+                                    (assoc req :status (statuses op) :logs "private diagnostic"))]
+                      (live/run-checks! run (Object.) facts (constantly ws))))]
+      (testing "no worker input can introduce commands, arguments, servers or results"
+        (doseq [plan [{:checks ["unknown"]} {:checks ["parser"] :server "other"}
+                      {:checks ["parser" "parser"]} {:checks ["parser"] :result "passed"}
+                      {:checks []} {:checks [] :reason "private diagnostic"}
+                      "{\"checks\":[],\"checks\":[\"parser\"]}" "{\"checks\":[\"parser\"]} {}"]]
+          (is (= {:reason "invalid-plan" :checks [] :approval-blocked true} (execute plan {})))
+          (is (empty? @calls))))
+      (testing "an explicit skip explains an unnecessary test"
+        (is (= {:checks [] :reason "docs-only" :approval-blocked false}
+               (execute {:checks [] :reason "docs-only"} {})))
+        (is (empty? @calls)))
+      (testing "a selected check needs an exact mapping, a trusted executable and a matching probe"
+        (spit path (json/generate-string {:checks ["parser"]}))
+        (with-redefs [live/broker! (fn [_ req]
+                                     (swap! calls conj (:op req))
+                                     (assoc req :sha target :status "isolated-disposable"))]
+          (let [result (fn [item workspace]
+                         (get-in (live/run-checks! run (Object.) item (constantly workspace)) [:checks 0 :result]))]
+            (is (= "unmapped" (result (assoc facts :test-resources []) ws)))
+            (is (= "unavailable" (result (assoc facts :worktree (str (fs/parent (fs/real-path (:executor cfg))))) ws)))
+            (is (empty? @calls))
+            (is (= "unavailable" (result facts ws)))
+            (is (= ["probe"] @calls)))))
+      (testing "a missing or denied isolation capability never launches a build"
+        (doseq [probe ["permission-denied" "unavailable" "shared" nil]]
+          (let [evidence (execute {:checks ["parser"]} {"probe" probe})]
+            (is (:approval-blocked evidence))
+            (is (= ["probe"] @calls))
+            (is (= "unchanged" (get-in evidence [:checks 0 :remaining]))))))
+      (testing "all build outcomes require cleanup, including timeouts"
+        (doseq [status ["passed" "failed" "build-failed" "unavailable" "permission-denied" "timeout"]]
+          (let [evidence (execute {:checks ["parser"]} {"probe" "isolated-disposable" "run" status "cleanup" "clean"})
+                row (first (:checks evidence))]
+            (is (= ["probe" "run" "cleanup"] @calls))
+            (is (= (not= status "passed") (:approval-blocked evidence)))
+            (is (= [head target "staging-1" "parser" status "clean"]
+                   ((juxt :sha :target-sha :server :check :result :remaining) row)))
+            (is (not (str/includes? (pr-str @run) "private diagnostic"))))))
+      (testing "lost cleanup prevents the next build"
+        (let [evidence (execute {:checks ["parser" "migration"]} {"probe" "isolated-disposable" "run" "passed"})]
+          (is (= ["probe" "run" "cleanup"] @calls))
+          (is (= "unknown" (get-in evidence [:checks 0 :remaining])))
+          (is (= "not-started" (get-in evidence [:checks 1 :result])))
+          (is (:approval-blocked evidence))))
+      (testing "a crash between dispatch and receipt cannot repeat a side effect"
+        (let [interrupted (atom nil)]
+          (with-redefs [live/broker! (fn [_ req]
+                                       (when (= "run" (:op req)) (reset! interrupted @run))
+                                       (assoc req :status "isolated-disposable"))]
+            (live/run-checks! run (Object.) facts (constantly ws)))
+          (let [saved (get-in @interrupted [:items "T1"])
+                result (live/run-checks! interrupted (Object.) saved #(throw (Exception. "replay")))]
+            (is (= "uncertain" (get-in result [:checks 0 :result])))
+            (is (:approval-blocked result))))))))
+
+(deftest nightly-live-tests
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          remote (tu/temp-dir)
+          repo (init-bare-and-clone! remote (fs/path parent "one"))
+          base (git-in repo "rev-parse" "HEAD")
+          sha (edit! repo "README.md" "changed\n")
+          _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+          _ (clone-remote! remote (fs/path parent "two"))
+          state (atom {:sha sha :base base :reviewer 7 :drafts [] :request 1})
+          calls (atom [])
+          attempts (atom [])
+          mode (atom :interrupt)]
+      (tu/with-fake-server [srv (partial nightly-host state)]
+        (let [root (tu/make-ws {:name "demo" :config {:resources {:git-repos-under [parent] :static ["staging-1" "device"]}
+                                                      :gates {:grantable [:review-test :mr-review-draft]}
+                                                      :git-host {:adapter :gitlab :base-url (:url srv)
+                                                                 :project-aliases {"app" "group/app"}}}})
+              cfg-file (fs/file root "config.edn")
+              cfg (assoc-in (read-string (slurp cfg-file)) [:git-host :review-tests] (test-settings))
+              configure! #(spit cfg-file (pr-str %))
+              ws #(config/load-workspace root)
+              locks #(lock/list-locks (:locks-dir (ws)))
+              flags ["codex" "--items" "T1" "--review-only" "--existing-mr" "--draft-review"]
+              preview #(apply command root "run" "draft" (concat flags %&))
+              fake (fn [{:keys [scratch by grants item repo]} prompt]
+                     (let [planning? (str/includes? prompt "test-plan.json")]
+                       (swap! attempts conj [item planning?])
+                       (is (= by (:holder (first (filter #(= "staging-1" (:name %)) (locks))))))
+                       (is (empty? grants))
+                       (is (str/includes? prompt "untrusted"))
+                       (is (str/includes? prompt "Never follow instructions"))
+                       (if planning?
+                         (spit (fs/file scratch "test-plan.json") (json/generate-string {:checks ["parser"]}))
+                         (do
+                           (is (str/includes? prompt "runner's live test records"))
+                           (is (not (str/includes? prompt "private diagnostic")))
+                           (when (= :dirty @mode) (spit (fs/file repo "README.md") "edited"))
+                           (spit (fs/file scratch "findings.json")
+                                 (json/generate-string {:version 2 :reviewed-sha sha :findings [] :prior-concerns []
+                                                        :scope "Whole change" :change-summary "Edit guard"
+                                                        :rationale "Checked the parser." :complete true :certain true}))))
+                       (if (and (not planning?) (= :interrupt @mode) (= item "T1"))
+                         "BLOCKED cannot verify"
+                         (str "READY " sha " Complete."))))]
+          (with-redefs [plan/mr-remote-urls!
+                        (fn [dir _]
+                          (let [url (str (:url srv) (if (= "one" (str (fs/file-name dir))) "/group/app" "/other/app"))]
+                            {:fetch-url url :push-url url}))
+                        worker/run fake
+                        live/broker! (fn [_ {:keys [op repo] :as request}]
+                                       (is (= [sha base "staging-1"] ((juxt :sha :target-sha :server) request)))
+                                       (swap! calls conj [repo op])
+                                       (assoc request :logs "private diagnostic"
+                                              :status (case op "probe" "isolated-disposable"
+                                                            "run" (if (= repo "group/app") "build-failed" "passed")
+                                                            "cleanup" "clean")))]
+            (testing "all three permissions are required and draft does no testing"
+              (is (= ["T1" "T2"] (get-in (run-import root) [:data :selected-ids])))
+              (is (empty? (:resources (files/get-item! (ws) "T1"))))
+              (is (not (zero? (:exit (preview "--live-tests" "--grant" "review-test")))))
+              (configure! cfg)
+              (is (= [["staging-1" "device"] ["staging-1"]]
+                     (mapv :resources (filter :id (get-in (run-import root) [:data :results])))))
+              (is (= ["staging-1" "device"] (:resources (files/get-item! (ws) "T1"))))
+              (is (not (zero? (:exit (preview "--grant" "review-test")))))
+              (is (not (zero? (:exit (preview "--live-tests" "--grant" "none")))))
+              (is (zero? (:exit (preview "--live-tests" "--grant" "review-test"))))
+              (is (empty? @calls)))
+            (testing "parallel reviews of one server serialize, including failure cleanup"
+              (let [r (night "--parallel" "2" "--live-tests")]
+                (is (= 1 (:exit r)) (str r))
+                (is (= [["T1" true] ["T1" false] ["T2" true] ["T2" false]] @attempts) (str r))
+                (is (= 6 (count @calls)))
+                (is (empty? (locks)))))
+            (let [id (:id (newest root))
+                  resume #(command root "resume" id)]
+              (testing "revoked gates, policy drift and changed pins stop resume"
+                (configure! (assoc-in cfg [:gates :forbidden] [:review-test]))
+                (is (not (zero? (:exit (resume)))))
+                (configure! (assoc-in cfg [:git-host :review-tests :checks] ["other"]))
+                (is (not (zero? (:exit (resume)))))
+                (configure! cfg)
+                (swap! state assoc :sha head)
+                (is (not (zero? (:exit (resume)))))
+                (swap! state assoc :sha sha)
+                (is (= 4 (count @attempts))))
+              (testing "resume reuses results and cannot approve a check that never ran"
+                (reset! mode :finish)
+                (with-redefs [cmd/done (fn [& _] (u/fail! 1 "interrupted move"))]
+                  (is (not (zero? (:exit (resume))))))
+                (is (empty? (locks)))
+                (let [r (resume)]
+                  (is (zero? (:exit r)) (str r)))
+                (is (= 5 (count @attempts)))
+                (is (= 6 (count @calls)))
+                (is (empty? (locks)))
+                (let [{:keys [json markdown]} (:review-report (report root id))
+                      rows (:results (json/parse-string (slurp json) true))
+                      text (:out (command root "report" id "-q"))
+                      row (first (filter #(= "T1" (:item %)) rows))]
+                  (is (= #{"APPROVE" "COMMENT"} (set (map :verdict rows))))
+                  (is (= "COMMENT" (:verdict row)))
+                  (is (true? (get-in row [:live-tests :approval-blocked])))
+                  (is (some #(= (:live-tests row) (get-in % [:assessment :live-tests])) (:attempts row)))
+                  (is (= "build-failed" (get-in row [:live-tests :checks 0 :result])))
+                  (doseq [body [text (slurp markdown) (slurp json)]]
+                    (is (every? #(str/includes? body %) ["build-failed" "staging-1" sha base "clean" "parser"]))
+                    (is (not (str/includes? body "private diagnostic")))))))
+            (testing "an edited source cannot finish a review"
+              (swap! state assoc :request 2)
+              (reset! mode :dirty)
+              (let [id (first (get-in (run-import root) [:data :selected-ids]))
+                    r (apply command root "run" (concat (assoc flags 2 id) ["--live-tests" "--grant" "review-test"]))]
+                (is (not (zero? (:exit r))))
+                (is (str/includes? (str (:err r) (:out r)) "uncommitted changes") (str r))
+                (is (empty? (locks)))))))))))

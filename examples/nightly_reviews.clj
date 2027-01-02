@@ -20,6 +20,7 @@
   {:workspace {:coerce :string :require true}
    :agent {:coerce :string :default "codex"}
    :parallel {:coerce :long :default 1}
+   :live-tests {:coerce :boolean}
    :instructions-file {:coerce :string}
    :skills-dir {:coerce :string
                 :collect (fn [prev dir]
@@ -49,9 +50,10 @@
       (u/fail! 1 (str "Private review run " id " is " status
                       ". Inspect with taskdock agent report " id " before another job.")))))
 
-(defn- batch-args [{:keys [agent parallel instructions-file skills-dir]} ids]
+(defn- batch-args [{:keys [agent parallel instructions-file skills-dir live-tests]} ids]
   (cond-> [agent "--items" (str/join "," ids) "--parallel" (str parallel)
            "--review-only" "--existing-mr" "--draft-review" "--grant" "mr-review-draft"]
+    live-tests (into ["--live-tests" "--grant" "review-test"])
     instructions-file (into ["--instructions-file" instructions-file])
     skills-dir (into ["--skills-dir" skills-dir])))
 

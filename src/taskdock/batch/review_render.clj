@@ -51,6 +51,13 @@
                (str "Review discovery  " (counts (dissoc discovery :results))))
              "Private draft counts reflect verification during the run. Later manual submission is unknown."])))
 
+(defn- live-lines [fmt {:keys [reason checks approval-blocked] :as tests}]
+  (when tests
+    (cons (str "Live tests  " (if approval-blocked "approval blocked" "no test restriction")
+               (when reason (str " · skipped " (fmt reason))))
+          (for [check checks]
+            (fields fmt check [:check :server :build :sha :target-sha :result :remaining])))))
+
 (defn- overview [md? {:keys [item reviewer-id result status pass attempted-pass reviewed-sha
                              verdict verdict-reason reason http-status remarks private-drafts
                              findings inline-findings new-counts outstanding-counts action-counts
@@ -80,7 +87,7 @@
                         (str sep "Fixed threads awaiting manual resolution=" fixed-awaiting-resolution))))
                (when guidance (str "Next  " guidance))
                (when path (fmt path))]]
-    (str/join (if md? "  \n" "\n  ") (remove nil? lines))))
+    (str/join (if md? "  \n" "\n  ") (concat (remove nil? lines) (live-lines fmt (:live-tests row))))))
 
 (defn- assessment-lines [md? fmt doc]
   (when doc

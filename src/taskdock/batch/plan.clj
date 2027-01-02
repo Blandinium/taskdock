@@ -11,6 +11,7 @@
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.review-summary :as reviews]
+            [taskdock.batch.review-tests :as tests]
             [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
@@ -133,14 +134,18 @@
 (defn check-item-grants!
   "Verify an item's resolved grant set against live workspace gates and execution mode
   compatibility (no silent gate dropping)."
-  [ws {:keys [id mode grants shared-mr publish-review? draft-review? review-only?]} no-mr?]
+  [ws {:keys [id mode grants shared-mr publish-review? draft-review? review-only? live-tests? existing-mr] :as facts} no-mr?]
   (when publish-review? (check-gates! ws #{:mr-comment}))
   (check-gates! ws grants)
+  (policy/check! (= (or live-tests? false) (contains? grants :review-test))
+                 "--live-tests and --grant review-test require each other")
+  (when live-tests?
+    (if existing-mr (tests/check-policy! ws facts) (tests/settings! ws)))
   (cond
-    (or draft-review? (contains? grants :mr-review-draft))
+    (or draft-review? live-tests? (contains? grants :mr-review-draft))
     (policy/check! (and draft-review? (= :existing-mr mode) review-only? (not publish-review?)
-                        (or (empty? grants) (= #{:mr-review-draft} grants)))
-                   (str id ": private reviews require --draft-review --review-only --existing-mr and --grant none or mr-review-draft alone"))
+                        (set/subset? grants #{:mr-review-draft :review-test}))
+                   (str id ": private reviews require --draft-review --review-only --existing-mr and allow only mr-review-draft and review-test grants or none"))
 
     (= :review-only mode)
     (policy/check! (empty? grants) (str id ": local --review-only requires --grant none"))
@@ -217,10 +222,10 @@
   and private-worktree flag (:worktrees? or :worktree) plus its live :resources. Never strips
   declared Resources. Private worktrees omit the
   Checkout: repo resource lock while preserving every declared resource in Resources verbatim."
-  [ws {:keys [mode checkout worktree worktrees?]} live-resources]
+  [ws {:keys [mode checkout worktree worktrees? test-resources]} live-resources]
   (let [private-worktree? (and (#{:review-only :existing-mr :own-branch} mode) (or (boolean worktrees?) (some? worktree)))]
     (if (or (= :no-repo mode) private-worktree?)
-      (vec (distinct (config/check-resources! ws live-resources)))
+      (vec (distinct (config/check-resources! ws (concat live-resources test-resources))))
       (cmd/effective-locks! ws {:resources live-resources :checkout checkout}))))
 
 (def ^:private max-generated-branch-len 60)
@@ -526,7 +531,7 @@
       (when imported?
         (policy/check! (not (contains? grants :push))
                        "imported reviews cannot resolve conflicts, use --review-only without commit,push"))
-      [(if (or imported? (contains? grants :mr-review-draft))
+      [(if (or imported? (contains? grants :mr-review-draft) (contains? grants :review-test))
         ;; A changed token can select a different user's empty draft list. Pin
         ;; the account before launching and compare it on every live check.
          (let [reviewer-id (:id ((:viewer host)))]
@@ -549,10 +554,11 @@
 (defn- plan-review [facts ws live]
   (let [[mr url] (resolve-existing-mr! ws facts live)]
     ;; The publication grant never enters worker permissions or worker retry policy.
-    (-> facts
-        (assoc :existing-mr mr :review-url url :branch (:source mr) :base (:sha mr)
-               :publish-review? (contains? (:grants facts) :mr-comment))
-        (update :grants disj :mr-comment))))
+    (cond-> (-> facts
+                (assoc :existing-mr mr :review-url url :branch (:source mr) :base (:sha mr)
+                       :publish-review? (contains? (:grants facts) :mr-comment))
+                (update :grants disj :mr-comment))
+      (:live-tests? facts) (tests/pin-policy ws))))
 
 ;; ------------------------------------------------------------- post-MR ticket note config & targeting
 
@@ -1192,10 +1198,11 @@
         ;; or MR flags so mode/grant errors report directly even without :git-host configured.
         _ (doseq [id order]
             (when review?
-              (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment :mr-review-draft})
+              (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment :mr-review-draft :review-test})
                              (str id ": --review-only forbids implementation grants")))
             (check-item-grants! ws {:id id :mode (final-mode-for id) :shared-mr shared? :grants (get resolved-grants id)
-                                    :review-only? review? :draft-review? (:draft-review opts)} no-mr?))
+                                    :review-only? review? :draft-review? (:draft-review opts)
+                                    :live-tests? (:live-tests opts)} no-mr?))
         any-open-mr? (boolean (some #(contains? % :open-mr) (vals resolved-grants)))
         any-ticket-note? (boolean (some policy/post-mr-ticket-note? (vals resolved-grants)))
         _ (when (and has-any-mr-opt? (not any-open-mr?))
@@ -1256,6 +1263,7 @@
                                        shared? (assoc :shared-mr true)
                                        review? (assoc :review-only? true)
                                        (:draft-review opts) (assoc :draft-review? true)
+                                       (:live-tests opts) (assoc :live-tests? true)
                                        (= :review-only final-mode) (assoc :base (bgit/git repo "rev-parse" "--verify" "HEAD^{commit}"))
                                        existing? (plan-review ws it))])))
                         order)
@@ -1529,7 +1537,8 @@
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
                                                              (select-keys [:id :mode :checkout :repo :worktree
-                                                                           :branch :base :grants :locks :title :existing-mr :review-only? :publish-review? :draft-review?])
+                                                                           :branch :base :grants :locks :title :existing-mr :review-only? :publish-review? :draft-review?
+                                                                           :live-tests? :test-resources :test-checks])
                                                              (update :grants #(vec (sort (map name (cond-> % (:publish-review? it) (conj :mr-comment))))))
                                                              (assoc :mr (boolean (or (:mr-config it) (:existing-mr it)))
                                                                     :end-state (policy/target-completion-state done-at it)))

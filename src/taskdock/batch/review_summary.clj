@@ -130,6 +130,7 @@
         clean? (and (= :reviewed result) (= 0 n) (#{:local :no-drafts} status)
                     (if (= 2 version) (= "APPROVE" verdict) (nil? verdict)))]
     (merge (review-target it)
+           (select-keys it [:live-tests])
            (when review-pass {:pass review-pass})
            (when (and sha (not review-pass)) {:attempted-pass (inc (or (:pass previous-review) 0))})
            (when previous-review {:previous-review previous-review})
@@ -169,7 +170,9 @@
                  :uncertain "Publication could not be verified."
                  :reviewed (case verdict
                              "REQUEST CHANGES" "Blocking concerns remain."
-                             "COMMENT" "Only nonblocking concerns remain."
+                             "COMMENT" (if (get-in row [:live-tests :approval-blocked])
+                                         "Live checks prevent approval."
+                                         "Only nonblocking concerns remain.")
                              "APPROVE" "Complete and certain with no remaining concerns."
                              nil)
                  nil)]

@@ -2317,7 +2317,7 @@ taskdock agent quota [AGENT] [--claude-status FILE] [--copilot-quota FILE] [-q] 
 Preview a batch without claiming, locking, saving or launching workers. With --existing-mr, read the host and Git heads online. Show pool limits, exclusions and estimated assignments. Dispatch rechecks availability. Use -q to skip live quota reads or --json for structured output. Report questions in Needs from the user in selection order. Warn about explicit requests for user decisions in prompts without recorded answers.
 
 ```text
-taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] [--skills-dir DIR] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
+taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--live-tests] [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] [--skills-dir DIR] --grant SPEC... [--no-mr] [--reasoning LEVEL] [-q] [--json]
 ```
 
 | Flag | What it does |
@@ -2335,6 +2335,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
+| `--live-tests` | with --draft-review and --grant review-test, let the runner execute selected isolated checks on configured locked servers. Off by default |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--mr-text` | description for --shared-mr (default lists all commit subjects) |
 | `--mr-text-file` | UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume |
@@ -2360,7 +2361,7 @@ taskdock agent run draft AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] 
 Run fresh Codex, Claude Code, GitHub Copilot CLI, OpenCode or Antigravity CLI sessions with private scratch directories per item (up to --parallel N active workers) on a shared branch, existing MRs in detached worktrees, dedicated branches per item (optionally in isolated worktrees and/or opening MRs), or without a repository. Report all unanswered questions before claiming any item. Confirmed quota exhaustion skips agents sharing the limit. Active workers finish. Retry safe work on another eligible agent or pause worker dispatch if none qualify. Resume with --agent to switch agents. With --branch-per-item, warn about target drift and merge conflicts before publication. Save publication failures and safe recovery steps for agent report. For BLOCKED replies, show the reason and point to the worker transcript. If a worker needs a decision, save the safe summary and fail without prompting. If Antigravity returns no final answer, report any confirmed tool denial and point to the session.
 
 ```text
-taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] [--skills-dir DIR] --grant SPEC... [--no-mr] [--reasoning LEVEL]
+taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--items IDS | --where N=V) [--review-only [--existing-mr [--draft-review [--live-tests] [--review-import-file F]]] [--worktree-dir DIR] | --existing-mr [--worktree-dir DIR] | --branch NAME [--shared-mr --target BRANCH [--mr-title T] [--mr-text T | --mr-text-file F]] | --branch-per-item [--branch-prefix P] [--base REF] [--worktrees [--worktree-dir DIR]] [--target BRANCH] [--mr-draft] [--reviewer USER]... [--assignee USER]... [--ticket SPEC]...] [--checkout SPEC]... [--no-repo] [--parallel N] [--agent-limit NAME=N]... [--instructions-file F] [--skills-dir DIR] --grant SPEC... [--no-mr] [--reasoning LEVEL]
 ```
 
 | Flag | What it does |
@@ -2378,6 +2379,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 | `--grant` | required: GATES (run-wide default) or IDS=GATES (per-item override, e.g. T1=commit,deploy or T2=none); repeatable |
 | `--instructions-file` | UTF-8 file of shared instructions for every worker. Draft checks it and run saves the text for resume |
 | `--items` | ordered ids or ranges, comma lists or repeated (T1,T3-T5); deferred items stop the batch before it starts |
+| `--live-tests` | with --draft-review and --grant review-test, let the runner execute selected isolated checks on configured locked servers. Off by default |
 | `--mr-draft` | open merge requests as draft (requires --branch-per-item and open-mr in --grant) |
 | `--mr-text` | description for --shared-mr (default lists all commit subjects) |
 | `--mr-text-file` | UTF-8 description file for --shared-mr instead of --mr-text. Run saves the text for resume |
@@ -3245,6 +3247,9 @@ path, number, browser URL, head and target revisions, activity fingerprints,
 review state and reasons for offline use.
 For example, set `:review-instructions "Check database migrations for rollback safety."`
 under `:git-host` in `config.edn`. Give required custom fields defaults.
+[Live test mappings](#live-tests-in-private-reviews) add explicit resources at
+import. The preview shows them too. Reimport keeps existing locks in the item
+and adds any newly mapped names.
 Repeating an import refreshes the review fields of matching open items and
 preserves their prompts and other edits. Concurrent imports share the same
 open item. If another import refreshes it with different revisions or activity
@@ -4091,7 +4096,7 @@ Without `--draft-review`, local summaries and public
 #### Private advisory reviews (version 2)
 
 To stage private remarks for your account, include `:mr-review-draft` in the
-workspace's `:gates :grantable` list. Use this grant alone with all three review
+workspace's `:gates :grantable` list. For a code-only assessment use this grant alone with all three review
 flags. The first command checks the planned reviews online without writing anything.
 The second runs two detached reviews in parallel. Only the runner can stage drafts.
 
@@ -4230,7 +4235,7 @@ blockers and their evidence. The first matching rule wins.
 |---|---|
 | Incomplete evidence or diff, missing review context or lists, or uncertain assessment | INCONCLUSIVE |
 | Any blocker, including an earlier one with no new findings | REQUEST CHANGES |
-| Only minor concerns or suggestions | COMMENT |
+| Minor concerns, suggestions or a live test restriction | COMMENT |
 | Complete, certain review with no concerns | APPROVE |
 
 Set `complete` to false for missing evidence and `certain` to false for an
@@ -4270,12 +4275,98 @@ A verified review follows the live `:done-at` policy without waiting for
 submission. [Review and submit drafts yourself](#staging-a-private-review)
 in the host UI. The runner never edits, submits or discards private drafts.
 
+#### Live tests in private reviews
+
+Live tests are off by default. They run code from the MR. Enable them only
+with a trusted isolation service and a dedicated test server. Add these
+settings to your workspace's `config.edn`, retaining your other resources,
+host settings and grantable gates.
+
+```clojure
+{:resources {:static ["staging-1" "staging-2" "device"]}
+ :gates {:grantable [:review-test :mr-review-draft]}
+ :git-host {:review-instructions "Use parser for input changes. Use migration only with disposable data."
+            :review-tests {:enabled true
+                           :executor "/opt/reviews/bin/broker"
+                           :timeout-seconds 300
+                           :checks ["parser" "migration"]
+                           :targets {"main" ["staging-1"]
+                                     "release/2.0" ["staging-2"]
+                                     ["group/app" "main"] ["staging-1" "device"]}}}}
+```
+
+An exact `[project target]` entry takes precedence over the target branch
+alone. The first resource names the server. All listed resources and the
+item's explicit resources are locked together before claim, even with a
+private worktree. Two reviews using the same server run in sequence.
+With no mapping, a selected check is reported as `unmapped`.
+
+```sh
+taskdock agent run draft codex --items T1 --review-only --existing-mr --draft-review --live-tests --grant review-test
+taskdock agent run codex --items T1 --review-only --existing-mr --draft-review --live-tests --grant review-test
+```
+
+This keeps the version 2 assessment local. Use `--grant review-test,mr-review-draft`
+to also stage eligible private comments. The live workspace must allow each
+grant. Neither grant goes to the worker. Instructions can narrow the tests
+but cannot enable them. The runner asks the reviewer to select useful
+scenario names from the diff or explain why none apply. A second turn in
+the same review investigates regressions and can cite the results as
+evidence. The runner verifies the pinned revisions and clean detached
+source again. Repository files, MR text and discussions remain untrusted.
+
+The worker only needs the usual unattended Git reads and private scratch
+writes. Check `agent preflight AGENT` and your local rules for Codex approval
+review, Claude Code and Antigravity auto mode, Copilot's read/write/shell
+tools or OpenCode's external directory permission. Keep project hooks and
+plugins disabled or trusted. Give the worker no server credentials or
+permission to invoke the broker. The scheduler account needs access to the
+broker. A resource lock provides scheduling only.
+
+##### Isolation broker contract
+
+Supply an operator-controlled executable outside checkouts, worktrees and
+run storage. Taskdock invokes its absolute path directly from its parent
+directory with an empty environment, no arguments and a per-call timeout.
+Each invocation reads one JSON object on stdin. For example, a probe has
+these fields.
+
+```json
+{"op":"probe","repo":"group/app","sha":"0123456789abcdef0123456789abcdef01234567","target-sha":"abcdef0123456789abcdef0123456789abcdef01","server":"staging-1","check":"parser","build":"85ffbcde-a371-4eb6-9252-f1056a70bd17"}
+```
+
+Return the same object with a `status` field on stdout (at most 2048 bytes,
+exit 0). Never relay test output. The broker owns the command allowlist,
+source mirror, server access and sandbox lifecycle. It must enforce these
+rules independently for each request.
+
+| Operation | Required behavior and status |
+|---|---|
+| `probe` | Read-only. Return `isolated-disposable` only if authorized and ready to isolate this exact check. Otherwise return `permission-denied` or `unavailable`. |
+| `run` | Recheck permission and isolation. Build the exact `sha` in a fresh disposable environment identified by `build`. Run only the configured scenario. Return `passed`, `failed`, `build-failed`, `permission-denied`, `timeout` or `unavailable`. |
+| `cleanup` | Stop and discard just this build, including after a timeout. Return `clean`, `build-retained` or `sandbox-retained`. Unverified cleanup is reported as `unknown`. |
+
+Keep the broker and its receipts outside the sandbox. Never expose host
+credentials, tokens, unrelated files, sockets or networks to builds or
+tests. Use an independent expiry for abandoned jobs and refuse reuse of
+an occupied server. If isolation is unavailable, refuse execution.
+
+The morning report and `agent report RUN -q` show each check, server,
+build ID, source and target pins, result and remaining state. JSON includes
+`live-tests.approval-blocked`. Failed or unavailable checks and uncertain
+cleanup prevent APPROVE even when the code review finds no defects.
+Resume rechecks the grant, policy and pins and reuses checkpointed results.
+An interrupted dispatch remains `uncertain`. Inspect the build on the
+server before further testing. Resume never repeats the build or cleanup.
+
 #### Nightly private reviews
 
 [examples/nightly_reviews.clj](examples/nightly_reviews.clj) runs once.
 Cron or another scheduler chooses when. The job discovers requests for one
-registered workspace, queues them and grants only `mr-review-draft` to the
-runner. **Only you submit the review.**
+registered workspace, queues them and grants `mr-review-draft` to the
+runner. Add `--live-tests` to the example job to also grant `review-test`
+after [configuring isolation](#live-tests-in-private-reviews).
+**Only you submit the review.**
 
 1. Configure [`:git-host`](#git-hosts) for the account you will use in the
    browser. Point `:token-file` at a private file readable by the scheduled

@@ -45,6 +45,8 @@
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
   with a separate :review-url for display and :publish-review? outside worker grants.
   A local :draft-review? saves {:path :count :digest} in :execution :ready :findings.
+  :live-tests? pins :test-policy, :test-checks and :test-resources. The :live-tests
+  evidence survives worker retries, including an uncertain result during a dispatch.
   MR attempts have an :attempt-id. A validated :review on the attempt keeps the
   findings reference and revision even across retries. The item freezes its
   :previous-review at run start and records :review-pass on successful completion.
@@ -79,7 +81,7 @@
                    :publication-error {:operation :category :http-status :outcome :next-action} (optional)} ...]
 
   Gate and side-effect categories for unattended workers:
-  - Runner-owned gates (:push, :open-mr, :mr-review-draft, plus :ticket-note when combined with :open-mr):
+  - Runner-owned gates (:push, :open-mr, :mr-review-draft, :review-test, plus :ticket-note when combined with :open-mr):
     exercised exclusively by the runner; never written to Granted: on the item.
   - Local-only worker gate (:commit): observable in Git; auto-retriable when working tree is clean.
   - Workers exercise audited remote-write gates (gates/taskdock-write-gates) via Taskdock
@@ -651,7 +653,7 @@
 
 (def runner-owned-gates
   "Gates exercised exclusively by the batch runner, never written to Granted: on the item."
-  #{:push :open-mr :mr-review-draft})
+  #{:push :open-mr :mr-review-draft :review-test})
 
 (def repo-only-gates
   "Gates that apply only to repository items (:shared-branch or :own-branch) and are refused
@@ -729,7 +731,7 @@
 
 (defn worker-grants
   "The subset of an item's resolved grants that the worker itself may exercise.
-  Runner-owned gates (:push, :open-mr, :mr-review-draft and :ticket-note when combined with :open-mr)
+  Runner-owned gates (:push, :open-mr, :mr-review-draft, :review-test and :ticket-note when combined with :open-mr)
   are never written to Granted: on the item."
   [grants]
   (let [g (set grants)]
@@ -872,7 +874,13 @@
     (if skip?
       {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
       (case (classify-completing item-facts live-item live-digest)
-        (:state-1-ready :state-2-rewrite :state-3-cleanup :external-after-block)
+        ;; Live reviews release their server even on a failed move. Reacquire
+        ;; all resources and reuse the verified assessment before retrying it.
+        :state-1-ready
+        {:status :runnable :reason nil :action (if (:live-tests? item-facts) :run-item :finish-completing)
+         :obligations [] :exit nil}
+
+        (:state-2-rewrite :state-3-cleanup :external-after-block)
         {:status :runnable :reason nil :action :finish-completing :obligations [] :exit nil}
 
         :state-1-stale

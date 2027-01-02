@@ -7,6 +7,7 @@
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.review-notify :as notify]
+            [taskdock.batch.review-tests :as tests]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
@@ -151,12 +152,15 @@
                        (str/join ", " (for [[k v] (sort review-reasons)] (str (name k) "=" v)))
                        "-")]])
 
+(defn- resource-field [{:keys [resources]}]
+  (if (seq resources) (str/join ", " resources) "none"))
+
 (defn- review-item [ws row]
   (let [link (review-link row)
         instructions (get-in ws [:config :git-host :review-instructions])]
     {:title (str "Review " link)
      :fields (into [["Added" (u/date-str)] ["Related" link] ["Waits on" "-"]
-                    ["Resources" "none"] ["Checkout" (:checkout row)]
+                    ["Resources" (resource-field row)] ["Checkout" (:checkout row)]
                     ["Needs from the user" "None known"]
                     ["Done when" "Report the reviewed revision and findings, including any remaining uncertainty."]]
                    (cmd/new-extra-fields! ws (review-fields row)))
@@ -177,6 +181,8 @@
   (if (:reason row)
     row
     (let [[it & more] (existing review-key)
+          ;; Reimport may add a new mapping. Never drop an operator's explicit locks.
+          row (assoc row :resources (vec (distinct (concat (:resources it) (tests/resources ws row)))))
           repo (matching-checkouts (if it (:checkout it) (:checkout row)))
           reason (history/discovery-skip-reason repo (baselines review-key) row)]
       (cond
@@ -210,7 +216,10 @@
                                         (when-not (= doc current)
                                           (u/fail! u/exit-conflict (str id " changed during import")))
                                         (reduce (fn [d [k v]] (item/set-field d k v))
-                                                current (review-fields row)))})
+                                                (cond-> current
+                                                  (not= (:resources row) (files/split-names (item/field current "Resources")))
+                                                  (item/set-field "Resources" (resource-field row)))
+                                                (review-fields row)))})
              (assoc row :action :reused))
     row))
 
@@ -238,8 +247,9 @@
                     (when http-status (str " (" http-status ")")))))
     {:data {:draft draft? :selected-ids ids :results results}
      :text (str/join "\n"
-                     (concat (for [{:keys [ref action checkout id reason path]} results]
+                     (concat (for [{:keys [ref action checkout id reason path resources]} results]
                                (str/join "  " (remove nil? [(name action) (or ref "-") checkout id
+                                                            (when (seq resources) (str/join "," resources))
                                                             (some-> reason name) path])))
                              [(str "selected IDs: " (if (seq ids) (str/join "," ids) "-"))]))
      :exit (if failed? u/exit-error u/exit-ok)}))

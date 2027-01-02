@@ -512,7 +512,8 @@
 
 (defn- apply-failure-isolation!
   "Apply per-mode lock isolation after an item fails:
-  - Items already in :completion :stage :completing keep their locks so resume's
+  - Live reviews release their server even during completion. Other items
+    already in :completion :stage :completing keep their locks so resume's
     execute-finish-completing! can finish closing/blocking without losing lock ownership.
   - :no-repo keeps its :in-progress claim and releases ALL locks so independent items continue.
   - :own-branch (in-place) releases ALL locks when its working tree is clean, or retains ALL
@@ -522,7 +523,7 @@
   (let [mode (:mode item-facts)
         by (get-in item-facts [:execution :by])
         completing? (= :completing (get-in item-facts [:completion :stage]))
-        release-all? (and (not completing?)
+        release-all? (and (or (:live-tests? item-facts) (not completing?))
                           (or (#{:no-repo :review-only :existing-mr} mode)
                               (and (= :own-branch mode)
                                    (or (some? (:worktree item-facts))
