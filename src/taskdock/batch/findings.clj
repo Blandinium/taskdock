@@ -151,7 +151,7 @@
 (defn- review-context [doc]
   (check! (and (map? doc) (= 2 (get doc "version"))
                (every? #{"version" "reviewed-sha" "scope" "change-summary" "rationale"
-                         "complete" "certain" "advice" "findings" "prior-concerns"} (keys doc)))
+                         "complete" "certain" "advice" "findings" "prior-concerns" "reassessed"} (keys doc)))
           "expected a version 2 review object")
   (doseq [field ["complete" "certain"] :when (contains? doc field)]
     (check! (boolean? (get doc field)) "invalid review assessment flag"))
@@ -163,39 +163,70 @@
                  :when (contains? doc (name k))]
              [k (review-text (get doc (name k)))])))
 
+(defn- reassessments [doc context]
+  (when (contains? doc "reassessed")
+    (let [rows (get doc "reassessed")
+          required (set (:required context))]
+      (check! (and context (vector? rows)
+                   (= (count rows) (count (set (map #(get % "id") rows)))))
+              "invalid reassessments")
+      (mapv (fn [row]
+              (check! (and (map? row) (= #{"id" "evidence"} (set (keys row)))
+                           (required (get row "id")))
+                      "invalid reassessment")
+              {:id (get row "id") :evidence (review-text (get row "evidence"))})
+            rows))))
+
+(defn- previous-finding? [context]
+  ;; A worker can rediscover a defect on a different line or assign a new
+  ;; ID to an existing comment. Neither is permission to draft it again.
+  (let [ids (set (:prior-concern-ids context))
+        normalize #(str/replace (str/trim %) #"\s+" " ")
+        texts (into #{} (map (comp normalize :text))
+                    (concat (:prior-concerns context) (mapcat :notes (:threads context))))]
+    (fn [{:keys [id text]}] (or (ids id) (texts (normalize text))))))
+
 (defn validate-review
   "Validate a version 2 worker JSON document against the expected SHA and host
   diff. Return a private assessment including the derived verdict and explanation.
   Only :findings have current lines. :local-findings and :prior-concerns still
   count toward the verdict. Never use the explanation in shared diagnostics."
-  [sha pinned-diff raw]
-  (let [doc (decode raw)
-        context (review-context doc)]
-    (check! (and (full-sha? sha) (= sha (get doc "reviewed-sha"))
-                 (or (nil? (:sha pinned-diff)) (= sha (:sha pinned-diff))))
-            "review does not match pinned SHA")
-    (let [{:strs [complete certain]} doc
-          prior (concerns doc "prior-concerns")
-          new-findings (concerns doc "findings")
-          ;; Count exact repeats once. A previously reported issue stays
-          ;; local even if the worker repeats it as a new line comment.
-          prior-ids (set (map :id prior))
-          outstanding (distinct (concat prior new-findings))
-          _ (check! (= (count outstanding) (count (set (map :id outstanding))))
-                    "conflicting entries for the same concern id")
-          files (:files pinned-diff)
-          patches (when (and (= sha (:sha pinned-diff)) (vector? files) (empty? (:warnings pinned-diff)))
-                    (filterv usable-patch? files))
-          gaps (cond-> []
-                 (or (nil? patches) (not= (count files) (count patches))) (conj "The diff is missing or incomplete.")
-                 (not complete) (conj "Review evidence is incomplete.")
-                 (not-every? context [:scope :change-summary :rationale]) (conj "Review context is missing.")
-                 (nil? new-findings) (conj "New findings were not reported.")
-                 (nil? prior) (conj "Prior concerns were not assessed."))
-          by-line (group-by #(current-line? patches %)
-                            (remove #(prior-ids (:id %)) new-findings))]
-      (merge context
-             {:version 2 :reviewed-sha sha
-              :findings (get by-line true []) :local-findings (get by-line false [])
-              :prior-concerns prior}
-             (recommendation gaps certain outstanding)))))
+  ([sha pinned-diff raw] (validate-review sha pinned-diff raw nil))
+  ([sha pinned-diff raw history]
+   (let [doc (decode raw)
+         context (review-context doc)
+         reassessed (reassessments doc history)]
+     (check! (and (full-sha? sha) (= sha (get doc "reviewed-sha"))
+                  (or (nil? (:sha pinned-diff)) (= sha (:sha pinned-diff))))
+             "review does not match pinned SHA")
+     (let [{:strs [complete certain]} doc
+           reported-prior (concerns doc "prior-concerns")
+           new-findings (concerns doc "findings")
+           prior (vec (distinct (concat reported-prior (filter (previous-finding? history) new-findings))))
+           ;; Count exact repeats once. A previously reported issue stays
+           ;; local even if the worker repeats it as a new line comment.
+           prior-ids (set (map :id prior))
+           outstanding (distinct (concat prior new-findings))
+           _ (check! (= (count outstanding) (count (set (map :id outstanding))))
+                     "conflicting entries for the same concern id")
+           files (:files pinned-diff)
+           patches (when (and (= sha (:sha pinned-diff)) (vector? files) (empty? (:warnings pinned-diff)))
+                     (filterv usable-patch? files))
+           gaps (cond-> []
+                  (or (nil? patches) (not= (count files) (count patches))) (conj "The diff is missing or incomplete.")
+                  (not complete) (conj "Review evidence is incomplete.")
+                  (not-every? context [:scope :change-summary :rationale]) (conj "Review context is missing.")
+                  (nil? new-findings) (conj "New findings were not reported.")
+                  (nil? reported-prior) (conj "Prior concerns were not assessed.")
+                  (not-every? (set (map :id reassessed)) (:required history))
+                  (conj "Missing evidence for earlier concerns, discussions or the full review."))
+           by-line (group-by #(current-line? patches %)
+                             (remove #(prior-ids (:id %)) new-findings))]
+       (merge context
+              (when history
+                {:review-context (dissoc history :threads :prior-concerns)
+                 :reassessed (vec reassessed)})
+              {:version 2 :reviewed-sha sha
+               :findings (get by-line true []) :local-findings (get by-line false [])
+               :prior-concerns prior}
+              (recommendation gaps certain outstanding))))))

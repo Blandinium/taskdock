@@ -12,7 +12,8 @@
   needs attention.
   `(:review-candidates a)` includes reviewer ID, head, request and activity
   fingerprints in metadata for imports. `(:review-activity a) ref` refreshes
-  a single request. `(:pending-review? a) ref reviewer-id` checks the token
+  a single request with human discussions in private :threads metadata.
+  `(:pending-review? a) ref reviewer-id` checks the token
   owner's private drafts across all revisions without exposing their text.
   In both lists an MR whose details cannot be read has :error and none of those keys.
   `(:mr-find a) repo source state search` returns a vector of {:ref :state :title :target}

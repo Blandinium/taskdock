@@ -11,6 +11,7 @@
             [taskdock.batch-test-util :refer [git-in command init-bare-and-clone! newest report]]
             [taskdock.config :as config]
             [taskdock.githost.core :as host]
+            [taskdock.githost.review :as review]
             [taskdock.http :as http]
             [taskdock.item :as item]
             [taskdock.lookups :as lookups]
@@ -266,18 +267,39 @@
                 (is (not (str/includes? (str r) "Private edit")))))
             (is (= before (snapshot root)))))))))
 
+(deftest unjoined-discussions
+  (let [root {:id 1 :author "bob"}
+        reply {:id 2 :author "alice"}
+        thread {:id "input" :resolved false :notes [root]}
+        digest #(review/activity-digest "alice" %)]
+    (is (= (digest [thread]) (digest [(update thread :notes conj reply)])))
+    (is (not= (digest [thread]) (digest [(update thread :notes conj (assoc reply :author "bob"))])))
+    (is (not= (digest [(assoc thread :resolved true)])
+              (digest [(assoc thread :resolved true :id "other")])))))
+
 (deftest github-review-activity-at-staging
   (tu/with-isolated-config
     (let [event (atom "first")
+          connection (fn [nodes] {:nodes (vec nodes) :pageInfo {:hasNextPage false}})
           handler (fn [req]
                     (let [[status body] (github req)
                           number (get-in req [:json :variables :number])]
                       [status (if (#{1 2} number)
-                                (assoc-in body (into [:data :repository :pullRequest]
-                                                     (if (= 1 number)
-                                                       [:reviewRequests :nodes 0 :id]
-                                                       [:reviewThreads :nodes 0 :comments :nodes 1 :id]))
-                                          @event)
+                                (update-in body [:data :repository :pullRequest]
+                                           (fn [pr]
+                                             (assoc pr
+                                                    :reviewRequests (connection (when (= 1 number)
+                                                                                  [{:id @event :requestedReviewer {:login "alice"}}]))
+                                                    :reviews (connection (get-in pr [:reviews :nodes]))
+                                                    :comments (when @event (connection []))
+                                                    :reviewThreads
+                                                    (connection
+                                                     (when (= 2 number)
+                                                       [{:id "thread" :isResolved true :resolvedBy {:login "bob"}
+                                                         :comments (connection
+                                                                    [{:id "root" :author {:login "alice"} :createdAt before :body "Check input"}
+                                                                     {:id @event :author {:login "bob"} :createdAt after :body "Updated"}
+                                                                     {:id "draft" :state "PENDING" :body "Private"}])}])))))
                                 body)]))]
       (tu/with-fake-server [srv handler]
         (let [base (str (:url srv) "/code")
@@ -286,13 +308,18 @@
               cfg {:adapter :github :base-url (str base "/api/v3") :token-env "PATH"}
               root (tu/make-ws {:config {:resources {:git-repos-under [parent]} :git-host cfg}})
               rows (take 2 (get-in (run-import root) [:data :results]))
-              current? #(history/current? (host/adapter cfg)
+              current? #(history/current? ((:review-activity (host/adapter cfg)) (:ref %))
                                           (select-keys % [:ref :sha :target-sha :activity :request]) nil)]
           ;; Read-only GraphQL POSTs must never recursively authorize a write.
           (binding [http/*before-write* #(is false "recursive write preflight")]
             (is (every? current? rows))
+            (let [threads (:threads (meta ((:review-activity (host/adapter cfg)) (:ref (second rows)))))]
+              (is (= ["Check input" "Updated"] (mapv :text (:notes (first threads)))))
+              (is (true? (:resolved (first threads)))))
             (reset! event "replacement")
-            (is (not-any? current? rows) "same counts, new request and reply IDs")))))))
+            (is (not-any? current? rows) "same counts, new request and reply IDs")
+            (reset! event nil)
+            (is (thrown-with-msg? Exception #"incomplete GitHub review page" (current? (first rows))))))))))
 
 (defn- nightly-host [state {:keys [headers uri]}]
   (let [{:keys [sha base reviewer request reply drafts]} @state
@@ -318,8 +345,11 @@
       (str/ends-with? path "/discussions")
       [200 (cond-> []
              request (conj {:notes [{:id request :system true :body "requested review from @alice"}]})
-             reply (conj {:notes [{:id 1 :author viewer :created_at before :resolvable true}
-                                  {:id reply :author {:id 99} :created_at after :resolvable true}]}))]
+             reply (conj {:id "input"
+                          :notes [{:id 1 :author viewer :created_at before :resolvable true
+                                   :resolved (:resolved @state) :body "Validate the input."}
+                                  {:id reply :author {:id 99} :created_at after :resolvable true
+                                   :resolved (:resolved @state) :body (:response @state "Private response.")}]}))]
       (str/ends-with? path "/merge_requests/1") [200 (mr (if (str/includes? path "group/app") 1 2))]
       :else [404 {}])))
 
@@ -444,4 +474,127 @@
                   (is (= "already-reviewed" (:reason (first-row))))
                   (swap! state assoc :reply 2)
                   (is (= "created" (:action (first-row)))))))
+            (is (every? #(= :get (:method %)) @(:requests srv)))))))))
+
+(deftest incremental-review-workers
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          remote (tu/temp-dir)
+          repo (init-bare-and-clone! remote (fs/path parent "one"))
+          base (git-in repo "rev-parse" "HEAD")
+          state (atom {:reviewer 7 :base base :request 1 :reply 2 :drafts []})
+          advance! (fn [text]
+                     (spit (fs/file repo "README.md") text)
+                     (git-in repo "commit" "-qam" "Edit example")
+                     (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+                     (swap! state assoc :sha (git-in repo "rev-parse" "HEAD")))
+          seen (atom nil)
+          concern {:id "input-check" :text "Validate input first." :evidence "Private evidence."
+                   :severity "blocking"}]
+      (advance! "changed\n")
+      (tu/with-fake-server [srv (partial nightly-host state)]
+        (let [url (str (:url srv) "/group/app")
+              root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                         :git-host {:adapter :gitlab :base-url (:url srv)
+                                                    :project-aliases {"app" "group/app"}}
+                                         :gates {:grantable [:mr-review-draft]}}})
+              ws (config/load-workspace root)
+              baseline #(first (vals (history/baselines ws)))
+              row #(get-in (run-import root) [:data :results 0])
+              run! #(command root "run" "codex" "--items" (:id (row)) "--review-only" "--existing-mr"
+                             "--draft-review" "--grant" "mr-review-draft")
+              check! (fn [mode]
+                       (let [result (run!)]
+                         (is (zero? (:exit result)) result)
+                         (is (= mode (:mode @seen)))
+                         (is (= "already-reviewed" (:reason (row))))
+                         (is (= (:snapshot @seen) (:snapshot (baseline))))
+                         (is (not (re-find #"Private (evidence|response)" (slurp (str (store/path (:id (newest root)) ".edn"))))))
+                         (json/parse-string (slurp (get-in (baseline) [:assessment :path])) true)))]
+          (with-redefs [plan/mr-remote-urls! (fn [& _] {:fetch-url url :push-url url})
+                        worker/run
+                        (fn [{:keys [scratch]} prompt]
+                          (let [{:keys [sha findings omit]} @state
+                                context (json/parse-string (slurp (fs/file scratch "review-context.json")) true)
+                                old (get-in context [:baseline :sha])]
+                            (reset! seen context)
+                            (is (str/includes? prompt "review-context.json"))
+                            (is (not (str/includes? prompt "Private response.")))
+                            (is (str/includes? prompt (str (:base @state) "..." sha)))
+                            (when (= "incremental" (:mode context))
+                              (is (str/includes? prompt (str old ".." sha))))
+                            (when (:edit @state)
+                              (swap! state assoc :response "Edited response."))
+                            (spit (fs/file scratch "findings.json")
+                                  (json/generate-string
+                                   {:version 2 :reviewed-sha sha :findings (vec findings) :prior-concerns []
+                                    :reassessed (mapv (fn [id] {:id id :evidence "Checked the new guard."})
+                                                      (when-not omit (:required context)))
+                                    :scope "Input" :change-summary "Edit file" :rationale "Checked callers."
+                                    :complete true :certain true}))
+                            (str "READY " sha " [tests=not-run] Draft complete.")))]
+            (testing "a full first review keeps an unpinned concern and the discussion snapshot"
+              (swap! state assoc :findings [concern])
+              (let [doc (check! "full")]
+                (is (= [concern] (:local-findings doc)))
+                (is (= [1 2] (get-in doc [:review-context :discussions 0 :note-ids])))
+                (is (= ["thread:input"] (:required @seen)))))
+            (testing "fast forward with a repeated finding on a now-valid line stays local"
+              (advance! "changed again\n")
+              (swap! state assoc :findings [(assoc concern :file "README.md" :side "new" :line 1)])
+              (let [doc (check! "incremental")]
+                (is (= [concern] (:prior-concerns @seen)))
+                (is (= ["input-check"] (get-in doc [:review-context :prior-concern-ids])))
+                (is (empty? (:findings doc)))
+                (is (= "REQUEST CHANGES" (:verdict doc)))))
+            (testing "reply alone requires evidence for both the previous issue and the thread"
+              (swap! state assoc :reply 3 :findings [])
+              (is (= "APPROVE" (:verdict (check! "discussion"))))
+              (is (= ["concern:input-check" "thread:input"] (:required @seen)))
+              (is (= "Private response." (get-in @seen [:threads 0 :notes 1 :text]))))
+            (testing "a resolution and then a renewed request are each reviewed once"
+              (swap! state assoc :resolved true)
+              (check! "discussion")
+              (is (= ["thread:input"] (:required @seen)))
+              (is (true? (get-in @seen [:threads 0 :resolved])))
+              (swap! state assoc :request 2)
+              (check! "discussion")
+              (is (empty? (:required @seen)))
+              (is (= ["input-check"] (:prior-concern-ids @seen))))
+            (testing "retargeting at the same commit, moving the target and replacing the source"
+              (git-in repo "push" "-q" "origin" (str base ":refs/heads/release"))
+              (swap! state assoc :target "release" :resolved false)
+              (check! "full")
+              (let [first-tip (git-in repo "rev-parse" "HEAD^")]
+                (git-in repo "push" "-q" "origin" (str first-tip ":refs/heads/release"))
+                (swap! state assoc :base first-tip)
+                (check! "full")
+                ;; Replace the synthetic bare repo's ref with a sibling commit.
+                (let [other (git-in repo "commit-tree" (git-in repo "rev-parse" "HEAD^{tree}")
+                                    "-p" first-tip "-m" "Replacement")]
+                  (git-in repo "push" "-q" "origin" (str other ":refs/heads/replacement"))
+                  (git-in remote "update-ref" "refs/heads/topic" other)
+                  (swap! state assoc :sha other)
+                  (check! "full")
+                  (is (= ["thread:input"] (:required @seen))))))
+            (testing "missing open discussions force a full review with explicit evidence"
+              (let [context (history/context repo @state {:baseline (baseline) :threads []})]
+                (is (= "full" (:mode context)))
+                (is (= ["full-diff" "thread:input"] (:required context)))))
+            (testing "unavailable history needs more than an empty assessment"
+              (spit (get-in (baseline) [:assessment :path]) "{}")
+              (swap! state assoc :request 3 :omit true)
+              (let [prior (baseline)]
+                (is (not (zero? (:exit (run!)))))
+                (is (= "full" (:mode @seen)))
+                (is (= ["full-diff" "thread:input"] (:required @seen)))
+                (is (= prior (baseline)))
+                (is (= "inconclusive" (get-in (report root (:id (newest root))) [:item-summaries 0 :review-status])))
+                ;; Even an edit without a new ID or updated timestamp must
+                ;; invalidate the assessment before recording a clean result.
+                (swap! state assoc :omit false :edit true)
+                (let [id (:id (newest root))]
+                  (is (not (zero? (:exit (command root "resume" id)))))
+                  (is (str/includes? (str (report root id)) "review activity changed"))
+                  (is (= prior (baseline))))))
             (is (every? #(= :get (:method %)) @(:requests srv)))))))))

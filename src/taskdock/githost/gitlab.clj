@@ -958,14 +958,14 @@
 
 (defn- review-discussion
   "Keep plain notes for the cutoff too. System events neither start nor answer a thread."
-  [{:keys [notes]}]
+  [{:keys [id notes]}]
   (let [notes (remove :system notes)
         resolvable (filter :resolvable notes)
         root (first resolvable)]
     ;; No :sha, even for line comments: GitLab moves their position to the latest diff, so
     ;; its head can be newer than the one the author saw. See version-at.
-    {:notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)
-                           :id (:id n) :updated (:updated_at n)}) notes)
+    {:id id :notes (mapv (fn [n] {:author (get-in n [:author :id]) :date (:created_at n)
+                                  :id (:id n) :updated (:updated_at n)}) notes)
      :resolved (and root (every? :resolved resolvable))
      :resolved-by (get-in root [:resolved_by :id])
      :resolved-at (:resolved_at root)}))
@@ -1066,9 +1066,16 @@
                    (some #{(str "@" username)} (re-seq #"@[\w.-]+" body)))]
     [id created_at]))
 
+(defn- review-thread [c {:keys [notes] :as row}]
+  (when-not (seq notes)
+    (u/fail! u/exit-error "missing discussion notes"))
+  (when-let [human (seq (remove :system notes))]
+    (let [scrub #(when (string? %) (http/scrub c %))]
+      (thread (assoc row :notes (map #(update % :body scrub) human))))))
+
 (defn- review-mr
   "A fresh request can reset the reviewer state even when we already left notes."
-  [c {:keys [id username]} {:keys [project_id iid] :as mr}]
+  [c {:keys [id username context?]} {:keys [project_id iid] :as mr}]
   (let [path (mr-path {:project project_id :num iid})
         reviewer (some #(when (= id (get-in % [:user :id])) %) (reviewer-rows c path))
         state (case (or (:state reviewer) (reviewer-state c path id false))
@@ -1077,8 +1084,8 @@
                 "requested_changes" :changes-requested
                 "approved" :approved
                 :unknown)
-        rows (when (and (not= :approved state) (or username (not= 0 (:user_notes_count mr))))
-               (tg/paged c (str path "/discussions") {}))
+        rows (when (and (not= :approved state) (or context? username (not= 0 (:user_notes_count mr))))
+               (tg/paged c (str path "/discussions") {} {:require-list? true}))
         threads (map review-discussion rows)
         reasons (when-not (= :approved state)
                   (review/reasons id threads
@@ -1087,6 +1094,9 @@
     (vary-meta (merge (->mr mr c) (review/summary state reasons))
                assoc :reviewer-id id
                :activity (review/activity-digest id threads)
+               ;; Use the very pages that produced the fingerprint. A second
+               ;; read could give the worker replies outside this snapshot.
+               :threads (when context? (into [] (keep (partial review-thread c)) rows))
                :request (when (= :requested state)
                           (u/text-digest (pr-str [(:created_at reviewer) (:requested_at reviewer)
                                                   (sort-by pr-str (request-events username rows))]))))))
@@ -1117,7 +1127,7 @@
                         (read-ref ref (fn [path]
                                         (let [mr (http/json! @c {:path path})]
                                           (when (some #(= (:id @viewer) (:id %)) (:reviewers mr))
-                                            (review-mr @c @viewer mr))))))
+                                            (review-mr @c (assoc @viewer :context? true) mr))))))
      :pending-review? (fn [ref id]
                         (binding [http/*recorder* nil]
                           (boolean (seq (pending-drafts @c (mr-path (parse-ref cfg ref)) id)))))

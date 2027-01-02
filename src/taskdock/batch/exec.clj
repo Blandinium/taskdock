@@ -4,6 +4,7 @@
   commits, crash-safe runner-owned MR publication (:opening -> :opened -> :linked -> :verified),
   and completion transitions."
   (:require [babashka.fs :as fs]
+            [cheshire.core :as json]
             [clojure.string :as str]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
@@ -530,12 +531,16 @@
   "Launch the worker and verify its reply against the checkout and item."
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
-           phase update-before-launch]}]
+           phase review-context update-before-launch]}]
   ;; A verified result can drift between scheduling and acquisition. Never
   ;; turn a publication-only dispatch into an unadmitted worker launch.
   (policy/check! (:worker-dispatch? ctx) (str id " changed since verification. Review before retrying."))
   (let [settings (:worker-settings ctx)
         scratch (if no-repo? work-dir (bstore/reset-scratch-dir! (:id @run-atom) id))
+        ;; Scratch is reset on retry. Never embed host prose in the prompt,
+        ;; command line, checkpoint or the worker's environment.
+        _ (when review-context
+            (fsx/atomic-write! (fs/path scratch "review-context.json") (json/generate-string review-context)))
         log-offset (writes/audit-offset ws)
         updated (bstore/swap-save!
                  run-atom save-lock
@@ -579,7 +584,7 @@
                             :on-session record-session!}
                      no-repo? (assoc :no-repo? true))
         p (if phase
-            (str (review/prompt updated updated-item worker-ctx phase before
+            (str (review/prompt updated updated-item (assoc worker-ctx :review-context review-context) phase before
                                 (workspace-instructions (:workspace updated) (:agent worker-ctx)))
                  (item/render (:doc it)))
             (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
@@ -801,9 +806,9 @@
     (:review-only :existing-mr)
     (let [{:keys [worktree base mode]} (get-in @run-atom [:items id])
           target {:repo worktree :branch "" :mode mode :workspace (:workspace @run-atom)}
-          launch! (fn [phase head]
+          launch! (fn [phase head review-context]
                     (launch-and-verify! ctx run-atom save-lock id it
-                                        {:phase phase :work-dir worktree :target target
+                                        {:phase phase :review-context review-context :work-dir worktree :target target
                                          :base-sha base :before head
                                          :found (found-changes! (get-in @run-atom [:items id]) target recover?)}))]
       (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?))

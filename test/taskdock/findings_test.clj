@@ -144,6 +144,28 @@
                         (assess (assoc review :findings [blocker]
                                        :prior-concerns [(assoc blocker :severity "minor")])))))
 
+(deftest imported-review-evidence
+  (let [history {:required ["thread:example" "concern:empty-input"]
+                 :threads [{:id "example" :resolved true :notes [{:text "Update  the docs."}]}]
+                 :prior-concern-ids ["empty-input"] :prior-concerns [blocker]}
+        prior (assoc blocker :text "The caller still accepts empty inputs.")
+        new (assoc minor :id "bounds" :text "Check the upper bound.")
+        stale (assoc minor :id "moved" :text "Check for overflow." :line 12)
+        evidence [{:id "thread:example" :evidence "The example uses the new syntax."}
+                  {:id "concern:empty-input" :evidence "The caller now rejects empty inputs."}]
+        check #(findings/validate-review sha pinned (json/generate-string (merge review %)) history)
+        result (check {:findings [prior minor new stale] :reassessed evidence})]
+    (is (= [new] (:findings result)))
+    (is (= [stale] (:local-findings result)))
+    (is (= [prior minor] (:prior-concerns result)))
+    (is (= evidence (:reassessed result)))
+    (is (= "APPROVE" (:verdict (check {:reassessed evidence}))))
+    (doseq [fields [{} {:reassessed []} {:reassessed [(first evidence)]}]]
+      (is (= "INCONCLUSIVE" (:verdict (check fields)))))
+    (doseq [bad [(conj evidence (first evidence)) (assoc-in evidence [0 :id] "other")
+                 (assoc-in evidence [0 :evidence] " ") (assoc-in evidence [0 :command] "resolve")]]
+      (is (thrown? Exception (check {:reassessed bad}))))))
+
 (deftest malformed-reviews
   (doseq [field [:findings :prior-concerns]
           entries [nil {} [nil] [(dissoc blocker :id)] [(assoc blocker :id "bad id")]

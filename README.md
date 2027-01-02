@@ -3178,8 +3178,9 @@ An unchanged review gives `already-reviewed`. A new head, a change to the
 target branch or its tip, a reply, a thread resolution or a renewed request
 can make the review eligible again, even while the host says it is waiting
 on the author. A failed or skipped attempt leaves the previous baseline
-intact. Keep the run checkpoints for this history. Worker scratch files
-are unnecessary.
+intact. Keep the run checkpoints for this history. For incremental advisory
+reviews, keep the validated private findings files shown by `agent report`
+as well. Worker scratch files are unnecessary.
 
 If you have a pending GitHub review or GitLab draft notes, the importer
 reports `pending-review` and leaves them untouched, including edits and
@@ -3991,6 +3992,22 @@ Staging requires a live grant, claim, open MR and matching revisions and
 reviewer. On GitLab the account must be an assigned reviewer. Existing drafts
 stay untouched. A failed item leaves independent reviews free to finish.
 
+For an imported item the runner puts the current discussions, previous
+concerns and review scope in a private `review-context.json` in scratch.
+It checks the discussion again before staging. A reply or edit during
+review can stop the attempt even if neither branch moved.
+
+| What changed since the last successful advisory review | What the worker checks |
+|---|---|
+| New commits on the same history and target | Changes from the reviewed head to the pinned head, affected callers and earlier concerns |
+| Only replies, resolutions or a renewed request | Current discussions and earlier concerns against the pinned code |
+| First review, new target branch or tip, changed merge base, rewritten history or unavailable baseline | Full pinned diff and all outstanding discussions |
+
+For example, after a new push to `app!7`, run `taskdock mr import-reviews`
+again and use the selected item ID in the commands above. Only the current
+MR diff supplies line positions. A line visible only in the comparison with
+the previous head cannot receive a draft.
+
 The runner requests a version 2 assessment and keeps the validated JSON in
 private run storage. This example reviews a change that adds line 12 of
 `src/input.clj`.
@@ -4024,6 +4041,26 @@ the same stable `id` across reviews. Start it with a letter or digit and use
 ASCII letters, digits, dots, underscores or hyphens. Identical repeats count
 once and stay with the prior concerns if listed in both arrays. Conflicting
 entries for one ID fail validation.
+
+On imported reviews, give current evidence for every key in the context's
+`required` list. Include a `reassessed` array in the assessment, for example
+
+```json
+{
+  "reassessed": [
+    {"id": "concern:empty-input", "evidence": "The caller now rejects empty input before indexing."},
+    {"id": "thread:example", "evidence": "The reply points to a new test covering empty input."}
+  ]
+}
+```
+
+Keep any issue that still needs attention in `prior-concerns`. Reusing an
+earlier ID or repeating an existing discussion comment keeps the remark
+local, even on a valid new line. For `full-diff`, explain how the current
+code and discussions cover missing history. Missing required evidence makes
+the assessment inconclusive. The validated private file retains the reviewed
+activity, thread and note IDs, prior concern IDs and reassessment evidence.
+It omits the original discussion text.
 
 Each concern needs actionable `text`, supporting `evidence` and a severity of
 `blocking`, `minor` or `suggestion`. For a defect requiring correction, set

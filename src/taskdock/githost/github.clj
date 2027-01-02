@@ -98,8 +98,13 @@
 
 (defn- collect-pages
   "Collect a GraphQL connection, resuming after each returned end cursor."
-  [initial more]
+  [initial more & [strict?]]
   (loop [{:keys [nodes pageInfo]} initial acc []]
+    ;; A missing connection must never look like an empty review history.
+    (when (and strict? (not (and (vector? nodes) (every? some? nodes)
+                                 (boolean? (:hasNextPage pageInfo))
+                                 (or (not (:hasNextPage pageInfo)) (seq (:endCursor pageInfo))))))
+      (u/fail! u/exit-error "incomplete GitHub review page"))
     (let [acc (into acc nodes)]
       (if (:hasNextPage pageInfo)
         (recur (more (:endCursor pageInfo)) acc)
@@ -238,12 +243,12 @@
 (defn- requested-states [requests]
   (into {} (keep #(when-let [username (requested-name %)] [username :unreviewed])) requests))
 
-(defn- pr-pages [c parsed pr]
+(defn- pr-pages [c parsed pr & [strict?]]
   (fn [connection selection]
     (collect-pages (connection pr)
                    #(or (connection (pr-page c parsed selection %))
                         (u/fail! u/exit-error "GitHub did not return the next page of PR data"
-                                 {:github/graphql-error true})))))
+                                 {:github/graphql-error true})) strict?)))
 
 (defn- latest-states [pages request-fields]
   ;; A fresh request calls for another review even if the reviewer already submitted one.
@@ -330,10 +335,10 @@
 
 (defn- thread-comments
   "Fetch additional comments only for threads that have more pages."
-  [c {:keys [id comments]} fields]
+  [c {:keys [id comments]} fields & [strict?]]
   (let [query (str "query($id:ID!,$after:String) { node(id:$id) { ... on PullRequestReviewThread {
                       comments(first:100,after:$after) {" fields "} } } }")]
-    (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]))))
+    (collect-pages comments #(get-in (graphql! c query {:id id :after %}) [:node :comments]) strict?)))
 
 (defn- review-thread
   "Normalize one review thread for `mr threads`."
@@ -592,25 +597,30 @@
   [c parsed]
   (user-reviews c parsed (:id (review-user c))))
 
-(def ^:private activity-comments
-  "nodes { id author { login } createdAt publishedAt updatedAt state } pageInfo { hasNextPage endCursor }")
+(defn- activity-comments [context?]
+  (str "nodes { id author { login } createdAt publishedAt updatedAt state "
+       (when context? "body") " } pageInfo { hasNextPage endCursor }"))
 
-;; Read the first page of each connection together, without bodies or patches. A
+;; Only a single batch review needs bodies. Keep list queries lightweight. A
 ;; continuation query uses just one selection so cursors never cross connections.
-(def ^:private activity-fields
-  {:reviewRequests "reviewRequests(first:100,after:$after) {
+(defn- activity-selection [context?]
+  (let [body (when context? "id body ")]
+    {:reviewRequests "reviewRequests(first:100,after:$after) {
                       nodes { id requestedReviewer { ... on User { login } } }
                       pageInfo { hasNextPage endCursor } }"
-   :reviews "reviews(first:100,after:$after) {
-               nodes { author { login } submittedAt state commit { oid } }
-               pageInfo { hasNextPage endCursor } }"
-   :comments "comments(first:100,after:$after) {
-                nodes { author { login } createdAt } pageInfo { hasNextPage endCursor } }"
-   :reviewThreads (str "reviewThreads(first:50,after:$after) {
-                         nodes { id isResolved resolvedBy { login } comments(first:20) {"
-                       activity-comments "} } pageInfo { hasNextPage endCursor } }")
-   :commits "commits(first:100,after:$after) {
-               nodes { commit { committedDate } } pageInfo { hasNextPage endCursor } }"})
+     :reviews (str "reviews(first:100,after:$after) {
+               nodes { " body "author { login } submittedAt state commit { oid } }
+               pageInfo { hasNextPage endCursor } }")
+     :comments (str "comments(first:100,after:$after) {
+                nodes { " body "author { login } createdAt } pageInfo { hasNextPage endCursor } }")
+     :reviewThreads (str "reviewThreads(first:50,after:$after) {
+                         nodes { id isResolved " (when context? "path line originalLine ")
+                         "resolvedBy { login } comments(first:20) {"
+                         (activity-comments context?) "} } pageInfo { hasNextPage endCursor } }")
+     :commits "commits(first:100,after:$after) {
+               nodes { commit { committedDate } } pageInfo { hasNextPage endCursor } }"}))
+
+(def ^:private activity-fields (activity-selection false))
 
 (defn- brief
   "Fetch status and individual reviews together, without bodies or team permissions."
@@ -626,12 +636,13 @@
 
 (defn- review-discussion
   "Use publication time for comments drafted before a review was submitted."
-  [c thread]
-  {:resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
-   :notes (for [n (thread-comments c thread activity-comments)
-                :when (not= "PENDING" (:state n))]
-            {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))
-             :id (:id n) :updated (:updatedAt n)})})
+  [c thread context?]
+  {:id (:id thread) :file (:path thread) :line (or (:line thread) (:originalLine thread))
+   :resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
+   :notes (vec (for [n (thread-comments c thread (activity-comments context?) context?)
+                     :when (not= "PENDING" (:state n))]
+                 {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))
+                  :id (:id n) :updated (:updatedAt n) :text (some->> (:body n) (http/scrub c))}))})
 
 (defn- conversation [comments]
   (for [n comments]
@@ -639,8 +650,9 @@
 
 (defn- review-activity
   "Only submitted reviews count. A later comment leaves the last decision in effect."
-  [c login head pages]
-  (let [mine (->> (pages :reviews)
+  [c login head pages context?]
+  (let [reviews (pages :reviews)
+        mine (->> reviews
                   (filter #(and (:submittedAt %) (= login (get-in % [:author :login]))))
                   (sort-by :submittedAt))
         latest (last mine)
@@ -652,9 +664,10 @@
         {:review-state :approved}
         (let [changes? (= "CHANGES_REQUESTED" (:state decision))
               state (if changes? :changes-requested :requested)
-              threads (map #(review-discussion c %) (pages :reviewThreads))
+              threads (map #(review-discussion c % context?) (pages :reviewThreads))
               ;; Conversation comments set the cutoff but have no thread replies.
-              plain (conversation (pages :comments))
+              comments (pages :comments)
+              plain (conversation comments)
               reasons (review/reasons login (concat threads plain)
                                       {:date (:submittedAt latest) :sha (get-in latest [:commit :oid]) :head head}
                                       #(map (comp :committedDate :commit) (pages :commits)))
@@ -665,6 +678,14 @@
           ;; is a re-request: the reviewer must act even when nothing else is new.
           (assoc (review/summary state (if (and requested? latest) (not-empty reasons) reasons))
                  :activity (review/activity-digest login threads)
+                 :threads (when context?
+                            (into (filterv (comp seq :notes) threads)
+                                  (for [n (concat comments (filter :submittedAt reviews))
+                                        :when (or (:createdAt n) (not (str/blank? (:body n))))]
+                                    {:id (:id n) :resolved nil
+                                     :notes [{:id (:id n) :author (get-in n [:author :login])
+                                              :date (or (:createdAt n) (:submittedAt n))
+                                              :text (some->> (:body n) (http/scrub c))}]})))
                  :request (when request (u/text-digest (pr-str [(:id request) (:submittedAt latest)])))))))))
 
 (defn- open-pr [ref pr]
@@ -673,15 +694,16 @@
 
 (defn- review-mr
   "Check current PR state because GitHub's search index can lag behind a review or close."
-  [c login ref]
+  [c login ref context?]
   (let [parsed (parse-ref ref)
+        activity-fields (activity-selection context?)
         fields (str "state title url isDraft updatedAt headRefOid " (str/join " " (vals activity-fields)))
         pr (pr-page c parsed fields nil)
-        pages (pr-pages c parsed pr)]
+        pages (pr-pages c parsed pr context?)]
     (when (= "OPEN" (:state pr))
-      (when-let [activity (review-activity c login (:headRefOid pr) #(pages % (activity-fields %)))]
-        (with-meta (merge (open-pr ref pr) (dissoc activity :activity :request))
-          (assoc (select-keys activity [:activity :request]) :sha (:headRefOid pr)))))))
+      (when-let [activity (review-activity c login (:headRefOid pr) #(pages % (activity-fields %)) context?)]
+        (with-meta (merge (open-pr ref pr) (dissoc activity :activity :request :threads))
+          (assoc (select-keys activity [:activity :request :threads]) :sha (:headRefOid pr)))))))
 
 (def ^:private summary-fields
   "reviews(first:100,after:$after) {
@@ -712,7 +734,7 @@
             summaries (for [r reviews :when (not (str/blank? (:body r)))]
                         {:notes [{:author (get-in r [:author :login]) :date (:submittedAt r)}]})
             plain (conversation (pages :comments (:comments activity-fields)))
-            threads (map #(review-discussion c %) (pages :reviewThreads (:reviewThreads activity-fields)))]
+            threads (map #(review-discussion c % false) (pages :reviewThreads (:reviewThreads activity-fields)))]
         (merge (open-pr ref pr)
                (review/author-summary me (reviewer-list (dissoc states me))
                                       (concat threads plain summaries) (pr-status pr))
@@ -756,7 +778,7 @@
   (let [{:keys [login id]} (review-user c)]
     (when (str/blank? login)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
-    (core/open-mrs #(some-> (review-mr c login (:ref %)) (vary-meta assoc :reviewer-id id)) identity
+    (core/open-mrs #(some-> (review-mr c login (:ref %) false) (vary-meta assoc :reviewer-id id)) identity
                    (search-prs c "is:pr is:open user-review-requested:@me"
                                (str "is:pr is:open reviewed-by:" login)))))
 
@@ -1145,8 +1167,9 @@
      :review-activity (fn [ref]
                         ;; This read-only GraphQL query uses POST even inside
                         ;; a write preflight. Never recurse into that preflight.
-                        (binding [http/*before-write* nil]
-                          (review-mr @c (:login @viewer) ref)))
+                        ;; The raw response can include unsubmitted drafts.
+                        (binding [http/*before-write* nil http/*recorder* nil]
+                          (review-mr @c (:login @viewer) ref true)))
      :pending-review? (fn [ref id]
                         (binding [http/*recorder* nil] (pending-review? @c (parse-ref ref) id)))
      :refs (fn [text] (core/refs cfg text))
