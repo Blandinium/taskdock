@@ -163,7 +163,26 @@
                  :when (contains? doc (name k))]
              [k (review-text (get doc (name k)))])))
 
-(defn- reassessments [doc context]
+(defn- thread-evidence [row]
+  (check! (every? #{"id" "evidence" "concern" "reasoning" "severity" "defect"
+                    "outcome" "file" "side" "line" "commit"} (keys row))
+          "invalid thread assessment")
+  (let [{:strs [outcome severity defect]} row]
+    (check! (#{"addressed" "outstanding" "partial" "clarification" "ambiguous"
+               "resolved" "regression"} outcome) "invalid thread outcome")
+    (check! (#{"blocking" "minor" "suggestion"} severity) "invalid thread severity")
+    (when (contains? row "defect")
+      (check! (#{"correctness" "security" "data-loss"} defect) "invalid thread defect"))
+    (when (contains? row "commit")
+      (check! (full-sha? (get row "commit")) "invalid thread commit"))
+    (cond-> {:outcome outcome :severity (if defect "blocking" severity)
+             :concern (review-text (get row "concern"))
+             :reasoning (review-text (get row "reasoning"))}
+      defect (assoc :defect defect)
+      (contains? row "commit") (assoc :commit (get row "commit"))
+      (some #(contains? row %) ["file" "side" "line"]) (merge (location row)))))
+
+(defn- reassessments [doc context threads]
   (when (contains? doc "reassessed")
     (let [rows (get doc "reassessed")
           required (set (:required context))]
@@ -171,20 +190,85 @@
                    (= (count rows) (count (set (map #(get % "id") rows)))))
               "invalid reassessments")
       (mapv (fn [row]
-              (check! (and (map? row) (= #{"id" "evidence"} (set (keys row)))
-                           (required (get row "id")))
+              (check! (and (map? row) (required (get row "id")))
                       "invalid reassessment")
-              {:id (get row "id") :evidence (review-text (get row "evidence"))})
+              (let [id (get row "id")
+                    basic {:id id :evidence (review-text (get row "evidence"))}]
+                (if (= #{"id" "evidence"} (set (keys row)))
+                  basic
+                  (do (check! (threads id) "unexpected thread assessment")
+                      (merge basic (thread-evidence row))))))
             rows))))
+
+(defn- normalize [s]
+  (str/replace (str/trim s) #"\s+" " "))
 
 (defn- previous-finding? [context]
   ;; A worker can rediscover a defect on a different line or assign a new
   ;; ID to an existing comment. Neither is permission to draft it again.
   (let [ids (set (:prior-concern-ids context))
-        normalize #(str/replace (str/trim %) #"\s+" " ")
         texts (into #{} (map (comp normalize :text))
                     (concat (:prior-concerns context) (mapcat :notes (:threads context))))]
     (fn [{:keys [id text]}] (or (ids id) (texts (normalize text))))))
+
+(defn- strongest [severities]
+  (some (set severities) ["blocking" "minor" "suggestion"]))
+
+(defn- thread-action
+  [sha patches prior-by-id {:keys [id notes resolved url ambiguous previous finding-id]}
+   {:keys [outcome commit file severity] :as row}]
+  (let [;; An obsolete position, an author's assurance or the disappearance
+        ;; of a line alone cannot prove a fix. Require current code evidence.
+        current? (and (or file commit) (or (nil? commit) (= commit sha))
+                      (or (nil? file) (current-line? patches row)))
+        regression? (and resolved (not ambiguous) (= outcome "regression") current?)
+        action (cond
+                 ambiguous "Human review"
+                 regression? "Reply"
+                 resolved (if (= outcome "resolved") "None" "Human review")
+                 (= outcome "outstanding") "Keep open"
+                 (#{"partial" "clarification"} outcome) "Reply"
+                 (and (= outcome "addressed") current?) "Resolve"
+                 :else "Human review")]
+    (merge (select-keys row [:concern :evidence :reasoning :outcome :defect])
+           {:thread-id id :comment-id (:id (first notes)) :url url :resolved resolved
+            :severity (strongest [severity (:severity previous) (:severity (prior-by-id finding-id))])
+            :commit sha :action action :regression (boolean regression?)}
+           (when (and current? file) (select-keys row [:file :side :line]))
+           (when finding-id {:finding-id finding-id}))))
+
+(defn- counted-action? [{:keys [resolved regression]}]
+  (or (not resolved) regression))
+
+(defn- outstanding? [action]
+  (and (counted-action? action) (not= "Resolve" (:action action))))
+
+(defn- reconcile-threads
+  "Count each thread once, even when a worker also repeats its comment.
+  Text can suppress a duplicate draft but cannot establish a lasting link
+  or dismiss an explicitly reported blocker on a resolved discussion."
+  [threads actions prior reported]
+  (let [by-id (into {} (map (juxt :id identity)) (vals threads))
+        explicit (set (map :id reported))
+        repeats (fn [{:keys [thread-id finding-id]}]
+                  (let [texts (set (map (comp normalize :text) (:notes (by-id thread-id))))]
+                    (filter #(or (= finding-id (:id %)) (texts (normalize (:text %)))) prior)))
+        merge-repeats (fn [action]
+                        (let [matches (repeats action)]
+                          (cond-> (update action :severity #(strongest (cons % (map :severity matches))))
+                            (and (= "Resolve" (:action action)) (some (comp explicit :id) matches))
+                            (assoc :action "Human review"))))
+        rows (mapv merge-repeats actions)
+        duplicates (into #{} (for [a rows, entry (repeats a)
+                                   :when (or (outstanding? a) (not (explicit (:id entry))))]
+                               (:id entry)))]
+    {:prior (filterv #(not (duplicates (:id %))) prior)
+     :outstanding (for [{:keys [thread-id finding-id concern evidence severity] :as a} rows
+                        :when (outstanding? a)]
+                    {:id (or finding-id (str "thread:" thread-id)) :text concern :evidence evidence
+                     :severity severity})
+     :thread-actions rows
+     :action-counts (frequencies (map :action (filter counted-action? rows)))}))
 
 (defn validate-review
   "Validate a version 2 worker JSON document against the expected SHA and host
@@ -195,7 +279,10 @@
   ([sha pinned-diff raw history]
    (let [doc (decode raw)
          context (review-context doc)
-         reassessed (reassessments doc history)]
+         threads (into {} (for [t (:threads history)
+                                :when (boolean? (:resolved t))]
+                            [(str "thread:" (:id t)) t]))
+         reassessed (reassessments doc history threads)]
      (check! (and (full-sha? sha) (= sha (get doc "reviewed-sha"))
                   (or (nil? (:sha pinned-diff)) (= sha (:sha pinned-diff))))
              "review does not match pinned SHA")
@@ -212,21 +299,29 @@
            files (:files pinned-diff)
            patches (when (and (= sha (:sha pinned-diff)) (vector? files) (empty? (:warnings pinned-diff)))
                      (filterv usable-patch? files))
+           prior-by-id (into {} (map (juxt :id identity)) (:prior-concerns history))
+           actions (mapv #(thread-action sha patches prior-by-id (threads (:id %)) %)
+                         (filter :outcome reassessed))
+           result (reconcile-threads threads actions prior reported-prior)
            gaps (cond-> []
                   (or (nil? patches) (not= (count files) (count patches))) (conj "The diff is missing or incomplete.")
                   (not complete) (conj "Review evidence is incomplete.")
                   (not-every? context [:scope :change-summary :rationale]) (conj "Review context is missing.")
                   (nil? new-findings) (conj "New findings were not reported.")
                   (nil? reported-prior) (conj "Prior concerns were not assessed.")
+                  (or (seq (:missing-discussions history)) (not= (count threads) (count actions))
+                      (some #(nil? (:url %)) actions))
+                  (conj "Required discussion data or thread assessments are missing.")
                   (not-every? (set (map :id reassessed)) (:required history))
                   (conj "Missing evidence for earlier concerns, discussions or the full review."))
-           by-line (group-by #(current-line? patches %)
-                             (remove #(prior-ids (:id %)) new-findings))]
+           fresh (remove #(prior-ids (:id %)) new-findings)
+           by-line (group-by #(current-line? patches %) fresh)]
        (merge context
               (when history
                 {:review-context (dissoc history :threads :prior-concerns)
-                 :reassessed (vec reassessed)})
+                 :reassessed (mapv #(select-keys % [:id :evidence]) reassessed)
+                 :thread-actions (:thread-actions result) :action-counts (:action-counts result)})
               {:version 2 :reviewed-sha sha
                :findings (get by-line true []) :local-findings (get by-line false [])
-               :prior-concerns prior}
-              (recommendation gaps certain outstanding))))))
+               :prior-concerns (:prior result)}
+              (recommendation gaps certain (concat fresh (:prior result) (:outstanding result))))))))

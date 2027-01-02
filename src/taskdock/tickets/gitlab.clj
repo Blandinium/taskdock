@@ -58,7 +58,19 @@
           _ (when (and require-list? (not (sequential? (:body r))))
               (u/fail! u/exit-error "GitLab did not return a list"))
           acc (into acc (:body r))
-          nxt (some-> (get-in r [:headers "x-next-page"]) str/trim not-empty parse-long)]
+          header #(some-> (get-in r [:headers %]) str/trim not-empty)
+          next-page (header "x-next-page")
+          nxt (some-> next-page parse-long)
+          total (some-> (header "x-total-pages") parse-long)]
+      ;; A skipped page or a broken continuation can hide a reply or a
+      ;; pending draft. Never follow a cycle, even for display-only reads.
+      (when (or (and nxt (<= nxt page))
+                (and require-list?
+                     (or (and next-page (not= nxt (inc page)))
+                         (and (header "x-page") (not= page (parse-long (header "x-page"))))
+                         (and total (< page total) (nil? nxt))
+                         (and (or next-page (> page 1)) (empty? (:body r))))))
+        (u/fail! u/exit-error "incomplete GitLab page"))
       (cond
         (nil? nxt) acc
         (= page max-pages) (with-meta acc {:truncated? true})

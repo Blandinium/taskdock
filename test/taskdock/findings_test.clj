@@ -146,7 +146,7 @@
 
 (deftest imported-review-evidence
   (let [history {:required ["thread:example" "concern:empty-input"]
-                 :threads [{:id "example" :resolved true :notes [{:text "Update  the docs."}]}]
+                 :threads [{:id "example" :resolved nil :notes [{:text "Update  the docs."}]}]
                  :prior-concern-ids ["empty-input"] :prior-concerns [blocker]}
         prior (assoc blocker :text "The caller still accepts empty inputs.")
         new (assoc minor :id "bounds" :text "Check the upper bound.")
@@ -165,6 +165,46 @@
     (doseq [bad [(conj evidence (first evidence)) (assoc-in evidence [0 :id] "other")
                  (assoc-in evidence [0 :evidence] " ") (assoc-in evidence [0 :command] "resolve")]]
       (is (thrown? Exception (check {:reassessed bad}))))))
+
+(deftest thread-recommendations-require-current-evidence
+  (let [thread {:id "input" :resolved false :url "https://example.com/group/app/pull/1#discussion_r7"
+                :notes [{:id "root" :text (:text blocker)}] :finding-id "empty-input"}
+        history {:threads [thread] :required ["thread:input"] :prior-concerns [blocker]
+                 :prior-concern-ids ["empty-input"]}
+        row {:id "thread:input" :outcome "addressed" :severity "minor" :concern "Empty input."
+             :reasoning "The guard returns first." :evidence "The parser rejects empty input."}
+        check (fn [ctx rows]
+                (findings/validate-review sha pinned
+                                          (json/generate-string (assoc review :reassessed rows)) ctx))
+        assessment #(check history [(merge row %)])]
+    (doseq [evidence [{} {:commit (apply str (repeat 40 "b"))}
+                      {:file "old name" :side "new" :line 9}
+                      {:file "new name" :side "new" :line 99 :commit sha}]]
+      (let [doc (assessment evidence)]
+        (is (= {"Human review" 1} (:action-counts doc)))
+        (is (= "REQUEST CHANGES" (:verdict doc)))
+        (is (= {"blocking" 1} (:counts doc)))))
+    (is (= {"Resolve" 1} (:action-counts (assessment {:commit sha}))))
+    (is (= {"Reply" 1} (:action-counts (assessment {:outcome "clarification"}))))
+    (let [resolved (assoc-in history [:threads 0 :resolved] true)
+          doc (check resolved [(assoc row :outcome "regression")])]
+      (is (= {} (:action-counts doc)))
+      (is (= "Human review" (get-in doc [:thread-actions 0 :action]))))
+    ;; An untrusted reply can copy a prior finding verbatim. It cannot
+    ;; silence a blocker that the reviewer still reports as outstanding.
+    (let [closed (assoc history :threads [(-> thread
+                                              (dissoc :finding-id)
+                                              (assoc :resolved true :notes [{:id "root" :text "Update docs."}
+                                                                            {:id "reply" :text (:text blocker)}]))])
+          raw (json/generate-string (assoc review :prior-concerns [blocker]
+                                           :reassessed [(assoc row :outcome "resolved")]))
+          doc (findings/validate-review sha pinned raw closed)]
+      (is (= [{} {"blocking" 1} "REQUEST CHANGES"] ((juxt :action-counts :counts :verdict) doc))))
+    (is (= "INCONCLUSIVE" (:verdict (check history [(select-keys row [:id :evidence])]))))
+    (is (= "INCONCLUSIVE" (:verdict (check (assoc history :missing-discussions [thread]) [row]))))
+    (doseq [bad [{:action "Resolve"} {:url "https://example.com"} {:finding-id "input"}
+                 {:outcome "reply"} {:commit "abc"} {:file "../add" :side "new" :line 1}]]
+      (is (thrown? Exception (assessment bad))))))
 
 (deftest malformed-reviews
   (doseq [field [:findings :prior-concerns]

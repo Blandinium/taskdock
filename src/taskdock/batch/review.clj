@@ -42,7 +42,7 @@
                               :prior-concerns []})
        ". Replace the example with your assessment. Set complete or certain false if evidence is missing or uncertain. "
        "Only new actionable remarks go in findings. Use \"findings\":[] explicitly if none. "
-       "Check supplied review context for outstanding issues and list those only in prior-concerns ([] if none). "
+       "List outstanding local issues in prior-concerns ([] if none). Keep thread assessments in reassessed. "
        "Give each concern a stable unique id, text, evidence and severity (blocking, minor or suggestion). "
        "For defects add defect (correctness, security or data-loss). "
        "For current lines use an exact relative file path, side new for additions or context, old for deletions, "
@@ -65,7 +65,22 @@
          (str "Add a reassessed array to findings.json. For each required key in review-context.json "
               "give an object with id equal to that key and evidence explaining the outcome in current code. "
               "For full-diff explain how the current diff and discussions cover unavailable history. "
-              "Keep outstanding problems in prior-concerns even if their old line disappeared. "))))
+              "Keep outstanding local problems in prior-concerns even if their old line disappeared. "
+              "For every thread with boolean resolved, extend its thread:ID row with concern (summarize the "
+              "original concern), severity, reasoning, outcome and current code evidence. For example "
+              (json/generate-string {:id "thread:example" :concern "Empty lists could throw."
+                                     :severity "blocking" :outcome "addressed"
+                                     :file "src/input.clj" :side "new" :line 12
+                                     :evidence "The guard returns before indexing."
+                                     :reasoning "The empty case cannot reach the failing call."})
+              ". Trace renamed files and outdated lines. Give file, side and line in the pinned diff or commit "
+              "equal to the full reviewed SHA with specific evidence in current code. Never infer a fix from a "
+              "reply, outdated position or resolution alone. For open threads use addressed only for a proven "
+              "fix, outstanding for a remaining defect, partial for an incomplete fix or clarification for a "
+              "question. For resolved threads use resolved unless the code shows a regression, then regression. "
+              "Use ambiguous for human review if unsure about a match, without pausing or marking the whole "
+              "review uncertain. Use supplied finding-id links. Never repeat a thread in either concern array. "
+              "Never reply, resolve, reopen or post comments. "))))
 
 (defn prompt
   "Give each worker one role and keep private findings and public review text separate from the summary."
@@ -137,20 +152,32 @@
        (catch Exception e
          (if (policy/stage-review? facts) (private-failure! reason) (throw e)))))
 
-(defn- check-activity! [ws {:keys [existing-mr] :as facts}]
+(defn- check-activity! [ws {:keys [existing-mr execution] :as facts}]
   (when-let [key (:review-key existing-mr)]
     (let [baseline (get (history/baselines ws) key)]
       (when (= :already-reviewed (history/skip-reason baseline existing-mr))
         (private-failure! "already reviewed, no fresh activity"))
-      (let [row (live-check facts "cannot verify review activity"
-                            #((:review-activity (plan/host-adapter! ws)) (:ref existing-mr)))
-            threads (:threads (meta row))
-            digest (get-in facts [:execution :ready :discussion-digest])]
-        (when-not (and (history/current? row existing-mr baseline)
-                       (or (nil? digest)
-                           (= digest (u/text-digest (pr-str (history/discussion-snapshot threads))))))
-          (private-failure! "review activity changed, import reviews again"))
-        {:baseline baseline :threads threads}))))
+      (try
+        (let [row ((:review-activity (plan/host-adapter! ws)) (:ref existing-mr))
+              threads (:threads (meta row))
+              discussions (history/discussion-snapshot threads)
+              ready (:ready execution)]
+          ;; A concurrent successful review can change the previous findings
+          ;; without changing the branch tips or even the visible comments.
+          (when-not (and (history/current? row existing-mr baseline)
+                         (or (nil? ready)
+                             (and (= (:discussion-digest ready) (u/text-digest (pr-str discussions)))
+                                  (= (:baseline-at ready) (:at baseline)))))
+            (private-failure! "review activity changed, import reviews again"))
+          {:baseline baseline :threads threads
+           :scheme (if (str/starts-with? (str (get-in ws [:config :git-host :base-url])) "http://")
+                     "http" "https")})
+        (catch Exception e
+          ;; Missing pages can fail before a worker even starts. Never call
+          ;; that a clean review or expose a server diagnostic to the queue.
+          (let [reason (or (::policy/safe-reason (ex-data e)) "cannot verify review activity")]
+            (u/fail! u/exit-error reason {::policy/safe-reason reason
+                                          ::policy/inconclusive (policy/stage-review? facts)})))))))
 
 (defn- check-available! [ws {:keys [existing-mr] :as facts}]
   ;; Check even for a clean review. It has no POST preflight, and preserving
@@ -232,12 +259,13 @@
     ;; Never copy worker prose into the checkpoint or shared item. Save a
     ;; fresh serialization of exactly what we checked, not the worker file.
     (assoc ready :summary (if stage?
+                            ;; Includes remaining threads even with no new remarks.
                             (str "New inline findings: " n ", retained locally: "
-                                 (+ (count (:prior-concerns doc)) (count (:local-findings doc))))
+                                 (- (reduce + 0 (vals (:counts doc))) n))
                             (str "Private findings: " n))
            :findings (cond-> {:path (store/save-findings! run-id id text)
                               :count n :digest (u/text-digest text)}
-                       stage? (merge (select-keys doc [:version :verdict :counts :complete :certain])
+                       stage? (merge (select-keys doc [:version :verdict :counts :action-counts :complete :certain])
                                      {:local-count (count (:local-findings doc))
                                       :prior-count (count (:prior-concerns doc))})))))
 
@@ -281,7 +309,8 @@
               ;; Only the verified merge itself was created by this run.
               ready (cond-> (assoc result :reviewed-sha tip :reviewed-at (u/epoch-ms)
                                    :commit-shas (if merge-sha [merge-sha] []))
-                      context (assoc :discussion-digest (u/text-digest (pr-str (:discussions context)))))
+                      context (assoc :discussion-digest (u/text-digest (pr-str (:discussions context)))
+                                     :baseline-at (get-in activity [:baseline :at])))
               ready (if (:draft-review? facts)
                       (draft-result! (:workspace (check-live! ws facts owner! tip)) (:id @run-atom) facts ready context)
                       ready)
@@ -292,6 +321,10 @@
             (store/swap-save! run-atom save-lock store/update-item-attempt id
                               {:assessment (:findings ready) :sha tip})
             (private-failure! "inconclusive assessment, inspect the private findings"))
+          ;; Reject stale evidence before making it resumable. Publication
+          ;; still checks again on resume and at the actual write boundary.
+          (when (and context (policy/stage-review? facts))
+            (check-activity! ws (assoc-in facts [:execution :ready] ready)))
           (store/swap-save! run-atom save-lock
                             (fn [run]
                               (-> run
@@ -423,7 +456,9 @@
     (catch Exception e
       (if (writes/write-refused? e)
         (do (checkpoint! :refused nil)
-            (private-failure! "private review staging refused"))
+            (if (::policy/inconclusive (ex-data e))
+              (throw e)
+              (private-failure! "private review staging refused")))
         (do (when-let [partial (:receipt (ex-data e))]
               (checkpoint! nil partial))
             (private-failure! "uncertain private review, inspect the host and writes.log"))))))

@@ -1091,7 +1091,7 @@
                        (for [{:keys [item reviewed-sha review-status findings]} item-summaries :when reviewed-sha]
                          (str item "  reviewed  " reviewed-sha "  " (name review-status)
                               (when-let [verdict (:verdict findings)] (str "  advisory=" verdict))
-                              (when findings (str "  findings=" (:count findings) "  " (:path findings)))))
+                              (when (:path findings) (str "  findings=" (:count findings) "  " (:path findings)))))
                        (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
                          (str item "  baseline-failures  " (str/join ", " baseline-tests)))
                        (for [{:keys [item branch blocked-sha]} item-summaries :when blocked-sha]

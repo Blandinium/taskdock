@@ -99,15 +99,20 @@
 (defn- collect-pages
   "Collect a GraphQL connection, resuming after each returned end cursor."
   [initial more & [strict?]]
-  (loop [{:keys [nodes pageInfo]} initial acc []]
+  (loop [{:keys [nodes pageInfo]} initial acc [] seen #{}]
     ;; A missing connection must never look like an empty review history.
-    (when (and strict? (not (and (vector? nodes) (every? some? nodes)
+    (when (and strict? (not (and (vector? nodes) (every? map? nodes)
+                                 (or (empty? seen) (seq nodes))
                                  (boolean? (:hasNextPage pageInfo))
-                                 (or (not (:hasNextPage pageInfo)) (seq (:endCursor pageInfo))))))
+                                 (or (not (:hasNextPage pageInfo))
+                                     (and (seq nodes) (string? (:endCursor pageInfo))
+                                          (not (str/blank? (:endCursor pageInfo))))))))
       (u/fail! u/exit-error "incomplete GitHub review page"))
     (let [acc (into acc nodes)]
       (if (:hasNextPage pageInfo)
-        (recur (more (:endCursor pageInfo)) acc)
+        (let [cursor (:endCursor pageInfo)]
+          (when (contains? seen cursor) (u/fail! u/exit-error "repeated GitHub page cursor"))
+          (recur (more cursor) acc (conj seen cursor)))
         acc))))
 
 (defn- pr-row
@@ -599,7 +604,7 @@
 
 (defn- activity-comments [context?]
   (str "nodes { id author { login } createdAt publishedAt updatedAt state "
-       (when context? "body") " } pageInfo { hasNextPage endCursor }"))
+       (when context? "body databaseId url originalCommit { oid }") " } pageInfo { hasNextPage endCursor }"))
 
 ;; Only a single batch review needs bodies. Keep list queries lightweight. A
 ;; continuation query uses just one selection so cursors never cross connections.
@@ -614,7 +619,7 @@
      :comments (str "comments(first:100,after:$after) {
                 nodes { " body "author { login } createdAt } pageInfo { hasNextPage endCursor } }")
      :reviewThreads (str "reviewThreads(first:50,after:$after) {
-                         nodes { id isResolved " (when context? "path line originalLine ")
+                         nodes { id isResolved " (when context? "isOutdated path line originalLine diffSide ")
                          "resolvedBy { login } comments(first:20) {"
                          (activity-comments context?) "} } pageInfo { hasNextPage endCursor } }")
      :commits "commits(first:100,after:$after) {
@@ -634,15 +639,29 @@
                              (get (latest-states (pr-pages c parsed pr) requests) login)
                              :unknown)))))
 
+(defn- comment-id [note]
+  ;; The GraphQL ID identifies the note across passes. Its REST ID connects
+  ;; it to staging receipts and browser links. Some IDs outgrow databaseId's
+  ;; integer range. Extract just the number, never reuse the supplied URL.
+  (or (:databaseId note)
+      (some->> (:url note) (re-find #"#discussion_r([0-9]+)$") second parse-long)))
+
 (defn- review-discussion
   "Use publication time for comments drafted before a review was submitted."
   [c thread context?]
-  {:id (:id thread) :file (:path thread) :line (or (:line thread) (:originalLine thread))
-   :resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
-   :notes (vec (for [n (thread-comments c thread (activity-comments context?) context?)
-                     :when (not= "PENDING" (:state n))]
-                 {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))
-                  :id (:id n) :updated (:updatedAt n) :text (some->> (:body n) (http/scrub c))}))})
+  (let [comments (thread-comments c thread (activity-comments context?) context?)]
+    ;; A pending-only thread can disappear when the reviewer discards a draft.
+    ;; An absent comment page or missing resolution is never an empty history.
+    (when (and context? (or (empty? comments) (not (boolean? (:isResolved thread)))))
+      (u/fail! u/exit-error "incomplete GitHub review thread"))
+    {:id (:id thread) :file (:path thread) :line (:line thread)
+     :original-line (:originalLine thread) :side (:diffSide thread) :outdated (:isOutdated thread)
+     :resolved (:isResolved thread) :resolved-by (get-in thread [:resolvedBy :login])
+     :notes (vec (for [n comments
+                       :when (not= "PENDING" (:state n))]
+                   {:author (get-in n [:author :login]) :date (or (:publishedAt n) (:createdAt n))
+                    :id (:id n) :database-id (comment-id n) :original-sha (get-in n [:originalCommit :oid])
+                    :updated (:updatedAt n) :text (some->> (:body n) (http/scrub c))}))}))
 
 (defn- conversation [comments]
   (for [n comments]

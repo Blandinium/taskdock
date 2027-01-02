@@ -1066,12 +1066,23 @@
                    (some #{(str "@" username)} (re-seq #"@[\w.-]+" body)))]
     [id created_at]))
 
-(defn- review-thread [c {:keys [notes] :as row}]
-  (when-not (seq notes)
+(defn- review-thread [c head {:keys [notes] :as row}]
+  (when-not (and (sequential? notes) (seq notes) (every? map? notes))
     (u/fail! u/exit-error "missing discussion notes"))
   (when-let [human (seq (remove :system notes))]
-    (let [scrub #(when (string? %) (http/scrub c %))]
-      (thread (assoc row :notes (map #(update % :body scrub) human))))))
+    (when (or (and (:position (first human)) (not (boolean? (:resolvable (first human)))))
+              (some #(and (:resolvable %) (not (boolean? (:resolved %)))) human))
+      (u/fail! u/exit-error "missing discussion resolution"))
+    (let [scrub #(when (string? %) (http/scrub c %))
+          root (first human)
+          position (:position root)
+          original (or (:original_position root) position)]
+      ;; GitLab may relocate a note onto a later diff. Keep the original
+      ;; coordinates separately for linking a submitted private finding.
+      (assoc (thread (assoc row :notes (map #(update % :body scrub) human)))
+             :author-id (get-in root [:author :id])
+             :original (select-keys original [:head_sha :old_path :new_path :old_line :new_line])
+             :outdated (when position (not= head (:head_sha position)))))))
 
 (defn- review-mr
   "A fresh request can reset the reviewer state even when we already left notes."
@@ -1096,7 +1107,7 @@
                :activity (review/activity-digest id threads)
                ;; Use the very pages that produced the fingerprint. A second
                ;; read could give the worker replies outside this snapshot.
-               :threads (when context? (into [] (keep (partial review-thread c)) rows))
+               :threads (when context? (into [] (keep (partial review-thread c (:sha mr))) rows))
                :request (when (= :requested state)
                           (u/text-digest (pr-str [(:created_at reviewer) (:requested_at reviewer)
                                                   (sort-by pr-str (request-events username rows))]))))))

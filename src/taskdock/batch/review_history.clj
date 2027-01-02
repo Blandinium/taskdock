@@ -50,7 +50,11 @@
       (cond-> {:key (:review-key existing-mr) :snapshot (snapshot existing-mr) :at reviewed-at}
         ;; A later attempt can replace :ready. Keep the immutable reference
         ;; with this success, leaving all concern text in private storage.
-        findings (assoc :assessment (select-keys findings [:path :digest]))))))
+        findings (assoc :assessment (select-keys findings [:path :digest]))
+        ;; GitHub verifies pending comment identities in finding order.
+        ;; GitLab draft note IDs are unrelated to eventual discussion IDs.
+        (:draft-receipt publication)
+        (assoc :receipt (select-keys (:draft-receipt publication) [:comment-ids :draft-ids]))))))
 
 (defn- completing-success [ws {:keys [id completion existing-mr] :as facts}]
   ;; A concurrent import may see the archive rename before the final
@@ -163,24 +167,83 @@
         #(and (git/descends? repo old sha) (same-base? repo target-sha old sha))) "incremental"
       :else "full")))
 
+(defn- host-id? [id]
+  (or (pos-int? id) (and (string? id) (not (str/blank? id)))))
+
 (defn discussion-snapshot
   "Pin the discussions supplied to the worker, including resolution state and
   edited text. The checkpoint needs only a digest, never the messages."
   [threads]
-  (policy/check! (and (vector? threads) (= (count threads) (count (set (map :id threads)))))
-                 "incomplete review discussions")
+  (let [notes (mapcat :notes threads)]
+    (policy/check! (and (vector? threads) (= (count threads) (count (set (map (comp str :id) threads))))
+                        (= (count notes) (count (set (map :id notes)))))
+                   "incomplete review discussions"))
   (mapv (fn [{:keys [id resolved notes] :as thread}]
-          (policy/check! (and (some? id) (seq notes)
-                              (every? #(and (:id %) (string? (:text %))) notes))
+          (policy/check! (and (host-id? id) (contains? thread :resolved)
+                              (or (nil? resolved) (boolean? resolved)) (seq notes)
+                              (every? #(and (host-id? (:id %)) (string? (:text %))
+                                            (not (str/blank? (:text %)))) notes))
                          "missing discussion evidence")
           {:id id :resolved resolved :note-ids (mapv :id notes)
            :digest (u/text-digest (pr-str thread))})
         (sort-by (comp str :id) threads)))
 
+(defn- thread-url [{:keys [host repo review-key]} root scheme]
+  ;; Build the link from the verified project. Neither prose nor a worker
+  ;; supplied URL can redirect the reviewer to a different host.
+  (let [github? (= :github (:kind host))
+        comment (if github? (:database-id root) (:id root))]
+    (when (pos-int? comment)
+      (str scheme "://" (authority host) (:path-prefix host) "/" repo
+           (if github? "/pull/" "/-/merge_requests/") (last review-key)
+           (if github? "#discussion_r" "#note_") comment))))
+
+(defn- published-match?
+  [pins {:keys [author-id notes original]} sha [finding receipt-id]]
+  (let [root (first notes)]
+    (case (get-in pins [:host :kind])
+      :github (= receipt-id (:database-id root))
+      :gitlab
+      ;; Draft IDs cannot prove publication. Require the reviewer, exact
+      ;; original text and the full original pin, then check uniqueness.
+      (let [old? (= "old" (:side finding))]
+        (and (= author-id (:reviewer-id pins)) (= sha (:head_sha original))
+             (= (:text finding) (:text root))
+             (= (:file finding) (if old? (:old_path original) (:new_path original)))
+             (= (:line finding) (if old? (:old_line original) (:new_line original)))))
+      false)))
+
+(defn- link-threads [pins threads baseline doc scheme]
+  (let [prior (into {} (map (juxt :thread-id identity)) (:thread-actions doc))
+        roots (into {} (map (juxt :comment-id :thread-id)) (:thread-actions doc))
+        receipt (:receipt baseline)
+        staged (map vector (:findings doc) (or (:comment-ids receipt) (:draft-ids receipt)))
+        matches (into {} (for [t threads :when (boolean? (:resolved t))]
+                           [(:id t) (mapv first (filter #(published-match? pins t (:reviewed-sha doc) %) staged))]))
+        counts (frequencies (map :id (mapcat val matches)))]
+    (mapv
+     (fn [{:keys [id notes resolved] :as thread}]
+       (if (nil? resolved)
+         thread
+         (let [root (first notes)
+               last-row (prior id)
+               same? (= (:id root) (:comment-id last-row))
+               candidates (matches id)
+               match (first candidates)
+               ambiguous? (or (and last-row (not same?))
+                              (and (roots (:id root)) (not= id (roots (:id root))))
+                              (and match (or (next candidates) (> (counts (:id match)) 1))))]
+           (cond-> (assoc thread :url (thread-url pins root scheme))
+             same? (assoc :previous last-row)
+             ambiguous? (assoc :ambiguous true)
+             (and (not ambiguous?) (or match (:finding-id last-row)))
+             (assoc :finding-id (or (:finding-id last-row) (:id match)))))))
+     threads)))
+
 (defn context
   "Plan an imported review. A full fallback still carries every available
   concern and discussion, even when no old commit can be compared."
-  [repo pins {:keys [baseline threads]}]
+  [repo pins {:keys [baseline threads scheme]}]
   (let [doc (previous-assessment baseline)
         previous (:review-context doc)
         concerns (vec (concat (:findings doc) (:local-findings doc) (:prior-concerns doc)))
@@ -192,11 +255,14 @@
         ;; A vanished open thread is not evidence that it was resolved.
         incomplete? (or (and baseline (nil? previous)) (seq missing))
         scope (if incomplete? "full" (mode repo (:snapshot previous) pins))
+        ;; A later push can regress a resolved concern without any new
+        ;; discussion activity. Always check it against the current code.
         changed (for [{:keys [id digest resolved]} discussions
-                      :when (or (not= digest (old id)) (false? resolved))]
+                      :when (or (not= digest (old id)) (boolean? resolved))]
                   id)]
     {:mode scope :snapshot (snapshot pins) :baseline (:snapshot baseline)
-     :threads threads :discussions discussions :missing-discussions missing
+     :threads (link-threads pins threads baseline doc (or scheme "https"))
+     :discussions discussions :missing-discussions missing
      :prior-concerns concerns :prior-concern-ids (vec ids)
      :required (vec (concat (when incomplete? ["full-diff"])
                             (map #(str "concern:" (:id %)) concerns)

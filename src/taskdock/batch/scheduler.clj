@@ -542,6 +542,8 @@
          error (::pubdiag/error (ex-data e))
          now (u/epoch-ms)
          fields (cond-> {:outcome :failed :ended now :failure reason}
+                  (::policy/inconclusive (ex-data e))
+                  (assoc :assessment {:verdict "INCONCLUSIVE" :complete false :certain false})
                   error (assoc :publication-error error))]
      (apply-failure-isolation! ctx saved item-facts)
      (bstore/swap-save! run-atom save-lock
