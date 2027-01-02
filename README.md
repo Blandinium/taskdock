@@ -3203,10 +3203,18 @@ reports `pending-review` and leaves them untouched, including edits and
 drafts on an earlier head. It records no new assessment for that skip.
 After you finish with the drafts, import again to check for remaining work.
 
-Each candidate needs a same-project MR and exactly one registered checkout
-under `:resources :git-repos-under` whose origin fetch and push URLs match the
-host and full project path. Forks, missing revisions and missing or ambiguous
-checkouts are skipped. The runner verifies live heads again before review.
+Each candidate needs a same-project MR and a registered checkout under
+`:resources :git-repos-under` whose origin fetch and push URLs both match the
+host and full project path. Forks and missing revisions are skipped. If no
+checkout matches, the importer reports `no-checkout`.
+
+With several matching clones, the importer keeps an open review item's
+checkout if it still matches. For new items it prefers a folder named after
+the last part of the project path, so `group/app` uses `app` over `app-runner`.
+It breaks ties by registered name in alphabetical order, including when no
+folder has the project name. Both preview and import show the chosen checkout.
+
+The runner verifies live heads again before review.
 On GitLab the importer reads the target branch directly. The runner tracks
 the diff version separately because its starting commit can lag behind the
 branch tip. Imported items pin the source revision and reject `commit,push`
@@ -4207,7 +4215,8 @@ runner. **Only you submit the review.**
    On GitHub grant the account access to the repositories and Pull requests
    write permission for pending reviews. Check the requested reviews with
    `taskdock mr import-reviews draft --workspace demo --json`.
-2. Register one matching clone per project under `:resources :git-repos-under`.
+2. Register at least one matching clone per project under `:resources :git-repos-under`.
+   If several match, check the [importer's choice](#importing-reviews) in the preview.
    Check that Git can read origin and the chosen agent can run unattended
    under the scheduler's account. Add `:mr-review-draft` to the workspace's
    `:gates :grantable`. Keep the state directory and logs private.

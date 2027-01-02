@@ -2,7 +2,8 @@
   "Discover live review candidates and turn them into local queue items.
   Discovery reads the same adapter rows as mrs --reviewing, bypassing its cache.
   The batch runner still checks eligibility and pins the heads at execution time."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.review-notify :as notify]
@@ -24,7 +25,9 @@
                                            (not (re-find #"[\r\n]" checkout)))
                                   (try (plan/origin-project! info dir)
                                        (catch clojure.lang.ExceptionInfo _ nil)))]
-                 (update index project (fnil conj []) checkout)
+                 (let [folder (str/lower-case (str (fs/file-name dir)))
+                       preferred? (= folder (last (str/split project #"/")))]
+                   (update index project (fnil conj (sorted-set)) [(if preferred? 0 1) checkout]))
                  index))
              {} (config/repo-dirs ws)))
 
@@ -76,11 +79,9 @@
         (not (and repo (pos-int? number))) (skip row :unsupported-repository)
         (and (:url mr) (not (:url row))) (skip row :invalid-url)
         :else
-        (let [matches (get @origins (str/lower-case repo))]
-          (case (count matches)
-            0 (skip row :no-checkout)
-            1 (assoc row :checkout (first matches) :review-key key)
-            (skip row :ambiguous-checkout)))))))
+        (if-let [matches (seq (map second (get @origins (str/lower-case repo))))]
+          (assoc row :checkout (first matches) :matching-checkouts (set matches) :review-key key)
+          (skip row :no-checkout))))))
 
 (defn- revision [adapter info {:keys [ref reviewer-id listed-sha] :as row}]
   ;; The list doesn't reliably include both revisions or the fork identity.
@@ -165,7 +166,7 @@
     (and (not= doc (get observed (:id it)))
          (some (fn [[k v]] (not= v (item/field doc k))) (review-fields row)))))
 
-(defn- plan-row [ws adapter existing baselines observed {:keys [checkout review-key] :as row}]
+(defn- plan-row [ws adapter existing baselines observed {:keys [matching-checkouts review-key] :as row}]
   (if (:reason row)
     row
     (let [[it & more] (existing review-key)
@@ -175,7 +176,8 @@
         more (skip row :multiple-review-items)
         (nil? it) (assoc row :action :create :item (review-item ws row))
         (not= :open (:state it)) (skip row :review-in-progress-or-blocked)
-        (or (not= checkout (:checkout it))
+        ;; Keep the live item's checkout even if a preferred clone appeared later.
+        (or (not (contains? matching-checkouts (:checkout it)))
             (not= (str/lower-case (:ref row)) (some-> ((:ref-key adapter) (:related it)) str/lower-case))
             (not= (str/lower-case (:url row)) (some-> (item/field (:doc it) "Review URL") str/lower-case)))
         (skip row :review-item-changed)
@@ -183,7 +185,8 @@
         (changed-snapshot? observed it row) (skip row :concurrent-import)
         :else (do
                 (doseq [[k v] (review-fields row)] (cmd/check-field-value! ws k v))
-                (assoc row :action :reuse :id (:id it) :path (:path it) :doc (:doc it)))))))
+                (assoc row :action :reuse :checkout (:checkout it)
+                       :id (:id it) :path (:path it) :doc (:doc it)))))))
 
 (defn- apply-row! [ws {:keys [action id item doc] :as row}]
   (case action
@@ -256,6 +259,6 @@
                       draft? (select-reviews ws adapter rows observed true)
                       :else (files/with-item-write ws "import-reviews" 30000
                               #(select-reviews ws adapter rows observed false)))
-            response (report (mapv #(dissoc % :review-key :listed-sha :target) results) draft?)]
+            response (report (mapv #(dissoc % :review-key :listed-sha :target :matching-checkouts) results) draft?)]
         (when job (notify/discovery! ctx job response))
         response))))

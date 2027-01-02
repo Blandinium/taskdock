@@ -59,6 +59,7 @@
     (case path
       "/user" [200 {:id 45}]
       ("/projects/group%2Fsub%2Fapp/repository/branches/main"
+       "/projects/group%2Flib/repository/branches/main"
        "/projects/other%2Fsub%2Fapp/repository/branches/main") [200 {:commit {:id target}}]
       "/merge_requests"
       (cond
@@ -103,7 +104,7 @@
               get-item #(files/get-item! ws %)
               link #(str base "/" % "/-/merge_requests/1")]
           (doseq [[dir project] [["one" "group/sub/app"] ["two" "other/sub/app"]
-                                 ["lib" "group/lib"] ["lib-copy" "group/lib"] ["fork" "group/fork"]]]
+                                 ["lib" "group/lib"] ["a-copy" "group/lib"] ["fork" "group/fork"]]]
             (checkout! parent dir (str base "/" project)))
           (let [unrelated (tu/add! root "Implementation" "-q" "--mr" "group/sub/app!1")
                 original (:doc (get-item unrelated))
@@ -116,11 +117,12 @@
               (is (true? (get-in draft [:data :draft])))
               (is (= [] (get-in draft [:data :selected-ids])))
               (is (= initial (snapshot root)))
-              (is (= ["create" "create" "skip" "skip" "skip" "create" "skip" "skip" "skip" "skip" "skip" "skip"]
+              (is (= ["create" "create" "skip" "create" "skip" "create" "skip" "skip" "skip" "skip" "skip" "skip"]
                      (mapv :action rows)))
-              (is (= [nil nil "no-checkout" "ambiguous-checkout" "unsupported-repository" nil
+              (is (= [nil nil "no-checkout" nil "unsupported-repository" nil
                       "no-fresh-activity" "approved" "waiting-on-author" "unknown-review-state" "api-error" "duplicate"]
                      (mapv :reason rows)))
+              (is (= "lib" (:checkout (nth rows 3))))
               (is (= (link "group/sub/app") (:url (last rows))))
               (is (= [503 (str base "/group/sub/app/-/merge_requests/7")]
                      ((juxt :http-status :url) (nth rows 10))))
@@ -133,9 +135,9 @@
               (let [r (run-import root)
                     ids (get-in r [:data :selected-ids])]
                 (is (= 1 (:exit r)))
-                (is (= ["T2" "T3" "T4"] ids))
-                (is (= ["one" "two" "one"] (mapv (comp :checkout get-item) ids)))
-                (is (= ["group/sub/app!1" "other/sub/app!1" "group/sub/app!2"]
+                (is (= ["T2" "T3" "T4" "T5"] ids))
+                (is (= ["one" "two" "lib" "one"] (mapv (comp :checkout get-item) ids)))
+                (is (= ["group/sub/app!1" "other/sub/app!1" "group/lib!1" "group/sub/app!2"]
                        (mapv (comp :related get-item) ids)))
                 (doseq [id ids
                         :let [{:keys [doc needs]} (get-item id)
@@ -155,14 +157,14 @@
                     preview (:data (run-import root "draft"))]
                 (is (= before (snapshot root)))
                 (is (= "reuse" (get-in preview [:results 0 :action])))
-                (is (= ["T2" "T3" "T4"] (:selected-ids preview))))
+                (is (= ["T2" "T3" "T4" "T5"] (:selected-ids preview))))
               (let [again (:data (run-import root))]
-                (is (= ["T2" "T3" "T4"] (:selected-ids again)))
+                (is (= ["T2" "T3" "T4" "T5"] (:selected-ids again)))
                 (is (= "reused" (get-in again [:results 0 :action])))
                 (is (= "Edited review" (:title (get-item "T2"))))
                 (is (= (:sha @state) (item/field (:doc (get-item "T2")) "Review head")))
                 (is (= original (:doc (get-item unrelated))))
-                (is (= 4 (count (files/load-all ws))))))
+                (is (= 5 (count (files/load-all ws))))))
             (testing "an empty list and an unavailable host are distinct"
               (swap! state assoc :empty true)
               (let [r (run-import root)]
@@ -302,6 +304,48 @@
         (testing "mismatched push remotes are unusable even with matching directory names"
           (git-in repo "remote" "set-url" "--push" "origin" (str base "/other/app.git"))
           (is (= "no-checkout" (get-in (run-import root) [:data :results 0 :reason]))))))))
+
+(deftest choosing-between-matching-clones
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv github]
+      (let [base (str (:url srv) "/code")
+            origin (str base "/org/app.git")
+            remote (tu/temp-dir)
+            left (tu/temp-dir)
+            right (tu/temp-dir)
+            runner (init-bare-and-clone! remote (fs/path left "app-runner"))
+            copy (clone-remote! remote (fs/path right "a-copy"))
+            workspace #(tu/make-ws {:config {:resources {:git-repos-under %}
+                                             :git-host {:adapter :github :base-url (str base "/api/v3")
+                                                        :token-env "PATH"}}})
+            root (workspace [left right])
+            ws (config/load-workspace root)
+            choices #(mapv :checkout (take 2 (get-in % [:data :results])))]
+        (doseq [repo [runner copy]]
+          (git-in repo "remote" "set-url" "origin" origin))
+        (testing "without a folder named app, registration order does not matter"
+          (doseq [dir [root (workspace [right left])]]
+            (is (= ["a-copy" "a-copy"] (choices (run-import dir "draft"))))
+            (is (= ["a-copy" "a-copy"] (choices (run-import dir))))))
+        (testing "new reviews prefer app, but each open review keeps its own matching checkout"
+          (is (zero? (:exit (run-cli "set" "T1" "checkout" "app-runner" "--root" root))))
+          (git-in (clone-remote! remote (fs/path left "app")) "remote" "set-url" "origin" origin)
+          (let [fresh (workspace [right left])]
+            (is (= ["app" "app"] (choices (run-import fresh "draft"))))
+            (is (= ["app" "app"] (choices (run-import fresh)))))
+          (let [open (fs/path root "open")
+                before (snapshot open)]
+            (doseq [[args action] [[["draft"] "reuse"] [[] "reused"] [[] "reused"]]]
+              (let [r (apply run-import root args)]
+                (is (zero? (:exit r)) (:err r))
+                (is (= ["T1" "T2"] (get-in r [:data :selected-ids])))
+                (is (= [action action] (mapv :action (take 2 (get-in r [:data :results])))))
+                (is (= ["app-runner" "a-copy"] (choices r)))
+                (is (= before (snapshot open))))))
+          (is (= ["app-runner" "a-copy"] (mapv :checkout (files/load-all ws)))))
+        (testing "an open review cannot keep a checkout whose origin no longer matches"
+          (git-in runner "remote" "set-url" "--push" "origin" (str base "/other/app.git"))
+          (is (= "review-item-changed" (get-in (run-import root) [:data :results 0 :reason]))))))))
 
 (deftest concurrent-import-and-pending-github-review
   (tu/with-isolated-config
