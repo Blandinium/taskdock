@@ -19,8 +19,9 @@
   "Read the ordered imported snapshots. A malformed group must never fall
   through to ordinary single-request handling."
   [{:keys [doc]}]
-  (when-let [value (item/field doc "Review members")]
-    (let [rows (try (json/parse-string-strict value true) (catch Exception _ nil))]
+  (when (= "v1" (item/field doc "Taskdock review group"))
+    (let [value (item/field doc "Review members")
+          rows (try (json/parse-string-strict value true) (catch Exception _ nil))]
       (policy/check! (and (vector? rows) (<= 2 (count rows) 10)
                           (every? #(and (:review-key %) (:checkout %) (:ref %) (:link %)) rows)
                           (= (count rows) (count (set (map :review-key rows)))))
@@ -172,17 +173,62 @@
       (when (full-sha? base) base))))
 
 (defn- change [repo base sha]
-  ;; Disjoint target edits in the same file can shift a hunk and change
-  ;; both blob IDs. Ignore text index IDs and hunk headers. Keep paths,
-  ;; modes, context, whitespace and the full index IDs for binary changes.
+  ;; Keep the old blob and hunk positions alongside the exact patch text.
   (when-let [patch (local-output repo "diff" "--no-color" "--no-ext-diff" "--no-textconv"
                                  "--no-renames" "--full-index" "--unified=3" "--ignore-submodules=none"
                                  "--submodule=short" base sha "--")]
     ;; Lossy decoding could make two different patches look identical.
     (when-not (str/includes? patch "\uFFFD")
-      (-> patch
-          (str/replace #"\nindex [0-9a-f]+\.\.[0-9a-f]+(?=(?: [0-7]+)?\n--- )" "\nindex")
-          (str/replace #"\n@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@[^\n]*" "\n@@")))))
+      (mapv (fn [file]
+              (let [index #"\nindex ([0-9a-f]+)\.\.[0-9a-f]+(?=(?: [0-7]+)?\n--- )"
+                    hunk #"\n@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,\d+)? @@[^\n]*"]
+                {:blob (second (re-find index file))
+                 :positions (mapv (fn [[_ start n dest]]
+                                    [(parse-long start) (parse-long (or n "1")) (parse-long dest)])
+                                  (re-seq hunk file))
+                 :body (-> file (str/replace index "\nindex") (str/replace hunk "\n@@"))}))
+            (str/split patch #"(?m)^diff --git ")))))
+
+(defn- mapped-start [edits start length]
+  ;; Zero-context insertions name the preceding line. An edit touching
+  ;; the reviewed range makes the mapping uncertain.
+  (reduce (fn [line [_ pos removed added]]
+            (let [n (parse-long (or removed "1"))
+                  at (+ (parse-long pos) (if (zero? n) 1 0))]
+              (cond
+                (<= (+ at n) start) (+ line (- (parse-long (or added "1")) n))
+                (>= at (+ start length)) (reduced line)
+                :else (reduced nil))))
+          start edits))
+
+(defn- same-file-change? [repo old new]
+  (and (= (:body old) (:body new))
+       (= (count (:positions old)) (count (:positions new)))
+       (if (= (:blob old) (:blob new))
+         (= (:positions old) (:positions new))
+         ;; For a changed base, only trust unchanged, unique stretches of
+         ;; lines. Repeated context cannot establish which occurrence moved.
+         (let [lines (fn [blob]
+                       (when (full-sha? blob)
+                         (when-let [s (local-output repo "cat-file" "blob" blob)]
+                           (when-not (str/includes? s "\uFFFD") (str/split s #"\n" -1)))))
+               a (lines (:blob old)) b (lines (:blob new))
+               delta (when (and a b)
+                       (local-output repo "diff" "--no-ext-diff" "--no-textconv" "--unified=0"
+                                     (:blob old) (:blob new)))
+               edits (when delta (re-seq #"(?m)^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@" delta))
+               unique? (fn [xs part]
+                         (let [text (str "\n" (str/join "\n" xs) "\n")
+                               match (str "\n" (str/join "\n" part) "\n")]
+                           (= (str/index-of text match) (str/last-index-of text match))))]
+           (and (seq edits)
+                (every? true?
+                        (map (fn [[i n p] [j m q]]
+                               (and (= n m) (pos? n) (= j (mapped-start edits i n)) (= (- j i) (- q p))
+                                    (let [part (subvec a (dec i) (+ (dec i) n))]
+                                      (and (= part (subvec b (dec j) (+ (dec j) n)))
+                                           (unique? a part) (unique? b part)))))
+                             (:positions old) (:positions new))))))))
 
 (defn- same-change? [repo previous row]
   ;; A missing revision or an incomplete history cannot justify a skip.
@@ -196,7 +242,9 @@
                (some? (local-output repo "diff" "--quiet" "--no-ext-diff" "--no-textconv"
                                     "--ignore-submodules=none" (:sha previous) (:sha row) "--"))
                (when-let [old (change repo a (:sha previous))]
-                 (= old (change repo b (:sha row)))))))))
+                 (when-let [new (change repo b (:sha row))]
+                   (and (= (count old) (count new))
+                        (every? true? (map (partial same-file-change? repo) old new))))))))))
     (catch Exception _ false)))
 
 (defn discovery-skip-reason

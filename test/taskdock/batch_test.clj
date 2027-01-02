@@ -122,6 +122,7 @@
             (refused "busy" (u/shell-quote (fs/unixify (fs/canonicalize occupied))) nil)
             (refused "bad name" "check-ref-format" nil)
             (refused "fix" "conflicts with" nil)
+            (refused "busy/sub/topic" "conflicts with" nil)
             (doseq [[probe exit] [["branch" 1] ["for-each-ref" 0] ["for-each-ref" 128]]]
               (with-redefs [bgit/git-sh (fn [dir & args]
                                           (if (= probe (first (last args)))

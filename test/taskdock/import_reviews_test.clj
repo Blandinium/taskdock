@@ -1551,3 +1551,16 @@
                 (is (not (zero? (:exit r))))
                 (is (str/includes? (str (:err r) (:out r)) "uncommitted changes") (str r))
                 (is (empty? (locks)))))))))))
+
+(deftest moved-edit-is-not-target-only
+  (let [repo (init-bare-and-clone! (tu/temp-dir) (fs/path (tu/temp-dir) "app"))
+        block "a\nb\nc\nd\ne\nf\ng\nh\n"
+        changed (str/replace block "d" "D")
+        base (edit! repo "README.md" (str block block))
+        old (edit! repo "README.md" (str changed block))
+        _ (git-in repo "checkout" "-qb" "other" base)
+        target (edit! repo "other.txt" "unrelated")
+        head (edit! repo "README.md" (str block changed))
+        pins {:target "main" :target-sha base :sha old :activity "quiet"}]
+    (is (nil? (history/discovery-skip-reason repo {:snapshot pins}
+                                             (assoc pins :sha head :target-sha target))))))

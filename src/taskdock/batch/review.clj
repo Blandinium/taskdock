@@ -714,10 +714,19 @@
                                                         "cannot verify private review member")})
          nil)))
 
-(defn- check-member! [ws owner! {:keys [worktree base] :as m}]
+(defn check-member-tree!
+  "Verify local ownership, clean detached checkout and the pinned revision."
+  [ws {:keys [worktree base] :as m}]
   (check-tree! m)
   (policy/check! (= base (git/head {:repo worktree :branch "" :workspace (str (:root ws))}))
                  "review HEAD changed")
+  (when (:live-tests? m)
+    (policy/check! (str/blank? (git/git worktree "status" "--porcelain" "--ignored" "--untracked-files=all"
+                                        "--ignore-submodules=none"))
+                   "review source changed during live testing")))
+
+(defn- check-member! [ws owner! {:keys [base] :as m}]
+  (check-member-tree! ws m)
   (:workspace (check-live! ws m owner! base)))
 
 (defn- setup-member! [ws owner! {:keys [base worktree existing-mr] :as m}]
@@ -739,8 +748,8 @@
         parents (for [m members
                       :let [sha (:base m)]
                       :when (and (= (:repo existing-mr) (get-in m [:existing-mr :repo]))
-                                 (not= sha base) (git/descends? worktree sha base)
-                                 (not (git/descends? worktree sha target)))]
+                                 (not= sha base) (not= sha target)
+                                 (git/covered-stack? worktree (:existing-mr m) existing-mr))]
                   sha)]
     (first (filter (fn [sha] (every? #(git/descends? worktree % sha) parents)) parents))))
 
@@ -794,9 +803,11 @@
         (store/swap-save! run-atom save-lock assoc-in (conj (member-path m) :review-base) (:review-base m)))
       (when (seq planning)
         (launch! (mapv #(cond-> % (:live-tests %) (assoc :context true)) setup) true)
+        (doseq [m setup :when (or (:context m) (:live-tests m))] (check-member-tree! ws m))
         (tests/run-group! ws run-atom save-lock id planning #(check-member! ws owner! %)))
       (let [prepared (mapv #(assoc % :live-tests (:live-tests (current-member @run-atom %))) setup)
             result (launch! prepared false)]
+        (doseq [m prepared :when (:context m)] (check-member-tree! ws m))
         (doseq [m prepared :when (not (:context m))]
           (member-step! run-atom save-lock m #(assess-member! ws run-atom save-lock owner! result m)))))
     ;; Only a fully assessed group can be dispatched without a worker.

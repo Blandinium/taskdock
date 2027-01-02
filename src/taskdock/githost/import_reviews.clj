@@ -12,6 +12,8 @@
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.deps :as deps]
+            [taskdock.fsx :as fsx]
+            [taskdock.ids :as ids]
             [taskdock.githost.core :as host]
             [taskdock.githost.review-groups :as groups]
             [taskdock.githost.review-ref :as review-ref]
@@ -180,11 +182,14 @@
   (let [link (or (:links-text row) (review-link row))
         instructions (get-in ws [:config :git-host :review-instructions])]
     {:title (str "Review " link)
-     :fields (into [["Added" (u/date-str)] ["Related" link] ["Waits on" "-"]
+     :fields (into [["Added" (u/date-str)] ["Related" link] ["Waits on" (or (item/field (:schedule row) "Waits on") "-")]
                     ["Resources" (resource-field row)] ["Checkout" (:checkout row)]
                     ["Needs from the user" "None known"]
                     ["Done when" "Report the reviewed revision and findings, including any remaining uncertainty."]]
-                   (cmd/new-extra-fields! ws (or (:fields row) (review-fields row))))
+                   (cond-> (cmd/new-extra-fields! ws (or (:fields row) (review-fields row)))
+                     (:group? row) (conj ["Taskdock review group" "v1"])
+                     (item/field (:schedule row) "Not before")
+                     (conj ["Not before" (item/field (:schedule row) "Not before")])))
      :prompt (str "Review " link " and its discussion. Check the diff for defects, regressions and missing tests. "
                   "Revisit prior feedback and replies even when the head has not changed. "
                   "Leave the checkout unchanged and report findings locally."
@@ -242,6 +247,7 @@
       (or old (seq peers)) (item/set-field "Related" (item/render-related related))
       (and old (not= previous links-text))
       (-> (item/remove-field "Review members")
+          (item/remove-field "Taskdock review group")
           (item/set-field "Checkout" checkout))
       (and old (= (:title original) (str "Review " previous))) (item/replace-title (str "Review " links-text))
       (and old (not= previous links-text)
@@ -262,6 +268,7 @@
                                           (u/fail! u/exit-conflict (str id " changed during import")))
                                         (reduce (fn [d [k v]] (item/set-field d k v))
                                                 (cond-> (refresh-links current row)
+                                                  (:group? row) (item/set-field "Taskdock review group" "v1")
                                                   (not (:review-base row)) (item/remove-field "Review base")
                                                   (not= (:resources row) (files/split-names (item/field current "Resources")))
                                                   (item/set-field "Resources" (resource-field row)))
@@ -293,7 +300,7 @@
                  (cond-> (review-fields first-row)
                    (:review-base first-row) (conj ["Review base" (:review-base first-row)])))
         resources (vec (distinct (mapcat :resources rows)))
-        row (assoc first-row :resources resources :fields fields
+        row (assoc first-row :resources resources :fields fields :group? (boolean (next members))
                    :links-text (item/render-related (map :link members)))]
     (doseq [[k v] fields] (cmd/check-field-value! ws k v))
     (assoc group :row (cond-> row (= :create (:action row)) (assoc :item (review-item ws row)))
@@ -301,7 +308,7 @@
                       {:members (mapv #(select-keys % [:ref :url :context :review-base]) members)
                        :links links :lines (:lines group)}))))
 
-(defn- apply-group! [ws draft? ids {:keys [rows row preview related]}]
+(defn- link-group [ids {:keys [row related] :as group}]
   (let [row (update row :id force)
         peers (vec (sort (distinct (keep #(force (ids %)) related))))
         row (cond-> (assoc row :peers peers)
@@ -310,16 +317,82 @@
                                            (mapv (fn [[k v]]
                                                    [k (if (= k "Related")
                                                         (item/render-related (concat (item/related-entries v) peers))
-                                                        v)]) fields))))
+                                                        v)]) fields))))]
+    (assoc group :row row)))
+
+(defn- apply-group! [ws draft? {:keys [rows row preview]}]
+  (let [peers (:peers row)
         result (if draft? row (apply-row! ws row))]
     (for [r rows :when (not (:reason r))]
       (cond-> (merge r (select-keys result [:action :id :path :resources]))
         preview (assoc :group (assoc preview :related peers))))))
 
+(defn- complete-plans [plans]
+  ;; A skipped or missing peer may carry a newer snapshot. Keep the whole
+  ;; document untouched until every active member can be refreshed together.
+  (let [reused (group-by :id (filter #(= :reuse (:action %)) plans))]
+    (mapv (fn [{:keys [original id] :as row}]
+            (if-let [members (and original (history/members original))]
+              (if (= (set (map :review-key (remove :context members)))
+                     (set (map :review-key (reused id))))
+                row
+                (skip (dissoc row :id :path) :incomplete-group))
+              row))
+          plans)))
+
+(defn- journal [ws]
+  (fs/path (files/ids-dir ws) ".review-split.json"))
+
+(defn- recover-split! [ws]
+  ;; Before the original's atomic rewrite it still owns every split
+  ;; review. Afterwards even a claim or an edit to Related is harmless.
+  (when-let [text (fsx/read-regular-text-nofollow (journal ws))]
+    (let [{:keys [parent children moved]} (json/parse-string-strict text true)]
+      (when-not (every? ids/parse-key (cons parent (map :id children)))
+        (u/fail! u/exit-manual "invalid review split journal"))
+      (files/with-item-write ws parent 30000
+        (fn []
+          (let [it (files/get-item! ws parent)
+                keys-held (set (cons (history/item-key it)
+                                     (map :review-key (remove :context (history/members it)))))
+                retained (filter keys-held moved)]
+            (when (and (seq retained) (not= (count retained) (count moved)))
+              (u/fail! u/exit-manual "partial review split, inspect the original group"))
+            (when (empty? retained)
+              (doseq [{:keys [id text]} children :when (not (files/find-item ws id))]
+                (files/create-item! ws id text)))
+            (fsx/delete! (journal ws))))))))
+
+(defn- apply-batches! [ws draft? ids batches]
+  (let [splits (group-by #(get-in % [:row :split-from]) batches)]
+    (mapcat
+     (fn [batch]
+       (let [batch (link-group ids batch)
+             id (get-in batch [:row :id])
+             children (when id (mapv #(link-group ids %) (splits id)))]
+         (if (or draft? (empty? children))
+           (apply-group! ws draft? batch)
+           (files/with-item-write ws id 30000
+             (fn []
+               ;; Journal the exact creations before committing the split.
+               ;; A claim or edit before this lock must abort all children.
+               (let [pending (mapv (fn [{{:keys [id item]} :row}]
+                                     {:id id :text (item/new-item-text (assoc item :id id))})
+                                   children)
+                     moved (mapv :review-key (remove :reason (mapcat :rows children)))
+                     parent (update-in batch [:row :peers] #(distinct (concat % (map :id pending))))]
+                 (fsx/atomic-write! (journal ws) (json/generate-string {:parent id :children pending :moved moved}))
+                 (let [result (apply-group! ws false parent)
+                       created (mapv #(apply-group! ws false %) children)]
+                   (fsx/delete! (journal ws))
+                   (concat result (mapcat identity created)))))))))
+     (if draft? batches (splits nil)))))
+
 (defn- select-reviews [ws adapter rows observed draft? limits evidence]
+  (when-not draft? (recover-split! ws))
   (let [existing (live-reviews ws)
         baselines (history/baselines ws)
-        plans (mapv #(plan-row ws adapter existing baselines observed %) rows)
+        plans (complete-plans (mapv #(plan-row ws adapter existing baselines observed %) rows))
         ;; Only reserve sibling IDs early for split items that need links.
         order (zipmap (map :ref (remove :reason plans)) (range))
         batches (->> (groups/groups limits evidence plans)
@@ -329,7 +402,7 @@
                            (assoc-in % [:row :id] (delay (files/new-id! ws)))) batches)
         ids (into {} (for [{:keys [rows row]} batches r rows :when (not (:reason r))]
                        [(:ref r) (:id row)]))
-        results (into {} (map (juxt :ref identity)) (mapcat #(apply-group! ws draft? ids %) batches))]
+        results (into {} (map (juxt :ref identity)) (apply-batches! ws draft? ids batches))]
     (mapv #(if (:reason %) % (results (:ref %))) plans)))
 
 (defn- report [results draft?]
@@ -374,7 +447,7 @@
                       :else (files/with-item-write ws "import-reviews" 30000
                               #(select-reviews ws adapter rows observed false limits evidence)))
             response (report (mapv #(dissoc % :review-key :listed-sha :target :matching-checkouts :previous-revision
-                                            :text :title :diff-refs :source :doc :original :index :context-refs)
+                                            :text :title :diff-refs :source :doc :original :index :context-refs :split-from :schedule)
                                    (remove :context-only results)) draft?)]
         (when job (notify/discovery! ctx job response))
         response))))

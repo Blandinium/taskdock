@@ -521,10 +521,10 @@
                          (str id ": invalid MR branches"))
         tip #(bgit/live-target-sha repo {:remote "origin" :branch % :mr? true})
         target-sha (tip target)]
-    (when (and member existing-mr
+    (when (and member
                (not= [sha target-sha source target]
-                     (mapv existing-mr [:sha :target-sha :source :target])))
-      (u/fail! u/exit-error "review pins changed" {::policy/safe-reason "MR source, target or reviewer changed"}))
+                     (mapv (or existing-mr member) [:sha :target-sha :source :target])))
+      (u/fail! u/exit-error "review pins changed" {::pin-drift true ::policy/safe-reason "MR source, target or reviewer changed"}))
     (policy/check! (and (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
                         (= sha (tip source)))
                    (str id ": MR and Git heads disagree or branch missing"))
@@ -591,7 +591,8 @@
         ;; A push between import and planning must not lose the other
         ;; reviews. Preserve the imported identity for reporting only.
         planned (try (plan-single child ws live)
-                     (catch Exception _ nil))]
+                     (catch Exception e
+                       (when-not (::pin-drift (ex-data e)) (throw e))))]
     (or planned
         (assoc child :plan-error true :review-url url :base (:sha member)
                :existing-mr (merge (history/snapshot member)
@@ -1151,7 +1152,7 @@
   [agent items]
   ;; A custom state path (or a symlink to it) can put even ignored drafts in a checkout.
   (let [runs (fs/canonicalize (bstore/folder))]
-    (doseq [{:keys [repo worktree]} items
+    (doseq [{:keys [repo worktree]} (mapcat #(cons % (:reviews %)) items)
             checkout [repo worktree]
             :when checkout]
       (policy/check! (not (fs/starts-with? runs checkout))

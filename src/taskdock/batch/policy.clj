@@ -287,7 +287,7 @@
   "Apply live opt-in to queue proposals, including explicit IDs and resumed runs.
   Decision items also require an answer even if someone just cleared Needs."
   [ws {:keys [id doc needs] :as it}]
-  (when-let [kind (item/field doc "Follow-up")]
+  (when-let [kind (item/field doc "Taskdock follow-up")]
     (cond
       needs (needs-message it)
       (not (true? (get-in ws [:config :agent :follow-ups :allow-unattended])))
@@ -461,6 +461,12 @@
                  (= (get-in execution [:ready :sha]) (get-in publication [:mr :sha])))
             "review publication unverified")))
 
+(defn- group-result [facts]
+  (str "Reviewed privately "
+       (str/join ", " (for [{:keys [existing-mr context]} (:reviews facts)
+                            :when (not context)]
+                        (str (:ref existing-mr) "@" (:sha existing-mr))))))
+
 (defn done-result-text
   "Build the one-line Result text for a verified item closing as :done."
   [item-facts]
@@ -468,10 +474,7 @@
         {:keys [sha summary]} (get-in item-facts [:execution :ready])
         mr-ref (get-in item-facts [:publication :mr :ref])]
     (cond
-      (:reviews item-facts) (str "Reviewed privately "
-                                 (str/join ", " (for [{:keys [existing-mr context]} (:reviews item-facts)
-                                                      :when (not context)]
-                                                  (str (:ref existing-mr) "@" (:sha existing-mr)))))
+      (:reviews item-facts) (group-result item-facts)
       (= :no-repo mode) summary
       (#{:review-only :existing-mr} mode) (str "Reviewed " sha (when mr-ref (str " " mr-ref))
                                                (cond (:publish-review? item-facts) " (posted) "
@@ -491,6 +494,8 @@
         mr-ref (get-in item-facts [:publication :mr :ref])
         achieved (achieved-level item-facts)]
     (cond
+      (:reviews item-facts) (str (group-result item-facts) ", "
+                                 (if (= policy :mr-merged) "await merge" "confirm Done when and close manually"))
       (= :review-only mode) (str "Reviewed " sha " locally, confirm Done when and close manually")
       (= :no-repo mode) "completed; confirm Done when and close manually"
       :else

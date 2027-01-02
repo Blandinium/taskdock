@@ -68,20 +68,17 @@
 
 (defn- stacked? [a b]
   (and (= (:repo a) (:repo b)) (not= (:sha a) (:sha b))
-       (or (= (:sha a) (:target-sha b))
-           (optional #(let [dir (directory b)]
-                        (and (git/descends? dir (:sha a) (:sha b))
-                             (git/git-commit-exists? dir (:target-sha b))
-                             (not (git/descends? dir (:sha a) (:target-sha b))))))
-           (contains? @(:commits b) (:sha a)))))
+       (git/covered-stack? (directory b) a b)))
 
 (defn- edge [a b]
   (let [ticket (seq (set/intersection (:tickets a) (:tickets b)))
         mention (or (mentions? a b) (mentions? b a))
         stack (cond (stacked? a b) a (stacked? b a) b)
+        linked? (and (= (:repo a) (:repo b))
+                     (or stack (contains? @(:commits b) (:sha a)) (contains? @(:commits a) (:sha b))))
         work (seq (set/intersection (:work a) (:work b)))]
-    (when (or ticket mention stack)
-      (cond-> {:reason (cond stack :stacked
+    (when (or ticket mention linked?)
+      (cond-> {:reason (cond linked? :stacked
                              (not work) :uncertain
                              ticket :ticket-and-feature
                              :else :reference-and-feature)}
@@ -149,7 +146,7 @@
                    (if (zero? i)
                      part
                      (mapv #(-> % (dissoc :index :id :doc :path :original)
-                                (assoc :action :create)) part)))
+                                (assoc :action :create :split-from (:id %) :schedule (:doc %))) part)))
         batches (concat (pack ordered) existing)
         selected (set (map :ref (mapcat identity batches)))]
     (for [batch batches

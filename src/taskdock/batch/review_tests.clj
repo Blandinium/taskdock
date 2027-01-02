@@ -85,7 +85,7 @@
     (let [file (fs/path scratch "test-plan.json")
           doc (when (and (fs/directory? scratch {:nofollow-links true})
                          (fs/regular-file? file {:nofollow-links true}) (<= (fs/size file) 8192))
-                (findings/parse-object (fsx/read-regular-text-nofollow file)))
+                (findings/parse-object (fsx/read-regular-text-nofollow file 8192)))
           checks (get doc "checks")
           reason (get doc "reason")]
       (cond
@@ -109,8 +109,8 @@
       (if (.waitFor child timeout-seconds TimeUnit/SECONDS)
         (when (zero? (.exitValue child))
           (with-open [in (.getInputStream child)]
-            (let [bytes (.readNBytes in 2049)]
-              (when (<= (alength bytes) 2048)
+            (let [bytes (.readNBytes in 4097)]
+              (when (<= (alength bytes) 4096)
                 (when-let [doc (findings/parse-object (String. bytes "UTF-8"))]
                   (let [reply (update-keys (select-keys doc (conj (mapv name (keys request)) "status")) keyword)]
                     (cond-> reply (:revisions reply) (update :revisions (partial mapv #(update-keys % keyword))))))))))
@@ -132,13 +132,15 @@
         :else "unavailable"))
     (catch Exception _ "unavailable")))
 
-(defn- executor [ws {:keys [repo worktree]}]
-  (let [cfg (settings! ws)]
+(defn- executor [ws run current]
+  (let [cfg (settings! ws)
+        trees (mapcat #(cons % (:reviews %)) (concat current (vals (:items run))))
+        roots (cons (store/folder) (keep identity (mapcat (juxt :repo :worktree) trees)))]
     (try
       (let [path (fs/real-path (:executor cfg))]
         (when (and (fs/regular-file? path) (fs/executable? path)
                    (not-any? #(fs/starts-with? path (git/canonicalize-existing-prefix %))
-                             [repo worktree (store/folder)]))
+                             roots))
           (assoc cfg :executor (str path))))
       (catch Exception _ nil))))
 
@@ -148,9 +150,12 @@
     (assoc tests :approval-blocked (boolean blocked?))))
 
 (defn- execute! [cfg request verify! intent!]
-  (let [probe (if cfg
-                (call! cfg request "probe" #{"isolated-disposable" "permission-denied" "unavailable"})
-                "unavailable")]
+  ;; Reserve one byte for the trailing newline on the longest echo.
+  (let [echo (json/generate-string (assoc request :op "probe" :status "isolated-disposable"))
+        probe (cond
+                (> (alength (.getBytes echo "UTF-8")) 4095) "reply-too-large"
+                cfg (call! cfg request "probe" #{"isolated-disposable" "permission-denied" "unavailable"})
+                :else "unavailable")]
     (if (= "isolated-disposable" probe)
       (do
         ;; A slow probe can outlast the grant, lock, claim or either pin.
@@ -181,7 +186,7 @@
             initial (save! (assoc plan :checks checks))]
         (reduce-kv
          (fn [tests index row]
-           (let [cfg (executor (verify!) facts)
+           (let [cfg (executor (verify!) @run-atom [facts])
                  intent! #(save! (update-in tests [:checks index] assoc :result "uncertain" :remaining "unknown"))
                  outcome (execute! cfg (dissoc row :result :remaining) verify! intent!)
                  saved (save! (update-in tests [:checks index] merge outcome))]
@@ -238,16 +243,21 @@
                                                (partial mapv (fn [c] (if (= build (:build c)) (merge c delta) c)))))))]
     (reduce
      (fn [results [build [job]]]
-       (if-not (:server job)
+       (if (or (nil? (:server job))
+               (some #(and (= (:server job) (:server %))
+                           (not (#{"clean" "unchanged"} (:remaining %))))
+                     (mapcat :checks (vals results))))
          results
-         (let [verify-all! #(mapv verify! members)
-               cfgs (try (mapv executor (verify-all!) members) (catch Exception _ nil))
+         (let [participants (filterv (fn [m]
+                                       (some #(= build (:build %)) (:checks (initial (:index m)))))
+                                     members)
+               verify-all! #(mapv verify! participants)
+               cfg (try (executor (first (verify-all!)) @run-atom members) (catch Exception _ nil))
                intent! #(update! results build {:result "uncertain" :remaining "unknown"})
                ;; A stale pin invalidates the combined check. Keep reviewing
                ;; the remaining revisions without executing repository code.
-               outcome (try (execute! (when (every? some? cfgs) (first cfgs))
+               outcome (try (execute! cfg
                                       (dissoc job :result :remaining) verify-all! intent!)
-                            (catch Exception _ {:result "unavailable" :remaining "unknown"}))
-               saved (update! results build outcome)]
-           (if (#{"clean" "unchanged"} (:remaining outcome)) saved (reduced saved)))))
+                            (catch Exception _ {:result "unavailable" :remaining "unchanged"}))]
+           (update! results build outcome))))
      (save! initial) (sort-by (comp (juxt :server :check) first val) jobs))))

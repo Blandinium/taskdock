@@ -25,7 +25,7 @@
   ["Added" "Related" "Produced MRs" "Waits on" "Not before" "Resources"
    "Checkout" "Branch" "Base" "Needs from the user" "Done when"])
 ;; Fields the tool writes itself as an item moves through its states.
-(def managed-fields ["Claimed" "Blocked by" "Result" "Phase" "Granted" "Moved to" "Moved from" "Follow-up"])
+(def managed-fields ["Claimed" "Blocked by" "Result" "Phase" "Granted" "Moved to" "Moved from" "Taskdock follow-up" "Taskdock review group"])
 
 (def ^:private reserved (set (map str/lower-case (concat builtin-fields managed-fields))))
 

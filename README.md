@@ -3291,7 +3291,8 @@ For related changes the importer can save a second read of the same code or
 interface. A group requires `--existing-mr --review-only --draft-review`.
 The item lists the requests in `Related`, uses the first checkout in
 `Checkout` and reserves the union of explicit and mapped `Resources` before
-claim. Its `Review members` field is a JSON array with each ref, checkout,
+claim. The `Taskdock review group` marker identifies imported groups. The
+`Review members` field is a JSON array with each ref, checkout,
 reviewer, URL, source and target pins, activity and review state. A member
 marked `context` supplies code only. For example, after a client update the
 worker can read the previously reviewed server without drafting for it again.
@@ -4452,8 +4453,9 @@ these fields.
 {"op":"probe","repo":"group/app","sha":"0123456789abcdef0123456789abcdef01234567","target-sha":"abcdef0123456789abcdef0123456789abcdef01","server":"staging-1","check":"parser","build":"85ffbcde-a371-4eb6-9252-f1056a70bd17"}
 ```
 
-Return the same object with a `status` field on stdout (at most 2048 bytes,
-exit 0). Never relay test output. The broker owns the command allowlist,
+Return the same object with a `status` field on stdout (at most 4096 bytes,
+exit 0). If the compact reply would exceed that limit, taskdock records
+`reply-too-large` before dispatch. Never relay test output. The broker owns the command allowlist,
 source mirror, server access and sandbox lifecycle. It must enforce these
 rules independently for each request.
 

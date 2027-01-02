@@ -1,7 +1,8 @@
 (ns taskdock.batch.preview
   "Read-only agent resume draft. Combine scheduler snapshots with live publication
   checks. Nothing here is saved or passed to the runner."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
             [taskdock.batch.exec :as bexec]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
@@ -179,6 +180,8 @@
         status (cond
                  context :context
                  review-success :done
+                 (and (:worktree m) (fs/exists? (:worktree m) {:nofollow-links true})
+                      (try (review/check-member-tree! ws m) false (catch Exception _ true))) :git-state
                  offline? :unknown
                  :else (try
                          (if (not= existing-mr (bplan/existing-mr! ws m live))
@@ -245,6 +248,7 @@
         blockers (cond-> (if (:manual? req) risks [])
                    (and (= :worker kind) @(:skills-error d)) (conj :skills-dir)
                    draft-error (conj draft-error)
+                   (some #(= :git-state (:status %)) members) (conj :git-state)
                    (some #(#{:unverified :conflict} (:status %)) members) (conj :private-review)
                    (:local-blocker d) (conj (:local-blocker d))
                    (and (not finished?) (= :inaccessible (get-in d [:tree :state]))) (conj :git-state)

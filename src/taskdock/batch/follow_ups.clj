@@ -99,7 +99,7 @@
   (item/new-item-text
    {:id id :title (str/trim title)
     :fields (into [["Added" (u/date-str)]
-                   ["Follow-up" (if question "decision" "ready")]
+                   ["Taskdock follow-up" (if question "decision" "ready")]
                    ["Related" (item/render-related (cons source mrs))]
                    ["Produced MRs" "-"] ["Waits on" "-"] ["Resources" "none"]
                    ["Needs from the user" (or question "None known")]

@@ -5,9 +5,13 @@
             [cheshire.core :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [taskdock.batch.git :as git]
+            [taskdock.batch.policy :as policy]
+            [taskdock.item :as item]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.review-tests :as tests]
+            [taskdock.batch.store :as store]
             [taskdock.batch-test-util :refer [command git-in init-bare-and-clone! newest report resume-draft]]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -28,13 +32,15 @@
   (let [project (str "group/" name)
         branch (str "topic-" n)
         base (git-in dir "rev-parse" "origin/main")]
-    {:ref (str project "#" n) :source branch :target "main" :target-sha base
+    {:ref ((:ref-key (host/adapter {:adapter :github})) (str project "/pull/" n)) :source branch :target "main" :target-sha base
      :title "PROJ-123 invoice export" :text "Do not retain this description"
      :sha (push! dir branch (str name n)) :state :opened :same-project? true
      :url (str "https://example.com/" project "/pull/" n)}))
 
 (defn- adapter [cfg state]
-  (let [fields #(get-in @state [:mrs %])
+  (let [fields #(if (= % (:outage @state))
+                  (throw (ex-info "timeout" {}))
+                  (get-in @state [:mrs %]))
         activity (fn [ref]
                    (with-meta {:ref ref :review-state :requested :url (:url (fields ref))}
                      {:activity "current" :sha (:sha (fields ref)) :reviewer-id 7 :threads []}))]
@@ -215,6 +221,12 @@
               (is (not (zero? (:exit (run (discover))))))
               (is (= [(:ref b) (:ref a)] (:writes @state)))
               (is (= 1 (count (history/baselines ws))))
+              (let [id (:id (newest root))
+                    tree (get-in (config/read-edn-file (store/path id ".edn")) [:items "T1" :reviews 0 :worktree])
+                    file (fs/path tree "untracked.txt")]
+                (spit (fs/file file) "dirty")
+                (is (= "git-state" (get-in (resume-draft root id) [:items 0 :reviews 0 :status])))
+                (fs/delete file))
               (is (= ["reconcile-review" "done"]
                      (mapv :status (get-in (resume-draft root (:id (newest root))) [:items 0 :reviews]))))
               (let [r (command root "resume" (:id (newest root)))]
@@ -230,6 +242,9 @@
               (let [r (run (discover) "--live-tests" "--grant" "review-test")]
                 (is (zero? (:exit r)) (:err r)))
               (is (= ["probe" "run" "cleanup"] (mapv :op (reverse (:calls @state)))))
+              (let [attempts (:attempts (report root (:id (newest root))))]
+                (is (= 2 (count attempts)))
+                (is (every? #(and (:worker-started %) (:worker-ended %)) attempts)))
               (doseq [row (results root)]
                 (is (= #{(:sha a) (:sha b)}
                        (set (map :sha (get-in row [:live-tests :checks 0 :revisions])))))))))
@@ -295,3 +310,102 @@
                 (is (not (zero? (:exit (run data)))))
                 (is (= [[(:sha a)]] (mapv :heads (:launches @state))))
                 (is (= #{"stale" "reviewed"} (set (map :result (results root)))))))))
+
+(deftest ordinary-custom-fields
+  (let [doc (item/parse (item/new-item-text {:id "T1" :title "Example" :prompt "Example"
+                                             :fields [["Review members" "alice, bob"] ["Follow-up" "ready"]]}))]
+    (is (nil? (history/members {:doc doc})))
+    (is (nil? (policy/follow-up-blocker {} {:doc doc})))
+    (is (not (item/reserved-field? "Follow-up")))
+    (is (thrown? Exception (history/members {:doc (item/set-field doc "Taskdock review group" "v1")})))))
+
+(deftest stack-coverage
+  (let [repo (init-bare-and-clone! (tu/temp-dir) (fs/path (tu/temp-dir) "app"))
+        main (git-in repo "rev-parse" "HEAD")
+        release (push! repo "release" "release")
+        lower (push! repo "lower" "lower")
+        upper (push! repo "upper" "upper")
+        advanced (push! repo "later" "later")]
+    (is (git/covered-stack? repo {:sha lower :target-sha main} {:sha upper :target-sha main}))
+    (is (not (git/covered-stack? repo {:sha lower :target-sha release} {:sha upper :target-sha main})))
+    (is (not (git/covered-stack? repo {:sha advanced :target-sha main} {:sha upper :target-sha advanced})))))
+
+(deftest partial-group-refresh
+  (scenario false {}
+            (fn [{:keys [discover ws state a]}]
+              (discover)
+              (let [before (files/get-item! ws "T1")]
+                (swap! state assoc :hide (:ref a))
+                (is (empty? (:selected-ids (discover))))
+                (is (= (:doc before) (:doc (files/get-item! ws "T1"))))))))
+
+(deftest interrupted-split
+  (scenario false {}
+            (fn [{:keys [discover ws state a root]}]
+              (discover)
+              (files/rewrite! ws "T1" {:update #(-> % (item/set-field "Waits on" "T9")
+                                                    (item/set-field "Not before" "2099-01-01"))})
+              (swap! state assoc-in [:mrs (:ref a) :title] "Unrelated")
+              (with-redefs [files/create-item! (fn [& _] (throw (ex-info "interrupted" {})))]
+                (try (tu/run-cli "mr" "import-reviews" "--root" root) (catch Exception _ nil)))
+              (is (nil? (history/members (files/get-item! ws "T1"))))
+              (discover)
+              (let [doc (:doc (files/get-item! ws "T2"))]
+                (is (= "T9" (item/field doc "Waits on")))
+                (is (= "2099-01-01" (item/field doc "Not before")))))))
+
+(deftest independent-live-checks
+  (let [scratch (tu/temp-dir)
+        ws {:config {:git-host live-config}}
+        members (mapv (fn [i server]
+                        {:index i :test-checks ["integration"] :test-resources [server]
+                         :existing-mr {:repo (str "group/app" i) :sha "a" :target-sha "b"}})
+                      (range) ["a" "b" "c"])
+        run (atom {:id "run" :items {"T1" {:reviews members}}})
+        calls (atom [])
+        verify! (fn [m]
+                  (when (= 1 (:index m)) (throw (ex-info "stale" {})))
+                  ws)]
+    (doseq [m members]
+      (let [dir (tests/member-dir scratch m)]
+        (fs/create-dirs dir)
+        (spit (fs/file dir "test-plan.json") "{\"checks\":[\"integration\"]}")))
+    (with-redefs [store/save! identity
+                  store/scratch-dir (constantly scratch)
+                  tests/broker! (fn [_ {:keys [op server] :as req}]
+                                  (when (= op "run") (swap! calls conj server))
+                                  (assoc req :status (case op
+                                                       "probe" "isolated-disposable"
+                                                       "run" "passed"
+                                                       "cleanup" (if (= server "a") "sandbox-retained" "clean"))))]
+      (tests/run-group! ws run (Object.) "T1" members verify!)
+      (is (= ["a" "c"] @calls))
+      (is (= [true true false] (mapv #(get-in % [:live-tests :approval-blocked])
+                                     (get-in @run [:items "T1" :reviews]))))
+      (testing "a context checkout excludes its executable from all broker calls"
+        (reset! calls [])
+        (swap! run assoc-in [:items "T2" :reviews] [{:context true :repo (str (fs/parent (fs/real-path (fs/which "bb"))))}])
+        (tests/run-group! ws run (Object.) "T1" members verify!)
+        (is (empty? @calls))))))
+
+(deftest transient-planning-failure
+  (scenario false {}
+            (fn [{:keys [discover run ws state b]}]
+              (let [data (discover)]
+                (swap! state assoc :outage (:ref b))
+                (is (not (zero? (:exit (run data)))))
+                (is (= :open (:state (files/get-item! ws "T1"))))
+                (is (empty? (:launches @state)))
+                (swap! state dissoc :outage)
+                (is (zero? (:exit (run data))))))))
+
+(deftest context-member-constraints
+  (let [repo (tu/temp-dir)
+        group {:reviews [{:existing-mr {:ref "group/app!1" :sha "abc"}}
+                         {:context true :repo repo :existing-mr {:ref "group/app!2" :sha "def"}}]}]
+    (with-redefs [store/folder (constantly (fs/path repo "runs"))]
+      (is (thrown? Exception (plan/validate-scratch! "codex" [group]))))
+    (doseq [level [:manual :mr-merged]]
+      (let [reason (policy/blocked-reason-text level group)]
+        (is (str/includes? reason "group/app!1@abc"))
+        (is (not (str/includes? reason "group/app!2")))))))

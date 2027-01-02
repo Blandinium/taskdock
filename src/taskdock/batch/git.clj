@@ -118,6 +118,21 @@
   [repo ancestor sha]
   (zero? (:exit (git-sh repo ["merge-base" "--is-ancestor" ancestor sha]))))
 
+(defn covered-stack?
+  "Only narrow an upper diff if its inherited changes are covered by the
+  lower diff. Require unique merge bases and a continuous ancestry chain."
+  [repo lower upper]
+  (try
+    (let [base (fn [{:keys [sha target-sha]}]
+                 (let [s (git repo "--no-replace-objects" "merge-base" "--all" sha target-sha)]
+                   (when (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" s) s)))
+          a (base lower) b (base upper) tip (:sha lower)]
+      (and a b (not= tip (:sha upper))
+           (descends? repo tip (:sha upper))
+           (descends? repo a b)
+           (descends? repo b tip)))
+    (catch Exception _ false)))
+
 (defn branch-head
   "HEAD of the expected branch, whatever the state of the working tree."
   [{:keys [repo branch]}]
@@ -448,6 +463,13 @@
         (policy/check! (or (empty? row) (some? owner)) retry)
         (u/fail! u/exit-error
                  (cond
+                   (and (empty? row)
+                        (some (fn [prefix]
+                                (= prefix (first (str/split-lines
+                                                  (probe "for-each-ref" "--count=1" "--format=%(refname)" prefix)))))
+                              (for [i (range 11 (count ref)) :when (= \/ (nth ref i))] (subs ref 0 i))))
+                   (str context " conflicts with an existing parent branch. Choose another branch name")
+
                    (empty? row)
                    (str context " does not exist. If the current HEAD is the intended base, run "
                         cmd " switch -c " name-arg)

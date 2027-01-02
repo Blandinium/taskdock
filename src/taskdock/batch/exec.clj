@@ -571,7 +571,15 @@
                    ;; marked started can continue after the pause.
                    (when (bquota/stale-selection? ctx r)
                      (throw (ex-info "dispatch paused" {::dispatch-paused true})))
-                   (let [r' (-> r
+                   (let [prior (peek (get-in r [:items id :history]))
+                         ;; Each CLI turn owns its session and timing.
+                         r (if (and (= :review phase) (:worker-ended prior))
+                             (-> r
+                                 (bstore/update-item-attempt id {:ended (:worker-ended prior) :outcome :done})
+                                 (bstore/append-item-attempt id (merge (select-keys prior [:by])
+                                                                       {:started (u/epoch-ms) :outcome :running})))
+                             r)
+                         r' (-> r
                                 ;; An explicit nil distinguishes a silent worker from a legacy attempt.
                                 (bstore/update-item-attempt id (assoc settings :kind :worker
                                                                       :worker-started (u/epoch-ms) :last-event-ms nil))
