@@ -778,6 +778,31 @@
     (reduce-kv (fn [run n id] (assoc-in run [:items id :history] (history n id)))
                (assoc closed :started 0 :updated 2520) (:order closed))))
 
+(deftest report-numbers-attempts-per-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (shared-finalization-run)]
+      ;; Keep the publisher and one staged item, with or without a failed first worker.
+      (doseq [[item retries expected]
+              [["T1" 0 [[0 "worker"] [1 "finalization"]]]
+               ["T19" 1 [[0 "worker"] [1 "worker"] [2 "finalization"]]]]]
+        (let [order [item "T23"]
+              id (write-checkpoint! (-> run
+                                        (dissoc :id)
+                                        (assoc :workspace root :order order)
+                                        (update :items select-keys order)))
+              {:keys [attempts summary]} (report root id)
+              text (:out (command root "report" id "--full"))
+              [heading & rows] (next (drop-while #(not= "Attempts:" %) (str/split-lines text)))]
+          (is (= "ITEM  CHECKOUT  BRANCH  ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME"
+                 heading))
+          (is (= (mapv (comp str first) expected)
+                 (mapv #(nth (str/split % #"  ") 3) (take (count expected) rows))))
+          (is (= (conj expected [0 "worker"]) (mapv (juxt :attempt :kind) attempts)))
+          (is (not-any? #(contains? % :retry) (concat attempts (:slowest-workers summary))))
+          (is (= [retries 0] ((juxt :worker-retries :recovery-attempts) (:retries summary))))
+          (is (str/includes? text (str "Retries: worker=" retries "  recovery=0"))))))))
+
 (deftest shared-finalization-is-not-a-retry
   (tu/with-isolated-config
     (let [root (tu/make-ws {})
@@ -832,6 +857,7 @@
           attempts (group-by :item (:attempts data))]
       (is (= ["worker" "check" "finalization" "publication" "completion"]
              (mapv :kind (attempts "T1"))))
+      (is (= [0 1 2 3 4] (mapv :attempt (attempts "T1"))))
       (is (= ["worker" "publication"] (mapv :kind (attempts "T23"))))
       (is (= [1 3 2 1] ((juxt :worker-retries :recovery-attempts :publication-recoveries
                               :completion-recoveries) (get-in data [:summary :retries]))))
@@ -1102,6 +1128,8 @@
           ;; Slowest workers include ONLY the two worker launches (90s and 30s), never recoveries or checks.
           (is (= [90000 30000] (mapv :duration-ms slowest)))
           (is (= ["s2" "s1"] (mapv :session slowest)))
+          (is (= [2 0] (mapv :attempt slowest)))
+          (is (str/includes? (bstore/format-report data true) "verified, attempt=2, session=s2"))
           ;; Repeated SHA "bbbb" across worker + publication + completion is counted ONCE (2 commits).
           (is (true? (:exact? commits)))
           (is (= 2 (:commit-count commits)))
@@ -1365,6 +1393,7 @@
                   partial-rep (report root id)]
               (is (= {:operation "push" :category "unknown" :outcome "unknown" :next-action "check-remote"}
                      (get-in partial-rep [:attempts 0 :publication-error])))
+              (is (str/includes? (:out (command root "report" id "--full")) "T1 attempt=0  "))
               (is (= "uncertain" (get-in partial-rep [:item-summaries 0 :outcomes :push])))
               ;; T1 verified with 0 commits, push failed before T1 finished (or on T1).
               (is (false? (get-in partial-rep [:summary :commits :exact?])))

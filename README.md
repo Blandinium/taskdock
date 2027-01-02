@@ -4753,11 +4753,15 @@ or `null` when unchecked, including for running, unconfirmed and completed runs.
 - **Worker** adds up worker durations, so it can exceed elapsed time. The ranking uses the
   same durations, excluding publication and completion. For older checkpoints that lack
   separate worker timestamps, the whole worker attempt serves as an estimate.
-- **Worker retries** count launches after the first for each item. The attempt table's
-  `RETRY` remains the zero-based index across all kinds of attempts.
+- **Attempt** (`ATTEMPT` in `--full`) starts at 0 for each item. Every row advances
+  the index, including checks, worker launches, finalization and recovery. In JSON,
+  `attempts[].attempt` and `summary.slowest-workers[].attempt` use the same index.
+- **Worker retries** count only worker launches after the first for each item.
 - **Finalization** applies to earlier items in a `--shared-mr` run. Once the last item
   publishes the MR, the runner returns to each staged item to link the MR and finish
   the item. This first pass appears as `finalization` in `--full` and `attempts[].kind`.
+  For example, if the runner stages a verified worker result at `ATTEMPT 0`,
+  routine finalization is `ATTEMPT 1` with zero worker retries and zero recoveries.
   Its duration counts toward active time only once and adds no recovery time.
 - **Recovery** counts attempts to resume a failed or interrupted step using verified
   work. Retrying a push, MR creation, link, verification or ticket note counts as
@@ -4771,8 +4775,9 @@ or `null` when unchecked, including for running, unconfirmed and completed runs.
   item. Partial runs and incomplete ranges leave the exact run total unknown.
   Commits are inapplicable for `--no-repo`.
 
-Attempt rows include checkout, branch, worktree when used, retry count, executor, claim owner, session, UTC timestamps,
-SHA, verification, failure, duration and kind. Missing values appear as `-` or JSON `null`.
+Attempt rows include checkout, branch, worktree when used, attempt index, executor,
+claim owner, session, UTC timestamps, SHA, verification, failure, duration and kind.
+Missing values appear as `-` or JSON `null`.
 
 When a worker replies `BLOCKED`, it must put a listed reason first. For example,
 `BLOCKED cannot verify. The service timed out.` appears as `BLOCKED: cannot verify`.

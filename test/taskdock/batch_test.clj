@@ -434,7 +434,7 @@
                 (is (= "done" status))
                 (is (= ["T1" "T2" "T2"] (mapv :item attempts)))
                 (is (= ["done" "failed" "done"] (mapv :outcome attempts)))
-                (is (= [0 0 1] (mapv :retry attempts)))
+                (is (= [0 0 1] (mapv :attempt attempts)))
                 (is (= @workers (distinct (keep :by attempts))))
                 (doseq [by @workers]
                   (let [owner (session/read-session by)]
@@ -456,7 +456,7 @@
       (let [[past current] (:attempts (report root id))]
         (is (= ["unknown" "failed"] (mapv :outcome [past current])))
         (is (= "alice" (:by current)))
-        (is (every? nil? (map current [:retry :session :started :ended :verification])))
+        (is (every? nil? (map current [:attempt :session :started :ended :verification])))
         (is (not (str/includes? (str current) "private"))))
       (is (= old (slurp path)))
       (is (= 1 (:exit (command (tu/make-ws {}) "report" id)))))))
@@ -784,7 +784,7 @@
           (is (str/includes? runs-text (str id "  done  2/2  feature  0/0/0")))
           ;; agent report columns without worktrees.
           (is (str/includes? report-text
-                             "ITEM  CHECKOUT  BRANCH  RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                             "ITEM  CHECKOUT  BRANCH  ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
           ;; agent report works strictly offline even if items and git repo are gone.
           (fs/delete-tree (fs/path root "done"))
           (let [r (command root "report" id "--json" "-q")]
@@ -797,7 +797,7 @@
             (spit (str ckpt-path) (pr-str (assoc-in saved [:items "T1" :worktree] "/tmp/wt/T1")))
             (let [wt-report (:out (command root "report" id "--full"))]
               (is (str/includes? wt-report
-                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
               (is (str/includes? wt-report "/tmp/wt/T1")))))))))
 
 (deftest workspace-inside-the-checkout

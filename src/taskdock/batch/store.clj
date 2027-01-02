@@ -337,7 +337,7 @@
           :quota (:quota attempt)
           :worker-started (:worker-started attempt)
           :worker-ended (:worker-ended attempt)
-          :retry (when known? n)
+          :attempt (when known? n)
           :kind kind
           :worker-outcome (when (= :worker kind) (worker-attempt-outcome attempt))
           :worker-ms (when (= :worker kind)
@@ -696,7 +696,7 @@
        (filter :worker-ms)
        (sort-by :worker-ms >)
        (take slowest-worker-limit)
-       (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome
+       (mapv #(assoc (select-keys % [:item :attempt :by :session :checkout :branch :outcome
                                      :agent :executor :worker-outcome])
                      :duration-ms (:worker-ms %)))))
 
@@ -788,9 +788,9 @@
   (if (seq workers)
     (str "Slowest workers: "
          (str/join ", "
-                   (map (fn [{:keys [item retry session worker-outcome duration-ms]}]
+                   (map (fn [{:keys [item attempt session worker-outcome duration-ms]}]
                           (let [parts (cond-> [(name worker-outcome)]
-                                        (and (some? retry) (pos? retry)) (conj (str "retry=" retry))
+                                        (and (some? attempt) (pos? attempt)) (conj (str "attempt=" attempt))
                                         (some? session) (conj (str "session=" session)))]
                             (str item " " (fmt-dur duration-ms)
                                  (when full? (str " (" (str/join ", " parts) ")")))))
@@ -982,11 +982,11 @@
                                 (item-ref row)
                                 (if (:partial? timing) "partial" "complete")]))
         attempt-header (str "ITEM  CHECKOUT  BRANCH  " (when has-worktrees? "WORKTREE  ")
-                            "RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
-        attempt-lines (for [{:keys [item checkout branch worktree retry kind executor by session
+                            "ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
+        attempt-lines (for [{:keys [item checkout branch worktree attempt kind executor by session
                                     started ended duration-ms outcome sha verification failure worker-outcome]} attempts]
                         (let [cols (concat [item checkout branch] (when has-worktrees? [worktree])
-                                           [retry (some-> outcome name) executor by session
+                                           [attempt (some-> outcome name) executor by session
                                             (timestamp started) (timestamp ended) sha verification failure
                                             (fmt-dur duration-ms) (name kind) (some-> worker-outcome name)])]
                           (str/join "  " (map #(or % "-") cols))))]
@@ -1113,9 +1113,9 @@
                        (when-not full?
                          (for [{:keys [item decision]} item-summaries :when decision]
                            (str item "  " decision)))
-                       (for [{:keys [item retry publication-error]} (if full? (:attempts data) item-summaries)
+                       (for [{:keys [item attempt publication-error]} (if full? (:attempts data) item-summaries)
                              :when publication-error]
-                         (str item (when (some? retry) (str " retry=" retry)) "  "
+                         (str item (when (some? attempt) (str " attempt=" attempt)) "  "
                               (pubdiag/describe publication-error)))
                        (for [{:keys [item mode reviewed-sha review-status findings]} item-summaries
                              :when (and reviewed-sha (not= :existing-mr mode))]
