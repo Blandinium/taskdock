@@ -2398,7 +2398,7 @@ taskdock agent run AGENTS [--agent-strategy POLICY] [--quota-reserve PCT] (--ite
 
 #### `agent runs`
 
-Show local batches for this workspace. For running batches, show lock waits, each active item's phase, elapsed time and latest worker event. Flag 10 minutes of silence without stopping the worker. A running checkpoint shows unknown if the run lock cannot be checked.
+Show local batches for this workspace. For shared MR batches, show verified workers, completed items and the publication phase. For running batches, show lock waits, each active item's phase, elapsed time and latest worker event. Flag 10 minutes of silence without stopping the worker. A running checkpoint shows unknown if the run lock cannot be checked.
 
 ```text
 taskdock agent runs [--json]
@@ -4595,6 +4595,23 @@ shared branch with more work queued, reconciliation checks the local history and
 records the new head offline. For runs with push permission, review and push those
 commits yourself before resuming. `agent resume` checks the remote before starting
 the next worker on that branch.
+
+For `--shared-mr` batches, `agent runs` replaces the finished fraction with
+`verified-workers=13/23  completed=0/23  publication=pending`, for example.
+Each item counts once, even when resume reuses a verified result. Items can stay
+open until the final worker finishes and the runner verifies the combined MR.
+
+The phase comes from the final item's checkpoint. `push-pending` means the
+publisher is ready but the runner hasn't confirmed the push. After `pushed`,
+the MR progresses through `opening`, `opened` and `linked`. A failed or uncertain
+step shows `push-failed`, `push-uncertain`, `open-failed` or `open-uncertain`.
+`finalizing` means the MR is verified and items still need linking or closure.
+Once all items are done or skipped, the verified publication shows `complete`.
+Only done items count toward `completed`.
+
+In `agent runs --json`, shared MR batches include `publication-phase` and the
+same `outcomes` and `shared-publication` as the `agent report` summary. Read
+`outcomes.worker-success` and `outcomes.completed` against `counts.total`.
 
 `agent runs` lists activity below each running batch in item order, including all
 parallel workers. `lock-wait` measures time waiting for external locks while a slot is

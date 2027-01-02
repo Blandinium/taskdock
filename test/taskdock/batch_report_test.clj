@@ -674,6 +674,52 @@
         (is (str/includes? (bstore/describe-run (assoc-in resumed path ["T18" "extra" "T19"])) "commits=24 "))
         (is (str/includes? (bstore/describe-run (assoc-in resumed path nil)) "commits=unknown "))))))
 
+(deftest shared-mr-run-list-progress
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          {:keys [run resumed push-lost opening published closed]} (shared-mr-checkpoints)
+          staged (reduce (fn [r item]
+                           (assoc-in r [:items item] (assoc (get-in run [:items "T23"]) :id item)))
+                         (assoc run :status :running) (drop 13 (:order run)))
+          stage #(assoc-in published [:items "T23" :publication :stage] %)
+          ;; Only the publisher has finished. The other claims still need their local links.
+          finalizing (assoc-in published [:items "T23"] (get-in closed [:items "T23"]))
+          unexpected (fn [& _] (is false "listing checkpoints must not probe Git or the network"))]
+      (with-redefs [bstore/visible-status :status]
+        (doseq [[checkpoint verified completed phase]
+                [[staged 13 0 "pending"]
+                 [run 18 0 "pending"]
+                 [resumed 23 0 "push-pending"]
+                 [push-lost 23 0 "push-uncertain"]
+                 [(assoc-in push-lost [:items "T23" :history 1 :publication-error :outcome] :not-sent) 23 0 "push-failed"]
+                 [(assoc-in (stage :pushed) [:items "T23" :publication :pushed-sha] "old") 23 0 "unknown"]
+                 [(stage :pushed) 23 0 "pushed"]
+                 [(assoc opening :status :running) 23 0 "opening"]
+                 [opening 23 0 "open-uncertain"]
+                 [(assoc opening :status :interrupted) 23 0 "open-uncertain"]
+                 [(stage :open-failed) 23 0 "open-failed"]
+                 [(stage :opened) 23 0 "opened"]
+                 [(stage :linked) 23 0 "linked"]
+                 [published 23 0 "finalizing"]
+                 [finalizing 23 1 "finalizing"]
+                 [(assoc-in closed [:items "T1" :completion :stage] :skipped) 23 22 "complete"]
+                 [closed 23 23 "complete"]]]
+          (testing (str phase " with " completed " completed")
+            (write-checkpoint! (assoc checkpoint :id id :workspace root))
+            (let [summary (:summary (report root id))
+                  [listed text] (with-redefs [bgit/git-sh unexpected bgit/worktree-state unexpected http/request! unexpected]
+                                  [(latest root) (:out (command root "runs"))])
+                  {:keys [active waiting failed]} (:counts summary)]
+              (is (= (select-keys summary [:counts :outcomes :shared-publication])
+                     (select-keys listed [:counts :outcomes :shared-publication])))
+              (is (= phase (:publication-phase listed)))
+              (is (not (str/includes? (str listed) "private")))
+              (is (= (str id "  " (name (:status checkpoint))
+                          "  verified-workers=" verified "/23  completed=" completed "/23"
+                          "  publication=" phase "  feature  " active "/" waiting "/" failed)
+                     text)))))))))
+
 (deftest shared-mr-report-across-resume
   (tu/with-isolated-config
     (let [root (tu/make-ws {})

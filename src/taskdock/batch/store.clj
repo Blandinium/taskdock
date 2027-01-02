@@ -1236,10 +1236,15 @@
            :counts (item-counts (assoc run :status status))
            :target (target-summary run))))
 
-(defn- format-run-summary [{:keys [id status target counts failure quota-pause] :as summary}]
+(defn- format-run-summary [{:keys [id status target counts failure quota-pause outcomes publication-phase] :as summary}]
   (let [{:keys [finished total active waiting failed]} counts]
-    (str id "  " (name status) "  " finished "/" total "  " target "  "
-         active "/" waiting "/" failed
+    (str id "  " (name status) "  "
+         (if publication-phase
+           (str "verified-workers=" (:worker-success outcomes) "/" total
+                "  completed=" (:completed outcomes) "/" total
+                "  publication=" (name publication-phase))
+           (str finished "/" total))
+         "  " target "  " active "/" waiting "/" failed
          (when quota-pause (str "  " (describe-quota-pause id quota-pause)))
          (when failure (str "  " failure))
          (when-let [hint (reconcile-hint summary)] (str "  " hint)))))
@@ -1332,6 +1337,30 @@
                            [])
                :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))))))
 
+(defn- listed-publication-phase [run status {:keys [push mr]}]
+  ;; A failed push can leave the stage at :pending. Conversely, the publisher
+  ;; stays at :verified while earlier claims are linked and closed one by one.
+  (cond
+    (= :verified mr) (if (all-finished? run) :complete :finalizing)
+    (= :uncertain mr) (if (= :running status) :opening :open-uncertain)
+    (= :failed mr) :open-failed
+    (= :uncertain push) :push-uncertain
+    (= :failed push) :push-failed
+    :else (let [phase (shared-publication-phase run status)]
+            ;; A saved push for a different HEAD does not confirm this one.
+            (if (and (= :pushed phase) (not= :verified push)) :unknown phase))))
+
+(defn- run-list-entry [run]
+  (let [{:keys [status] :as summary} (run-summary run)]
+    (if-not (:shared-mr run)
+      summary
+      ;; Use the original checkpoint. The sanitized list omits the attempt
+      ;; history and worker test markers needed to distinguish retries from reuse.
+      (let [run (if (= :interrupted status) (interrupt-running-attempts run) run)
+            {:keys [outcomes shared-publication]} (build-item-summaries run status)]
+        (assoc summary :outcomes outcomes :shared-publication shared-publication
+               :publication-phase (listed-publication-phase run status shared-publication))))))
+
 (defn runs
   "Show local runs, restricted to this workspace."
   [ctx]
@@ -1342,7 +1371,7 @@
                     (filter #(= root (:workspace %)))
                     (map policy/normalize-run)
                     (sort-by #(or (:started %) (:updated %) 0))
-                    (mapv (comp (partial with-reconciliation closed) run-summary)))]
+                    (mapv (comp (partial with-reconciliation closed) run-list-entry)))]
     {:text (str/join "\n" (mapcat #(cons (format-run-summary %) (map format-activity (:activity %))) loaded))
      :data loaded}))
 
