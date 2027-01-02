@@ -764,9 +764,13 @@
 
 (defn- search-prs
   "The PRs that any of the searches finds, once each, as rows with what the search knows."
-  [c & queries]
+  [c require-complete? & queries]
   (let [rows (for [q queries
-                   hit (tg/search-issues c q)
+                   ;; Check each query before combining hits loses pagination metadata.
+                   :let [hits (tg/search-issues c q {:require-complete? require-complete?})]
+                   hit (if (and require-complete? (:truncated? (meta hits)))
+                         (u/fail! u/exit-error "GitHub truncated the review search")
+                         hits)
                    :let [{:keys [id title url updated]} (tg/->ticket hit)]]
                {:ref id :state :opened :merged-at nil :title title :url url
                 :draft (boolean (:draft hit)) :updated updated})]
@@ -789,16 +793,16 @@
 
 (defn- my-open-mrs [c]
   (core/open-mrs #(authored-pr-with-rights c (:ref %)) identity
-                 (search-prs c "is:pr is:open author:@me")))
+                 (search-prs c false "is:pr is:open author:@me")))
 
 (defn- my-review-mrs
   "Find both direct review requests and PRs already reviewed by the authenticated account."
-  [c]
+  [c require-complete?]
   (let [{:keys [login id]} (review-user c)]
     (when (str/blank? login)
       (u/fail! u/exit-error "GitHub did not identify the authenticated user's login"))
     (core/open-mrs #(some-> (review-mr c login (:ref %) false) (vary-meta assoc :reviewer-id id)) identity
-                   (search-prs c "is:pr is:open user-review-requested:@me"
+                   (search-prs c require-complete? "is:pr is:open user-review-requested:@me"
                                (str "is:pr is:open reviewed-by:" login)))))
 
 (defn- own-approvals
@@ -1271,5 +1275,5 @@
                                        (= (str/replace text #"\r\n?" "\n")
                                           (some-> (:body review) (str/replace #"\r\n?" "\n"))))))))))
      :my-open-mrs (fn [] (my-open-mrs @c))
-     :my-review-mrs (fn [] (my-review-mrs @c))
-     :review-candidates (fn [] (my-review-mrs @c))}))
+     :my-review-mrs (fn [] (my-review-mrs @c false))
+     :review-candidates (fn [] (my-review-mrs @c true))}))

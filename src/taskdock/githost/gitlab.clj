@@ -1086,7 +1086,7 @@
 
 (defn- review-mr
   "A fresh request can reset the reviewer state even when we already left notes."
-  [c {:keys [id username context?]} {:keys [project_id iid] :as mr}]
+  [c {:keys [id username context? include-requests?]} {:keys [project_id iid] :as mr}]
   (let [path (mr-path {:project project_id :num iid})
         reviewer (some #(when (= id (get-in % [:user :id])) %) (reviewer-rows c path))
         state (case (or (:state reviewer) (reviewer-state c path id false))
@@ -1102,7 +1102,10 @@
                   (review/reasons id threads
                                   nil #(map (fn [commit] (or (:committed_date commit) (:created_at commit)))
                                             (tg/paged c (str path "/commits") {}))))]
-    (vary-meta (merge (->mr mr c) (review/summary state reasons))
+    ;; An earlier comment can leave empty activity counts even after a new
+    ;; request. Imports compare request fingerprints to suppress repeats.
+    (vary-meta (merge (->mr mr c) (review/summary state (if (and include-requests? (= :requested state))
+                                                          (not-empty reasons) reasons)))
                assoc :reviewer-id id
                :activity (review/activity-digest id threads)
                ;; Use the very pages that produced the fingerprint. A second
@@ -1121,7 +1124,8 @@
     (let [mrs (tg/paged c "/merge_requests" {"scope" "all" "state" "opened" "reviewer_id" id})]
       ;; The interactive list doesn't compare request IDs across runs. Keep
       ;; its fast path for MRs without human notes.
-      (core/open-mrs #(review-mr c (if include-requests? viewer {:id id}) %) #(->mr % c) mrs))))
+      (core/open-mrs #(review-mr c (if include-requests? (assoc viewer :include-requests? true) {:id id}) %)
+                     #(->mr % c) mrs))))
 
 (defn adapter
   "The GitLab git-host adapter for cfg (`:git-host` of the workspace config)."
@@ -1138,7 +1142,7 @@
                         (read-ref ref (fn [path]
                                         (let [mr (http/json! @c {:path path})]
                                           (when (some #(= (:id @viewer) (:id %)) (:reviewers mr))
-                                            (review-mr @c (assoc @viewer :context? true) mr))))))
+                                            (review-mr @c (assoc @viewer :context? true :include-requests? true) mr))))))
      :pending-review? (fn [ref id]
                         (binding [http/*recorder* nil]
                           (boolean (seq (pending-drafts @c (mr-path (parse-ref cfg ref)) id)))))

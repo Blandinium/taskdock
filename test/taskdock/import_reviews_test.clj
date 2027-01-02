@@ -16,6 +16,7 @@
             [taskdock.githost.core :as host]
             [taskdock.githost.review :as review]
             [taskdock.githost.review-ref :as review-ref]
+            [taskdock.hooks :as hooks]
             [taskdock.http :as http]
             [taskdock.item :as item]
             [taskdock.lookups :as lookups]
@@ -236,6 +237,30 @@
               :base {:sha target :repo {:full_name "org/app"}}}]
         [404 {}]))))
 
+(deftest github-incomplete-discovery
+  (tu/with-isolated-config
+    (let [response (atom nil)
+          events (atom [])
+          handler (fn [{:keys [uri query] :as req}]
+                    (if (= "/code/api/v3/search/issues" uri)
+                      [200 (if (= "is:pr is:open reviewed-by:alice" (get (tu/query-params query) "q"))
+                             @response {:items []})]
+                      (github req)))]
+      (tu/with-fake-server [srv handler]
+        (let [root (tu/make-ws {:config {:git-host {:adapter :github :token-env "PATH"
+                                                    :base-url (str (:url srv) "/code/api/v3")}}})]
+          (fs/create-dirs (config/user-config-dir))
+          (spit (str (config/user-config-path))
+                (pr-str (assoc (config/user-config) :review-completed-cmd ["bb"])))
+          (with-redefs [hooks/invoke! (fn [_ _ event] (swap! events conj event))]
+            (doseq [[job page] [["timeout" {:items [] :incomplete_results true}]
+                                ["truncated" {:items [] :total_count 5}]]]
+              (reset! response page)
+              (let [r (run-import root "--notify-empty" job)]
+                (is (= 1 (:exit r)))
+                (is (= "api-error" (get-in r [:data :results 0 :reason])))
+                (is (empty? @events))))))))))
+
 (deftest github-live-review-import
   (tu/with-isolated-config
     (tu/with-fake-server [srv github]
@@ -395,6 +420,25 @@
                (with-in-str ""
                  (nightly/run-job (concat ["--workspace" "demo"] args))))]
     {:out (str out) :err (str err) :exit code}))
+
+(deftest gitlab-request-after-own-comment
+  (tu/with-isolated-config
+    (let [state (atom {:sha head :base target :reviewer 7 :request 2 :drafts []})
+          handler (fn [req]
+                    (let [response (nightly-host state req)]
+                      (if (str/ends-with? (:uri req) "/discussions")
+                        (update response 1 conj {:id "old" :notes [{:id 1 :author {:id 7}
+                                                                    :created_at before :body "Earlier note"}]})
+                        response)))]
+      (tu/with-fake-server [srv handler]
+        (let [parent (tu/temp-dir)
+              root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                         :git-host {:adapter :gitlab :base-url (:url srv)}}})]
+          (checkout! parent "app" (str (:url srv) "/group/app"))
+          (let [r (run-import root)]
+            (is (zero? (:exit r)) (:err r))
+            (is (= ["T1"] (get-in r [:data :selected-ids])))
+            (is (= "requested" (get-in r [:data :results 0 :review-state])))))))))
 
 (deftest nightly-completion
   (tu/with-isolated-config
