@@ -45,7 +45,11 @@
   :sha and :reviewer-id. GitHub adds :review-id and :comment-ids, GitLab adds :diff-refs
   and :draft-ids. Both return IDs in comment order on success. After a partial or uncertain
   write, :receipt in the exception data carries the known IDs for reconciliation.
-  A missing ID does not rule out a successful POST.
+  A missing ID does not rule out a successful POST. Batch plans may include
+  :checkpoint! (state, receipt) around each POST and verified GitLab :draft-ids
+  to continue after. `(:reconcile-inline-review! a) plan known sending?` reads
+  the private drafts and verifies the recorded IDs and pins. Only an in-flight
+  request can account for one additional GitLab draft.
   `:open-target` resolves a repository and base branch and reports any duplicate.
   `:find-open-candidates` takes `(repo source target)` and lists all same-project MRs across
   all states matching those exact branches, normalized with `:ref`, `:url`, `:state`,

@@ -9,7 +9,8 @@
             [taskdock.githost.review :as review]
             [taskdock.http :as http]
             [taskdock.tickets.gitlab :as tg]
-            [taskdock.util :as u]))
+            [taskdock.util :as u]
+            [taskdock.writes :as writes]))
 
 (def ^:private full-project #"[\w.-]+(?:/[\w.-]+)+")
 
@@ -682,16 +683,21 @@
 
 (defn- check-private-drafts!
   "Require exactly the drafts created so far, including their original contents and pins."
-  [c path {:keys [ref reviewer-id] :as plan} notes draft-ids]
+  [c path {:keys [ref reviewer-id] :as plan} notes known sending?]
   (let [pending (pending-drafts c path reviewer-id)
         by-id (into {} (map (juxt :id identity)) pending)
+        ;; At most one response can be lost. An absent note could have
+        ;; been submitted or removed, so never retry that position.
+        draft-ids (if sending? (conj known (first (remove (set known) (keys by-id)))) known)
         mr (check-diff-refs! c path plan)]
     (when-not (and (= "opened" (:state mr))
                    (core/same-host? ref (tg/web-url c (:web_url mr)))
                    (some #(= reviewer-id (:id %)) (:reviewers mr)))
       (u/fail! u/exit-conflict "GitLab did not confirm the open MR and its assigned reviewer"))
     ;; GitLab may reorder drafts across pages. Check by ID, even for identical comments.
-    (when-not (and (= (count pending) (count by-id) (count draft-ids))
+    (when-not (and (<= (count draft-ids) (count notes))
+                   (= (count pending) (count by-id) (count draft-ids) (count (set draft-ids)))
+                   (every? pos-int? draft-ids)
                    (every? (fn [[id note]]
                              (let [draft (by-id id)]
                                (and (= reviewer-id (:author_id draft))
@@ -699,19 +705,20 @@
                            (map vector draft-ids notes)))
       (u/fail! u/exit-conflict (if (seq draft-ids)
                                  "GitLab's pending draft notes changed"
-                                 "GitLab has pending draft notes on this MR")))))
+                                 "GitLab has pending draft notes on this MR")))
+    draft-ids))
 
 (defn- stage-inline-review!
   "Leave private drafts for the assigned reviewer. Only the public review path may
   publish or clean up. Preserve every known ID for reconciliation after a partial write."
-  [c cfg {:keys [ref reviewer-id comments text] :as plan}]
+  [c cfg {:keys [ref reviewer-id comments text draft-ids checkpoint!] :as plan}]
   (let [{:keys [error] :as parsed} (parse-ref cfg ref)
         path (mr-path parsed)
         notes (inline-notes plan)
-        ids (volatile! [])
+        ids (volatile! (or draft-ids []))
         ;; A configured alias may point elsewhere by the time a caller reconciles.
         evidence (assoc (select-keys plan [:sha :diff-refs :reviewer-id]) :ref (ref-key cfg ref))
-        check! #(check-private-drafts! c path plan notes @ids)
+        check! #(check-private-drafts! c path plan notes @ids false)
         authorize! http/*before-write*]
     (when error (u/fail! u/exit-error error))
     (when-not (and (pos-int? reviewer-id) (seq comments) (nil? text))
@@ -725,12 +732,23 @@
       (tg/validate-text body))
     (try
       ;; Run the same preflight on HTTP retries. Keep the caller's gate check last.
-      (binding [http/*before-write* (fn [] (check!) (when authorize! (authorize!)))]
-        (doseq [note notes]
-          (let [{:keys [id author_id] :as draft} (create-draft! c (str path "/draft_notes") note)]
+      (binding [http/*before-write* (fn []
+                                      (check!)
+                                      (when authorize! (authorize!))
+                                      (when checkpoint! (checkpoint! :sending nil)))]
+        (doseq [note (drop (count @ids) notes)]
+          (let [{:keys [id author_id] :as draft}
+                (try (create-draft! c (str path "/draft_notes") note)
+                     (catch Exception e
+                       ;; A rejection applies only to this note. Earlier
+                       ;; receipts still need to survive the outer failure.
+                       (when (and checkpoint! (writes/write-refused? e))
+                         (checkpoint! :refused nil))
+                       (throw e)))]
             (when-not (and (pos-int? id) (not (some #{id} @ids)))
               (u/fail! u/exit-error "GitLab did not return a unique draft note ID"))
             (vswap! ids conj id)
+            (when checkpoint! (checkpoint! :accepted (assoc evidence :draft-ids @ids)))
             (when-not (and (= reviewer-id author_id) (matches-draft? note draft))
               (u/fail! u/exit-error "GitLab did not confirm the draft note, reviewer and position")))))
       ;; Each preflight reads back the preceding writes. Verify the last one too.
@@ -1114,7 +1132,14 @@
      ;; Even a preview can encounter the user's existing private notes.
      :check-inline-review! (fn [plan]
                              (binding [http/*recorder* nil]
-                               (check-private-drafts! @c (mr-path (parse-ref cfg (:ref plan))) plan [] [])))
+                               (check-private-drafts! @c (mr-path (parse-ref cfg (:ref plan))) plan [] [] false)))
+     :reconcile-inline-review!
+     (fn [{:keys [ref] :as plan} known sending?]
+       (binding [http/*recorder* nil]
+         (let [ids (check-private-drafts! @c (mr-path (parse-ref cfg ref)) plan
+                                          (inline-notes plan) (or (:draft-ids known) []) sending?)]
+           (assoc (select-keys plan [:sha :diff-refs :reviewer-id])
+                  :ref (ref-key cfg ref) :draft-ids ids))))
      :stage-inline-review! (fn [plan]
                              (binding [http/*recorder* nil] (stage-inline-review! @c cfg plan)))
      :verify-inline (fn [{:keys [ref] :as plan} receipt]

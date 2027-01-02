@@ -285,70 +285,156 @@
   ;; suggested verdict, prior concerns or any worker-selected destination.
   (let [comments (mapv (fn [{:keys [file side line text]}]
                          {:file file :text text (if (= "old" side) :old-line :line) line})
-                       entries)
-        plan (try
-               (when-let [validate (:validate-text host)]
-                 (doseq [{:keys [text]} comments] (validate text)))
-               (let [pins ((:line-plan host) ref sha comments)]
-                 (policy/check! (and (= sha (:sha pins)) (= (count comments) (count (:comments pins)))
-                                     (or (= :github (:kind host))
-                                         (= target-sha (get-in pins [:diff-refs :start_sha]))))
-                                "stale inline positions")
-                 (assoc pins :op :stage-review :ref ref :reviewer-id reviewer-id))
-               (catch Exception _ (private-failure! "cannot verify private inline positions or text")))]
-    ;; Refuse existing drafts before recording intent. The adapter repeats
-    ;; this check before every POST, including retries and subsequent notes.
-    (try ((:check-inline-review! host) plan)
-         (catch Exception _ (private-failure! "check the reviewer, MR and existing private drafts")))
-    plan))
+                       entries)]
+    (try
+      (when-let [validate (:validate-text host)]
+        (doseq [{:keys [text]} comments] (validate text)))
+      (let [pins ((:line-plan host) ref sha comments)]
+        (policy/check! (and (= sha (:sha pins)) (= (count comments) (count (:comments pins)))
+                            (or (= :github (:kind host))
+                                (= target-sha (get-in pins [:diff-refs :start_sha]))))
+                       "stale inline positions")
+        (assoc pins :op :stage-review :ref ref :reviewer-id reviewer-id))
+      (catch Exception _ (private-failure! "cannot verify private inline positions or text")))))
 
-(defn- write-drafts! [run-atom save-lock path env by it checks plan]
-  ;; Only a definite refusal before the first write allows retry. Preserve
-  ;; partial IDs separately so they can never satisfy the completion check.
+(defn- saved-findings! [{:keys [execution] :as facts}]
+  (let [{:keys [path digest]} (get-in execution [:ready :findings])
+        text (when path (live-check facts "cannot read private findings.json" #(read-findings path)))]
+    (when-not (and text (= digest (u/text-digest text)))
+      (private-failure! "private findings missing or changed"))
+    text))
+
+(defn- reconcile-drafts! [host plan {:keys [draft-state partial-receipt draft-receipt] :as publication}]
+  (let [known (or draft-receipt partial-receipt)
+        github? (= :github (:kind host))
+        pins (select-keys plan [:sha :ref :reviewer-id :diff-refs])
+        n (count (:comments plan))
+        ;; Old checkpoints had no per-request boundary. They may prove a
+        ;; complete result, but never prove that a suffix was unsent.
+        legacy? (nil? draft-state)
+        sending? (or (= :sending draft-state)
+                     (and legacy? (not github?) (< (count (:draft-ids known)) n)))]
+    (policy/check! (and (or legacy? (#{:sending :accepted :confirmed :refused :prepared} draft-state))
+                        (or (not (and draft-receipt partial-receipt)) legacy?
+                            (= (dissoc draft-receipt :op) partial-receipt))
+                        (or (nil? known) (= pins (select-keys known (keys pins))))
+                        (or legacy? (= (:draft-hash publication) (writes/draft-hash (:ref plan) plan))))
+                   "private staging evidence changed")
+    (if (and (not legacy?) (#{:prepared :refused} draft-state)
+             (not (seq (:draft-ids known))))
+      (do (policy/check! (not (or draft-receipt (:review-id known) (seq (:comment-ids known))))
+                         "unexpected private receipts")
+          ((:check-inline-review! host) plan)
+          nil)
+      (let [actual ((:reconcile-inline-review! host) plan known sending?)
+            complete? (= n (count (if github? (:comment-ids actual) (:draft-ids actual))))]
+        (policy/check! (and (or complete? (and (not legacy?) (not github?) (not draft-receipt)
+                                               (not= :confirmed draft-state) (seq (:draft-ids actual))))
+                            (or (not (or draft-receipt (= :confirmed draft-state)))
+                                (= (dissoc known :op) actual)))
+                       "private drafts changed")
+        actual))))
+
+(defn inspect-private!
+  "Read the saved assessment and compare private work with the live host.
+  Shared by resume draft, publication and interrupted pre-move completion.
+  Never mutate the checkpoint, write an audit entry or stage anything here."
+  [ws {:keys [existing-mr publication execution] :as facts}]
+  (let [{:keys [sha findings]} (:ready execution)
+        doc (json/parse-string (saved-findings! facts) true)
+        entries (:findings doc)
+        stage (:stage publication)
+        verified? (= :verified stage)
+        fresh? (= :pending stage)]
+    (when-not (and (= 2 (:version doc)) (:complete doc) (:certain doc)
+                   (= (select-keys doc [:version :complete :certain :verdict])
+                      (select-keys findings [:version :complete :certain :verdict]))
+                   (= (:counts doc) (update-keys (:counts findings) keyword))
+                   (= sha (:reviewed-sha doc) (:sha existing-mr)) (vector? entries)
+                   (= (:count findings) (count entries))
+                   (#{:pending :review-staging :verified} stage)
+                   (if (or fresh? (empty? entries))
+                     (not-any? publication [:draft-intent :draft-state :draft-receipt :partial-receipt])
+                     (= (:draft-intent publication) (policy/staging-intent facts))))
+      (private-failure! "missing or uncertain private review"))
+    (when verified? (policy/check-review-receipt! facts))
+    (if (empty? entries)
+      (check-available! ws facts)
+      (let [_ (check-activity! ws facts)
+            host (plan/host-adapter! ws)
+            plan (private-plan! host existing-mr entries)
+            receipt (live-check facts "cannot confirm private drafts, inspect the host and writes.log"
+                                #(if fresh?
+                                   (do ((:check-inline-review! host) plan) nil)
+                                   (reconcile-drafts! host plan publication)))]
+        {:host host :plan plan :receipt receipt}))))
+
+(defn check-completing!
+  "Recheck a private review before resuming the item move. Keep all host
+  diagnostics private and never enter the staging path from completion."
+  [ws facts owner!]
+  (let [sha (get-in facts [:execution :ready :sha])
+        fresh (:workspace (check-live! ws facts owner! sha))]
+    (inspect-private! fresh facts)
+    (check-live! fresh facts owner! sha)))
+
+(defn- progress [publication state receipt]
+  ;; Keep earlier evidence even when a later read supplies additional IDs.
+  ;; A failed preflight never erases a previous successful POST.
+  (let [previous (:partial-receipt publication)]
+    (cond-> publication
+      state (assoc :draft-state state)
+      (and previous receipt (not= previous receipt)) (update :receipt-history (fnil conj []) previous)
+      receipt (assoc :partial-receipt receipt))))
+
+(defn- write-drafts! [env by it checks plan checkpoint!]
   (try
-    (:data (mr-write/apply-stage-review! env by it nil checks plan))
+    (:data (mr-write/apply-stage-review! env by it nil checks (assoc plan :checkpoint! checkpoint!)))
     (catch Exception e
       (if (writes/write-refused? e)
-        (do
-          (store/swap-save! run-atom save-lock update-in path #(-> % (assoc :stage :pending) (dissoc :draft-intent)))
-          (private-failure! "private review staging refused"))
-        (do
-          (when-let [partial (:receipt (ex-data e))]
-            (store/swap-save! run-atom save-lock assoc-in (conj path :partial-receipt) partial))
-          (private-failure! "uncertain private review, inspect the host and writes.log"))))))
+        (do (checkpoint! :refused nil)
+            (private-failure! "private review staging refused"))
+        (do (when-let [partial (:receipt (ex-data e))]
+              (checkpoint! nil partial))
+            (private-failure! "uncertain private review, inspect the host and writes.log"))))))
 
-(defn- stage-private! [ws run-atom save-lock {:keys [id existing-mr publication execution] :as facts} owner! check! text]
-  (let [{:keys [sha findings]} (:ready execution)
-        doc (json/parse-string text true)
-        entries (:findings doc)
+(defn- stage-private! [ws run-atom save-lock {:keys [id existing-mr publication execution] :as facts} owner! check!]
+  (let [{:keys [host plan receipt]} (inspect-private! ws facts)
         path [:items id :publication]
         verified {:stage :verified :mr (select-keys existing-mr [:ref :sha])}]
-    (policy/check! (and (= :pending (:stage publication)) (nil? (:draft-intent publication))
-                        (= 2 (:version doc)) (:complete doc) (:certain doc)
-                        (= sha (:reviewed-sha doc)) (vector? entries)
-                        (= (:count findings) (count entries)))
-                   "missing or uncertain private review")
-    (if (empty? entries)
-      ;; Zero eligible pins is a successful local result even with blockers.
-      (store/swap-save! run-atom save-lock update-in path merge verified)
-      (let [host (plan/host-adapter! ws)
-            plan (private-plan! host existing-mr entries)
-            it (owner! ws facts)
-            intent (policy/staging-intent facts)
+    (cond
+      (= :verified (:stage publication)) nil
+      (nil? plan) (store/swap-save! run-atom save-lock update-in path merge verified)
+      :else
+      (let [it (owner! ws facts)
+            by (:by execution)
             checks [{:gate :mr-review-draft :basis :grant :granted true}]
             env {:ws ws :host host :hcfg (get-in ws [:config :git-host])
                  :check-gates (fn [_ _]
-                                ;; The adapter checks pending IDs, including
-                                ;; our own earlier notes, before each write.
                                 (check-activity! ws facts)
                                 (check!)
-                                checks)}]
-        ;; A crash anywhere from here through audit and read-back must stop
-        ;; resume even if the user later deletes or submits all the drafts.
-        (store/swap-save! run-atom save-lock update-in path assoc :stage :review-staging :draft-intent intent)
-        (let [receipt (write-drafts! run-atom save-lock path env (:by execution) it checks plan)
-              result (assoc verified :draft-intent intent :draft-receipt receipt)]
-          (policy/check-review-receipt! (assoc facts :publication result))
+                                checks)}
+            checkpoint! #(store/swap-save! run-atom save-lock update-in path progress %1 %2)
+            ids (:draft-ids receipt)
+            complete? (or (:review-id receipt) (= (count ids) (count (:comments plan))))]
+        ;; A prepared plan can be retried. Once the adapter marks a POST
+        ;; in flight, only a matching live draft or definite refusal clears it.
+        (when (= :pending (:stage publication))
+          (store/swap-save! run-atom save-lock update-in path assoc
+                            :stage :review-staging :draft-state :prepared
+                            :draft-intent (policy/staging-intent facts)
+                            :draft-hash (writes/draft-hash (:ref plan) plan)))
+        (when (and receipt (:draft-state publication))
+          (checkpoint! (if complete? :confirmed :accepted) receipt))
+        (let [final (if complete?
+                      (do
+                        (check!)
+                        (live-check facts "cannot record recovered private review in writes.log"
+                                    #(mr-write/record-private-review! env by it nil checks plan receipt :recovered))
+                        (assoc receipt :op :stage-review))
+                      (write-drafts! env by it checks (cond-> plan ids (assoc :draft-ids ids)) checkpoint!))
+              result (assoc verified :draft-receipt final)]
+          (policy/check-review-receipt! (update (get-in @run-atom [:items id]) :publication merge result))
           (store/swap-save! run-atom save-lock update-in path merge result))))))
 
 (defn publish!
@@ -363,42 +449,38 @@
                  (policy/check! (= sha (git/head {:repo worktree :workspace (:workspace @run-atom) :branch ""}))
                                 "review HEAD changed before publication")
                  (check-live! ws facts owner! sha))
-        fresh (:workspace (check!))
-        saved (when (:draft-review? facts)
-                (let [{:keys [path digest]} (get-in execution [:ready :findings])
-                      text (when path (read-findings path))]
-                  (policy/check! (and text (= digest (u/text-digest text))) "private findings missing or changed")
-                  text))]
+        fresh (:workspace (check!))]
     (policy/check! (= sha (or (get-in execution [:merge :sha]) (:base facts)))
                    "unexpected reviewed revision")
-    (when-not (= :verified (:stage publication))
-      ;; Once staging starts the adapter must instead check the exact notes
-      ;; it has created so far. An uncertain attempt cannot be restarted.
-      (when (= :pending (:stage publication))
-        (check-available! fresh facts))
-      (if (policy/stage-review? facts)
-        (stage-private! fresh run-atom save-lock facts owner! check! saved)
-        (let [receipt
-              (when publish-review?
-                (let [host (plan/host-adapter! fresh)
-                      draft (review-text (:id @run-atom) id sha)
-                      _ (policy/check! (= review-digest (u/text-digest draft)) "review draft changed")
-                      ;; Different runs can produce identical findings on the same revision.
-                      nonce (or (:review-key publication) (str (random-uuid)))
-                      text (str draft "\n\n<!-- review " nonce " -->")
-                      checks (fn [_ _]
-                               (check!)
-                               [{:gate :mr-comment :basis :approval :granted true}])]
-                  (if (= :review-posting (:stage publication))
-                    (or ((:find-review host) ref sha text)
-                        (u/fail! u/exit-manual "uncertain review outcome. Inspect the MR before skipping"))
-                    (let [host (update host :apply-write #(partial post-with-checkpoint! run-atom save-lock id nonce %))]
-                      (get-in (mr-write/post-review! {:ws fresh :host host :hcfg (get-in fresh [:config :git-host])
-                                                      :check-gates checks}
-                                                     (:by execution) (owner! fresh facts) ref sha text)
-                              [:data :id])))))]
-          (policy/check! (or (not publish-review?) receipt) "missing review receipt")
-          (store/swap-save! run-atom save-lock update-in [:items id :publication] merge
-                            (cond-> {:stage :verified}
-                              ref (assoc :mr {:ref ref :sha sha} :review-id receipt)))))
-      (check!))))
+    (if (policy/stage-review? facts)
+      (do (stage-private! fresh run-atom save-lock facts owner! check!)
+          (check!))
+      (do
+        (when (:draft-review? facts) (saved-findings! facts))
+        (when-not (= :verified (:stage publication))
+          (when (= :pending (:stage publication))
+            (check-available! fresh facts))
+          (let [receipt
+                (when publish-review?
+                  (let [host (plan/host-adapter! fresh)
+                        draft (review-text (:id @run-atom) id sha)
+                        _ (policy/check! (= review-digest (u/text-digest draft)) "review draft changed")
+                        ;; Different runs can produce identical findings on the same revision.
+                        nonce (or (:review-key publication) (str (random-uuid)))
+                        text (str draft "\n\n<!-- review " nonce " -->")
+                        checks (fn [_ _]
+                                 (check!)
+                                 [{:gate :mr-comment :basis :approval :granted true}])]
+                    (if (= :review-posting (:stage publication))
+                      (or ((:find-review host) ref sha text)
+                          (u/fail! u/exit-manual "uncertain review outcome. Inspect the MR before skipping"))
+                      (let [host (update host :apply-write #(partial post-with-checkpoint! run-atom save-lock id nonce %))]
+                        (get-in (mr-write/post-review! {:ws fresh :host host :hcfg (get-in fresh [:config :git-host])
+                                                        :check-gates checks}
+                                                       (:by execution) (owner! fresh facts) ref sha text)
+                                [:data :id])))))]
+            (policy/check! (or (not publish-review?) receipt) "missing review receipt")
+            (store/swap-save! run-atom save-lock update-in [:items id :publication] merge
+                              (cond-> {:stage :verified}
+                                ref (assoc :mr {:ref ref :sha sha} :review-id receipt))))
+          (check!))))))

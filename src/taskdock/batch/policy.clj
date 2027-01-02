@@ -42,7 +42,9 @@
   and :publish-review? separately from worker grants. A local :draft-review? saves
   {:path :count :digest} in :execution :ready :findings. Private staging also pins
   :reviewer-id, saves assessment counts and verdict, and records :draft-intent
-  at :review-staging before saving any verified :draft-receipt. Conflict resolution saves an
+  at :review-staging. :draft-state marks each POST :sending until a refusal
+  or a receipt. :partial-receipt and :receipt-history survive reconciliation
+  and the final verified :draft-receipt. Conflict resolution saves an
   :execution :merge before :publication :push-intent. Only a verified review becomes
   :ready. Publication then goes from :pending through optional :review-posting to :verified.
 
@@ -672,7 +674,7 @@
       (= mode :existing-mr)
       (when (not= :verified pub-stage)
         (cond
-          (stage-review? item-facts) :stage-review
+          (stage-review? item-facts) (if (= :review-staging pub-stage) :reconcile-review :stage-review)
           (:publish-review? item-facts) (if (= :review-posting pub-stage) :verify-review :post-review)))
       (verified-shared-mr? item-facts cursor) (when (= :opened pub-stage) :link-mr)
       push-needed? :push
@@ -911,9 +913,11 @@
                               (some? post-link-digest)
                               (= post-link-digest live-digest))]
     (cond
-      ;; A missing response cannot distinguish an unsent request from drafts
-      ;; that the reviewer already submitted or removed. Never replay it.
-      (= :review-staging pub-stage)
+      ;; Only the original verified assessment may enter private recovery.
+      ;; Let normal scheduling reacquire locks before inspecting host drafts.
+      (and (or (= :review-staging pub-stage) (:draft-intent publication) (:draft-receipt publication))
+           (not (and (stage-review? item-facts) ready-ok? (= :in-progress live-state)
+                     (= (:draft-intent publication) (staging-intent item-facts)))))
       (fail-result :manual-reconciliation u/exit-manual
                    {:type :manual-reconciliation
                     :message (str id " has an uncertain private review. Inspect the host and writes.log before skipping.")})

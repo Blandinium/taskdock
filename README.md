@@ -4054,12 +4054,31 @@ complete, certain assessment with zero eligible remarks records `no-drafts` and
 creates nothing on the host. **Zero drafts does not imply approval.** Earlier
 or unpinned concerns can still require changes.
 
-For eligible remarks, the runner saves its intent before writing, verifies the
-private comments and records the host IDs. If staging is uncertain, inspect
-the host and `writes.log` before skipping the item. Resume never repeats an
-uncertain write. A verified review follows the workspace's live `:done-at`
-policy without waiting for submission. [Review and submit drafts yourself](#staging-a-private-review)
-in the host UI. The runner never submits a verdict.
+For eligible remarks, the runner saves its intent before writing and records
+the host IDs as it receives them. After an interruption, preview recovery and
+then resume the same run.
+
+```sh
+taskdock agent resume draft RUN
+taskdock agent resume RUN
+```
+
+The preview only reads. Resume checks the saved assessment, live grant,
+reviewer, source and target revisions, and the text, positions and known IDs
+of pending drafts. On GitHub it can recover a lost response from one matching
+pending review. On GitLab it can verify a partially staged review and add
+only the remaining unsent notes. For example, if the first of two notes was
+saved and the second request never started, resume checks the first note by
+ID before sending the second.
+
+A missing draft after a possible write, an edit, a submission or an extra
+draft stops that item. Inspect the host and `writes.log`. If the local
+assessment is missing or changed, restore the original file at the path in
+`agent report RUN -q`. Resume keeps the assessment and receipts and never
+repeats staging to rebuild a report. Independent reviews can still finish.
+A verified review follows the live `:done-at` policy without waiting for
+submission. [Review and submit drafts yourself](#staging-a-private-review)
+in the host UI. The runner never edits, submits or discards private drafts.
 
 #### Grants and completion
 

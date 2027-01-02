@@ -3600,6 +3600,146 @@
                 (is (= head (git-in repo "rev-parse" "HEAD")))
                 (is (= "main" (git-in repo "branch" "--show-current")))))))))))
 
+(deftest resume-private-batch-reviews
+  (when (fs/which "git")
+    (doseq [kind [:github :gitlab]]
+      (tu/with-isolated-config
+        (let [github? (= kind :github)
+              parent (tu/temp-dir)
+              repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "backend"))
+              target (git-in repo "rev-parse" "HEAD")
+              _ (spit (fs/file repo "README.md") "changed\n")
+              _ (git-in repo "commit" "-qam" "Update example")
+              head (git-in repo "rev-parse" "HEAD")
+              numbers (range 1 6)
+              _ (apply git-in repo "push" "-q" "origin" (map #(str "HEAD:refs/heads/topic-" %) numbers))
+              workers (atom [])
+              state (atom {3 {:changed :lost}})
+              handler (fn [{:keys [method uri] :as req}]
+                        (let [response (private-host github? state head target req)]
+                          ;; T2 loses the first create response after the host saved it.
+                          (cond
+                            (and (= method :post) (re-find #"/2/" uri)
+                                 (or github? (= 1 (count (get-in @state [2 :drafts])))))
+                            [503 {}]
+                            (and (:unavailable @state) (str/ends-with? uri "/5"))
+                            [503 {:message "Human edit."}]
+                            :else response)))]
+          (tu/with-fake-server [srv handler]
+            (let [url (fake-remote-url-for kind srv)
+                  root (tu/make-ws {:config {:resources {:git-repos-under [parent]}
+                                             :git-host (host-cfg-for kind srv) :done-at :mr-open
+                                             :gates {:grantable [:mr-review-draft]}}})
+                  file (fs/file root "config.edn")
+                  ws (config/load-workspace root)
+                  writes #(remove (comp #{:get} :method) @(:requests srv))
+                  stage! mr-write/apply-stage-review!
+                  done! cmd/done
+                  interrupt! #(throw (ex-info "simulated interruption" {}))]
+              (doseq [n numbers]
+                (add! root (str "Review " n) "--checkout" "backend" "--related"
+                      (str (if github? "owner/repo/pull/" "group/project!") n)))
+              (with-redefs [bplan/mr-remote-urls! (fn [& _] {:push-url url :fetch-url url})
+                            worker/run (fn [{:keys [scratch item]} _]
+                                         (swap! workers conj item)
+                                         (spit (fs/file scratch "findings.json") (json/generate-string (assessment head :new)))
+                                         (str "READY " head " [tests=not-run] Draft complete."))]
+                (with-redefs [mr-write/apply-stage-review!
+                              (fn [env by it & args]
+                                ;; Stop T1 after intent and T4 after audit, before
+                                ;; the verified publication checkpoint.
+                                (when (= "T1" (:id it)) (interrupt!))
+                                (let [result (apply stage! env by it args)]
+                                  (when (= "T4" (:id it)) (interrupt!))
+                                  result))
+                              cmd/done (fn [ctx & args]
+                                         (when (= ["T5"] (:args ctx)) (interrupt!))
+                                         (apply done! ctx args))]
+                  (is (not (zero? (:exit (command root "run" "codex" "--items" "T1-T5" "--parallel" "3"
+                                                  "--review-only" "--existing-mr" "--draft-review"
+                                                  "--grant" "mr-review-draft"))))))
+                (let [id (:id (newest root))
+                      saved #(config/read-edn-file (bstore/path id ".edn"))
+                      items (:items (saved))
+                      ready #(get-in % [:execution :ready])
+                      path (get-in items ["T5" :execution :ready :findings :path])
+                      original (slurp path)
+                      before (count (writes))
+                      resume #(command root "resume" id)
+                      pending (dissoc (@state 3) :changed)
+                      edited (if github? [:pins 0 :body] [:drafts 0 :note])]
+                  ;; GitHub fails reading the review back. GitLab refuses
+                  ;; the next POST when the first note cannot be read back.
+                  (is (= [:prepared :sending (if github? :accepted :refused) :confirmed :confirmed]
+                         (mapv #(get-in items [(str "T" %) :publication :draft-state]) numbers)))
+                  (is (= :completing (get-in items ["T5" :completion :stage])))
+                  (swap! state assoc 3 (assoc-in pending edited "Human edit."))
+                  (fs/delete path)
+                  (let [requests (count @(:requests srv))]
+                    (resume-draft root id "-q")
+                    (is (= requests (count @(:requests srv)))))
+                  ;; A lost response plus no matching draft never permits a
+                  ;; second POST. Even a matching set with extras is unsafe.
+                  (let [second-mr (@state 2)]
+                    (doseq [candidate [{}
+                                       (if github?
+                                         (update second-mr :pins conj (first (:pins second-mr)))
+                                         (update second-mr :drafts conj {:id 55 :note "Human edit."}))]]
+                      (swap! state assoc 2 candidate)
+                      (is (= "blocked" (get-in (resume-draft root id) [:items 1 :action]))))
+                    (swap! state assoc 2 second-mr))
+                  (let [preview (resume-draft root id)]
+                    (is (= ["reconcile-review" "reconcile-review" "blocked" "reconcile-review" "blocked"]
+                           (mapv :action (:items preview))))
+                    (is (not (re-find #"Private fix|Human edit" (str preview))))
+                    (is (= before (count (writes)))))
+                  (let [r (resume)]
+                    (is (not (zero? (:exit r))))
+                    (is (not (re-find #"Private fix|Human edit" (str r (saved))))))
+                  (is (= [:done :done :in-progress :done :in-progress]
+                         (mapv #(:state (files/get-item! ws (str "T" %))) numbers)))
+                  (is (= "Human edit." (get-in (@state 3) edited)))
+                  (is (= (+ before (if github? 1 3)) (count (writes))))
+                  (is (= 1 (count (filter #(= "T4" (:item %)) (writes/read-audit-since ws)))))
+                  (is (= (get-in items ["T2" :publication :partial-receipt])
+                         (first (get-in (saved) [:items "T2" :publication :receipt-history]))))
+                  ;; Neither an edited receipt nor absence is permission to
+                  ;; recreate a draft. The same holds before the item move.
+                  (let [sent (count (writes))
+                        fifth (@state 5)
+                        config (slurp file)]
+                    (spit path original)
+                    (swap! state assoc :unavailable true)
+                    (let [r (resume)]
+                      (is (not (zero? (:exit r))))
+                      (is (not (str/includes? (str r (saved)) "Human edit."))))
+                    (swap! state dissoc :unavailable)
+                    (swap! state assoc 5 (assoc-in fifth edited "Human edit."))
+                    (doseq [replacement [{} (assoc pending :changed :push)
+                                         (if github? (assoc-in pending [:review :state] "COMMENTED")
+                                             (assoc-in pending [:drafts 0 :id] 999))]]
+                      (swap! state assoc 3 replacement)
+                      (is (not (zero? (:exit (resume)))))
+                      (is (= :in-progress (:state (files/get-item! ws "T5"))))
+                      (is (= sent (count (writes)))))
+                    (swap! state assoc 3 pending 5 fifth :viewer 2)
+                    (is (not (zero? (:exit (resume)))))
+                    (swap! state dissoc :viewer)
+                    (spit file (pr-str (assoc-in (config/read-edn-file file) [:gates :grantable] [])))
+                    (is (not (zero? (:exit (resume)))))
+                    (spit file config)
+                    (is (= sent (count (writes))))
+                    (is (zero? (:exit (resume))))
+                    (resume)
+                    (is (= (+ sent (if github? 0 1)) (count (writes)))))
+                  (is (= (mapv #(str "T" %) numbers) (sort @workers)))
+                  (is (= (update-vals items ready) (update-vals (:items (saved)) ready)))
+                  (is (= original (slurp path)))
+                  (doseq [n numbers]
+                    (is (= ["Private fix." "Private deletion."]
+                           (if github? (mapv :body (get-in @state [n :pins]))
+                               (mapv :note (get-in @state [n :drafts])))))))))))))))
+
 (deftest existing-mr-parallel-local-reviews
   (when (fs/which "git")
     (tu/with-isolated-config

@@ -903,6 +903,24 @@
      :data (cond-> (merge (select-keys plan [:op :ref :thread :after]) (dissoc receipt :verification))
              linked (assoc :path (:path linked)))}))
 
+(defn record-private-review!
+  "Audit private staging, including a receipt recovered by reads alone. A crash
+  after appending the original entry must not produce a second confirmation."
+  [{:keys [ws] :as env} by it approved checks plan receipt outcome]
+  (let [ref (or (:ref receipt) (:ref plan))
+        evidence (merge (select-keys plan [:reviewer-id :diff-refs])
+                        (select-keys receipt [:review-id :comment-ids :draft-ids]))
+        entry (audit-entry by it approved checks plan ref nil
+                           (cond-> evidence (= :uncertain outcome) (assoc :unconfirmed true)))]
+    (lookups/forget-mr! env ref)
+    (when-not (and (= :recovered outcome)
+                   (some #(and (= by (:by %)) (= (:id it) (:item %)) (= ref (:ref %))
+                               (= "stage-review" (get-in % [:change :op]))
+                               (not (get-in % [:change :unconfirmed]))
+                               (= evidence (select-keys (:change %) (keys evidence))))
+                         (writes/read-audit-since ws)))
+      (writes/append-audit! ws entry))))
+
 (defn apply-stage-review!
   "Keep staging separate from public review events. Each adapter verifies the
   private state and pins before returning, including the last GitLab draft."
@@ -910,21 +928,17 @@
   (let [partial-receipt (volatile! nil)
         stage! (fn []
                  (try
-                   ((:stage-inline-review! host) (select-keys plan [:ref :sha :diff-refs :reviewer-id :comments]))
+                   ((:stage-inline-review! host) (select-keys plan [:ref :sha :diff-refs :reviewer-id :comments
+                                                                    :draft-ids :checkpoint!]))
                    (catch clojure.lang.ExceptionInfo e
                      ;; A lost response or failed read-back can leave private work
                      ;; behind. Keep known IDs for the unconfirmed audit entry.
                      (vreset! partial-receipt (:receipt (ex-data e)))
                      (throw e))))
-        record! (fn [receipt unconfirmed?]
-                  (let [ref (or (:ref receipt) (:ref plan))
-                        evidence (merge (select-keys plan [:reviewer-id :diff-refs])
-                                        (select-keys receipt [:review-id :comment-ids :draft-ids]))]
-                    (lookups/forget-mr! env ref)
-                    (writes/append-audit! ws (audit-entry by it approved checks plan ref nil
-                                                          (cond-> evidence unconfirmed? (assoc :unconfirmed true))))))
-        receipt (writes/apply-checked! ws it checks check-gates stage! #(record! @partial-receipt true))]
-    (try (record! receipt false)
+        record! (partial record-private-review! env by it approved checks plan)
+        receipt (writes/apply-checked! ws it checks check-gates stage! #(record! @partial-receipt :uncertain))]
+    (when-let [checkpoint! (:checkpoint! plan)] (checkpoint! :confirmed receipt))
+    (try (record! receipt :confirmed)
          (catch Exception e
            (u/fail! u/exit-manual (str "Private comments staged, but writes.log could not be updated: "
                                        (ex-message e)))))

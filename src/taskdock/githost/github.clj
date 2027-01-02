@@ -910,17 +910,19 @@
                    (core/same-host? (str/trim ref) (:html_url pr)))
       (u/fail! u/exit-conflict "GitHub did not confirm the open pull request at the reviewed head"))))
 
-(defn- pending-review? [c parsed reviewer-id]
+(defn- pending-reviews [c parsed reviewer-id]
   (when-not (= reviewer-id (:id (review-user c)))
     (u/fail! u/exit-conflict "GitHub did not confirm the authenticated reviewer"))
   ;; A pending review belongs to the account and PR, even across pushes.
-  (boolean
-   (some (fn [{:keys [state user]}]
-           (when (or (not (string? state)) (str/blank? state)
-                     (and (= "PENDING" state) (not (pos-int? (:id user)))))
-             (u/fail! u/exit-conflict "GitHub did not identify the review state or pending reviewer"))
-           (and (= "PENDING" state) (= reviewer-id (:id user))))
-         (review-rows c (review-path parsed)))))
+  (filterv (fn [{:keys [state user]}]
+             (when (or (not (string? state)) (str/blank? state)
+                       (and (= "PENDING" state) (not (pos-int? (:id user)))))
+               (u/fail! u/exit-conflict "GitHub did not identify the review state or pending reviewer"))
+             (and (= "PENDING" state) (= reviewer-id (:id user))))
+           (review-rows c (review-path parsed))))
+
+(defn- pending-review? [c parsed reviewer-id]
+  (boolean (seq (pending-reviews c parsed reviewer-id))))
 
 (defn- check-private-review! [c parsed {:keys [reviewer-id] :as plan}]
   (when (pending-review? c parsed reviewer-id)
@@ -931,6 +933,7 @@
   (when-not (and (pos-int? review-id) (= review-id (:id review))
                  (= reviewer-id (get-in review [:user :id]))
                  (= "PENDING" (:state review)) (nil? (:submitted_at review))
+                 (or (nil? (:body review)) (= "" (:body review)))
                  (= sha (:commit_id review)))
     (u/fail! u/exit-manual "GitHub did not confirm the pending review, reviewer and commit")))
 
@@ -960,10 +963,39 @@
           (u/fail! u/exit-manual "GitHub did not confirm the pending comment text and positions"))
         ids))))
 
+(defn- verify-pending! [c parsed plan receipt]
+  (let [pins (mapv inline-body (:comments plan))
+        review-url (str (review-path parsed) "/" (:review-id @receipt))
+        rows (review-rows c (str review-url "/comments") receipt)]
+    (when-not (= (count pins) (count rows) (count (set (:comment-ids @receipt))))
+      (u/fail! u/exit-manual "GitHub did not return one unique ID per comment"))
+    (let [notes (mapv #(pending-comment c parsed @receipt %) rows)]
+      (vswap! receipt assoc :comment-ids (pending-ids pins notes)))
+    ;; Check for a concurrent push or submission during the paged reads.
+    (confirm-pending! @receipt (http/json! c {:path review-url :omit-error-detail? true}))
+    (check-private-head! c parsed plan)
+    @receipt))
+
+(defn- reconcile-inline-review! [c {:keys [ref sha reviewer-id] :as plan} known]
+  ;; A lost create response can leave no ID at all. Require a unique pending
+  ;; review and every pin, even when some pages were already read successfully.
+  (let [parsed (parse-ref ref)
+        [review & others] (pending-reviews c parsed reviewer-id)
+        receipt (volatile! {:ref (ref-key ref) :sha sha :reviewer-id reviewer-id
+                            :review-id (or (:review-id known) (:id review)) :comment-ids []})]
+    (when others (u/fail! u/exit-manual "Ambiguous pending GitHub reviews"))
+    (confirm-pending! @receipt review)
+    (let [actual (verify-pending! c parsed plan receipt)
+          ids (:comment-ids known)]
+      ;; Partial page IDs are in server order, unlike the final receipt.
+      (when-not (and (= (count ids) (count (set ids))) (every? (set (:comment-ids actual)) ids))
+        (u/fail! u/exit-manual "GitHub pending comment IDs changed"))
+      actual)))
+
 (defn- stage-inline-review!
   "Create a single private review. Keep the pinned revision and known IDs on
   uncertainty. Never retry a possibly accepted POST or alter an existing review."
-  [c {:keys [ref sha reviewer-id comments text event] :as plan}]
+  [c {:keys [ref sha reviewer-id comments text event checkpoint!] :as plan}]
   (let [{:keys [error] :as parsed} (parse-ref ref)
         path (review-path parsed)
         pins (mapv inline-body comments)
@@ -982,21 +1014,15 @@
       ;; Recheck on a 429 retry too, with the caller's live gate check last.
       (let [review (binding [http/*before-write* (fn []
                                                    (check-private-review! c parsed plan)
-                                                   (when authorize! (authorize!)))]
+                                                   (when authorize! (authorize!))
+                                                   (when checkpoint! (checkpoint! :sending nil)))]
                      (http/json! c {:method :post :path path :omit-error-detail? true
                                     :body {:commit_id sha :comments pins}}))]
-        (when (pos-int? (:id review)) (vswap! receipt assoc :review-id (:id review)))
+        (when (pos-int? (:id review))
+          (vswap! receipt assoc :review-id (:id review))
+          (when checkpoint! (checkpoint! :accepted @receipt)))
         (confirm-pending! @receipt review))
-      (let [review-url (str path "/" (:review-id @receipt))
-            rows (review-rows c (str review-url "/comments") receipt)]
-        (when-not (= (count pins) (count rows) (count (set (:comment-ids @receipt))))
-          (u/fail! u/exit-manual "GitHub did not return one unique ID per comment"))
-        (let [notes (mapv #(pending-comment c parsed @receipt %) rows)]
-          (vswap! receipt assoc :comment-ids (pending-ids pins notes)))
-        ;; Check for a concurrent push or submission during the paged reads.
-        (confirm-pending! @receipt (http/json! c {:path review-url :omit-error-detail? true}))
-        (check-private-head! c parsed plan)
-        @receipt)
+      (verify-pending! c parsed plan receipt)
       (catch Exception e
         ;; A rejected position is final. A 404 during read-back says nothing
         ;; about whether the earlier create succeeded.
@@ -1131,6 +1157,8 @@
      :check-inline-review! (fn [plan]
                              (binding [http/*recorder* nil]
                                (check-private-review! @c (parse-ref (:ref plan)) plan)))
+     :reconcile-inline-review! (fn [plan known _sending?]
+                                 (binding [http/*recorder* nil] (reconcile-inline-review! @c plan known)))
      :stage-inline-review! (fn [plan]
                              ;; Pending review responses contain private comment text.
                              (binding [http/*recorder* nil] (stage-inline-review! @c plan)))

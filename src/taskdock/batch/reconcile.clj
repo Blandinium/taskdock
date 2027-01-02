@@ -9,6 +9,7 @@
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
             [taskdock.batch.publication :as pubdiag]
+            [taskdock.batch.review :as review]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -597,9 +598,13 @@
         (do
           (policy/check! (= sha (bgit/head {:repo worktree :branch "" :workspace (:workspace run)}))
                          "detached HEAD changed while completing")
-          (policy/check! (= (assoc (:existing-mr item-facts) :sha sha)
-                            (bplan/existing-mr! ws item-facts pre-live))
-                         "MR changed while completing"))
+          ;; Before the move a human may have edited or submitted drafts.
+          ;; After it, only local metadata and cleanup are left.
+          (if (policy/stage-review? item-facts)
+            (review/check-completing! ws item-facts bexec/check-owner!)
+            (policy/check! (= (assoc (:existing-mr item-facts) :sha sha)
+                              (bplan/existing-mr! ws item-facts pre-live))
+                           "MR changed while completing")))
 
         :own-branch
         (do
