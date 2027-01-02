@@ -1269,6 +1269,11 @@
                (= :stage-review op) (stage-review-plan! adapter apply? ctx)
                (= :review op) (review-plan! adapter ctx)
                :else (comment-plan! adapter op ctx))
+        ;; Validate the supplied URL against the live host before shortening it.
+        ;; Keep issue-style GitHub input out of drafts, receipts and audit rows.
+        plan (if (and (= :github (:kind adapter)) (:ref plan))
+               (update plan :ref (:ref-key adapter))
+               plan)
         plan (if (#{:note :review} op)
                (inline-plan! adapter op apply? ctx plan)
                plan)

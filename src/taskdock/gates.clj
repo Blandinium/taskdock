@@ -14,6 +14,7 @@
    {:id :merge :desc "merge a merge request or pull request (requires approvals and passing checks, or an explicit --no-checks choice if none exist)"}
    {:id :mr-close :desc "close or reopen a merge request or pull request"}
    {:id :mr-review-draft :desc "stage private inline review comments for the authenticated account without submitting a review"}
+   {:id :review-test :desc "let the private review runner run configured checks in disposable isolation on a locked test server"}
    {:id :mr-comment :desc "post a review comment or reply, request changes, or resolve a thread"}
    {:id :ticket-create :desc "create a ticket"}
    {:id :ticket-note :desc "post a note or comment on a ticket"}

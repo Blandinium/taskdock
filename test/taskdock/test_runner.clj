@@ -16,11 +16,13 @@
     taskdock.worker-test
     taskdock.hooks-test
     taskdock.batch-test
+    taskdock.batch-skills-test
     taskdock.batch-report-test
     taskdock.batch-recovery-test
     taskdock.batch-scheduler-test
     taskdock.batch-branch-mr-test
     taskdock.findings-test
+    taskdock.follow-ups-test
     taskdock.batch-ticket-note-test
     taskdock.phase2-test
     taskdock.adapters-test
@@ -32,6 +34,7 @@
     taskdock.ticket-read-test
     taskdock.views-test
     taskdock.import-reviews-test
+    taskdock.review-groups-test
     taskdock.mr-test
     taskdock.github-drafts-test
     taskdock.gitlab-drafts-test

@@ -16,6 +16,7 @@
   (:require [babashka.fs :as fs]
             [clojure.string :as str]
             [taskdock.batch.exec :as bexec]
+            [taskdock.batch.follow-ups :as follow-ups]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
@@ -23,6 +24,7 @@
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.review-report :as reports]
+            [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.deps :as deps]
@@ -187,7 +189,7 @@
                          (#{:failed :malformed} (policy/test-outcome (get-in execution [:ready :summary]))))]
     (try
       (let [cur (files/get-item! ws id)
-            _ (policy/check-ready! cur)
+            _ (policy/check-ready! ws cur)
             _ (case (:state cur)
                 :open nil
                 :in-progress (policy/check! (= existing-owner (:claimed-by cur)) (str id " claimed elsewhere"))
@@ -219,7 +221,11 @@
                     (u/warn! (bstore/describe-run current-run) id owner))
                 c (assoc ctx :by owner :args [id] :opts {})
                 _ (if (= :open (:state cur))
-                    (let [res (cmd/claim c)]
+                    ;; Check questions under the same lock as the claim rename.
+                    (let [res (files/with-item-write ws id 5000
+                                (fn []
+                                  (policy/check-ready! ws (files/get-item! ws id))
+                                  (cmd/claim c)))]
                       (when (:exit res) (u/fail! (:exit res) (:text res)))
                       (reset! claim-succeeded? true))
                     (session/touch! owner ws))
@@ -258,7 +264,7 @@
                 (let [claimed (bexec/check-owner! ws (-> item-facts
                                                          (assoc-in [:execution :by] owner)
                                                          (assoc :locks needed)))]
-                  (policy/check-ready! claimed)
+                  (policy/check-ready! ws claimed)
                   ;; Reserve the turn on the scheduler thread, before concurrent
                   ;; Git setup can reorder launches. Waiting and rollback cost no turn.
                   (let [pending? (= :pending (get-in @run-atom [:items id :execution :stage]))]
@@ -294,7 +300,7 @@
         existing-owner (get-in item-facts [:execution :by])
         stop-file (bstore/path (:id run) ".stop")
         it (files/get-item! ws id)]
-    (policy/check-ready! it)
+    (policy/check-ready! ws it)
     (case (:state it)
       :open nil
       :in-progress (policy/check! (= existing-owner (:claimed-by it)) (str id " claimed elsewhere"))
@@ -356,7 +362,7 @@
                                st))))
 
                        (:review-only :existing-mr)
-                       (when (fs/exists? (:worktree item-facts))
+                       (when (and (not (:reviews item-facts)) (fs/exists? (:worktree item-facts)))
                          (bgit/probe-git-state run {:repo (:worktree item-facts) :branch ""
                                                     :head (:base item-facts)}))
 
@@ -412,6 +418,7 @@
                      ;; Keep the snapshot for diagnostics even when an execution error
                      ;; overrides the scheduling decision. Never probe Git or the log twice.
                      input {:item-facts item-facts :items (:items run)
+                            :follow-up-blocker (when live-item (policy/follow-up-blocker ws live-item))
                             :shared-branches (:shared-branches run)
                             :live-item live-item :live-items local :unmet-waits unmet :now now
                             :clear-base? clear-base? :git-state git-state :audit-state audit-state
@@ -511,7 +518,8 @@
 
 (defn- apply-failure-isolation!
   "Apply per-mode lock isolation after an item fails:
-  - Items already in :completion :stage :completing keep their locks so resume's
+  - Live reviews release their server even during completion. Other items
+    already in :completion :stage :completing keep their locks so resume's
     execute-finish-completing! can finish closing/blocking without losing lock ownership.
   - :no-repo keeps its :in-progress claim and releases ALL locks so independent items continue.
   - :own-branch (in-place) releases ALL locks when its working tree is clean, or retains ALL
@@ -521,7 +529,7 @@
   (let [mode (:mode item-facts)
         by (get-in item-facts [:execution :by])
         completing? (= :completing (get-in item-facts [:completion :stage]))
-        release-all? (and (not completing?)
+        release-all? (and (or (:live-tests? item-facts) (not completing?))
                           (or (#{:no-repo :review-only :existing-mr} mode)
                               (and (= :own-branch mode)
                                    (or (some? (:worktree item-facts))
@@ -786,15 +794,18 @@
                                 retrying? (contains? (:retry-item resume-opts) item-id)
                                 skipping? (contains? (:skip-item resume-opts) item-id)]
                             (and (not skipping?) (or (not finished?) retrying?))))
-        active-items (filter active-for-run? (:items loaded))]
+        active-items (filter active-for-run? (:items loaded))
+        needs-worker? (some (fn [[id it]]
+                              (and (not (get-in resume-opts [:accept-commit id]))
+                                   (or (contains? (:retry-item resume-opts) id)
+                                       (not (policy/ready-verified? it)))))
+                            active-items)]
+    (when (and needs-worker? (:skills-dir loaded))
+      (skills/validate-roots! ws (:pool settings) loaded)
+      (skills/check! loaded))
     ;; New pools were checked during planning. A resume that only publishes
     ;; verified work or accepts reviewed commits needs no installed pool.
-    (when (and (next (:pool settings)) (not= :new (:status loaded))
-               (some (fn [[id it]]
-                       (and (not (get-in resume-opts [:accept-commit id]))
-                            (or (contains? (:retry-item resume-opts) id)
-                                (not (policy/ready-verified? it)))))
-                     active-items))
+    (when (and needs-worker? (next (:pool settings)) (not= :new (:status loaded)))
       (doseq [member (:pool settings)] (worker/check-available! member)))
     (doseq [[_ it] active-items]
       (check-resume-item! ws loaded it))
@@ -1160,6 +1171,7 @@
       (.addShutdownHook (Runtime/getRuntime) hook)
       (try
         (bgit/warn-resume-targets! refreshed resume-opts)
+        (follow-ups/recover! ws run-atom save-lock)
         ;; A resume after verification bypasses publish-shared-mr!, including
         ;; when the first action is recovery of an interrupted item move.
         (when (and (:shared-mr loaded)

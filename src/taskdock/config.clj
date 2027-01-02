@@ -107,6 +107,7 @@
    :fairness :fifo
    :cache {:max-age "2m"}
    :notify-cmd nil
+   :agent {}
    :agents default-agents})
 
 ;; Keys that may appear in a workspace config; others get an "unknown key" warning (a typo
@@ -135,6 +136,18 @@
                                 (and (map? trackers) (every? string? (keys trackers))
                                      (every? field-defaults? (vals trackers)))))))
                    m))))
+
+(defn- follow-ups? [opts]
+  (or (nil? opts)
+      (and (map? opts)
+           (every? #{:allow-unattended :fields} (keys opts))
+           (boolean? (get opts :allow-unattended false))
+           (map? (get opts :fields {}))
+           (every? (fn [[n v]]
+                     (and (string? n) (not (str/blank? n)) (not (item/reserved-field? n))
+                          (re-matches #"[^\r\n:*]+" n)
+                          (string? v) (not (re-find #"[\r\n]" v))))
+                   (:fields opts)))))
 
 (def ^:private checks
   "[key-path predicate what-it-must-be]. Each check runs on the merged config, so a missing
@@ -192,6 +205,9 @@
    [[:fairness] #{:fifo :none} ":fifo or :none"]
    [[:cache] map? "a map"]
    [[:notify-cmd] #(or (nil? %) (str-vec? %)) "nil or a vector of strings"]
+   [[:agent] map? "a map"]
+   [[:agent :follow-ups] follow-ups? "a map with optional boolean :allow-unattended and extra string :fields"]
+   [[:agent :skills-dir] #(or (nil? %) (and (string? %) (not (str/blank? %)) (not (re-find #"[\r\n]" %)))) "a single-line path"]
    [[:agents] map? "a map"]])
 
 (defn check-fields

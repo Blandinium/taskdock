@@ -21,12 +21,17 @@
 (defn- check! [ok reason]
   (when-not ok (invalid! reason)))
 
+(defn parse-object
+  "Read one private JSON object. Reject duplicate keys and additional documents."
+  [raw]
+  (binding [factory/*json-factory* strict-json]
+    (let [values (json/parsed-seq (java.io.StringReader. raw))]
+      (when (and (map? (first values)) (not (next values))) (first values)))))
+
 (defn- decode [raw]
   (check! (some? raw) "missing findings.json")
   (try
-    (binding [factory/*json-factory* strict-json]
-      (let [values (json/parsed-seq (java.io.StringReader. raw))]
-        (when-not (next values) (first values))))
+    (parse-object raw)
     ;; JSON exceptions can quote the worker's private input.
     (catch Exception _ (invalid! "invalid findings.json"))))
 
@@ -128,11 +133,11 @@
           (diff/resolve-lines files [(pin finding)] (constantly nil))
           (catch Exception _ false)))))
 
-(defn- recommendation [gaps certain outstanding]
+(defn- recommendation [gaps certain outstanding tests]
   (let [blockers (filter #(= "blocking" (:severity %)) outstanding)
         verdict (cond (or (seq gaps) (not certain)) "INCONCLUSIVE"
                       (seq blockers) "REQUEST CHANGES"
-                      (seq outstanding) "COMMENT"
+                      (or (seq outstanding) (:approval-blocked tests)) "COMMENT"
                       :else "APPROVE")]
     {:verdict verdict
      :complete (empty? gaps)
@@ -142,6 +147,8 @@
      (str/join " "
                (concat gaps
                        (when-not certain ["The assessment is uncertain."])
+                       (when (:approval-blocked tests)
+                         ["Live checks failed, could not run or left uncertain state. Approval is blocked."])
                        (cond
                          (seq blockers) (for [{:keys [id text evidence]} blockers]
                                           (str "Blocking concern " id " — " evidence " " text))
@@ -276,7 +283,8 @@
   Only :findings have current lines. :local-findings and :prior-concerns still
   count toward the verdict. Never use the explanation in shared diagnostics."
   ([sha pinned-diff raw] (validate-review sha pinned-diff raw nil))
-  ([sha pinned-diff raw history]
+  ([sha pinned-diff raw history] (validate-review sha pinned-diff raw history nil))
+  ([sha pinned-diff raw history tests]
    (let [doc (decode raw)
          context (review-context doc)
          threads (into {} (for [t (:threads history)
@@ -317,6 +325,7 @@
            fresh (remove #(prior-ids (:id %)) new-findings)
            by-line (group-by #(current-line? patches %) fresh)]
        (merge context
+              (when tests {:live-tests tests})
               (when history
                 {:review-context (dissoc history :threads :prior-concerns)
                  :reassessed (mapv #(select-keys % [:id :evidence]) reassessed)
@@ -324,4 +333,4 @@
               {:version 2 :reviewed-sha sha
                :findings (get by-line true []) :local-findings (get by-line false [])
                :prior-concerns (:prior result)}
-              (recommendation gaps certain (concat fresh (:prior result) (:outstanding result))))))))
+              (recommendation gaps certain (concat fresh (:prior result) (:outstanding result)) tests))))))

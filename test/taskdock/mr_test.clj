@@ -2511,6 +2511,8 @@
               (is (str/includes? (:err refused) "missing or forbidden gates: mr-comment")))
             (is (empty? (writes)))
             (let [draft (as-json (cli "mr" "draft" "note" ref "--text" "Note" "--item" item "--json"))]
+              (when (= adapter :github)
+                (is (= "owner/repo/pull/12" (get-in draft [:changes 0 :ref]))))
               (is (= [{:gate "mr-comment" :granted true :basis "grant" :forbidden false}] (:gates draft)))
               (is (= "Note" (get-in draft [:changes 0 :text]))))
             (is (= 1 (:exit (cli "mr" "note" ref "--text" "Note" "--item" other))))
@@ -2526,7 +2528,7 @@
             (is (empty? (writes)))
             (is (not (fs/exists? audit)))
             (let [cache (fs/path root "cache" "lookups-mrs.edn")
-                  key (case adapter :gitlab named-ref :github ref)]
+                  key (case adapter :gitlab named-ref :github "owner/repo/pull/12")]
               (fs/create-dirs (fs/parent cache))
               (spit (str cache) (pr-str {key :stale "other" :keep}))
               (is (= 55 (:id (as-json (cli "mr" "note" ref "--text" " Note\n" "--item" item "--json")))))

@@ -198,13 +198,23 @@
 
 ;; ------------------------------------------------------------- history, reporting & stop
 
+(defn- update-running [attempts fields]
+  (if (= :running (:outcome (peek attempts)))
+    (conj (pop attempts) (merge (peek attempts) fields))
+    attempts))
+
 (defn update-item-attempt
   "Merge fields into the latest running attempt in item id's :history."
   [run id fields]
-  (let [attempts (get-in run [:items id :history])]
-    (if (= :running (:outcome (peek attempts)))
-      (assoc-in run [:items id :history] (conj (pop attempts) (merge (peek attempts) fields)))
-      run)))
+  (let [parent (get-in run [:items id])]
+    (cond-> run
+      (:history parent) (update-in [:items id :history] update-running fields)
+      ;; A worker can exit before returning any assessments. Close only
+      ;; still-running member attempts and keep completed peers intact.
+      (and (:reviews parent) (#{:failed :interrupted} (:outcome fields)))
+      (update-in [:items id :reviews]
+                 (partial mapv #(update % :history update-running
+                                        (select-keys fields [:ended :outcome :failure])))))))
 
 (defn append-item-attempt
   "Append one attempt entry to item id's :history vector."
@@ -337,7 +347,7 @@
           :quota (:quota attempt)
           :worker-started (:worker-started attempt)
           :worker-ended (:worker-ended attempt)
-          :retry (when known? n)
+          :attempt (when known? n)
           :kind kind
           :worker-outcome (when (= :worker kind) (worker-attempt-outcome attempt))
           :worker-ms (when (= :worker kind)
@@ -356,6 +366,8 @@
           :outcome outcome
           :sha sha
           :verification verification
+          :tests (:tests attempt)
+          :test-metrics (:test-metrics attempt)
           :failure failure
           :publication-error (:publication-error attempt)
           :provider-error (:provider-error attempt)}))
@@ -477,6 +489,7 @@
         verification (or (:verification ready) (:verification worker) "")]
     (cond
       (str/starts-with? (or (:failure worker) "") "BLOCKED: tests failed") :failed
+      (:tests worker) (:tests worker)
       (str/ends-with? verification "; worker: tests passed") :passed
       (str/ends-with? verification "; worker: tests not run") :not-run
       (:summary ready) (policy/test-outcome (:summary ready)))))
@@ -612,6 +625,7 @@
                                                   :worker (item-worker-outcome it worker tests)
                                                   :completion (or (get-in it [:completion :stage]) :unknown))
                                  :tests tests
+                                 :test-metrics (:test-metrics worker)
                                  :baseline-tests (when (= :baseline-failures tests)
                                                    (policy/baseline-tests (get-in it [:execution :ready :summary])))
                                  :failure (:failure (peek item-rows))
@@ -696,7 +710,7 @@
        (filter :worker-ms)
        (sort-by :worker-ms >)
        (take slowest-worker-limit)
-       (mapv #(assoc (select-keys % [:item :retry :by :session :checkout :branch :outcome
+       (mapv #(assoc (select-keys % [:item :attempt :by :session :checkout :branch :outcome
                                      :agent :executor :worker-outcome])
                      :duration-ms (:worker-ms %)))))
 
@@ -705,8 +719,15 @@
   :publication :mr :fields, and internal ticket-note recovery fields so private prose never
   leaks into report or runs JSON."
   [item-facts]
-  (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))]
-    (cond-> (dissoc item-facts :history :review-url)
+  (let [publication-error (current-publication-error item-facts (vec (:history item-facts)))
+        ;; Match the summary even for a saved review pinned using GitHub's issue syntax.
+        pr (when (= :github (get-in item-facts [:existing-mr :host :kind]))
+             (:ref (reviews/review-target item-facts)))]
+    (cond-> (dissoc item-facts :history :review-url :pending-follow-ups)
+      pr (assoc-in [:existing-mr :ref] pr)
+      (and pr (= (get-in item-facts [:existing-mr :ref]) (get-in item-facts [:publication :mr :ref])))
+      (assoc-in [:publication :mr :ref] pr)
+      (:reviews item-facts) (update :reviews #(mapv sanitize-item-for-report %))
     ;; Runs omit the attempt table. Surface only the latest attempt's provider error
     ;; so a successful retry never inherits a previous failure.
       (:provider-error (peek (:history item-facts)))
@@ -788,9 +809,9 @@
   (if (seq workers)
     (str "Slowest workers: "
          (str/join ", "
-                   (map (fn [{:keys [item retry session worker-outcome duration-ms]}]
+                   (map (fn [{:keys [item attempt session worker-outcome duration-ms]}]
                           (let [parts (cond-> [(name worker-outcome)]
-                                        (and (some? retry) (pos? retry)) (conj (str "retry=" retry))
+                                        (and (some? attempt) (pos? attempt)) (conj (str "attempt=" attempt))
                                         (some? session) (conj (str "session=" session)))]
                             (str item " " (fmt-dur duration-ms)
                                  (when full? (str " (" (str/join ", " parts) ")")))))
@@ -862,6 +883,11 @@
                :active-ms (merge-intervals-ms intervals)
                :worker-ms (when (seq timed) (reduce + (map :worker-ms timed)))
                :partial? (not= (count timed) (count launches))
+               :quota-status (let [statuses (set (map :status (mapcat :quota launches)))]
+                               (cond
+                                 (empty? statuses) "not-checked"
+                                 (= 1 (count statuses)) (first statuses)
+                                 :else "mixed"))
                :quota (quota-summary launches)}))
           (sort-by key (group-by #(or (:executor %) "unknown") indexed)))))
 
@@ -887,14 +913,14 @@
                      [agent items attempts retries (str (fmt-dur active-ms) (when partial? " partial"))
                       (fmt-dur worker-ms) (frequencies-text outcomes) (frequencies-text failures)])) "")
             ["Quota observed at dispatch (shared balances, usage unknown):"]
-            (for [{:keys [agent quota]} agents
+            (for [{:keys [agent quota quota-status]} agents
                   {:keys [provider pool window resets-at remaining-percent change-pp]} (or (seq quota) [nil])]
               (str agent "  " (if remaining-percent
                                 (str (str/join "/" (keep identity [provider pool window]))
                                      "  " remaining-percent "% remaining"
                                      (when change-pp (str "  change=" change-pp "pp"))
                                      (when resets-at (str "  reset=" resets-at)))
-                                "unknown"))))))
+                                (if (= quota-status "not-checked") "not checked" (or quota-status "unknown"))))))))
 
 (defn preview-data
   "Build only the checkpoint facts needed by resume draft. Do not load
@@ -918,7 +944,7 @@
         commits (summarize-run-commits status item-summaries)
         slowest (slowest-workers rows)
         reviews (reviews/summary run item-summaries)
-        targets (into {} (map (juxt :item identity)) (:results reviews))]
+        targets (group-by :item (:results reviews))]
     (merge (select-keys run [:id :agent :agent-strategy :agent-limits :quota-reserve :strategy :review-report])
            {:parallel (or (:parallel run) 1)
             :worktrees (boolean (:worktrees run))
@@ -940,7 +966,10 @@
                        reviews (assoc :reviews reviews)
                        shared-publication (assoc :shared-publication shared-publication))
             :item-summaries (mapv (fn [{:keys [item] :as s}]
-                                    (if-let [row (or (targets item)
+                                    (if-let [row (or (when-let [rows (targets item)]
+                                                       (if (next rows)
+                                                         {:ref (str/join "," (map :ref rows))}
+                                                         (first rows)))
                                                      (when (:existing-mr (get-in run [:items item]))
                                                        (reviews/review-target (get-in run [:items item]))))]
                                       (assoc s :mr (:ref row) :review-label (or (:label row) (:ref row))
@@ -982,11 +1011,11 @@
                                 (item-ref row)
                                 (if (:partial? timing) "partial" "complete")]))
         attempt-header (str "ITEM  CHECKOUT  BRANCH  " (when has-worktrees? "WORKTREE  ")
-                            "RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
-        attempt-lines (for [{:keys [item checkout branch worktree retry kind executor by session
+                            "ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME")
+        attempt-lines (for [{:keys [item checkout branch worktree attempt kind executor by session
                                     started ended duration-ms outcome sha verification failure worker-outcome]} attempts]
                         (let [cols (concat [item checkout branch] (when has-worktrees? [worktree])
-                                           [retry (some-> outcome name) executor by session
+                                           [attempt (some-> outcome name) executor by session
                                             (timestamp started) (timestamp ended) sha verification failure
                                             (fmt-dur duration-ms) (name kind) (some-> worker-outcome name)])]
                           (str/join "  " (map #(or % "-") cols))))]
@@ -1009,6 +1038,19 @@
                         test-label reason])))
         lines (report/table (cons header rows) "")]
     (if reviews? lines (map #(u/truncate % 80) lines))))
+
+(defn- test-lines [rows]
+  (for [{:keys [item attempt tests test-metrics]} rows
+        :when test-metrics
+        :let [quantity (fn [n unit] (when n (str n " " unit (when (not= n 1) "s"))))
+              details [(quantity (:tests test-metrics) "test")
+                       (quantity (:assertions test-metrics) "assertion")
+                       (case (:rerun test-metrics)
+                         :passed "passed on rerun"
+                         :failed "failed on rerun"
+                         nil)]]]
+    (str item (when (some? attempt) (str " attempt=" attempt))
+         "  Tests " (name tests) " (" (str/join ", " (remove nil? details)) ")")))
 
 (defn- live-lines [summaries]
   ;; A shared checkout can be dirty for just one worker. Show its state once
@@ -1108,20 +1150,27 @@
                        (outcome-table item-summaries (:shared-publication summary))
                        ["" "Items:"]
                        (if full? (full-tables data) (short-table item-summaries))
+                       (for [source order
+                             {:keys [id title question]} (get-in data [:items source :follow-ups])]
+                         (str source "  follow-up  " id "  " title "  " (or question "ready")))
+                       (for [source order
+                             :let [n (get-in data [:items source :rejected-follow-ups])] :when n]
+                         (str source "  rejected follow-ups.json  " n))
                        [""]
                        ;; The 80-column table can cut off the second gate in a choice.
                        (when-not full?
                          (for [{:keys [item decision]} item-summaries :when decision]
                            (str item "  " decision)))
-                       (for [{:keys [item retry publication-error]} (if full? (:attempts data) item-summaries)
+                       (for [{:keys [item attempt publication-error]} (if full? (:attempts data) item-summaries)
                              :when publication-error]
-                         (str item (when (some? retry) (str " retry=" retry)) "  "
+                         (str item (when (some? attempt) (str " attempt=" attempt)) "  "
                               (pubdiag/describe publication-error)))
                        (for [{:keys [item mode reviewed-sha review-status findings]} item-summaries
                              :when (and reviewed-sha (not= :existing-mr mode))]
                          (str item "  reviewed  " reviewed-sha "  " (name review-status)
                               (when-let [verdict (:verdict findings)] (str "  advisory=" verdict))
                               (when (:path findings) (str "  findings=" (:count findings) "  " (:path findings)))))
+                       (test-lines (if full? (:attempts data) item-summaries))
                        (for [{:keys [item baseline-tests]} item-summaries :when (seq baseline-tests)]
                          (str item "  baseline-failures  " (str/join ", " baseline-tests)))
                        (for [{:keys [item branch blocked-sha]} item-summaries :when blocked-sha]
@@ -1161,7 +1210,8 @@
                       (try (derive run) (catch Exception _ nil)))]
         (mapv (fn [{:keys [item mode] :as summary}]
                 (let [dir (when-not (= :no-repo mode) (bgit/item-work-dir (get-in run [:items item])))
-                      tree (if (= :no-repo mode) {:state :no-repo} (observe dir))
+                      tree (if (= :no-repo mode) {:state :no-repo}
+                               (bgit/item-tree-state observe (get-in run [:items item])))
                       input (get-in derived [item :input])
                       facts (get-in run [:items item])
                       ;; Read the named branch even if a sibling now owns the checkout.
@@ -1236,10 +1286,15 @@
            :counts (item-counts (assoc run :status status))
            :target (target-summary run))))
 
-(defn- format-run-summary [{:keys [id status target counts failure quota-pause] :as summary}]
+(defn- format-run-summary [{:keys [id status target counts failure quota-pause outcomes publication-phase] :as summary}]
   (let [{:keys [finished total active waiting failed]} counts]
-    (str id "  " (name status) "  " finished "/" total "  " target "  "
-         active "/" waiting "/" failed
+    (str id "  " (name status) "  "
+         (if publication-phase
+           (str "verified-workers=" (:worker-success outcomes) "/" total
+                "  completed=" (:completed outcomes) "/" total
+                "  publication=" (name publication-phase))
+           (str finished "/" total))
+         "  " target "  " active "/" waiting "/" failed
          (when quota-pause (str "  " (describe-quota-pause id quota-pause)))
          (when failure (str "  " failure))
          (when-let [hint (reconcile-hint summary)] (str "  " hint)))))
@@ -1332,6 +1387,30 @@
                            [])
                :items (into {} (map (fn [[id it]] [id (sanitize-item-for-report it)]) (:items run)))))))
 
+(defn- listed-publication-phase [run status {:keys [push mr]}]
+  ;; A failed push can leave the stage at :pending. Conversely, the publisher
+  ;; stays at :verified while earlier claims are linked and closed one by one.
+  (cond
+    (= :verified mr) (if (all-finished? run) :complete :finalizing)
+    (= :uncertain mr) (if (= :running status) :opening :open-uncertain)
+    (= :failed mr) :open-failed
+    (= :uncertain push) :push-uncertain
+    (= :failed push) :push-failed
+    :else (let [phase (shared-publication-phase run status)]
+            ;; A saved push for a different HEAD does not confirm this one.
+            (if (and (= :pushed phase) (not= :verified push)) :unknown phase))))
+
+(defn- run-list-entry [run]
+  (let [{:keys [status] :as summary} (run-summary run)]
+    (if-not (:shared-mr run)
+      summary
+      ;; Use the original checkpoint. The sanitized list omits the attempt
+      ;; history and worker test markers needed to distinguish retries from reuse.
+      (let [run (if (= :interrupted status) (interrupt-running-attempts run) run)
+            {:keys [outcomes shared-publication]} (build-item-summaries run status)]
+        (assoc summary :outcomes outcomes :shared-publication shared-publication
+               :publication-phase (listed-publication-phase run status shared-publication))))))
+
 (defn runs
   "Show local runs, restricted to this workspace."
   [ctx]
@@ -1342,7 +1421,7 @@
                     (filter #(= root (:workspace %)))
                     (map policy/normalize-run)
                     (sort-by #(or (:started %) (:updated %) 0))
-                    (mapv (comp (partial with-reconciliation closed) run-summary)))]
+                    (mapv (comp (partial with-reconciliation closed) run-list-entry)))]
     {:text (str/join "\n" (mapcat #(cons (format-run-summary %) (map format-activity (:activity %))) loaded))
      :data loaded}))
 

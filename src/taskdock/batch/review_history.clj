@@ -15,13 +15,27 @@
             [taskdock.store.files :as files]
             [taskdock.util :as u]))
 
+(defn members
+  "Read the ordered imported snapshots. A malformed group must never fall
+  through to ordinary single-request handling."
+  [{:keys [doc]}]
+  (when (= "v1" (item/field doc "Taskdock review group"))
+    (let [value (item/field doc "Review members")
+          rows (try (json/parse-string-strict value true) (catch Exception _ nil))]
+      (policy/check! (and (vector? rows) (<= 2 (count rows) 10)
+                          (every? #(and (:review-key %) (:checkout %) (:ref %) (:link %)) rows)
+                          (= (count rows) (count (set (map :review-key rows)))))
+                     "invalid Review members")
+      rows)))
+
 (defn item-key
   "Only imported items carry review identity. Related alone is insufficient."
-  [{:keys [doc]}]
-  (when-let [host (item/field doc "Review host")]
-    [host (item/field doc "Review instance") (item/field doc "Review reviewer")
-     (some-> (item/field doc "Review repo") str/lower-case)
-     (item/field doc "Review number")]))
+  [{:keys [doc member]}]
+  (or (:review-key member)
+      (when-let [host (item/field doc "Review host")]
+        [host (item/field doc "Review instance") (item/field doc "Review reviewer")
+         (some-> (item/field doc "Review repo") str/lower-case)
+         (item/field doc "Review number")])))
 
 (defn snapshot
   "Include retargeting even when two target branches currently share a tip."
@@ -78,23 +92,30 @@
               (if (> at (get-in index [key :at] -1)) (assoc index key result) index))
             {}
             (for [run runs :when (and (= (str (:root ws)) (:workspace run)) (map? (:items run)))
-                  facts (vals (:items run))
+                  parent (vals (:items run)) facts (or (:reviews parent) [parent])
                   :let [result (or (completing-success ws facts) (saved-success facts))]
                   :when result]
-              result))))
+              (cond-> result
+                (:reviews parent)
+                (assoc :peers (vec (for [m (:reviews parent)
+                                         :when (or (:context m) (:review-success m))
+                                         :let [mr (:existing-mr m)]
+                                         :when (not= (:key result) (:review-key mr))]
+                                     (select-keys mr [:review-key :reviewer-id :ref :repo])))))))))
 
 (defn with-previous-reviews
   "Freeze the previous completed pass when starting a run. Re-rendering a
   historical report must never pick up later reviews. Unlike import baselines,
   this history also covers reviews without imported activity metadata."
   [{:keys [workspace items] :as run}]
-  (if-not (some :existing-mr (vals items))
+  (if-not (some #(or (:reviews %) (:existing-mr %)) (vals items))
     run
     (let [successes
           (for [file (fsx/list-files (store/folder) ".edn")
                 :let [prior (config/read-edn-file file)]
                 :when (and (= workspace (:workspace prior)) (map? (:items prior)))
-                [id {:keys [review-success review-pass execution] :as it}] (:items prior)
+                [id parent] (:items prior)
+                {:keys [review-success review-pass execution] :as it} (or (:reviews parent) [parent])
                 ;; A manual closure, skip or failed staging is not a pass.
                 :when (and (:existing-mr it) (or review-pass review-success))
                 :let [ready (:ready execution)
@@ -109,27 +130,135 @@
           previous (into {} (for [[key rows] (group-by :key successes)
                                   :let [latest (last (sort-by (juxt :reviewed-at :run-id) rows))]]
                               [key (-> latest (dissoc :key)
-                                       (update :pass #(or % (count (set (map :run-id rows))))))]))]
-      (assoc run :items
-             (update-vals items
-                          (fn [it]
-                            (if-let [row (and (:existing-mr it) (previous (:key (summary/review-target it))))]
-                              (assoc it :previous-review row)
-                              it)))))))
+                                       (update :pass #(or % (count (set (map :run-id rows))))))]))
+          attach (fn [it]
+                   (if-let [row (and (:existing-mr it) (previous (:key (summary/review-target it))))]
+                     (assoc it :previous-review row)
+                     it))]
+      (assoc run :items (update-vals items #(if (:reviews %)
+                                              (update % :reviews (partial mapv attach))
+                                              (attach %)))))))
+
+(defn- same-activity? [previous {:keys [activity request]}]
+  ;; Submitting drafts or withdrawing a request can remove the request.
+  ;; Only a new incoming request is a reason to do the same work again.
+  (and (= activity (:activity previous))
+       (or (nil? request) (= request (:request previous)))))
 
 (defn skip-reason
-  "A known baseline can reveal a new target or reply even when the host still
-  says the reviewer is waiting. A first review needs a live request or reason."
+  "Check exact reviewed pins and first-review eligibility. Keep this check
+  independent of what Git history happens to be available during a run."
   [baseline {:keys [review-state review-reasons] :as row}]
   (cond
-    ;; Submitting drafts or withdrawing a request can remove the request.
-    ;; Only a new incoming request is a reason to do the same work again.
-    (and baseline (= (dissoc (:snapshot baseline) :request) (dissoc (snapshot row) :request))
-         (or (nil? (:request row)) (= (:request row) (get-in baseline [:snapshot :request]))))
+    (and baseline (same-activity? (:snapshot baseline) row)
+         (= (:target row) (get-in baseline [:snapshot :target]))
+         (= (:sha row) (get-in baseline [:snapshot :sha]))
+         (= (:target-sha row) (get-in baseline [:snapshot :target-sha])))
     :already-reviewed
     baseline nil
     (= :waiting-on-author review-state) :waiting-on-author
     (and (= :changes-requested review-state) (empty? review-reasons)) :no-fresh-activity))
+
+(defn- full-sha? [sha]
+  (boolean (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str sha))))
+
+(defn- local-output [repo & args]
+  (let [{:keys [exit out err]} (git/git-sh repo nil ["--no-replace-objects" "-c" "core.quotePath=true"] args)]
+    (when (and (zero? exit) (str/blank? err)) out)))
+
+(defn- merge-base [repo {:keys [sha target-sha]}]
+  ;; Multiple merge bases are ambiguous. Never let Git pick one arbitrarily.
+  (when (every? full-sha? [sha target-sha])
+    (let [base (some-> (local-output repo "merge-base" "--all" target-sha sha) str/trim)]
+      (when (full-sha? base) base))))
+
+(defn- change [repo base sha]
+  ;; Keep the old blob and hunk positions alongside the exact patch text.
+  (when-let [patch (local-output repo "diff" "--no-color" "--no-ext-diff" "--no-textconv"
+                                 "--no-renames" "--full-index" "--unified=3" "--ignore-submodules=none"
+                                 "--submodule=short" base sha "--")]
+    ;; Lossy decoding could make two different patches look identical.
+    (when-not (str/includes? patch "\uFFFD")
+      (mapv (fn [file]
+              (let [index #"\nindex ([0-9a-f]+)\.\.[0-9a-f]+(?=(?: [0-7]+)?\n--- )"
+                    hunk #"\n@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,\d+)? @@[^\n]*"]
+                {:blob (second (re-find index file))
+                 :positions (mapv (fn [[_ start n dest]]
+                                    [(parse-long start) (parse-long (or n "1")) (parse-long dest)])
+                                  (re-seq hunk file))
+                 :body (-> file (str/replace index "\nindex") (str/replace hunk "\n@@"))}))
+            (str/split patch #"(?m)^diff --git ")))))
+
+(defn- mapped-start [edits start length]
+  ;; Zero-context insertions name the preceding line. An edit touching
+  ;; the reviewed range makes the mapping uncertain.
+  (reduce (fn [line [_ pos removed added]]
+            (let [n (parse-long (or removed "1"))
+                  at (+ (parse-long pos) (if (zero? n) 1 0))]
+              (cond
+                (<= (+ at n) start) (+ line (- (parse-long (or added "1")) n))
+                (>= at (+ start length)) (reduced line)
+                :else (reduced nil))))
+          start edits))
+
+(defn- same-file-change? [repo old new]
+  (and (= (:body old) (:body new))
+       (= (count (:positions old)) (count (:positions new)))
+       (if (= (:blob old) (:blob new))
+         (= (:positions old) (:positions new))
+         ;; For a changed base, only trust unchanged, unique stretches of
+         ;; lines. Repeated context cannot establish which occurrence moved.
+         (let [lines (fn [blob]
+                       (when (full-sha? blob)
+                         (when-let [s (local-output repo "cat-file" "blob" blob)]
+                           (when-not (str/includes? s "\uFFFD") (str/split s #"\n" -1)))))
+               a (lines (:blob old)) b (lines (:blob new))
+               delta (when (and a b)
+                       (local-output repo "diff" "--no-ext-diff" "--no-textconv" "--unified=0"
+                                     (:blob old) (:blob new)))
+               edits (when delta (re-seq #"(?m)^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@" delta))
+               unique? (fn [xs part]
+                         (let [text (str "\n" (str/join "\n" xs) "\n")
+                               match (str "\n" (str/join "\n" part) "\n")]
+                           (= (str/index-of text match) (str/last-index-of text match))))]
+           (and (seq edits)
+                (every? true?
+                        (map (fn [[i n p] [j m q]]
+                               (and (= n m) (pos? n) (= j (mapped-start edits i n)) (= (- j i) (- q p))
+                                    (let [part (subvec a (dec i) (+ (dec i) n))]
+                                      (and (= part (subvec b (dec j) (+ (dec j) n)))
+                                           (unique? a part) (unique? b part)))))
+                             (:positions old) (:positions new))))))))
+
+(defn- same-change? [repo previous row]
+  ;; A missing revision or an incomplete history cannot justify a skip.
+  (try
+    (git/with-local-reads
+      #(when (= "false" (some-> (local-output repo "rev-parse" "--is-shallow-repository") str/trim))
+         (let [a (merge-base repo previous) b (merge-base repo row)]
+           (when (and a b)
+             (if (= a b)
+               ;; With the same base only identical trees can be equivalent.
+               (some? (local-output repo "diff" "--quiet" "--no-ext-diff" "--no-textconv"
+                                    "--ignore-submodules=none" (:sha previous) (:sha row) "--"))
+               (when-let [old (change repo a (:sha previous))]
+                 (when-let [new (change repo b (:sha row))]
+                   (and (= (count old) (count new))
+                        (every? true? (map (partial same-file-change? repo) old new))))))))))
+    (catch Exception _ false)))
+
+(defn discovery-skip-reason
+  "Only discovery can skip equivalent changes. A host revision can stand in
+  for a missing checkpoint only when commits are the sole activity."
+  [repo baseline {:keys [previous-revision review-reasons request target] :as row}]
+  (or (skip-reason baseline row)
+      (let [previous (if baseline (:snapshot baseline) previous-revision)]
+        (when (and repo previous (not (str/blank? target)) (= target (:target previous))
+                   (if baseline
+                     (same-activity? previous row)
+                     (and (nil? request) (= #{:new-commits} (set (keys review-reasons)))))
+                   (same-change? repo previous row))
+          :target-only))))
 
 (defn pin-review!
   "Bind the imported snapshot to the live account and both branches.
@@ -137,11 +266,17 @@
   [host pins live]
   (let [{:keys [ref repo reviewer-id]} pins
         key (review-ref/review-key (:host pins) reviewer-id repo (:num ((:parse-ref host) ref)))
-        field #(item/field (:doc live) %)]
+        member (:member live)
+        field (if member
+                {"Review head" (:sha member) "Review target" (:target-sha member)
+                 "Review target branch" (:target member) "Review activity" (:activity member)
+                 "Review request" (:request member)}
+                #(item/field (:doc live) %))]
     (policy/check! (and (= key (item-key live))
                         (= (:sha pins) (field "Review head"))
                         (= (:target-sha pins) (field "Review target"))
-                        (= (:target pins) (field "Review target branch")))
+                        (= (:target pins) (field "Review target branch"))
+                        (or (nil? member) (= (:source pins) (:source member))))
                    "review identity or revisions changed, import reviews again")
     (assoc pins :review-key key :activity (field "Review activity")
            :request (when-not (= "-" (field "Review request")) (field "Review request")))))
@@ -183,7 +318,7 @@
   (let [old (:sha previous)]
     (cond
       (or (not= target (:target previous)) (not= target-sha (:target-sha previous))
-          (not (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str old)))) "full"
+          (not (full-sha? old))) "full"
       (= old sha) "discussion"
       ;; Never fetch a missing baseline. Even a fast forward can merge the
       ;; target and change which lines belong to the MR.

@@ -11,6 +11,8 @@
             [taskdock.batch.quota :as bquota]
             [taskdock.batch.review-history :as history]
             [taskdock.batch.review-summary :as reviews]
+            [taskdock.batch.review-tests :as tests]
+            [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as bstore]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
@@ -18,6 +20,7 @@
             [taskdock.fsx :as fsx]
             [taskdock.gates :as gates]
             [taskdock.githost.core :as githost]
+            [taskdock.githost.review-groups :as groups]
             [taskdock.githost.review-ref :as review-ref]
             [taskdock.githost.write :as mr-write]
             [taskdock.item :as item]
@@ -46,6 +49,7 @@
                    (cmd/id-list ws (u/split-lists (:items opts)))
                    (mapv :id (deps/run-order
                               (filter #(and (= :open (:state %))
+                                            (not (policy/follow-up-blocker ws %))
                                             (not (deps/deferred? % now))
                                             (not (deps/skip-reason % fl (cmd/versions-cfg ws)))) all)
                               lookup)))]
@@ -55,7 +59,7 @@
         (policy/check! (= :open (:state it)) (str id " is not open in this workspace")))
       (policy/check-questions! items)
       (reduce (fn [earlier {:keys [id] :as it}]
-                (policy/check-ready! it)
+                (policy/check-ready! ws it)
                 (config/check-resources! ws (:resources it))
                 (doseq [wait (deps/unmet-waits it lookup)]
                   (policy/check! (earlier (:id wait)) (str id " needs " (:id wait) " earlier in the batch")))
@@ -132,14 +136,18 @@
 (defn check-item-grants!
   "Verify an item's resolved grant set against live workspace gates and execution mode
   compatibility (no silent gate dropping)."
-  [ws {:keys [id mode grants shared-mr publish-review? draft-review? review-only?]} no-mr?]
+  [ws {:keys [id mode grants shared-mr publish-review? draft-review? review-only? live-tests? existing-mr] :as facts} no-mr?]
   (when publish-review? (check-gates! ws #{:mr-comment}))
   (check-gates! ws grants)
+  (policy/check! (= (or live-tests? false) (contains? grants :review-test))
+                 "--live-tests and --grant review-test require each other")
+  (when live-tests?
+    (if existing-mr (tests/check-policy! ws facts) (tests/settings! ws)))
   (cond
-    (or draft-review? (contains? grants :mr-review-draft))
+    (or draft-review? live-tests? (contains? grants :mr-review-draft))
     (policy/check! (and draft-review? (= :existing-mr mode) review-only? (not publish-review?)
-                        (or (empty? grants) (= #{:mr-review-draft} grants)))
-                   (str id ": private reviews require --draft-review --review-only --existing-mr and --grant none or mr-review-draft alone"))
+                        (set/subset? grants #{:mr-review-draft :review-test}))
+                   (str id ": private reviews require --draft-review --review-only --existing-mr and allow only mr-review-draft and review-test grants or none"))
 
     (= :review-only mode)
     (policy/check! (empty? grants) (str id ": local --review-only requires --grant none"))
@@ -216,10 +224,10 @@
   and private-worktree flag (:worktrees? or :worktree) plus its live :resources. Never strips
   declared Resources. Private worktrees omit the
   Checkout: repo resource lock while preserving every declared resource in Resources verbatim."
-  [ws {:keys [mode checkout worktree worktrees?]} live-resources]
+  [ws {:keys [mode checkout worktree worktrees? test-resources]} live-resources]
   (let [private-worktree? (and (#{:review-only :existing-mr :own-branch} mode) (or (boolean worktrees?) (some? worktree)))]
     (if (or (= :no-repo mode) private-worktree?)
-      (vec (distinct (config/check-resources! ws live-resources)))
+      (vec (distinct (config/check-resources! ws (concat live-resources test-resources))))
       (cmd/effective-locks! ws {:resources live-resources :checkout checkout}))))
 
 (def ^:private max-generated-branch-len 60)
@@ -479,8 +487,14 @@
 (defn- resolve-existing-mr!
   "Resolve exactly one linked MR and require a same-project origin and matching Git heads.
   Keep only public identity and immutable revision facts in the checkpoint."
-  [ws {:keys [id repo grants draft-review? existing-mr]} live]
-  (let [host (host-adapter! ws)
+  [ws {:keys [id repo grants draft-review? existing-mr index]} live]
+  (let [member (when index (get (history/members live) index))
+        live (if index
+               (do (policy/check! (and member (some #{(:link member)} (item/related-entries (:related live))))
+                                  "missing group member")
+                   (assoc live :member member :related (:link member)))
+               live)
+        host (host-adapter! ws)
         info (parse-git-host-config! (get-in ws [:config :git-host]))
         refs (distinct (mapcat (:refs host) (item/related-entries (:related live))))
         _ (policy/check! (= 1 (count refs)) (str id ": expected exactly one linked MR"))
@@ -492,8 +506,8 @@
                                   (= (:port info) (when (pos? (.getPort uri)) (str (.getPort uri)))))
                              (str id ": wrong MR host"))))
         key ((:ref-key host) ref)
-        [project number] (str/split (or key "") #"[!#]")
-        _ (policy/check! (and (seq number) (re-matches #"[1-9][0-9]*" number)
+        [_ project number] (re-matches #"(.+)(?:!|/pull/)([1-9]\d*)" (or key ""))
+        _ (policy/check! (and number
                               (= (str/lower-case project) (origin-project! info repo)))
                          (str id ": MR does not match origin"))
         {:keys [state same-project? source target sha] :as mr} ((:mr-fields host) key)
@@ -507,6 +521,10 @@
                          (str id ": invalid MR branches"))
         tip #(bgit/live-target-sha repo {:remote "origin" :branch % :mr? true})
         target-sha (tip target)]
+    (when (and member
+               (not= [sha target-sha source target]
+                     (mapv (or existing-mr member) [:sha :target-sha :source :target])))
+      (u/fail! u/exit-error "review pins changed" {::pin-drift true ::policy/safe-reason "MR source, target or reviewer changed"}))
     (policy/check! (and (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %)) [sha target-sha])
                         (= sha (tip source)))
                    (str id ": MR and Git heads disagree or branch missing"))
@@ -525,7 +543,7 @@
       (when imported?
         (policy/check! (not (contains? grants :push))
                        "imported reviews cannot resolve conflicts, use --review-only without commit,push"))
-      [(if (or imported? (contains? grants :mr-review-draft))
+      [(if (or imported? (contains? grants :mr-review-draft) (contains? grants :review-test))
         ;; A changed token can select a different user's empty draft list. Pin
         ;; the account before launching and compare it on every live check.
          (let [reviewer-id (:id ((:viewer host)))]
@@ -537,7 +555,7 @@
              (if imported? (history/pin-review! host pins live) pins)))
          pins)
        (or (review-ref/safe-url info key (:url mr))
-           (when imported? (review-ref/safe-url info key (item/field (:doc live) "Review URL"))))])))
+           (when imported? (review-ref/safe-url info key (or (:url member) (item/field (:doc live) "Review URL")))))])))
 
 (defn existing-mr!
   "Recheck the live pins. A browser link is display data and can disappear
@@ -545,13 +563,58 @@
   [ws facts live]
   (first (resolve-existing-mr! ws facts live)))
 
-(defn- plan-review [facts ws live]
+(defn- plan-single [facts ws live]
   (let [[mr url] (resolve-existing-mr! ws facts live)]
     ;; The publication grant never enters worker permissions or worker retry policy.
-    (-> facts
-        (assoc :existing-mr mr :review-url url :branch (:source mr) :base (:sha mr)
-               :publish-review? (contains? (:grants facts) :mr-comment))
-        (update :grants disj :mr-comment))))
+    (cond-> (-> facts
+                (assoc :existing-mr mr :review-url url :branch (:source mr) :base (:sha mr)
+                       :publish-review? (contains? (:grants facts) :mr-comment))
+                (update :grants disj :mr-comment))
+      (:live-tests? facts) (tests/pin-policy ws))))
+
+(defn- plan-member [ws live facts i {:keys [checkout context review-key ref url] :as member}]
+  (let [host (host-adapter! ws)
+        info (parse-git-host-config! (get-in ws [:config :git-host]))
+        {:keys [repo project num iid]} ((:parse-ref host) ref)
+        reviewer (parse-long (nth review-key 2))
+        project (or repo project)
+        _ (policy/check! (and (pos-int? reviewer) (pos-int? (or num iid)) project
+                              (= review-key (review-ref/review-key info reviewer project (or num iid)))
+                              (= ref ((:ref-key host) (:link member)))
+                              (review-ref/safe-url info ref url)
+                              (every? #(re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" (str %))
+                                      [(:sha member) (:target-sha member)]))
+                         "invalid review group identity")
+        repo (bgit/git-toplevel! (get (config/repo-dirs ws) (config/check-checkout! ws checkout)) checkout)
+        child (assoc facts :index i :checkout checkout :repo repo :context context
+                     :review-base (:review-base member))
+        ;; A push between import and planning must not lose the other
+        ;; reviews. Preserve the imported identity for reporting only.
+        planned (try (plan-single child ws live)
+                     (catch Exception e
+                       (when-not (::pin-drift (ex-data e)) (throw e))))]
+    (or planned
+        (assoc child :plan-error true :review-url url :base (:sha member)
+               :existing-mr (merge (history/snapshot member)
+                                   {:ref ref :repo project :host info :reviewer-id reviewer
+                                    :review-key review-key :source (:source member)})))))
+
+(defn- plan-review [facts ws live]
+  (if-let [members (history/members live)]
+    (let [[size] (groups/limits (get-in ws [:config :git-host]))
+          _ (policy/check! (and (= (:checkout facts) (:checkout (first members)))
+                                (<= (count members) size) (some (complement :context) members))
+                           "check the imported review group and its checkouts")
+          children (mapv (partial plan-member ws live facts) (range) members)
+          resources (vec (distinct (mapcat :test-resources children)))]
+      (assoc facts :reviews children :test-resources resources
+             :locks (vec (distinct (concat (:locks facts) resources)))
+             :group-digest (u/text-digest (item/field (:doc live) "Review members"))))
+    (let [planned (plan-single facts ws live)
+          base (item/field (:doc live) "Review base")]
+      (cond-> planned
+        (and (:draft-review? facts) (history/item-key live) base)
+        (assoc :review-base base)))))
 
 ;; ------------------------------------------------------------- post-MR ticket note config & targeting
 
@@ -1055,9 +1118,9 @@
                                                 :upstream nil})))
                                    acc)))
                              (array-map) order)]
-    (doseq [[repo {:keys [branch]}] raw-branches]
-      (policy/check! (= branch (bgit/git repo "branch" "--show-current"))
-                     (str "expected checked-out branch " branch " in " repo)))
+    (bgit/with-local-reads
+      #(doseq [repo (keys raw-branches)]
+         (bgit/check-shared-branch! repo branch)))
     (let [push-by-branch (check-shared-branch-push-policy! items raw-branches)
           shared-branches (into {}
                                 (map (fn [[k cursor]]
@@ -1089,7 +1152,7 @@
   [agent items]
   ;; A custom state path (or a symlink to it) can put even ignored drafts in a checkout.
   (let [runs (fs/canonicalize (bstore/folder))]
-    (doseq [{:keys [repo worktree]} items
+    (doseq [{:keys [repo worktree]} (mapcat #(cons % (:reviews %)) items)
             checkout [repo worktree]
             :when checkout]
       (policy/check! (not (fs/starts-with? runs checkout))
@@ -1144,6 +1207,7 @@
                 worktree-dir branch-prefix base-opt target-opt mr-draft? has-any-mr-opt?
                 has-ticket-opt? raw-reviewers raw-assignees] :as popts} (parse-plan-opts! ws ctx)
         {:keys [pool agent-strategy reasoning]} settings
+        skills-dir (skills/resolve-dir! ws opts pool)
         instructions (when (contains? opts :instructions-file)
                        (read-run-file! ctx :instructions-file))
         order (select-items ctx)
@@ -1153,6 +1217,9 @@
         repos (config/repo-dirs ws)
         cwd-repo-delay (delay (bgit/git-toplevel! (str (or config/*cwd* (fs/cwd))) "working directory"))
         raw-items (into {} (map (fn [id] [id (files/get-item! ws id)])) order)
+        _ (when (some history/members (vals raw-items))
+            (policy/check! (and existing? review? (:draft-review opts))
+                           "review groups require --review-only --existing-mr --draft-review"))
         resolved (into {}
                        (map (fn [id]
                               [id (resolve-item-target! ws repos (get raw-items id)
@@ -1190,10 +1257,11 @@
         ;; or MR flags so mode/grant errors report directly even without :git-host configured.
         _ (doseq [id order]
             (when review?
-              (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment :mr-review-draft})
+              (policy/check! (set/subset? (get resolved-grants id) #{:mr-comment :mr-review-draft :review-test})
                              (str id ": --review-only forbids implementation grants")))
             (check-item-grants! ws {:id id :mode (final-mode-for id) :shared-mr shared? :grants (get resolved-grants id)
-                                    :review-only? review? :draft-review? (:draft-review opts)} no-mr?))
+                                    :review-only? review? :draft-review? (:draft-review opts)
+                                    :live-tests? (:live-tests opts)} no-mr?))
         any-open-mr? (boolean (some #(contains? % :open-mr) (vals resolved-grants)))
         any-ticket-note? (boolean (some policy/post-mr-ticket-note? (vals resolved-grants)))
         _ (when (and has-any-mr-opt? (not any-open-mr?))
@@ -1254,6 +1322,7 @@
                                        shared? (assoc :shared-mr true)
                                        review? (assoc :review-only? true)
                                        (:draft-review opts) (assoc :draft-review? true)
+                                       (:live-tests opts) (assoc :live-tests? true)
                                        (= :review-only final-mode) (assoc :base (bgit/git repo "rev-parse" "--verify" "HEAD^{commit}"))
                                        existing? (plan-review ws it))])))
                         order)
@@ -1262,11 +1331,12 @@
                        {})
         items (reduce-kv (fn [acc id b] (assoc-in acc [id :branch] b)) pre-items own-branches)
         _ (when existing?
-            (let [sources (for [{:keys [existing-mr]} (vals items)]
+            (let [sources (for [it (vals items) {:keys [existing-mr context]} (or (:reviews it) [it]) :when (not context)]
                             [(str/lower-case (:repo existing-mr)) (:source existing-mr)])]
               (policy/check! (= (count sources) (count (set sources))) "duplicate MR source branch in batch")))
         shared-branches (build-shared-branch-cursors! order items branch)
-        warnings (collect-plan-warnings order raw-items resolved items worktrees?)]
+        warnings (collect-plan-warnings order raw-items resolved items worktrees?)
+        external (skills/plan! ws pool {:skills-dir skills-dir :worktree-dir worktree-dir :items items})]
     (doseq [agent pool]
       (validate-scratch! agent (vals items)))
     {:settings settings :raw-items raw-items
@@ -1287,6 +1357,7 @@
                 (:quota-reserve opts) (assoc :quota-reserve (:quota-reserve opts))
                 (seq (:agent-limits settings)) (assoc :agent-limits (:agent-limits settings))
                 shared? (assoc :shared-mr true)
+                external (merge external)
                 instructions (assoc :instructions instructions)
                 (:review-import-file opts) (assoc :import-results (read-review-import! ctx order items))
                 branch-prefix (assoc :branch-prefix branch-prefix)
@@ -1347,8 +1418,9 @@
     (str/join "," (sort (map name grants)))
     "none"))
 
-(defn- mr-col [{:keys [mr-config existing-mr]}]
+(defn- mr-col [{:keys [mr-config existing-mr reviews]}]
   (cond
+    reviews (str/join "," (map #(str (mr-col %) (cond (:plan-error %) "(unavailable)" (:context %) "(context)")) reviews))
     existing-mr (str (:ref existing-mr) "->" (:target existing-mr) "@" (:target-sha existing-mr))
     mr-config (str (if (:draft? mr-config) "draft" "yes") "->" (:target mr-config))
     :else "no"))
@@ -1472,6 +1544,7 @@
         header (str agent (when-let [s (:agent-strategy planned)] (str "  " s)) "  " (name strategy)
                     (when (:shared-mr planned) "  push once, open one MR after all succeed")
                     (when worktrees (str "  worktrees=" worktree-dir))
+                    (when-let [dir (:skills-dir planned)] (str "  skills-dir=" dir))
                     (when-let [r (:quota-reserve planned)] (str "  reserve=" r "%"))
                     "  parallel=" parallel
                     (when (:instructions planned) "  shared-instructions=yes")
@@ -1519,14 +1592,15 @@
                  (update :mr-options assoc
                          :title-source (if title :custom :commit-subjects)
                          :text-source (if text :custom :commit-subjects)))
-               (dissoc :warnings :instructions)
+               (dissoc :warnings :instructions :skills-digest)
                (cond-> (:instructions planned) (assoc :shared-instructions true))
                (assoc :items (into {} (map (fn [[id it]]
                                              [id (cond-> (-> it
                                                              (select-keys [:id :mode :checkout :repo :worktree
-                                                                           :branch :base :grants :locks :title :existing-mr :review-only? :publish-review? :draft-review?])
+                                                                           :branch :base :grants :locks :title :reviews :existing-mr :review-only? :publish-review? :draft-review?
+                                                                           :live-tests? :test-resources :test-checks])
                                                              (update :grants #(vec (sort (map name (cond-> % (:publish-review? it) (conj :mr-comment))))))
-                                                             (assoc :mr (boolean (or (:mr-config it) (:existing-mr it)))
+                                                             (assoc :mr (boolean (or (:mr-config it) (:existing-mr it) (:reviews it)))
                                                                     :end-state (policy/target-completion-state done-at it)))
                                                    (:mr-config it) (assoc :mr-config (:mr-config it))
                                                    (:ticket-note-target it) (assoc :ticket-note-target (:ticket-note-target it)))])

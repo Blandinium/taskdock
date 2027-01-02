@@ -118,6 +118,21 @@
   [repo ancestor sha]
   (zero? (:exit (git-sh repo ["merge-base" "--is-ancestor" ancestor sha]))))
 
+(defn covered-stack?
+  "Only narrow an upper diff if its inherited changes are covered by the
+  lower diff. Require unique merge bases and a continuous ancestry chain."
+  [repo lower upper]
+  (try
+    (let [base (fn [{:keys [sha target-sha]}]
+                 (let [s (git repo "--no-replace-objects" "merge-base" "--all" sha target-sha)]
+                   (when (re-matches #"[0-9a-f]{40}|[0-9a-f]{64}" s) s)))
+          a (base lower) b (base upper) tip (:sha lower)]
+      (and a b (not= tip (:sha upper))
+           (descends? repo tip (:sha upper))
+           (descends? repo a b)
+           (descends? repo b tip)))
+    (catch Exception _ false)))
+
 (defn branch-head
   "HEAD of the expected branch, whatever the state of the working tree."
   [{:keys [repo branch]}]
@@ -334,6 +349,17 @@
          :untracked (count untracked)}))
     (catch Exception _ {:state :inaccessible})))
 
+(defn item-tree-state
+  "Summarize actual detached trees, never their common parent directory."
+  [observe {:keys [reviews] :as it}]
+  (if reviews
+    (let [states (mapv (comp observe :worktree) reviews)]
+      (or (some #(when (= :inaccessible (:state %)) %) states)
+          (some #(when (= :dirty (:state %)) %) states)
+          (some #(when (= :clean (:state %)) %) states)
+          {:state :missing}))
+    (observe (item-work-dir it))))
+
 (defn canonicalize-existing-prefix
   "Canonicalize p if it exists, or canonicalize its deepest existing ancestor and re-join
   the remaining relative components so planned paths match fs/canonicalize once created."
@@ -369,8 +395,12 @@
   worktree metadata when the directory was already removed on disk. Removing the empty
   <worktree-dir>/<run-id> parent folder is deferred to finalize-run! so concurrent workers
   never race with sibling git worktree add calls."
-  [run {:keys [id repo worktree]}]
-  (when worktree
+  [run {:keys [id repo worktree reviews]}]
+  (when reviews
+    (doseq [member reviews] (cleanup-worktree! run member))
+    (when (and (fs/directory? worktree) (empty? (fs/list-dir worktree)))
+      (fs/delete-if-exists worktree)))
+  (when (and worktree (not reviews))
     (if-not (fs/exists? worktree)
       (with-git-meta-lock repo
         (fn []
@@ -402,6 +432,56 @@
     (and (not (str/blank? s))
          (not (str/starts-with? s "-"))
          (zero? (:exit (git-sh dir ["check-ref-format" "--branch" s]))))))
+
+(defn check-shared-branch!
+  "Require the requested local branch in this checkout. Only suggest a manual switch
+  when local Git can establish both the branch state and worktree ownership."
+  [repo branch]
+  (let [name-arg (u/shell-quote branch)
+        checkout (u/shell-quote repo)
+        context (str "local branch " name-arg " in " checkout)
+        cmd (str "git -C " checkout)
+        retry (str "could not verify " context ". Check the branch name and run " cmd " branch -vv")
+        probe (fn [& args]
+                (let [{:keys [exit out err]} (try (git-sh repo args) (catch Exception _ nil))]
+                  ;; Git can skip a broken ref with only a warning. Never infer absence
+                  ;; from an incomplete listing or include Git diagnostics in the hint.
+                  (policy/check! (and (= 0 exit) (string? out) (str/blank? err))
+                                 (str "git " (first args) " " retry))
+                  (str/trim-newline out)))]
+    ;; An unborn branch has a name but no commit to run on or branch from.
+    (probe "rev-parse" "--verify" "HEAD^{commit}")
+    (when-not (= branch (probe "branch" "--show-current"))
+      ;; --branch can expand previous-checkout shorthand. Require a literal name.
+      (policy/check! (= branch (probe "check-ref-format" "--branch" branch))
+                     (str "expected a literal " context ". Use a branch name for --branch"))
+      (let [ref (str "refs/heads/" branch)
+            ;; A positive match can also be a descendant (topic/sub for topic).
+            ;; NUL separates the full ref from the unquoted path, including spaces.
+            row (probe "for-each-ref" "--count=1" "--format=%(refname)%00%(worktreepath)" ref)
+            [found owner] (str/split row #"\u0000" 2)]
+        (policy/check! (or (empty? row) (some? owner)) retry)
+        (u/fail! u/exit-error
+                 (cond
+                   (and (empty? row)
+                        (some (fn [prefix]
+                                (= prefix (first (str/split-lines
+                                                  (probe "for-each-ref" "--count=1" "--format=%(refname)" prefix)))))
+                              (for [i (range 11 (count ref)) :when (= \/ (nth ref i))] (subs ref 0 i))))
+                   (str context " conflicts with an existing parent branch. Choose another branch name")
+
+                   (empty? row)
+                   (str context " does not exist. If the current HEAD is the intended base, run "
+                        cmd " switch -c " name-arg)
+
+                   (not= found ref)
+                   (str context " conflicts with " (u/shell-quote found) ". Choose another branch name")
+
+                   (seq owner)
+                   (str context " is checked out in another worktree. Use the checkout at " (u/shell-quote owner))
+
+                   :else
+                   (str context " exists but is not checked out. Run " cmd " switch " name-arg)))))))
 
 (defn local-branch-exists?
   "True when refs/heads/<branch> already exists in repo's Git metadata store."

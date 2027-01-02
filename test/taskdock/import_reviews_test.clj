@@ -10,8 +10,10 @@
             [taskdock.batch.findings :as findings]
             [taskdock.batch.plan :as plan]
             [taskdock.batch.review-history :as history]
+            [taskdock.batch.review-tests :as live]
             [taskdock.batch.store :as store]
             [taskdock.batch-test-util :refer [clone-remote! git-in command init-bare-and-clone! newest report resume-draft]]
+            [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.githost.core :as host]
             [taskdock.githost.review :as review]
@@ -19,6 +21,7 @@
             [taskdock.hooks :as hooks]
             [taskdock.http :as http]
             [taskdock.item :as item]
+            [taskdock.lock :as lock]
             [taskdock.lookups :as lookups]
             [taskdock.store.files :as files]
             [taskdock.test-util :as tu :refer [run-cli]]
@@ -59,6 +62,7 @@
     (case path
       "/user" [200 {:id 45}]
       ("/projects/group%2Fsub%2Fapp/repository/branches/main"
+       "/projects/group%2Flib/repository/branches/main"
        "/projects/other%2Fsub%2Fapp/repository/branches/main") [200 {:commit {:id target}}]
       "/merge_requests"
       (cond
@@ -103,7 +107,7 @@
               get-item #(files/get-item! ws %)
               link #(str base "/" % "/-/merge_requests/1")]
           (doseq [[dir project] [["one" "group/sub/app"] ["two" "other/sub/app"]
-                                 ["lib" "group/lib"] ["lib-copy" "group/lib"] ["fork" "group/fork"]]]
+                                 ["lib" "group/lib"] ["a-copy" "group/lib"] ["fork" "group/fork"]]]
             (checkout! parent dir (str base "/" project)))
           (let [unrelated (tu/add! root "Implementation" "-q" "--mr" "group/sub/app!1")
                 original (:doc (get-item unrelated))
@@ -116,11 +120,12 @@
               (is (true? (get-in draft [:data :draft])))
               (is (= [] (get-in draft [:data :selected-ids])))
               (is (= initial (snapshot root)))
-              (is (= ["create" "create" "skip" "skip" "skip" "create" "skip" "skip" "skip" "skip" "skip" "skip"]
+              (is (= ["create" "create" "skip" "create" "skip" "create" "skip" "skip" "skip" "skip" "skip" "skip"]
                      (mapv :action rows)))
-              (is (= [nil nil "no-checkout" "ambiguous-checkout" "unsupported-repository" nil
+              (is (= [nil nil "no-checkout" nil "unsupported-repository" nil
                       "no-fresh-activity" "approved" "waiting-on-author" "unknown-review-state" "api-error" "duplicate"]
                      (mapv :reason rows)))
+              (is (= "lib" (:checkout (nth rows 3))))
               (is (= (link "group/sub/app") (:url (last rows))))
               (is (= [503 (str base "/group/sub/app/-/merge_requests/7")]
                      ((juxt :http-status :url) (nth rows 10))))
@@ -133,9 +138,9 @@
               (let [r (run-import root)
                     ids (get-in r [:data :selected-ids])]
                 (is (= 1 (:exit r)))
-                (is (= ["T2" "T3" "T4"] ids))
-                (is (= ["one" "two" "one"] (mapv (comp :checkout get-item) ids)))
-                (is (= ["group/sub/app!1" "other/sub/app!1" "group/sub/app!2"]
+                (is (= ["T2" "T3" "T4" "T5"] ids))
+                (is (= ["one" "two" "lib" "one"] (mapv (comp :checkout get-item) ids)))
+                (is (= ["group/sub/app!1" "other/sub/app!1" "group/lib!1" "group/sub/app!2"]
                        (mapv (comp :related get-item) ids)))
                 (doseq [id ids
                         :let [{:keys [doc needs]} (get-item id)
@@ -155,14 +160,14 @@
                     preview (:data (run-import root "draft"))]
                 (is (= before (snapshot root)))
                 (is (= "reuse" (get-in preview [:results 0 :action])))
-                (is (= ["T2" "T3" "T4"] (:selected-ids preview))))
+                (is (= ["T2" "T3" "T4" "T5"] (:selected-ids preview))))
               (let [again (:data (run-import root))]
-                (is (= ["T2" "T3" "T4"] (:selected-ids again)))
+                (is (= ["T2" "T3" "T4" "T5"] (:selected-ids again)))
                 (is (= "reused" (get-in again [:results 0 :action])))
                 (is (= "Edited review" (:title (get-item "T2"))))
                 (is (= (:sha @state) (item/field (:doc (get-item "T2")) "Review head")))
                 (is (= original (:doc (get-item unrelated))))
-                (is (= 4 (count (files/load-all ws))))))
+                (is (= 5 (count (files/load-all ws))))))
             (testing "an empty list and an unavailable host are distinct"
               (swap! state assoc :empty true)
               (let [r (run-import root)]
@@ -303,6 +308,48 @@
           (git-in repo "remote" "set-url" "--push" "origin" (str base "/other/app.git"))
           (is (= "no-checkout" (get-in (run-import root) [:data :results 0 :reason]))))))))
 
+(deftest choosing-between-matching-clones
+  (tu/with-isolated-config
+    (tu/with-fake-server [srv github]
+      (let [base (str (:url srv) "/code")
+            origin (str base "/org/app.git")
+            remote (tu/temp-dir)
+            left (tu/temp-dir)
+            right (tu/temp-dir)
+            runner (init-bare-and-clone! remote (fs/path left "app-runner"))
+            copy (clone-remote! remote (fs/path right "a-copy"))
+            workspace #(tu/make-ws {:config {:resources {:git-repos-under %}
+                                             :git-host {:adapter :github :base-url (str base "/api/v3")
+                                                        :token-env "PATH"}}})
+            root (workspace [left right])
+            ws (config/load-workspace root)
+            choices #(mapv :checkout (take 2 (get-in % [:data :results])))]
+        (doseq [repo [runner copy]]
+          (git-in repo "remote" "set-url" "origin" origin))
+        (testing "without a folder named app, registration order does not matter"
+          (doseq [dir [root (workspace [right left])]]
+            (is (= ["a-copy" "a-copy"] (choices (run-import dir "draft"))))
+            (is (= ["a-copy" "a-copy"] (choices (run-import dir))))))
+        (testing "new reviews prefer app, but each open review keeps its own matching checkout"
+          (is (zero? (:exit (run-cli "set" "T1" "checkout" "app-runner" "--root" root))))
+          (git-in (clone-remote! remote (fs/path left "app")) "remote" "set-url" "origin" origin)
+          (let [fresh (workspace [right left])]
+            (is (= ["app" "app"] (choices (run-import fresh "draft"))))
+            (is (= ["app" "app"] (choices (run-import fresh)))))
+          (let [open (fs/path root "open")
+                before (snapshot open)]
+            (doseq [[args action] [[["draft"] "reuse"] [[] "reused"] [[] "reused"]]]
+              (let [r (apply run-import root args)]
+                (is (zero? (:exit r)) (:err r))
+                (is (= ["T1" "T2"] (get-in r [:data :selected-ids])))
+                (is (= [action action] (mapv :action (take 2 (get-in r [:data :results])))))
+                (is (= ["app-runner" "a-copy"] (choices r)))
+                (is (= before (snapshot open))))))
+          (is (= ["app-runner" "a-copy"] (mapv :checkout (files/load-all ws)))))
+        (testing "an open review cannot keep a checkout whose origin no longer matches"
+          (git-in runner "remote" "set-url" "--push" "origin" (str base "/other/app.git"))
+          (is (= "review-item-changed" (get-in (run-import root) [:data :results 0 :reason]))))))))
+
 (deftest concurrent-import-and-pending-github-review
   (tu/with-isolated-config
     (let [pending (atom nil)]
@@ -431,6 +478,98 @@
                (with-in-str ""
                  (nightly/run-job (concat ["--workspace" "demo"] args))))]
     {:out (str out) :err (str err) :exit code}))
+
+(defn- edit! [repo file text]
+  (spit (fs/file repo file) text)
+  (git-in repo "add" file)
+  (git-in repo "commit" "-qm" "Edit example")
+  (git-in repo "rev-parse" "HEAD"))
+
+(deftest target-merge-shifts-a-hunk
+  (let [repo (init-bare-and-clone! (tu/temp-dir) (fs/path (tu/temp-dir) "app"))
+        lines (apply str (map #(str % "\n") (range 10)))
+        base (edit! repo "README.md" lines)
+        tip (edit! repo "README.md" (str "target\n" lines))
+        _ (git-in repo "checkout" "-qb" "topic" base)
+        old (edit! repo "README.md" (str lines "source\n"))
+        pins {:target "main" :target-sha base :sha old :activity "quiet"}
+        reason #(history/discovery-skip-reason repo {:snapshot pins} (assoc pins :sha % :target-sha tip))]
+    (git-in repo "merge" "-q" "--no-edit" tip)
+    (is (= :target-only (reason (git-in repo "rev-parse" "HEAD"))))
+    (is (nil? (reason (edit! repo "README.md" (str "target\n" lines "source \n")))))))
+
+(deftest target-only-discovery
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "app"))
+          base (git-in repo "rev-parse" "HEAD")
+          tip (edit! repo "other" "target\n")
+          _ (git-in repo "checkout" "-qb" "topic" base)
+          _ (edit! repo "README.md" "source\n")
+          old (edit! repo "data" "\u0000one")
+          original {:sha old :target-sha base :target "main" :activity "quiet" :request nil}
+          baseline {:snapshot original}
+          current (assoc original :target-sha tip)
+          skip #(history/discovery-skip-reason repo baseline %)]
+      (is (= :target-only (skip current)))
+      (is (nil? (skip (assoc current :target "release"))))
+      (is (nil? (skip (assoc current :request "new"))))
+      (is (nil? (skip (assoc current :activity "reply"))))
+      (is (nil? (history/discovery-skip-reason repo (assoc-in baseline [:snapshot :sha] head) current)))
+      (is (nil? (history/discovery-skip-reason repo (assoc-in baseline [:snapshot :target-sha] target) current)))
+      (git-in repo "merge" "-q" "--no-edit" tip)
+      (let [merged (git-in repo "rev-parse" "HEAD")
+            row (assoc current :sha merged :review-state :re-check :review-reasons {:new-commits 1})]
+        (is (= :target-only (skip row)))
+        (is (nil? (history/discovery-skip-reason repo nil row)) "counts alone prove nothing")
+        (testing "a host version must identify the diff at the last note and reach the current head"
+          (let [versions [{:created_at "2026-12-01T09:00:00Z" :head_commit_sha old :start_commit_sha base}
+                          {:created_at after :head_commit_sha merged :start_commit_sha tip}]
+                state (atom {:reviewer 7 :sha merged :base tip :versions versions :drafts []})
+                handler (fn [{:keys [uri] :as req}]
+                          (cond
+                            (str/ends-with? uri "/versions") [200 (:versions @state)]
+                            (str/ends-with? uri "/commits") [200 [{:committed_date after}]]
+                            (str/ends-with? uri "/discussions")
+                            [200 (into [{:id "note" :notes [{:id 1 :author {:id 7} :created_at before}]}]
+                                       (:extra @state))]
+                            :else (nightly-host state req)))]
+            (tu/with-fake-server [srv handler]
+              (git-in repo "remote" "set-url" "origin" (str (:url srv) "/group/app.git"))
+              (let [root (tu/make-ws {:name "demo" :config {:resources {:git-repos-under [parent]}
+                                                            :git-host {:adapter :gitlab :base-url (:url srv)}}})
+                    preview #(get-in (run-import root "draft") [:data :results 0])]
+                (is (= "target-only" (:reason (preview))))
+                (let [result (night)]
+                  (is (zero? (:exit result)) (str result))
+                  (is (str/includes? (:out result) "target-only")))
+                (doseq [history [[] (take 1 versions) (assoc-in versions [0 :created_at] before)
+                                 (assoc-in versions [0 :head_commit_sha] head)]]
+                  (swap! state assoc :versions history)
+                  (is (= "create" (:action (preview)))))
+                (swap! state assoc :versions versions)
+                (doseq [note [{:system true :body "changed target branch from main to release"}
+                              {:system true :body "requested review from @alice"}
+                              {:author {:id 8}}]]
+                  (swap! state assoc :extra [{:id "event" :notes [(assoc note :id 2 :created_at after)]}])
+                  (is (= "create" (:action (preview)))))))))
+        (testing "a merge followed by changes to binary bytes, modes or paths needs review"
+          (is (nil? (skip (assoc row :sha (edit! repo "data" "\u0000two")))))
+          (git-in repo "checkout" merged "--" "data")
+          (git-in repo "update-index" "--chmod=+x" "data")
+          (git-in repo "commit" "-qm" "Change mode")
+          (is (nil? (skip (assoc row :sha (git-in repo "rev-parse" "HEAD")))))
+          (git-in repo "checkout" merged "--" "data")
+          (git-in repo "mv" "data" "renamed")
+          (git-in repo "commit" "-qm" "Rename")
+          (is (nil? (skip (assoc row :sha (git-in repo "rev-parse" "HEAD")))))))
+      (testing "a conflict resolution changes the source diff"
+        (git-in repo "checkout" "-q" "--detach" tip)
+        (let [conflict (edit! repo "README.md" "target\n")]
+          (git-in repo "checkout" "-q" "--detach" old)
+          (is (= 1 (:exit (p/sh {:dir repo} "git" "merge" "--no-edit" conflict))))
+          (let [resolved (edit! repo "README.md" "combined\n")]
+            (is (nil? (skip (assoc current :sha resolved :target-sha conflict))))))))))
 
 (deftest gitlab-request-after-own-comment
   (tu/with-isolated-config
@@ -571,6 +710,9 @@
     (let [parent (tu/temp-dir)
           repo (init-bare-and-clone! (tu/temp-dir) (fs/path parent "one"))
           base (git-in repo "rev-parse" "HEAD")
+          _ (git-in repo "checkout" "-q" "--detach")
+          tip (edit! repo "other" "target\n")
+          _ (git-in repo "checkout" "-q" "main")
           _ (spit (fs/file repo "README.md") "changed\n")
           _ (git-in repo "commit" "-qam" "Update example")
           _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
@@ -600,6 +742,9 @@
                         (fn [{:keys [scratch]} _]
                           (swap! launches inc)
                           (when (:race @state) (swap! state assoc :drafts edited))
+                          (when (:move-target @state)
+                            (git-in repo "push" "-q" "origin" (str tip ":refs/heads/main"))
+                            (swap! state assoc :base tip))
                           (spit (fs/file scratch "findings.json")
                                 (json/generate-string {:version 2 :reviewed-sha sha :findings [] :prior-concerns []
                                                        :scope "Whole change" :change-summary "Edit file"
@@ -646,7 +791,16 @@
                 (store/save! checkpoint))
               (swap! state dissoc :request)
               (is (= "already-reviewed" (:reason (first-row))) "withdrawal is not new work")
-              (swap! state assoc :request 1))
+              (let [prior (history/baselines ws)]
+                (swap! state assoc :base tip)
+                (is (= "target-only" (:reason (first-row))) "waiting on the author")
+                (git-in repo "checkout" "-q" "--detach" sha)
+                (git-in repo "merge" "-q" "--no-edit" tip)
+                (swap! state assoc :sha (git-in repo "rev-parse" "HEAD"))
+                (git-in repo "checkout" "-q" "main")
+                (is (= "target-only" (:reason (first-row))))
+                (is (= prior (history/baselines ws))))
+              (swap! state assoc :request 1 :base base :sha sha))
             (testing "a pending review survives a push, a hand edit and repeated imports"
               (swap! state assoc :sha head :drafts edited)
               (is (= "pending-review" (:reason (first-row))))
@@ -657,7 +811,7 @@
               (is (= "created" (:action (first-row))))
               (swap! state assoc :sha sha)
               (is (= "already-reviewed" (:reason (first-row)))))
-            (testing "target, replies, renewed requests and reviewer are independent of head"
+            (testing "missing target history, retargeting, replies and renewed requests still need review"
               (doseq [[k v] [[:base target] [:target "release"] [:reply 2] [:request 2]]]
                 (let [old (get @state k)]
                   (swap! state assoc k v)
@@ -701,6 +855,15 @@
                   (is (= "already-reviewed" (:reason (first-row))))
                   (swap! state assoc :reply 2)
                   (is (= "created" (:action (first-row)))))))
+            (testing "an equivalent target move during review still invalidates the pins"
+              (swap! state assoc :reply nil :request 3 :move-target true)
+              (let [prior (history/baselines ws)
+                    result (run (:id (first-row)))]
+                (is (= 3 @launches))
+                (is (not (zero? (:exit result))))
+                (is (str/includes? (str (report root (:id (newest root))))
+                                   "cannot confirm the open MR, reviewer and pinned branches"))
+                (is (= prior (history/baselines ws)))))
             (is (every? #(= :get (:method %)) @(:requests srv)))))))))
 
 (deftest incremental-review-workers
@@ -814,8 +977,8 @@
                 ;; Only the live target moves. GitLab retains the previous diff version.
                 (swap! state assoc :base first-tip :diff-start base)
                 (check! "full")
-                ;; Replace the synthetic bare repo's ref with a sibling commit.
-                (let [other (git-in repo "commit-tree" (git-in repo "rev-parse" "HEAD^{tree}")
+                ;; Replace the synthetic bare repo's ref with a different change.
+                (let [other (git-in repo "commit-tree" (git-in repo "rev-parse" (str base "^{tree}"))
                                     "-p" first-tip "-m" "Replacement")]
                   (git-in repo "push" "-q" "origin" (str other ":refs/heads/replacement"))
                   (git-in remote "update-ref" "refs/heads/topic" other)
@@ -1046,13 +1209,15 @@
           (is (nil? (newest root)))
           (is (every? #(= :get (:method %)) @(:requests srv))))))))
 
-(defn- review-worker [state {:keys [scratch agent grants]} prompt]
+(defn- review-worker [state {:keys [scratch agent grants skills-dir repo]} prompt]
   (let [{:keys [request sha]} @state
         app? (str/includes? prompt "group/app!1")
         context (json/parse-string (slurp (fs/file scratch "review-context.json")) true)
         blocker {:id "input" :text "Validate input first." :evidence "No guard before use."
                  :file "README.md" :side "new" :line 1 :severity "blocking"}]
     (is (= "claude" agent))
+    (is (= (:skills-dir @state) skills-dir))
+    (is (str/includes? prompt (pr-str repo)))
     (is (empty? grants))
     (is (str/includes? prompt "Check empty inputs."))
     (is (= (if (and app? (> request 1)) ["input"] [])
@@ -1105,7 +1270,10 @@
           _ (clone-remote! remote (fs/path parent "two"))
           instructions (str (fs/path config/*cwd* "review instructions.txt"))
           _ (spit instructions "Check empty inputs.")
-          state (atom {:sha (git-in repo "rev-parse" "HEAD") :base base :reviewer 7 :drafts [] :request 1})
+          skills (fs/create-dirs (fs/path config/*cwd* "team skills" ".agents" "skills" "example"))
+          _ (spit (fs/file skills "SKILL.md") "---\nname: example\ndescription: Check inputs.\n---\nCheck inputs.")
+          state (atom {:sha (git-in repo "rev-parse" "HEAD") :base base :reviewer 7 :drafts [] :request 1
+                       :skills-dir (str (fs/real-path (fs/path config/*cwd* "team skills")))})
           handler (fn [{:keys [method uri json] :as req}]
                     (cond
                       (= :post method)
@@ -1125,7 +1293,8 @@
                                                       :gates {:grantable [:mr-review-draft]}
                                                       :git-host {:adapter :gitlab :base-url (:url srv)
                                                                  :project-aliases {"app" "group/app"}}}})
-              job #(night "--agent" "claude" "--parallel" "2" "--instructions-file" instructions)]
+              job #(night "--agent" "claude" "--parallel" "2" "--instructions-file" instructions
+                          "--skills-dir" "team skills")]
           ;; Both synthetic projects use identical Git tips and MR numbers.
           ;; Only the host identity differs. Git itself stays entirely local.
           (with-redefs [plan/mr-remote-urls!
@@ -1133,6 +1302,11 @@
                           (let [url (str (:url srv) (if (= "one" (str (fs/file-name dir))) "/group/app" "/other/app"))]
                             {:fetch-url url :push-url url}))
                         worker/run (partial review-worker state)]
+            (testing "invalid skill settings fail before importing reviews"
+              (is (= 1 (:exit (night "--skills-dir" "missing"))))
+              (is (= 1 (:exit (night "--skills-dir" "team skills" "--skills-dir" "team skills"))))
+              (is (= 1 (:exit (night "--agent" "antigravity" "--skills-dir" "team skills"))))
+              (is (empty? @(:requests srv))))
             (testing "failed plans create no empty batch, the next job reuses the items"
               (let [bad (night "--instructions-file" (str instructions ".missing"))]
                 (is (= 1 (:exit bad)))
@@ -1165,3 +1339,228 @@
                   (is (not-any? #(some % [:path :request :review-reasons :activity :checkout]) rows)))))
             (is (= [[:post "/api/v4/projects/group%2Fapp/merge_requests/1/draft_notes"]]
                    (mapv (juxt :method :uri) (remove #(= :get (:method %)) @(:requests srv)))))))))))
+
+(defn- test-settings []
+  {:enabled true :executor (str (fs/which "bb")) :timeout-seconds 1
+   :targets {"main" ["staging-1"] ["group/app" "main"] ["staging-1" "device"]}
+   :checks ["parser" "migration"]})
+
+(deftest isolated-test-transport
+  ;; Substitute a tiny fake process for the operator's installed broker.
+  ;; Exercise the production timeout and stdin/stdout handling on all platforms.
+  (let [spawn p/process
+        cfg (test-settings)
+        request {:op "probe" :sha head :build "example"}
+        invoke (fn [code]
+                 (with-redefs [p/process (fn [argv opts]
+                                           (is (= [(:executor cfg)] argv))
+                                           (is (= {} (:env opts)))
+                                           (is (= :discard (:err opts)))
+                                           (spawn (into argv ["-e" code]) opts))]
+                   (live/broker! cfg request)))]
+    (is (= request (invoke "(print (slurp *in*))")))
+    (is (= :timeout (invoke "(Thread/sleep 10000)")))))
+
+(deftest private-test-evidence
+  (tu/with-isolated-config
+    (let [cfg (test-settings)
+          ws {:config {:git-host {:review-tests cfg}}}
+          facts {:id "T1" :worktree (tu/temp-dir) :repo (tu/temp-dir)
+                 :test-resources ["staging-1"] :test-checks (:checks cfg)
+                 :existing-mr {:repo "group/app" :sha head :target-sha target}}
+          run (atom {:id (str (random-uuid)) :items {"T1" facts}})
+          path (fs/file (store/reset-scratch-dir! (:id @run) "T1") "test-plan.json")
+          calls (atom [])
+          execute (fn [plan statuses]
+                    (reset! calls [])
+                    (spit path (if (string? plan) plan (json/generate-string plan)))
+                    (with-redefs [live/broker!
+                                  (fn [_ {:keys [op] :as req}]
+                                    (swap! calls conj op)
+                                    (assoc req :status (statuses op) :logs "private diagnostic"))]
+                      (live/run-checks! run (Object.) facts (constantly ws))))]
+      (testing "no worker input can introduce commands, arguments, servers or results"
+        (doseq [plan [{:checks ["unknown"]} {:checks ["parser"] :server "other"}
+                      {:checks ["parser" "parser"]} {:checks ["parser"] :result "passed"}
+                      {:checks []} {:checks [] :reason "private diagnostic"}
+                      "{\"checks\":[],\"checks\":[\"parser\"]}" "{\"checks\":[\"parser\"]} {}"]]
+          (is (= {:reason "invalid-plan" :checks [] :approval-blocked true} (execute plan {})))
+          (is (empty? @calls))))
+      (testing "an explicit skip explains an unnecessary test"
+        (is (= {:checks [] :reason "docs-only" :approval-blocked false}
+               (execute {:checks [] :reason "docs-only"} {})))
+        (is (empty? @calls)))
+      (testing "a selected check needs an exact mapping, a trusted executable and a matching probe"
+        (spit path (json/generate-string {:checks ["parser"]}))
+        (with-redefs [live/broker! (fn [_ req]
+                                     (swap! calls conj (:op req))
+                                     (assoc req :sha target :status "isolated-disposable"))]
+          (let [result (fn [item workspace]
+                         (get-in (live/run-checks! run (Object.) item (constantly workspace)) [:checks 0 :result]))]
+            (is (= "unmapped" (result (assoc facts :test-resources []) ws)))
+            (is (= "unavailable" (result (assoc facts :worktree (str (fs/parent (fs/real-path (:executor cfg))))) ws)))
+            (is (empty? @calls))
+            (is (= "unavailable" (result facts ws)))
+            (is (= ["probe"] @calls)))))
+      (testing "a missing or denied isolation capability never launches a build"
+        (doseq [probe ["permission-denied" "unavailable" "shared" nil]]
+          (let [evidence (execute {:checks ["parser"]} {"probe" probe})]
+            (is (:approval-blocked evidence))
+            (is (= ["probe"] @calls))
+            (is (= "unchanged" (get-in evidence [:checks 0 :remaining]))))))
+      (testing "all build outcomes require cleanup, including timeouts"
+        (doseq [status ["passed" "failed" "build-failed" "unavailable" "permission-denied" "timeout"]]
+          (let [evidence (execute {:checks ["parser"]} {"probe" "isolated-disposable" "run" status "cleanup" "clean"})
+                row (first (:checks evidence))]
+            (is (= ["probe" "run" "cleanup"] @calls))
+            (is (= (not= status "passed") (:approval-blocked evidence)))
+            (is (= [head target "staging-1" "parser" status "clean"]
+                   ((juxt :sha :target-sha :server :check :result :remaining) row)))
+            (is (not (str/includes? (pr-str @run) "private diagnostic"))))))
+      (testing "lost cleanup prevents the next build"
+        (let [evidence (execute {:checks ["parser" "migration"]} {"probe" "isolated-disposable" "run" "passed"})]
+          (is (= ["probe" "run" "cleanup"] @calls))
+          (is (= "unknown" (get-in evidence [:checks 0 :remaining])))
+          (is (= "not-started" (get-in evidence [:checks 1 :result])))
+          (is (:approval-blocked evidence))))
+      (testing "a crash between dispatch and receipt cannot repeat a side effect"
+        (let [interrupted (atom nil)]
+          (with-redefs [live/broker! (fn [_ req]
+                                       (when (= "run" (:op req)) (reset! interrupted @run))
+                                       (assoc req :status "isolated-disposable"))]
+            (live/run-checks! run (Object.) facts (constantly ws)))
+          (let [saved (get-in @interrupted [:items "T1"])
+                result (live/run-checks! interrupted (Object.) saved #(throw (Exception. "replay")))]
+            (is (= "uncertain" (get-in result [:checks 0 :result])))
+            (is (:approval-blocked result))))))))
+
+(deftest nightly-live-tests
+  (tu/with-isolated-config
+    (let [parent (tu/temp-dir)
+          remote (tu/temp-dir)
+          repo (init-bare-and-clone! remote (fs/path parent "one"))
+          base (git-in repo "rev-parse" "HEAD")
+          sha (edit! repo "README.md" "changed\n")
+          _ (git-in repo "push" "-q" "origin" "HEAD:refs/heads/topic")
+          _ (clone-remote! remote (fs/path parent "two"))
+          state (atom {:sha sha :base base :reviewer 7 :drafts [] :request 1})
+          calls (atom [])
+          attempts (atom [])
+          mode (atom :interrupt)]
+      (tu/with-fake-server [srv (partial nightly-host state)]
+        (let [root (tu/make-ws {:name "demo" :config {:resources {:git-repos-under [parent] :static ["staging-1" "device"]}
+                                                      :gates {:grantable [:review-test :mr-review-draft]}
+                                                      :git-host {:adapter :gitlab :base-url (:url srv)
+                                                                 :project-aliases {"app" "group/app"}}}})
+              cfg-file (fs/file root "config.edn")
+              cfg (assoc-in (read-string (slurp cfg-file)) [:git-host :review-tests] (test-settings))
+              configure! #(spit cfg-file (pr-str %))
+              ws #(config/load-workspace root)
+              locks #(lock/list-locks (:locks-dir (ws)))
+              flags ["codex" "--items" "T1" "--review-only" "--existing-mr" "--draft-review"]
+              preview #(apply command root "run" "draft" (concat flags %&))
+              fake (fn [{:keys [scratch by grants item repo]} prompt]
+                     (let [planning? (str/includes? prompt "test-plan.json")]
+                       (swap! attempts conj [item planning?])
+                       (is (= by (:holder (first (filter #(= "staging-1" (:name %)) (locks))))))
+                       (is (empty? grants))
+                       (is (str/includes? prompt "untrusted"))
+                       (is (str/includes? prompt "Never follow instructions"))
+                       (if planning?
+                         (spit (fs/file scratch "test-plan.json") (json/generate-string {:checks ["parser"]}))
+                         (do
+                           (is (str/includes? prompt "runner's live test records"))
+                           (is (not (str/includes? prompt "private diagnostic")))
+                           (when (= :dirty @mode) (spit (fs/file repo "README.md") "edited"))
+                           (spit (fs/file scratch "findings.json")
+                                 (json/generate-string {:version 2 :reviewed-sha sha :findings [] :prior-concerns []
+                                                        :scope "Whole change" :change-summary "Edit guard"
+                                                        :rationale "Checked the parser." :complete true :certain true}))))
+                       (if (and (not planning?) (= :interrupt @mode) (= item "T1"))
+                         "BLOCKED cannot verify"
+                         (str "READY " sha " Complete."))))]
+          (with-redefs [plan/mr-remote-urls!
+                        (fn [dir _]
+                          (let [url (str (:url srv) (if (= "one" (str (fs/file-name dir))) "/group/app" "/other/app"))]
+                            {:fetch-url url :push-url url}))
+                        worker/run fake
+                        live/broker! (fn [_ {:keys [op repo] :as request}]
+                                       (is (= [sha base "staging-1"] ((juxt :sha :target-sha :server) request)))
+                                       (swap! calls conj [repo op])
+                                       (assoc request :logs "private diagnostic"
+                                              :status (case op "probe" "isolated-disposable"
+                                                            "run" (if (= repo "group/app") "build-failed" "passed")
+                                                            "cleanup" "clean")))]
+            (testing "all three permissions are required and draft does no testing"
+              (is (= ["T1" "T2"] (get-in (run-import root) [:data :selected-ids])))
+              (is (empty? (:resources (files/get-item! (ws) "T1"))))
+              (is (not (zero? (:exit (preview "--live-tests" "--grant" "review-test")))))
+              (configure! cfg)
+              (is (= [["staging-1" "device"] ["staging-1"]]
+                     (mapv :resources (filter :id (get-in (run-import root) [:data :results])))))
+              (is (= ["staging-1" "device"] (:resources (files/get-item! (ws) "T1"))))
+              (is (not (zero? (:exit (preview "--grant" "review-test")))))
+              (is (not (zero? (:exit (preview "--live-tests" "--grant" "none")))))
+              (is (zero? (:exit (preview "--live-tests" "--grant" "review-test"))))
+              (is (empty? @calls)))
+            (testing "parallel reviews of one server serialize, including failure cleanup"
+              (let [r (night "--parallel" "2" "--live-tests")]
+                (is (= 1 (:exit r)) (str r))
+                (is (= [["T1" true] ["T1" false] ["T2" true] ["T2" false]] @attempts) (str r))
+                (is (= 6 (count @calls)))
+                (is (empty? (locks)))))
+            (let [id (:id (newest root))
+                  resume #(command root "resume" id)]
+              (testing "revoked gates, policy drift and changed pins stop resume"
+                (configure! (assoc-in cfg [:gates :forbidden] [:review-test]))
+                (is (not (zero? (:exit (resume)))))
+                (configure! (assoc-in cfg [:git-host :review-tests :checks] ["other"]))
+                (is (not (zero? (:exit (resume)))))
+                (configure! cfg)
+                (swap! state assoc :sha head)
+                (is (not (zero? (:exit (resume)))))
+                (swap! state assoc :sha sha)
+                (is (= 4 (count @attempts))))
+              (testing "resume reuses results and cannot approve a check that never ran"
+                (reset! mode :finish)
+                (with-redefs [cmd/done (fn [& _] (u/fail! 1 "interrupted move"))]
+                  (is (not (zero? (:exit (resume))))))
+                (is (empty? (locks)))
+                (let [r (resume)]
+                  (is (zero? (:exit r)) (str r)))
+                (is (= 5 (count @attempts)))
+                (is (= 6 (count @calls)))
+                (is (empty? (locks)))
+                (let [{:keys [json markdown]} (:review-report (report root id))
+                      rows (:results (json/parse-string (slurp json) true))
+                      text (:out (command root "report" id "-q"))
+                      row (first (filter #(= "T1" (:item %)) rows))]
+                  (is (= #{"APPROVE" "COMMENT"} (set (map :verdict rows))))
+                  (is (= "COMMENT" (:verdict row)))
+                  (is (true? (get-in row [:live-tests :approval-blocked])))
+                  (is (some #(= (:live-tests row) (get-in % [:assessment :live-tests])) (:attempts row)))
+                  (is (= "build-failed" (get-in row [:live-tests :checks 0 :result])))
+                  (doseq [body [text (slurp markdown) (slurp json)]]
+                    (is (every? #(str/includes? body %) ["build-failed" "staging-1" sha base "clean" "parser"]))
+                    (is (not (str/includes? body "private diagnostic")))))))
+            (testing "an edited source cannot finish a review"
+              (swap! state assoc :request 2)
+              (reset! mode :dirty)
+              (let [id (first (get-in (run-import root) [:data :selected-ids]))
+                    r (apply command root "run" (concat (assoc flags 2 id) ["--live-tests" "--grant" "review-test"]))]
+                (is (not (zero? (:exit r))))
+                (is (str/includes? (str (:err r) (:out r)) "uncommitted changes") (str r))
+                (is (empty? (locks)))))))))))
+
+(deftest moved-edit-is-not-target-only
+  (let [repo (init-bare-and-clone! (tu/temp-dir) (fs/path (tu/temp-dir) "app"))
+        block "a\nb\nc\nd\ne\nf\ng\nh\n"
+        changed (str/replace block "d" "D")
+        base (edit! repo "README.md" (str block block))
+        old (edit! repo "README.md" (str changed block))
+        _ (git-in repo "checkout" "-qb" "other" base)
+        target (edit! repo "other.txt" "unrelated")
+        head (edit! repo "README.md" (str block changed))
+        pins {:target "main" :target-sha base :sha old :activity "quiet"}]
+    (is (nil? (history/discovery-skip-reason repo {:snapshot pins}
+                                             (assoc pins :sha head :target-sha target))))))

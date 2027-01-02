@@ -6,6 +6,7 @@
   (:require [babashka.fs :as fs]
             [cheshire.core :as json]
             [clojure.string :as str]
+            [taskdock.batch.follow-ups :as follow-ups]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
             [taskdock.batch.policy :as policy]
@@ -14,6 +15,7 @@
             [taskdock.batch.store :as bstore]
             [taskdock.batch.review :as review]
             [taskdock.batch.review-history :as history]
+            [taskdock.batch.skills :as skills]
             [taskdock.commands :as cmd]
             [taskdock.config :as config]
             [taskdock.fsx :as fsx]
@@ -143,6 +145,7 @@
          " for build logs, message drafts and temporary scripts, including test scripts. "
          (when (not= :no-repo mode) "Never put these files in the checkout. ")
          "Keep them out of Git.\n"
+         (follow-ups/instructions scratch)
          (if (= :no-repo mode)
            (str "The user chose unattended repo-free execution in an isolated scratch directory (not a Git checkout). No questions. "
                 (worker-grants-prompt item-facts)
@@ -180,11 +183,12 @@
                 "Finish or stop all background work before you reply, and make the READY or BLOCKED line your last message. "
                 "On success reply on one line READY <full HEAD SHA> [tests=passed] <summary and verification>. "
                 "Use [tests=not-run] instead if you skipped the tests. "
-                "If tests fail, reply READY <full HEAD SHA> [tests=baseline-failures] <comma-separated test identifiers> "
+                "If tests still fail, reply READY <full HEAD SHA> [tests=baseline-failures] <comma-separated test identifiers> "
                 "only if you ran the same tests on the unchanged base commit " cursor-head
                 " and every failure occurred there in the same way. List all failing tests by name, without spaces or prose. "
                 "[tests=passed] is wrong in this case. For any new, different or unconfirmed failure reply BLOCKED tests failed. "))
-         (when (= :no-repo mode) "If any test failed reply BLOCKED tests failed. ")
+         (when (= :no-repo mode) "If tests still fail reply BLOCKED tests failed. ")
+         policy/test-metrics-prompt
          "If blocked reply BLOCKED <reason>. Put the reason first, before any explanation. "
          "Choose one exact reason from this list (" (str/join ", " blockers) "). "
          policy/decision-prompt "\n"
@@ -363,16 +367,40 @@
                        (deref finished 1000 nil)
                        (recur event)))))]
     (try
-      (worker/run (assoc worker-ctx :on-event observe!) prompt)
+      ;; Verify even a failed attempt before accepting an answer or retrying
+      ;; on another provider. Never roll back edits in the operator's folder.
+      (skills/check! @run-atom)
+      (try
+        (worker/run (assoc worker-ctx :on-event observe!) prompt)
+        (finally (skills/check! @run-atom)))
       (finally
         (deliver finished true)
         (.offer changed true)
         @writer))))
 
-(defn- record-worker-exit [run id agent provider-error pool]
+(defn- parse-worker-reply [answer no-repo?]
+  (let [[_ sha summary] (if no-repo?
+                          (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
+                            [answer nil (str/trim s)])
+                          (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer "")))
+        blocker (when (re-find #"^BLOCKED ." (or answer ""))
+                  (or (second (re-find blocker-pattern answer)) "other blocker"))
+        ;; Strip the optional block before validating the summary (including
+        ;; baseline names). Never swallow a second, conflicting status marker.
+        [_ marker raw tail] (re-matches #"(\[tests=[a-z-]+\]|BLOCKED tests failed) +\[metrics(?: ([^\[\]\r\n]*))?\]( .*)?"
+                                        (or summary answer ""))
+        summary (if (and summary marker) (str marker tail) summary)
+        tests (if (= blocker "tests failed") :failed (policy/test-outcome summary))]
+    {:sha sha :summary summary :tests tests
+     :test-metrics (policy/test-metrics tests raw)
+     :blocker (if (= :failed tests) "tests failed" blocker)}))
+
+(defn- record-worker-exit [run id agent provider-error pool {:keys [tests test-metrics]}]
   ;; Publish exhaustion with the exit facts, before failure cleanup can free a
   ;; lock for the scheduler.
   (let [fields (cond-> {:worker-ended (u/epoch-ms)}
+                 (#{:passed :not-run :failed :baseline-failures} tests) (assoc :tests tests)
+                 test-metrics (assoc :test-metrics test-metrics)
                  provider-error (assoc :provider-error provider-error))
         exhausted? (= :quota-exhausted (:category provider-error))]
     (-> run
@@ -381,7 +409,7 @@
         (assoc-in [:items id :execution :worker-exited?] true)
         (cond-> exhausted? (bquota/record-exhaustion pool agent id provider-error)))))
 
-(defn- invoke-worker! [run-atom save-lock {:keys [item by] :as worker-ctx} prompt pool]
+(defn- invoke-worker! [ws run-atom save-lock {:keys [item by] :as worker-ctx} prompt pool]
   ;; Only the adapter's allowlisted facts and runner-generated failure may reach history.
   ;; Process exceptions themselves can contain the prompt or other private data.
   (let [{:keys [answer failure provider-error]}
@@ -390,8 +418,10 @@
           (catch Exception e
             {:failure (or (::worker/failure (ex-data e)) "worker crashed or could not start")
              :provider-error (or (::worker/provider-error (ex-data e)) {:category :unknown})}))
-        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error pool)
+        reply (parse-worker-reply answer (:no-repo? worker-ctx))
+        saved (bstore/swap-save! run-atom save-lock record-worker-exit item (:agent worker-ctx) provider-error pool reply)
         attempt (peek (get-in saved [:items item :history]))]
+    (follow-ups/collect! ws run-atom save-lock item)
     (when failure
       (when (= item (get-in saved [:quota-pause :item]))
         (u/warn! (bstore/describe-quota-pause (:id saved) (:quota-pause saved))))
@@ -404,7 +434,7 @@
                         (transcript-hint attempt)
                         (str "Check " (if session "worker" "taskdock") " session " (or session by)
                              " and CLI access")))))
-    {:answer answer :attempt attempt}))
+    (assoc reply :answer answer :attempt attempt)))
 
 (defn- check-recovered!
   "Every path that was dirty before the worker must be in its commits. A clean tree alone could
@@ -444,20 +474,11 @@
                       "Inspect the branch, commits and working tree")))))
 
 (defn- worker-result
-  "Parse READY/BLOCKED and [tests=...] markers and verify Git state
+  "Check the parsed worker reply and verify Git state
   (HEAD, ancestry, own-paths, and recovered paths) for repository items."
-  [{:keys [answer attempt]} target base-sha before found]
-  (let [mode (:mode target)
-        no-repo? (= :no-repo mode)
-        [_ sha summary] (if no-repo?
-                          (when-let [[_ s] (re-matches #"READY (.+)" (or answer ""))]
-                            [answer nil (str/trim s)])
-                          (re-matches #"READY ([a-f0-9]{40}|[a-f0-9]{64}) (.+)" (or answer "")))
-        tests (policy/test-outcome summary)]
-    (when-let [reason (cond
-                        (= :failed tests) "tests failed"
-                        (re-find #"^BLOCKED ." (or answer ""))
-                        (or (second (re-find blocker-pattern answer)) "other blocker"))]
+  [{:keys [answer attempt sha summary tests blocker]} target base-sha before found]
+  (let [no-repo? (= :no-repo (:mode target))]
+    (when-let [reason blocker]
       (let [decision? (= reason "needs a decision")
             summary (when decision? (policy/decision-summary answer))]
         ;; Keep the category independent of any detail for attention notifications.
@@ -531,7 +552,7 @@
   "Launch the worker and verify its reply against the checkout and item."
   [{:keys [ws] :as ctx} run-atom save-lock id it
    {:keys [work-dir branch no-repo? target base-sha before prompt-cursor-head found retry-ctx
-           phase review-context update-before-launch]}]
+           phase review-context members planning? update-before-launch]}]
   ;; A verified result can drift between scheduling and acquisition. Never
   ;; turn a publication-only dispatch into an unadmitted worker launch.
   (policy/check! (:worker-dispatch? ctx) (str id " changed since verification. Review before retrying."))
@@ -550,11 +571,21 @@
                    ;; marked started can continue after the pause.
                    (when (bquota/stale-selection? ctx r)
                      (throw (ex-info "dispatch paused" {::dispatch-paused true})))
-                   (let [r' (-> r
+                   (let [prior (peek (get-in r [:items id :history]))
+                         ;; Each CLI turn owns its session and timing.
+                         r (if (and (= :review phase) (:worker-ended prior))
+                             (-> r
+                                 (bstore/update-item-attempt id {:ended (:worker-ended prior) :outcome :done})
+                                 (bstore/append-item-attempt id (merge (select-keys prior [:by])
+                                                                       {:started (u/epoch-ms) :outcome :running})))
+                             r)
+                         r' (-> r
                                 ;; An explicit nil distinguishes a silent worker from a legacy attempt.
                                 (bstore/update-item-attempt id (assoc settings :kind :worker
                                                                       :worker-started (u/epoch-ms) :last-event-ms nil))
                                 (assoc-in [:items id :execution :stage] :worker-started)
+                                (assoc-in [:items id :pending-follow-ups]
+                                          (follow-ups/source-mrs ws it (get-in r [:items id])))
                                 (assoc-in [:items id :execution :worker-exited?] false)
                                 (assoc-in [:items id :execution :worker-proc] nil)
                                 (assoc-in [:items id :execution :writes-log-offset] log-offset)
@@ -582,14 +613,29 @@
                             :item id
                             :on-start record-start!
                             :on-session record-session!}
-                     no-repo? (assoc :no-repo? true))
-        p (if phase
+                     members (assoc :review-group? true)
+                     no-repo? (assoc :no-repo? true)
+                     (:skills-dir updated) (assoc :skills-dir (:skills-dir updated)))
+        p (cond
+            members (str (review/group-prompt updated updated-item worker-ctx members planning?
+                                              (workspace-instructions (:workspace updated) (:agent worker-ctx)))
+                         (item/render (:doc it)))
+            phase
             (str (review/prompt updated updated-item (assoc worker-ctx :review-context review-context) phase before
                                 (workspace-instructions (:workspace updated) (:agent worker-ctx)))
                  (item/render (:doc it)))
-            (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
-        reply (invoke-worker! run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
+            :else (prompt updated updated-item worker-ctx prompt-cursor-head it before found retry-ctx))
+        p (if-let [dir (:skills-dir updated)]
+            (str "Use applicable skills from " (pr-str dir) ". Leave that folder unchanged. "
+                 (if no-repo?
+                   (str "Work only in " (pr-str scratch) ". ")
+                   (str "The assigned checkout is " (pr-str work-dir) ". "
+                        "Use it for all repository reads, Git commands and any permitted builds or tests. "))
+                 "These instructions do not grant any additional permissions.\n" p)
+            p)
+        reply (invoke-worker! ws run-atom save-lock worker-ctx p (get-in ctx [:agent-settings :pool]))
         result (worker-result reply target base-sha before found)
+        _ (when members (policy/check! (= before (:sha reply)) "wrong review group reply"))
         verified-digest (verify-item-and-record! ws run-atom save-lock id updated-item it log-offset)]
     (assoc result :work-digest verified-digest)))
 
@@ -804,14 +850,24 @@
   (case (get-in @run-atom [:items id :mode])
     :no-repo (work-no-repo! ctx run-atom save-lock id it retry-ctx)
     (:review-only :existing-mr)
-    (let [{:keys [worktree base mode]} (get-in @run-atom [:items id])
+    (let [{:keys [worktree base mode reviews]} (get-in @run-atom [:items id])
           target {:repo worktree :branch "" :mode mode :workspace (:workspace @run-atom)}
           launch! (fn [phase head review-context]
                     (launch-and-verify! ctx run-atom save-lock id it
                                         {:phase phase :review-context review-context :work-dir worktree :target target
                                          :base-sha base :before head
                                          :found (found-changes! (get-in @run-atom [:items id]) target recover?)}))]
-      (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?))
+      (if reviews
+        ;; The common directory isn't a Git checkout. Check every detached
+        ;; HEAD and worktree individually before trusting its assessment.
+        (review/work-group! (:ws ctx) run-atom save-lock id (review-owner it)
+                            (fn [members planning?]
+                              (launch-and-verify! ctx run-atom save-lock id it
+                                                  {:phase :review :members members :planning? planning?
+                                                   :work-dir worktree :target {:mode :no-repo}
+                                                   :before (:base (first (remove :context members)))}))
+                            (policy/work-digest it))
+        (review/work! (:ws ctx) run-atom save-lock id (review-owner it) launch! recover?)))
     :own-branch (work-own-branch! ctx run-atom save-lock id it recover? retry-ctx)
     :shared-branch (work-shared-branch! ctx run-atom save-lock id it recover? retry-ctx)))
 
@@ -1083,6 +1139,7 @@
         saved-post-link (:post-link-digest pub)
         current (check-owner! ws cur-facts)
         cur-digest (policy/work-digest current)]
+    (follow-ups/link-mr! ws cur-facts ref)
     (cond
       (and (some? saved-post-link) (= cur-digest saved-post-link))
       ;; Linking already succeeded before a crash; advance ready digest & stage.
@@ -1483,6 +1540,11 @@
         {:keys [mode repo branch publication]} after-acq
         cursor (when (= :shared-branch mode) (get-in run [:shared-branches repo]))
         claimed-digest (policy/work-digest claimed)
+        _ (when (:reviews after-acq)
+            (policy/check! (= (:group-digest after-acq) (u/text-digest (item/field (:doc claimed) "Review members")))
+                           "review group changed after planning")
+            (doseq [m (:reviews after-acq) :when (policy/ready-verified? m)]
+              (check-result! (get-in m [:execution :ready]) claimed)))
         post-link-match? (and (= :opened (:stage publication))
                               (some? (:post-link-digest publication))
                               (= (:post-link-digest publication) claimed-digest))
@@ -1529,6 +1591,7 @@
             ;; A verified MR may already be merged with its source branch deleted.
             shared? (when-not (= :verified (get-in verified-item [:publication :stage]))
                       (publish-shared-mr! ctx run-atom save-lock id target))
+            (:reviews verified-item) (review/publish-group! ws run-atom save-lock id (review-owner claimed))
             (#{:review-only :existing-mr} mode) (review/publish! ws run-atom save-lock id (review-owner claimed))
             :else (publish! ctx run-atom save-lock id))
           (complete-published-item! ctx run-atom save-lock id owner target (or tip sha)))))))

@@ -348,6 +348,7 @@
           (is (= (select-keys paths [:markdown :json]) (:paths reviews)))
           (is (= ["failed" "preserved" "reviewed" "reviewed" "skipped" "reviewed"] (mapv :result results)))
           (is (= ["T4" "T5" "T2" "T3" "T6" "T1"] (mapv :item results)))
+          (is (= "owner/web/pull/7" (:ref advice) (get-in data [:items :T3 :existing-mr :ref])))
           (is (= ["completion failed" 2] [(:reason failed) (count (:attempts failed))]))
           (is (= [0 nil nil] ((juxt :private-drafts :remarks :verdict) kept)))
           (is (= [2 "REQUEST CHANGES" 0 1 1] [(:pass blocker) (:verdict blocker) (:private-drafts blocker)
@@ -364,7 +365,7 @@
           (doseq [[row label url] [[failed "other.example.com/group/subgroup/api!7" other]
                                    [kept "group/pending!7" (link "group/pending")]
                                    [blocker "example.com:8443/code/group/subgroup/api!7" (link repo)]
-                                   [advice "owner/web#7" github]
+                                   [advice "owner/web/pull/7" github]
                                    [approved "group/clean!7" (link "group/clean")]]]
             (is (= [label url] ((juxt :label :url) row)))
             (is (str/includes? md (str "## [" label "](" url ")")))
@@ -527,6 +528,54 @@
           (is (str/includes? out "--retry-item T1"))
           (is (not (str/includes? out "--recover-worktree"))))))))
 
+(deftest optional-test-metrics
+  (is (= {:rerun :failed}
+         (policy/test-metrics :failed "tests=1.5 assertions=9223372036854775808 rerun=failed")))
+  (is (= {:assertions 0}
+         (policy/test-metrics :passed "tests=1 tests=2 assertions=0 rerun=failed")))
+  (is (nil? (policy/test-metrics :not-run "tests=0 assertions=0 rerun=passed")))
+  (is (nil? (policy/test-metrics :baseline-failures "tests=-1 rerun=passed"))))
+
+(deftest worker-test-metrics-across-resume
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          rerun {:tests 629 :assertions 1842 :rerun "passed"}
+          line "T1  Tests passed (629 tests, 1842 assertions, passed on rerun)"]
+      (add! root "rerun")
+      (add! root "first pass" "--waits-on" "T1")
+      (add! root "retry" "--waits-on" "T2")
+      (with-redefs [worker/run
+                    (fn [{:keys [item]} prompt]
+                      (is (str/includes? prompt "[metrics tests="))
+                      (case item
+                        "T1" "READY [tests=passed] [metrics tests=629 assertions=1842 rerun=passed] fixed"
+                        "T2" "READY [tests=passed] [metrics tests=0 assertions=-1 log=private-log] checked"
+                        "T3" "BLOCKED tests failed [metrics assertions=1 rerun=passed] private-log"))]
+        (is (= 1 (:exit (command root "run" "codex" "--no-repo" "--items" "T1-T3" "--grant" "none")))))
+      (let [id (:id (latest root))
+            before (report root id)
+            text (:out (command root "report" id))]
+        (is (= ["passed" "passed" "failed"] (mapv :tests (:item-summaries before))))
+        (is (= [rerun {:tests 0} {:assertions 1}] (mapv :test-metrics (:item-summaries before))))
+        (is (zero? (get-in before [:summary :retries :worker-retries])))
+        (is (str/includes? text line))
+        (is (str/includes? text "T2  Tests passed (0 tests)"))
+        (is (str/includes? text "T3  Tests failed (1 assertion)"))
+        (is (not (str/includes? (slurp (str (bstore/path id ".edn"))) "private-log")))
+        (with-redefs [worker/run (fn [_ _] "READY [tests=passed] 10 tests passed on rerun")]
+          (is (zero? (:exit (command root "resume" id)))))
+        (let [after (report root id)
+              short (:out (command root "report" id))
+              full (:out (command root "report" id "--full"))]
+          (is (= 1 (get-in after [:summary :retries :worker-retries])))
+          (is (= ["passed" "passed" "passed"] (mapv :tests (:item-summaries after))))
+          (is (= [rerun {:tests 0} nil] (mapv :test-metrics (:item-summaries after))))
+          (is (= [rerun {:tests 0} {:assertions 1} nil] (mapv :test-metrics (:attempts after))))
+          (is (str/includes? short line))
+          (is (not (str/includes? short "T3  Tests ")))
+          (is (str/includes? full "T3 attempt=0  Tests failed (1 assertion)"))
+          (is (not (str/includes? full "T3 attempt=1  Tests "))))))))
+
 (deftest compact-and-full-offline-reports
   (tu/with-isolated-config
     (let [root (tu/make-ws {})
@@ -674,6 +723,52 @@
         (is (str/includes? (bstore/describe-run (assoc-in resumed path ["T18" "extra" "T19"])) "commits=24 "))
         (is (str/includes? (bstore/describe-run (assoc-in resumed path nil)) "commits=unknown "))))))
 
+(deftest shared-mr-run-list-progress
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          id (str (random-uuid))
+          {:keys [run resumed push-lost opening published closed]} (shared-mr-checkpoints)
+          staged (reduce (fn [r item]
+                           (assoc-in r [:items item] (assoc (get-in run [:items "T23"]) :id item)))
+                         (assoc run :status :running) (drop 13 (:order run)))
+          stage #(assoc-in published [:items "T23" :publication :stage] %)
+          ;; Only the publisher has finished. The other claims still need their local links.
+          finalizing (assoc-in published [:items "T23"] (get-in closed [:items "T23"]))
+          unexpected (fn [& _] (is false "listing checkpoints must not probe Git or the network"))]
+      (with-redefs [bstore/visible-status :status]
+        (doseq [[checkpoint verified completed phase]
+                [[staged 13 0 "pending"]
+                 [run 18 0 "pending"]
+                 [resumed 23 0 "push-pending"]
+                 [push-lost 23 0 "push-uncertain"]
+                 [(assoc-in push-lost [:items "T23" :history 1 :publication-error :outcome] :not-sent) 23 0 "push-failed"]
+                 [(assoc-in (stage :pushed) [:items "T23" :publication :pushed-sha] "old") 23 0 "unknown"]
+                 [(stage :pushed) 23 0 "pushed"]
+                 [(assoc opening :status :running) 23 0 "opening"]
+                 [opening 23 0 "open-uncertain"]
+                 [(assoc opening :status :interrupted) 23 0 "open-uncertain"]
+                 [(stage :open-failed) 23 0 "open-failed"]
+                 [(stage :opened) 23 0 "opened"]
+                 [(stage :linked) 23 0 "linked"]
+                 [published 23 0 "finalizing"]
+                 [finalizing 23 1 "finalizing"]
+                 [(assoc-in closed [:items "T1" :completion :stage] :skipped) 23 22 "complete"]
+                 [closed 23 23 "complete"]]]
+          (testing (str phase " with " completed " completed")
+            (write-checkpoint! (assoc checkpoint :id id :workspace root))
+            (let [summary (:summary (report root id))
+                  [listed text] (with-redefs [bgit/git-sh unexpected bgit/worktree-state unexpected http/request! unexpected]
+                                  [(latest root) (:out (command root "runs"))])
+                  {:keys [active waiting failed]} (:counts summary)]
+              (is (= (select-keys summary [:counts :outcomes :shared-publication])
+                     (select-keys listed [:counts :outcomes :shared-publication])))
+              (is (= phase (:publication-phase listed)))
+              (is (not (str/includes? (str listed) "private")))
+              (is (= (str id "  " (name (:status checkpoint))
+                          "  verified-workers=" verified "/23  completed=" completed "/23"
+                          "  publication=" phase "  feature  " active "/" waiting "/" failed)
+                     text)))))))))
+
 (deftest shared-mr-report-across-resume
   (tu/with-isolated-config
     (let [root (tu/make-ws {})
@@ -732,6 +827,31 @@
     (reduce-kv (fn [run n id] (assoc-in run [:items id :history] (history n id)))
                (assoc closed :started 0 :updated 2520) (:order closed))))
 
+(deftest report-numbers-attempts-per-item
+  (tu/with-isolated-config
+    (let [root (tu/make-ws {})
+          run (shared-finalization-run)]
+      ;; Keep the publisher and one staged item, with or without a failed first worker.
+      (doseq [[item retries expected]
+              [["T1" 0 [[0 "worker"] [1 "finalization"]]]
+               ["T19" 1 [[0 "worker"] [1 "worker"] [2 "finalization"]]]]]
+        (let [order [item "T23"]
+              id (write-checkpoint! (-> run
+                                        (dissoc :id)
+                                        (assoc :workspace root :order order)
+                                        (update :items select-keys order)))
+              {:keys [attempts summary]} (report root id)
+              text (:out (command root "report" id "--full"))
+              [heading & rows] (next (drop-while #(not= "Attempts:" %) (str/split-lines text)))]
+          (is (= "ITEM  CHECKOUT  BRANCH  ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE  DURATION  KIND  WORKER-OUTCOME"
+                 heading))
+          (is (= (mapv (comp str first) expected)
+                 (mapv #(nth (str/split % #"  ") 3) (take (count expected) rows))))
+          (is (= (conj expected [0 "worker"]) (mapv (juxt :attempt :kind) attempts)))
+          (is (not-any? #(contains? % :retry) (concat attempts (:slowest-workers summary))))
+          (is (= [retries 0] ((juxt :worker-retries :recovery-attempts) (:retries summary))))
+          (is (str/includes? text (str "Retries: worker=" retries "  recovery=0"))))))))
+
 (deftest shared-finalization-is-not-a-retry
   (tu/with-isolated-config
     (let [root (tu/make-ws {})
@@ -786,6 +906,7 @@
           attempts (group-by :item (:attempts data))]
       (is (= ["worker" "check" "finalization" "publication" "completion"]
              (mapv :kind (attempts "T1"))))
+      (is (= [0 1 2 3 4] (mapv :attempt (attempts "T1"))))
       (is (= ["worker" "publication"] (mapv :kind (attempts "T23"))))
       (is (= [1 3 2 1] ((juxt :worker-retries :recovery-attempts :publication-recoveries
                               :completion-recoveries) (get-in data [:summary :retries]))))
@@ -1056,6 +1177,8 @@
           ;; Slowest workers include ONLY the two worker launches (90s and 30s), never recoveries or checks.
           (is (= [90000 30000] (mapv :duration-ms slowest)))
           (is (= ["s2" "s1"] (mapv :session slowest)))
+          (is (= [2 0] (mapv :attempt slowest)))
+          (is (str/includes? (bstore/format-report data true) "verified, attempt=2, session=s2"))
           ;; Repeated SHA "bbbb" across worker + publication + completion is counted ONCE (2 commits).
           (is (true? (:exact? commits)))
           (is (= 2 (:commit-count commits)))
@@ -1304,7 +1427,8 @@
                                      (when on-session (on-session (str "sess-" item "-" (swap! step inc))))
                                      (case item
                                        ;; T1: unchanged HEAD (0 new commits)
-                                       "T1" (ready)
+                                       "T1" (str "READY " (git "rev-parse" "HEAD")
+                                                 " [tests=baseline-failures] [metrics tests=3] suite/a")
                                        ;; T2: 2 new commits after the push recovery
                                        "T2" (do
                                               (git "commit" "--allow-empty" "-qm" "T2 first commit")
@@ -1319,7 +1443,9 @@
                   partial-rep (report root id)]
               (is (= {:operation "push" :category "unknown" :outcome "unknown" :next-action "check-remote"}
                      (get-in partial-rep [:attempts 0 :publication-error])))
+              (is (str/includes? (:out (command root "report" id "--full")) "T1 attempt=0  "))
               (is (= "uncertain" (get-in partial-rep [:item-summaries 0 :outcomes :push])))
+              (is (= {:tests 3} (get-in partial-rep [:item-summaries 0 :test-metrics])))
               ;; T1 verified with 0 commits, push failed before T1 finished (or on T1).
               (is (false? (get-in partial-rep [:summary :commits :exact?])))
               (is (nil? (get-in partial-rep [:summary :commits :commit-count]))))
@@ -1334,6 +1460,8 @@
                 (is (= {:worker-success 3 :push-verified 3 :mr-verified 0 :ticket-note-verified 0 :completed 3}
                        (get-in rep [:summary :outcomes])))
                 ;; T1: 0 commits (unchanged HEAD), 0 worker retries, 1 publication recovery (push failed -> resumed).
+                (is (= ["suite/a"] (get-in by-item ["T1" :baseline-tests])))
+                (is (str/includes? text "T1  Tests baseline-failures (3 tests)"))
                 (is (= 0 (get-in by-item ["T1" :commits :commit-count])))
                 (is (false? (get-in by-item ["T1" :commits :head-changed])))
                 (is (= 0 (get-in by-item ["T1" :retries :worker-retries])))
@@ -1666,7 +1794,7 @@
           (is (= "codex" (get-in result [:item-summaries 0 :executor])))
           (is (not-any? :mr (:attempts result)))))
       (doseq [label ["saved-agent=antigravity" "antigravity  antigravity-1" "codex  antigravity-1"
-                     "quota-exhausted=1" "codex  unknown"]]
+                     "quota-exhausted=1" "codex  not checked"]]
         (is (str/includes? text label) text)))))
 
 (deftest executor-overlap-legacy-and-quota-windows
@@ -1683,5 +1811,9 @@
         [codex legacy] (get-in (bstore/report-data run) [:summary :agents])]
     (is (= [2 3 1 40 50] ((juxt :items :attempts :retries :active-ms :worker-ms) codex)))
     (is (= [-15 nil] (mapv :change-pp (:quota codex))))
+    (is (= "fresh" (:quota-status codex)))
+    (is (= "not-checked" (:quota-status legacy)))
+    (let [failed (assoc-in run [:items "T1" :history 0 :quota] [{:status "unavailable"}])]
+      (is (= "mixed" (get-in (bstore/report-data failed) [:summary :agents 0 :quota-status]))))
     (is (every? nil? (map :attributable-usage-pp (:quota codex))))
     (is (= ["unknown" nil true []] ((juxt :agent :active-ms :partial? :quota) legacy)))))

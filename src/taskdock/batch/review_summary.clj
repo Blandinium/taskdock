@@ -37,7 +37,7 @@
 
 (defn- target [info reviewer-id repo number url]
   (let [ref (when (and repo (pos-int? number))
-              (str repo (if (= :github (:kind info)) "#" "!") number))]
+              (refs/format-ref (:kind info) repo number))]
     {:key (when ref (refs/review-key info reviewer-id repo number))
      :host (refs/authority info) :instance (refs/instance info) :reviewer-id reviewer-id
      :ref ref :repo repo :number number :url (refs/safe-url info ref url)}))
@@ -50,15 +50,21 @@
         number (some->> ref (re-find #"(?:[!#]|/pull/)([1-9]\d*)$") second parse-long)]
     (target host reviewer-id repo number review-url)))
 
+(defn- active-reviews [item]
+  (remove :context (or (:reviews item) [item])))
+
 (defn import-rows
   "Keep only report fields from a real JSON import. Match selected rows to
   the independently planned requests before saving anything in a checkpoint."
   [order items {:keys [draft selected-ids results]}]
-  (let [info (get-in items [(first order) :existing-mr :host])
+  (let [info (get-in (first (active-reviews (items (first order)))) [:existing-mr :host])
         selected (remove #(= "skip" (:action %)) results)
         invalid "review import does not match the planned reviews"]
     (policy/check! (and (false? draft) (vector? results) (every? map? results)
-                        (= order selected-ids (mapv :id selected))) invalid)
+                        (= order selected-ids (distinct (map :id selected)))
+                        (= (frequencies (map (juxt :id :ref) selected))
+                           (frequencies (for [id order m (active-reviews (items id))]
+                                          [id (get-in m [:existing-mr :ref])])))) invalid)
     (mapv
      (fn [{:keys [id action reason host instance reviewer-id repo number url http-status] :as row}]
        ;; Do not take a web root, arbitrary text, paths or instructions from
@@ -71,7 +77,8 @@
        (let [t (target info reviewer-id repo number url)]
          (if (= "skip" action)
            (policy/check! (and (string? reason) (re-matches #"[a-z][a-z-]{0,63}" reason)) invalid)
-           (let [pins (:existing-mr (items id))]
+           (let [pins (some #(when (= (:ref row) (:ref %)) %)
+                            (map :existing-mr (active-reviews (items id))))]
              (policy/check! (and (#{"created" "reused"} action) (:review-key pins)
                                  (= instance (:instance t)) (= (:ref row) (:ref t))
                                  (= (:key t) (:review-key pins))
@@ -130,6 +137,7 @@
         clean? (and (= :reviewed result) (= 0 n) (#{:local :no-drafts} status)
                     (if (= 2 version) (= "APPROVE" verdict) (nil? verdict)))]
     (merge (review-target it)
+           (select-keys it [:live-tests :review-base])
            (when review-pass {:pass review-pass})
            (when (and sha (not review-pass)) {:attempted-pass (inc (or (:pass previous-review) 0))})
            (when previous-review {:previous-review previous-review})
@@ -169,7 +177,9 @@
                  :uncertain "Publication could not be verified."
                  :reviewed (case verdict
                              "REQUEST CHANGES" "Blocking concerns remain."
-                             "COMMENT" "Only nonblocking concerns remain."
+                             "COMMENT" (if (get-in row [:live-tests :approval-blocked])
+                                         "Live checks prevent approval."
+                                         "Only nonblocking concerns remain.")
                              "APPROVE" "Complete and certain with no remaining concerns."
                              nil)
                  nil)]
@@ -186,7 +196,7 @@
   ;; Older import rows have no instance. Only a direct link at the root
   ;; can then be checked. Never infer a trusted prefix from the URL itself.
   (let [[_ kind prefix] (re-matches #"(gitlab|github)(/.*)?" (or instance ""))
-        info {:host host :kind (if kind (keyword kind) (if (str/includes? (str ref) "#") :github :gitlab))
+        info {:host host :kind (if kind (keyword kind) (if (re-find #"(?:#|/pull/)" (str ref)) :github :gitlab))
               :path-prefix prefix}]
     (target info reviewer-id repo number url)))
 
@@ -246,9 +256,16 @@
                                 :let [{:keys [key url]} (import-target row)] :when key]
                             [key url]))
         results (unique-rows (for [s item-summaries
-                                   :let [it (items (:item s))]
+                                   it (active-reviews (items (:item s)))
                                    :when (:existing-mr it)
-                                   :let [row (execution-row it s)]]
+                                   :let [attempt (peek (:history it))
+                                         facts (if (:index it)
+                                                 (merge (item-fields it)
+                                                        {:item (:item s)
+                                                         :failure (:failure attempt)
+                                                         :outcome (or (:outcome attempt) (:outcome s))})
+                                                 s)
+                                         row (execution-row it facts)]]
                                (update row :url #(or % (selected (:key row))))))
         selected-keys (into (set (keys selected)) (map :key results))
         discovery (unique-rows (for [row imports
@@ -259,7 +276,8 @@
                                  skip))
         label (labeled-rows (concat results discovery))
         results (->> results
-                     (map #(describe (details/details (items (:item %)) (label %))))
+                     (map #(describe (details/details (some (fn [it] (when (= (:key %) (:key (review-target it))) it))
+                                                            (active-reviews (items (:item %)))) (label %))))
                      (sort-by priority) vec)
         discovery (mapv (comp details/redacted label) (sort-by priority discovery))]
     (when (or (= :existing-mr strategy) (some? import-results) (seq results))

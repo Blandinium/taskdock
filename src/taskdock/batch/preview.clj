@@ -1,7 +1,8 @@
 (ns taskdock.batch.preview
   "Read-only agent resume draft. Combine scheduler snapshots with live publication
   checks. Nothing here is saved or passed to the runner."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.string :as str]
             [taskdock.batch.exec :as bexec]
             [taskdock.batch.git :as bgit]
             [taskdock.batch.plan :as bplan]
@@ -9,6 +10,7 @@
             [taskdock.batch.reconcile :as reconcile]
             [taskdock.batch.review :as review]
             [taskdock.batch.scheduler :as scheduler]
+            [taskdock.batch.skills :as skills]
             [taskdock.batch.store :as bstore]
             [taskdock.githost.write :as mr-write]))
 
@@ -28,6 +30,7 @@
    :draft-unreadable "Restore ticket-note.md as a readable regular file in the item's scratch directory."
    :draft-changed "Restore the original ticket-note.md for verification. The note was already posted."
    :private-review "Check the original assessment, private drafts and writes.log before resuming."
+   :skills-dir "Check the saved skills directory and its contents before resuming."
    :no-match "Check the host for delayed creation. Retry only the MR open and only if no MR was created."
    :mr-conflict "Resolve conflicting MRs manually before resuming."
    :remote-changed "Check the remote branch against the saved push and local HEAD."
@@ -172,6 +175,26 @@
             (nil? text) :draft-missing))
         (catch Exception _ :draft-unreadable)))))
 
+(defn- inspect-member [ws live offline? {:keys [existing-mr context review-success publication] :as m}]
+  (let [ready? (policy/ready-verified? m)
+        status (cond
+                 context :context
+                 review-success :done
+                 (and (:worktree m) (fs/exists? (:worktree m) {:nofollow-links true})
+                      (try (review/check-member-tree! ws m) false (catch Exception _ true))) :git-state
+                 offline? :unknown
+                 :else (try
+                         (if (not= existing-mr (bplan/existing-mr! ws m live))
+                           :conflict
+                           (cond
+                             (not ready?) :review
+                             (policy/stage-review? m)
+                             (do (review/inspect-private! ws m)
+                                 (if (:draft-intent publication) :reconcile-review :stage-review))
+                             :else :complete))
+                         (catch Exception _ :unverified)))]
+    (assoc (select-keys existing-mr [:ref :sha :target-sha]) :status status)))
+
 (defn- inspect-item [ws offline? host run-id summary {:keys [input live-item status reason action] :as d}]
   (let [{:keys [item-facts git-state]} input
         {:keys [publication execution grants ticket-note-target]} item-facts
@@ -186,11 +209,13 @@
         ;; Cleanup after manual completion can outlive the remote branch.
         local-only? (policy/verified-shared-mr? item-facts (get-in input [:shared-branches (:repo item-facts)]))
         existing (:existing-mr item-facts)
+        members (when (and check? (:reviews item-facts))
+                  (mapv #(inspect-member ws live-item offline? %) (:reviews item-facts)))
         expected (or (:push-intent publication) (:sha existing))
         remote (when (and (not existing) check? (not local-only?) (not= :waiting-branch reason)
                           (not= :reconcile-blocked-finished action))
                  (remote-state offline? input))
-        mr (when (and check? (not local-only?))
+        mr (when (and check? (not local-only?) (not members))
              (if existing
                (assoc (if offline?
                         {:status :unknown :reason :offline}
@@ -218,9 +243,13 @@
                    (= :note-posting (:stage publication)) (conj :uncertain-ticket-note)
                    (= :unknown (:status remote)) (conj :unknown-remote)
                    (= :unknown (:status mr)) (conj :unknown-mr)
+                   (some #(= :unknown (:status %)) members) (conj :unknown-mr)
                    no-match? (conj :no-match))
         blockers (cond-> (if (:manual? req) risks [])
+                   (and (= :worker kind) @(:skills-error d)) (conj :skills-dir)
                    draft-error (conj draft-error)
+                   (some #(= :git-state (:status %)) members) (conj :git-state)
+                   (some #(#{:unverified :conflict} (:status %)) members) (conj :private-review)
                    (:local-blocker d) (conj (:local-blocker d))
                    (and (not finished?) (= :inaccessible (get-in d [:tree :state]))) (conj :git-state)
                    (:conflict? remote) (conj :remote-changed)
@@ -238,6 +267,7 @@
                   (cond-> (select-keys req [:retry? :recover?])
                     (and no-match? (= :reconcile-opening action)) (assoc :retry? true)))]
     (merge (select-keys summary [:item :branch :outcomes :tests])
+           (when members {:reviews members})
            {:verified-sha (when (policy/ready-verified? item-facts) (get-in execution [:ready :sha]))
             :live-state (:state live-item) :worktree (:tree d) :head (:head git-state)
             :remote remote :mr mr :mr-ref (or (:ref mr) (:mr summary)) :ticket ticket-note-target
@@ -268,7 +298,8 @@
     (fn []
       (let [ws (:ws ctx)
             derived (scheduler/derive-all ctx ws run {})
-            tree (memoize (partial bgit/worktree-state (:workspace run)))]
+            tree (memoize (partial bgit/worktree-state (:workspace run)))
+            skills-error (delay (try (skills/check! run) (catch Exception _ true)))]
         (update-vals derived
                      (fn [{:keys [input status action] :as d}]
                        (let [facts (:item-facts input)
@@ -276,11 +307,11 @@
                                      (assoc input :git-state (closed-git-state run facts))
                                      input)
                              dir (bgit/item-work-dir facts)]
-                         (cond-> (assoc d :input input)
-                           dir (assoc :tree (assoc (tree dir) :path dir))
+                         (cond-> (assoc d :input input :skills-error skills-error)
+                           dir (assoc :tree (assoc (bgit/item-tree-state tree facts) :path dir))
                            (not= :finished status) (assoc :local-blocker (local-blocker ws run input))))))))))
 
-(defn- item-lines [{:keys [item action kind outcomes reason worktree verified-sha head branch worker-pid
+(defn- item-lines [{:keys [item action kind outcomes reason worktree verified-sha head branch worker-pid reviews
                            remote mr mr-ref mr-branches ticket blockers uncertainties guidance recovery-flags target-state]}]
   (remove nil?
           [(str item "  " (name kind) "  " (name action) (when reason (str "  " (name reason)))
@@ -303,6 +334,8 @@
                                          " -> " (:target mr-branches)))
                   (when (:reason mr) (str " " (name (:reason mr))))
                   (when ticket (str "  ticket=" ticket))))
+           (when reviews (str/join "\n" (for [{:keys [ref status sha]} reviews]
+                                          (str "  MR " ref "  " (name status) "  " sha))))
            (when (seq blockers) (str "  blockers  " (str/join ", " (map name blockers))))
            (when (seq uncertainties) (str "  uncertain  " (str/join ", " (map name uncertainties))))
            (when (seq guidance) (str "  " (str/join " " guidance)))]))
@@ -327,10 +360,12 @@
         {:keys [command draft-command]} (reconcile/recovery-plan ctx run requirements)
         blocked? (or unavailable? (some #(or (seq (:blockers %))
                                              (some #{:unknown-mr :unknown-remote} (:uncertainties %))) items))
-        data {:id id :status status :offline offline? :items (mapv #(dissoc % :consent) items)
-              :command (when-not blocked? command) :draft-command draft-command}]
+        data (merge (select-keys run [:skills-dir])
+                    {:id id :status status :offline offline? :items (mapv #(dissoc % :consent) items)
+                     :command (when-not blocked? command) :draft-command draft-command})]
     {:data data
-     :text (str/join "\n" (concat [(str "Resume draft " id "  " (name status) (when offline? "  offline"))]
+     :text (str/join "\n" (concat [(str "Resume draft " id "  " (name status) (when offline? "  offline")
+                                        (when-let [dir (:skills-dir run)] (str "  skills-dir=" dir)))]
                                   (mapcat item-lines items)
                                   [(if blocked? (str "Recheck with " draft-command)
                                        (str "After review, run " command))

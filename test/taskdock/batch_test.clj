@@ -75,6 +75,68 @@
         (is (= 1 (:exit (start root "codex" "--grant" "commit" "-q"))))
         (is (nil? (latest root)))))))
 
+(deftest shared-branch-preflight
+  (when (fs/which "git")
+    (tu/with-isolated-config
+      (let [parent (str (fs/path (tu/temp-dir) "alice's $repos"))
+            repo (init-git-repo! (fs/path parent "backend"))
+            root (tu/make-ws {:config {:resources {:git-repos-under [parent]}}})
+            file (str (fs/path repo "code.txt"))
+            occupied (str (fs/path (tu/temp-dir) "other checkout"))
+            missing "feat/alice's;$(echo)"
+            inactive "fix/a&b"
+            switch (str "git -C " (u/shell-quote repo) " switch ")
+            invoke (fn [draft? branch]
+                     (apply command root "run" (concat (when draft? ["draft"])
+                                                       ["codex" "--items" "T1" "--branch" branch "--grant" "commit"])))
+            snapshot #(vector (git-in repo "symbolic-ref" "HEAD")
+                              (git-in repo "rev-parse" "HEAD")
+                              (git-in repo "show-ref")
+                              (git-in repo "status" "--porcelain")
+                              (slurp file))
+            calls (atom 0)]
+        (add! root "first" "--checkout" "backend")
+        (git-in repo "branch" inactive)
+        (git-in repo "worktree" "add" "-qb" "busy" occupied)
+        (spit file "keep this file")
+        (git-in repo "add" "code.txt")
+        (git-in repo "commit" "-qm" "add code")
+        (with-redefs [worker/run (fn [& _] (swap! calls inc) (ready-in repo))]
+          (let [before (snapshot)
+                git-sh bgit/git-sh
+                refused (fn [branch message hint]
+                          (doseq [draft? [true false]]
+                            (let [{:keys [exit err] :as r} (invoke draft? branch)]
+                              (is (= 1 exit) r)
+                              (is (str/includes? err (u/shell-quote repo)) r)
+                              (is (str/includes? err (u/shell-quote branch)) r)
+                              (is (str/includes? err message) r)
+                              (if hint
+                                (is (str/ends-with? err hint) r)
+                                (is (not (str/includes? err " switch ")) r))
+                              (is (not (str/includes? err "private diagnostic")) r)
+                              (is (= before (snapshot))))))]
+            (refused missing "If the current HEAD is the intended base"
+                     (str switch "-c " (u/shell-quote missing)))
+            (refused inactive "exists but is not checked out" (str switch (u/shell-quote inactive)))
+            (refused "busy" (u/shell-quote (fs/unixify (fs/canonicalize occupied))) nil)
+            (refused "bad name" "check-ref-format" nil)
+            (refused "fix" "conflicts with" nil)
+            (refused "busy/sub/topic" "conflicts with" nil)
+            (doseq [[probe exit] [["branch" 1] ["for-each-ref" 0] ["for-each-ref" 128]]]
+              (with-redefs [bgit/git-sh (fn [dir & args]
+                                          (if (= probe (first (last args)))
+                                            {:exit exit :out "" :err "private diagnostic"}
+                                            (apply git-sh dir args)))]
+                (refused inactive "could not verify" nil)))
+            (is (zero? (:exit (invoke true "feature"))))
+            (is (zero? @calls))
+            (is (nil? (latest root)))
+            (is (= before (snapshot)))
+            (is (zero? (:exit (invoke false "feature"))))
+            (is (= 1 @calls))
+            (is (= before (snapshot)))))))))
+
 (deftest shared-instructions-preflight
   (tu/with-isolated-config
     (let [root (tu/make-ws)
@@ -434,7 +496,7 @@
                 (is (= "done" status))
                 (is (= ["T1" "T2" "T2"] (mapv :item attempts)))
                 (is (= ["done" "failed" "done"] (mapv :outcome attempts)))
-                (is (= [0 0 1] (mapv :retry attempts)))
+                (is (= [0 0 1] (mapv :attempt attempts)))
                 (is (= @workers (distinct (keep :by attempts))))
                 (doseq [by @workers]
                   (let [owner (session/read-session by)]
@@ -456,7 +518,7 @@
       (let [[past current] (:attempts (report root id))]
         (is (= ["unknown" "failed"] (mapv :outcome [past current])))
         (is (= "alice" (:by current)))
-        (is (every? nil? (map current [:retry :session :started :ended :verification])))
+        (is (every? nil? (map current [:attempt :session :started :ended :verification])))
         (is (not (str/includes? (str current) "private"))))
       (is (= old (slurp path)))
       (is (= 1 (:exit (command (tu/make-ws {}) "report" id)))))))
@@ -784,7 +846,7 @@
           (is (str/includes? runs-text (str id "  done  2/2  feature  0/0/0")))
           ;; agent report columns without worktrees.
           (is (str/includes? report-text
-                             "ITEM  CHECKOUT  BRANCH  RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                             "ITEM  CHECKOUT  BRANCH  ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
           ;; agent report works strictly offline even if items and git repo are gone.
           (fs/delete-tree (fs/path root "done"))
           (let [r (command root "report" id "--json" "-q")]
@@ -797,7 +859,7 @@
             (spit (str ckpt-path) (pr-str (assoc-in saved [:items "T1" :worktree] "/tmp/wt/T1")))
             (let [wt-report (:out (command root "report" id "--full"))]
               (is (str/includes? wt-report
-                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  RETRY  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
+                                 "ITEM  CHECKOUT  BRANCH  WORKTREE  ATTEMPT  OUTCOME  EXECUTOR  CLAIM-OWNER  SESSION  START  END  SHA  VERIFICATION  FAILURE"))
               (is (str/includes? wt-report "/tmp/wt/T1")))))))))
 
 (deftest workspace-inside-the-checkout

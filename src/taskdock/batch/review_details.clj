@@ -59,7 +59,7 @@
                   (when (= sha (:reviewed-sha doc))
                     (cond-> (select-keys doc [:version :reviewed-sha :scope :change-summary :rationale
                                               :complete :certain :verdict :explanation :findings :local-findings
-                                              :prior-concerns :reassessed :thread-actions])
+                                              :prior-concerns :reassessed :thread-actions :live-tests])
                       (:review-context doc)
                       (assoc :review-context (select-keys (:review-context doc) [:mode :snapshot :baseline]))))))))
           (catch Exception _ nil))

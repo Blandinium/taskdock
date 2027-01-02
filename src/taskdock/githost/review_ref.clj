@@ -20,6 +20,11 @@
   [(authority info) (instance info) (str reviewer-id)
    (str/lower-case repo) (str number)])
 
+(defn format-ref
+  "Unambiguous request spelling accepted by both --mr and MR commands."
+  [kind repo number]
+  (str repo (case kind :github "/pull/" :gitlab "!") number))
+
 (defn browser-ref
   "Read a direct MR or PR link relative to the configured browser root.
   Compare the raw path so encoded separators or traversal cannot change
@@ -42,7 +47,7 @@
                         :gitlab #"([\w.-]+(?:/[\w.-]+)+)/-/merge_requests/([1-9]\d*)/?"
                         :github #"([\w.-]+/[\w.-]+)/pull/([1-9]\d*)/?")]
           (when-let [[_ repo number] (re-matches pattern (subs path (count prefix)))]
-            (str repo (if (= :gitlab kind) "!" "#") number)))))))
+            (format-ref kind repo number)))))))
 
 (defn safe-url
   "Only retain a host-supplied link to the exact pinned request."

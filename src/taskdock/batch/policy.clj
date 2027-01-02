@@ -11,6 +11,8 @@
      :agent-strategy  optional selection policy, independent of Git :strategy
      :agent-turn      round-robin cursor, including skipped agents
      :reasoning       level-or-nil
+     :skills-dir      optional canonical external skill root
+     :skills-digest   fingerprint of the trusted folder at planning time
      :instructions    shared worker instructions (optional, private to the run)
      :strategy        :shared-branch | :own-branch | :review-only | :existing-mr | :no-repo
      :parallel        1..20
@@ -40,9 +42,14 @@
 
   :review-only pins local HEAD in :base. Both local and existing MR reviews record
   :reviewed-sha in :execution :ready separately from any new :commit-shas.
+  A private group keeps :reviews in item order. The parent owns dispatch,
+  claim, lock union and completion. Each member has independent :execution,
+  :history, :publication and :review-success, or :context true for code only.
   Existing MR reviews save :existing-mr {:host :repo :ref :source :sha :target :target-sha}
   with a separate :review-url for display and :publish-review? outside worker grants.
   A local :draft-review? saves {:path :count :digest} in :execution :ready :findings.
+  :live-tests? pins :test-policy, :test-checks and :test-resources. The :live-tests
+  evidence survives worker retries, including an uncertain result during a dispatch.
   MR attempts have an :attempt-id. A validated :review on the attempt keeps the
   findings reference and revision even across retries. The item freezes its
   :previous-review at run start and records :review-pass on successful completion.
@@ -55,6 +62,9 @@
   :ready. Publication then goes from :pending through optional :review-posting to :verified.
 
   Per-item fact map and state transitions:
+    :pending-follow-ups [source-mr-ref ...] from launch until scratch consumption
+    :follow-ups [{:id :source :title :ready :question} ...] created by this run
+    :rejected-follow-ups count of invalid files
     :execution   {:stage :pending -> :acquired -> :worker-started -> :verified
                   :by session-id :worker-proc {:pid :start :host :pid-ns} :worker-exited? bool
                   :writes-log-offset int :first-writes-log-offset int
@@ -69,6 +79,7 @@
     :completion  {:stage :pending -> :completing -> (:done | :blocked | :skipped)
                   :target-state :done | :blocked | nil :reason safe-string :explicit-skip? bool}
     :history     [{:agent :reasoning :by :session :kind :started :ended :worker-started :worker-ended :outcome :sha :verification :failure
+                   :tests final worker status, :test-metrics {:tests :assertions :rerun} (optional)
                    :quota normalized admission observations for this worker (optional)
                    :last-event-ms epoch-ms-or-nil (absent before activity tracking)
                    :last-event fixed-keyword (optional)
@@ -76,7 +87,7 @@
                    :publication-error {:operation :category :http-status :outcome :next-action} (optional)} ...]
 
   Gate and side-effect categories for unattended workers:
-  - Runner-owned gates (:push, :open-mr, :mr-review-draft, plus :ticket-note when combined with :open-mr):
+  - Runner-owned gates (:push, :open-mr, :mr-review-draft, :review-test, plus :ticket-note when combined with :open-mr):
     exercised exclusively by the runner; never written to Granted: on the item.
   - Local-only worker gate (:commit): observable in Git; auto-retriable when working tree is clean.
   - Workers exercise audited remote-write gates (gates/taskdock-write-gates) via Taskdock
@@ -192,6 +203,31 @@
         (when-let [[_ a b] (re-matches #"choose between ([a-z-]+) and ([a-z-]+)" summary)]
           (when (and (not= a b) (approval-gates a) (approval-gates b)) summary)))))
 
+(def test-metrics-prompt
+  "Optional test detail shared by repository, repo-free and review workers."
+  (str "After the test marker or BLOCKED tests failed, include known final counts like "
+       "[metrics tests=629 assertions=1842 rerun=passed]. Omit unknown fields and logs. "
+       "Include rerun only for checks that failed earlier in this attempt: "
+       "rerun=passed only if you reran all affected checks successfully and tests passed, "
+       "or rerun=failed if the rerun still failed. "))
+
+(defn test-metrics
+  "Keep only unique, valid fields consistent with the final test status."
+  [status raw]
+  (when (and raw (#{:passed :failed :baseline-failures} status))
+    (let [fields (group-by first (map #(str/split % #"=" 2) (str/split raw #" +")))
+          value (fn [k] (let [entries (fields k)]
+                          (when (= 1 (count entries)) (second (first entries)))))
+          number (fn [k] (some->> (value k) (re-matches #"[0-9]+") parse-long))
+          tests (number "tests")
+          assertions (number "assertions")
+          rerun (if (= status :passed) :passed :failed)
+          metrics (cond-> {}
+                    tests (assoc :tests tests)
+                    assertions (assoc :assertions assertions)
+                    (= (name rerun) (value "rerun")) (assoc :rerun rerun))]
+      (when (seq metrics) metrics))))
+
 (defn test-outcome
   "Parse the optional [tests=passed|failed|not-run|baseline-failures] marker from a worker's READY summary.
   Returns :baseline-failures, :passed, :not-run, :failed, :malformed, or nil for a legacy summary with no marker."
@@ -247,12 +283,26 @@
                               (str (needs-message it) "\n  - "
                                    (str/replace (:needs it) "\n" "\n  - ")))))))
 
+(defn follow-up-blocker
+  "Apply live opt-in to queue proposals, including explicit IDs and resumed runs.
+  Decision items also require an answer even if someone just cleared Needs."
+  [ws {:keys [id doc needs] :as it}]
+  (when-let [kind (item/field doc "Taskdock follow-up")]
+    (cond
+      needs (needs-message it)
+      (not (true? (get-in ws [:config :agent :follow-ups :allow-unattended])))
+      (str id " requires :agent :follow-ups :allow-unattended true")
+      (and (not= "ready" kind)
+           (not-any? #(not (str/blank? (:text %))) (:answers (item/content doc))))
+      (str id " requires an answer (taskdock answer " id " --text \"...\")"))))
+
 (defn check-ready!
   "Refuse deferred items and open questions. An answer can be older than the question,
   so only the user can clear it."
-  [{:keys [id needs not-before] :as it}]
+  [ws {:keys [id needs not-before] :as it}]
   (check! (not (deps/deferred? it (u/now))) (str id " is not ready: not before " not-before))
-  (check! (not needs) (needs-message it)))
+  (check! (not needs) (needs-message it))
+  (when-let [reason (follow-up-blocker ws it)] (check! false reason)))
 
 ;; ------------------------------------------------------------- shared-branch & execution predicates
 
@@ -399,12 +449,23 @@
   "Require verified publication or a complete assessment with zero eligible drafts.
   Run the same checks after an interrupted completion."
   [{:keys [publish-review? publication execution] :as facts}]
-  (when (stage-review? facts)
+  (when-let [members (:reviews facts)]
+    (doseq [m members :when (not (:context m))]
+      (check! (and (:review-success m) (ready-verified? m)
+                   (= :verified (get-in m [:publication :stage]))) "unfinished review group")
+      (check-review-receipt! m)))
+  (when (and (not (:reviews facts)) (stage-review? facts))
     (check! (staged-review-verified? facts) "private review staging unverified"))
   (when publish-review?
     (check! (and (= :verified (:stage publication)) (:review-id publication)
                  (= (get-in execution [:ready :sha]) (get-in publication [:mr :sha])))
             "review publication unverified")))
+
+(defn- group-result [facts]
+  (str "Reviewed privately "
+       (str/join ", " (for [{:keys [existing-mr context]} (:reviews facts)
+                            :when (not context)]
+                        (str (:ref existing-mr) "@" (:sha existing-mr))))))
 
 (defn done-result-text
   "Build the one-line Result text for a verified item closing as :done."
@@ -413,6 +474,7 @@
         {:keys [sha summary]} (get-in item-facts [:execution :ready])
         mr-ref (get-in item-facts [:publication :mr :ref])]
     (cond
+      (:reviews item-facts) (group-result item-facts)
       (= :no-repo mode) summary
       (#{:review-only :existing-mr} mode) (str "Reviewed " sha (when mr-ref (str " " mr-ref))
                                                (cond (:publish-review? item-facts) " (posted) "
@@ -432,6 +494,8 @@
         mr-ref (get-in item-facts [:publication :mr :ref])
         achieved (achieved-level item-facts)]
     (cond
+      (:reviews item-facts) (str (group-result item-facts) ", "
+                                 (if (= policy :mr-merged) "await merge" "confirm Done when and close manually"))
       (= :review-only mode) (str "Reviewed " sha " locally, confirm Done when and close manually")
       (= :no-repo mode) "completed; confirm Done when and close manually"
       :else
@@ -623,7 +687,7 @@
 
 (def runner-owned-gates
   "Gates exercised exclusively by the batch runner, never written to Granted: on the item."
-  #{:push :open-mr :mr-review-draft})
+  #{:push :open-mr :mr-review-draft :review-test})
 
 (def repo-only-gates
   "Gates that apply only to repository items (:shared-branch or :own-branch) and are refused
@@ -701,7 +765,7 @@
 
 (defn worker-grants
   "The subset of an item's resolved grants that the worker itself may exercise.
-  Runner-owned gates (:push, :open-mr, :mr-review-draft and :ticket-note when combined with :open-mr)
+  Runner-owned gates (:push, :open-mr, :mr-review-draft, :review-test and :ticket-note when combined with :open-mr)
   are never written to Granted: on the item."
   [grants]
   (let [g (set grants)]
@@ -844,7 +908,13 @@
     (if skip?
       {:status :runnable :reason nil :action :skip-item :obligations [] :exit nil}
       (case (classify-completing item-facts live-item live-digest)
-        (:state-1-ready :state-2-rewrite :state-3-cleanup :external-after-block)
+        ;; Live reviews release their server even on a failed move. Reacquire
+        ;; all resources and reuse the verified assessment before retrying it.
+        :state-1-ready
+        {:status :runnable :reason nil :action (if (:live-tests? item-facts) :run-item :finish-completing)
+         :obligations [] :exit nil}
+
+        (:state-2-rewrite :state-3-cleanup :external-after-block)
         {:status :runnable :reason nil :action :finish-completing :obligations [] :exit nil}
 
         :state-1-stale
@@ -1060,6 +1130,10 @@
                          {:type :needs-from-user
                           :message (needs-message live-item)})
 
+            (:follow-up-blocker dctx)
+            (fail-result :follow-up-disabled u/exit-error
+                         {:type :follow-up-disabled :message (:follow-up-blocker dctx)})
+
             ;; Git branch error.
             (:error git-state)
             (fail-result :git-state u/exit-error
@@ -1152,7 +1226,7 @@
            :detail string-or-nil :warning string-or-nil :recover? bool
            :side-effect-retry? bool :audit-entries [...]}"
   [{:keys [item-facts items shared-branches live-item live-items unmet-waits now
-           git-state live-work-digest resume-opts active? liveness-env audit-state]}]
+           git-state live-work-digest resume-opts active? liveness-env audit-state follow-up-blocker]}]
   (if active?
     {:status :running :reason nil :action nil :obligations [] :exit nil}
     (let [id (:id item-facts)
@@ -1179,6 +1253,7 @@
                 :execution execution :live-item live-item :live-state live-state :live-digest live-digest
                 :ready ready :ready-ok? (ready-verified? item-facts) :behind-branch? behind-branch?
                 :unmet-waits unmet-waits :now now :git-state git-state :audit-state audit-state
+                :follow-up-blocker follow-up-blocker
                 :liveness-env liveness-env :recover? recover? :retry? retry? :skip? skip?}]
       (or (when (and (not (run-finished-stages comp-stage))
                      (not= :completing comp-stage))

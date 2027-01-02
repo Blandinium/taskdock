@@ -114,7 +114,7 @@
     reason {:unknown reason}
     file (if-let [path (file opts)]
            (or (probe/snapshot path) {:reason "snapshot unreadable or invalid"})
-           {:unknown (str "no unattended CLI probe, supply --" (name file))})
+           {:unknown (str "no live probe, snapshot only via taskdock agent quota --" (name file) " FILE")})
     (:q opts) {:reason "offline (-q), no local snapshot"}
     :else (probe/live agent)))
 

@@ -977,13 +977,33 @@
 (defn- version-at [c path sha since]
   ;; Notes do not say which head they were written on. Use the latest published diff
   ;; version before the note only if the history reaches the current head.
-  (let [versions (tg/paged c (str path "/versions") {})]
+  (let [versions (tg/paged c (str path "/versions") {} {:require-list? true})]
     (when (every? :created_at versions)
       (let [by-time (group-by #(java.time.Instant/parse (:created_at %)) versions)
             times (sort (keys by-time))
-            head-at #(when (= 1 (count (by-time %))) (:head_commit_sha (first (by-time %))))]
-        (when (and (= sha (head-at (last times))) (not (by-time since)))
-          (head-at (last (take-while #(.isBefore % since) times))))))))
+            unique-at #(when (= 1 (count (by-time %))) (first (by-time %)))]
+        (when (and sha (= sha (:head_commit_sha (unique-at (last times)))) (not (by-time since)))
+          (unique-at (last (take-while #(.isBefore % since) times))))))))
+
+(defn- previous-revision [c path {:keys [sha target_branch]} id rows]
+  ;; A version pins both commits but does not name the branch. Only carry
+  ;; the listed target back across a complete discussion history with no
+  ;; intervening system events except pushes. A retarget or a re-request
+  ;; (even one the reviewer state no longer shows) rules out this shortcut.
+  (let [notes (mapcat :notes rows)
+        mine? #(and (not (:system %)) (= id (get-in % [:author :id])))
+        instant #(java.time.Instant/parse %)
+        since (last (sort (map (comp instant :created_at) (filter mine? notes))))]
+    (when-let [version (and since (version-at c path sha since))]
+      (let [start (instant (:created_at version))
+            quiet? (fn [{:keys [system body created_at updated_at resolved resolved_at] :as note}]
+                     (if system
+                       (or (.isBefore (instant created_at) start)
+                           (re-find #"(?i)^(?:added|pushed) \d+ commits?\b" body))
+                       (and (or (mine? note) (.isBefore (instant (or updated_at created_at)) since))
+                            (or (not resolved) (.isBefore (instant resolved_at) since)))))]
+        (when (and (every? (comp seq :notes) rows) (every? quiet? notes))
+          {:sha (:head_commit_sha version) :target-sha (:start_commit_sha version) :target target_branch})))))
 
 (defn- compare-files [c path since sha]
   (let [repo (str (first (str/split path #"/merge_requests/")) "/repository")
@@ -999,7 +1019,7 @@
         sha (or (:sha mr) (u/fail! u/exit-error "GitLab did not return the head SHA"))
         since (if (:since-review opts)
                 (review/last-head (:id (http/json! c {:path "/user"})) (discussions c path mr)
-                                  [] #(version-at c path sha %))
+                                  [] #(:head_commit_sha (version-at c path sha %)))
                 (:since opts))]
     (if since
       (let [r (compare-files c path since sha)
@@ -1109,6 +1129,10 @@
                                                           (not-empty reasons) reasons)))
                assoc :reviewer-id id
                :activity (review/activity-digest id threads)
+               :previous-revision (when (and include-requests? (not context?)
+                                             (#{:waiting-on-author :changes-requested} state)
+                                             (= #{:new-commits} (set (keys reasons))))
+                                    (delay (previous-revision c path mr id rows)))
                ;; Use the very pages that produced the fingerprint. A second
                ;; read could give the worker replies outside this snapshot.
                :threads (when context? (into [] (keep (partial review-thread c (:sha mr))) rows))
@@ -1160,6 +1184,11 @@
      :pin-ref! (fn [ref offline?] (pin-ref! cfg search ref offline?))
      :mr-info (fn [ref] (read-ref ref #(->mr (http/json! @c {:path %}) @c)))
      :mr-diff (fn [ref opts] (read-ref ref #(mr-diff @c % opts)))
+     :review-commits (fn [ref sha]
+                       (read-ref ref (fn [path]
+                                       (let [commits (tg/paged @c (str path "/commits") {})]
+                                         (when (= sha (:sha (http/json! @c {:path path})))
+                                           (set (map :id commits)))))))
      :line-plan (fn [ref sha comments] (read-ref ref #(line-plan @c % sha comments)))
      ;; Even a preview can encounter the user's existing private notes.
      :check-inline-review! (fn [plan]
